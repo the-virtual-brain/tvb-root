@@ -24,4 +24,4 @@
 #
 #
 
-ALL_SIMULATORS = ["simulator_adapter"]
+ALL_SIMULATORS = ["simulator_adapter", "mosaic_simulator_adapter"]

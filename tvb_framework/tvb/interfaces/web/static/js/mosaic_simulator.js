@@ -16,7 +16,7 @@
  * program.  If not, see <http://www.gnu.org/licenses/>.
  **/
 
-/* globals doAjaxCall, renderWithMathjax, displayMessage, setupMenuEvents, updateTree */
+/* globals doAjaxCall, renderWithMathjax, displayMessage, setupMenuEvents, updateTree, MathJax */
 
 /**
  * The Mosaic Simulator wizard, following the classic Simulator Cockpit behaviour: pressing Next keeps
@@ -32,16 +32,31 @@ const MOSAIC_FORMS_DIV = "mosaic-simulator-forms";
 const MOSAIC_CONTEXT_DIV = "mosaic-context-column";
 const MOSAIC_RESULTS_DIV = "mosaic-results-view";
 const MOSAIC_SUBNETWORKS_STEP_URL = "/burst/mosaic/set_subnetworks";
-// the cockpit steps, in wizard order, used to rebuild the stack when a step is no longer on screen
-const MOSAIC_WIZARD_STEPS = ["/burst/mosaic/set_connectivity", MOSAIC_SUBNETWORKS_STEP_URL];
+const MOSAIC_DYNAMICS_STEP_URL = "/burst/mosaic/set_subnetwork_dynamics";
+const MOSAIC_SUBNETWORK_EDITOR_URL = "/burst/mosaic/subnetwork_editor";
+const MOSAIC_SAVE_DYNAMICS_URL = "/burst/mosaic/save_subnetwork_dynamics";
+// The cockpit steps, in wizard order, used to rebuild the stack when a step is no longer on screen.
+//
+// It deliberately stops at the Subnetwork dynamics. Rebuilding walks this list and renders every step
+// on it, which for the Projections would mean regenerating the whole NetworkSet on any step back, and
+// for the Monitors would mean rendering them out of order, since the Monitor parameter steps depend on
+// what was selected and have no fixed urls at all. A step that is not on the list falls back to
+// rebuilding up to the dynamics, which is where a user can reach all of them again.
+const MOSAIC_WIZARD_STEPS = ["/burst/mosaic/set_connectivity", MOSAIC_SUBNETWORKS_STEP_URL,
+    MOSAIC_DYNAMICS_STEP_URL];
 
 function _mosaicFormsDiv() {
     return document.getElementById(MOSAIC_FORMS_DIV);
 }
 
+/** Every step of the wizard, in the order they are stacked. */
+function _mosaicForms() {
+    return Array.prototype.slice.call(_mosaicFormsDiv().querySelectorAll("form"));
+}
+
 /** The step currently being configured: the last one of the wizard stack. */
 function _activeMosaicForm() {
-    const forms = _mosaicFormsDiv().querySelectorAll("form");
+    const forms = _mosaicForms();
     return forms.length === 0 ? null : forms[forms.length - 1];
 }
 
@@ -114,10 +129,114 @@ function _syncMosaicContextColumn() {
     });
 }
 
+/**
+ * Show the Set up region Model configuration in the third column. Unlike the configurations a step
+ * declares through data-mosaic-context-url, this one is opened on demand by its button, so nothing
+ * clears it until the user leaves the step - moving on re-syncs the column, which is what closes it.
+ */
+function mosaicConfigureRegionModel() {
+    const contextDiv = document.getElementById(MOSAIC_CONTEXT_DIV);
+    if (contextDiv === null) {
+        return;
+    }
+
+    doAjaxCall({
+        type: "GET",
+        url: "/burst/mosaic/configure_region_model",
+        success: function (response) {
+            $("#" + MOSAIC_RESULTS_DIV).hide();
+            contextDiv.style.display = "";
+            renderWithMathjax($(contextDiv), _asFragment(response), true);
+            _setMosaicContextTitle("Region Model");
+        },
+        error: function () {
+            displayMessage("The region Model configuration could not be loaded.", "errorMessage");
+        }
+    });
+}
+
+/**
+ * Replace one wizard step with a freshly rendered version of itself, leaving the third column as it is.
+ *
+ * Deliberately not _afterMosaicRender: that re-syncs the column, and the Set up region Model panel is
+ * open in it while this is called, so it would close the panel the user is still working in.
+ */
+function mosaicReplaceStep(stepUrl, response) {
+    const form = document.getElementById(stepUrl);
+    if (form === null) {
+        return false;
+    }
+    const fragment = _asFragment(response);
+    const newForm = fragment.querySelector("form");
+    if (newForm === null || newForm.id !== stepUrl) {
+        return false;
+    }
+    const inEditor = form.closest("[data-mosaic-editor]") !== null;
+    form.replaceWith(fragment);
+    _typesetMosaic(document.getElementById(stepUrl));
+    if (typeof setupMenuEvents === "function") {
+        setupMenuEvents();
+    }
+    if (inEditor) {
+        // what was put into the section changed the draft, which the selector describes
+        _queueMosaicRequest(_refreshMosaicDynamicsStep);
+    }
+    return true;
+}
+
 /** The Results tree of this page. bursts.js, which owns the cockpit one, is not loaded here. */
-function displayMosaicResultsTree() {
-    updateTree("#treeOverlay", null, JSON.stringify({'type': 'from_burst', 'value': "0"}));
+// The Mosaic simulation whose results the third column is showing. Set when one is launched from this
+// page; until then the tree has no burst to filter on.
+let MOSAIC_RESULTS_BURST_ID = null;
+
+function displayMosaicResultsTree(burstId) {
+    if (burstId !== undefined && burstId !== null) {
+        MOSAIC_RESULTS_BURST_ID = burstId;
+    }
+    const filterValue = MOSAIC_RESULTS_BURST_ID === null ? "0" : String(MOSAIC_RESULTS_BURST_ID);
+    updateTree("#treeOverlay", null, JSON.stringify({'type': 'from_burst', 'value': filterValue}));
     $("#div-burst-tree").show();
+}
+
+/**
+ * Launch the configured Mosaic simulation. The answer carries the new simulation's id, which is what
+ * the history and the results tree are then pointed at - the simulation itself runs on the server.
+ */
+function mosaicLaunchSimulation(currentForm) {
+    const launchButton = currentForm.elements.namedItem("launch_simulation");
+    if (launchButton !== null) {
+        launchButton.disabled = true;
+    }
+
+    displayMessage("Mosaic simulation submitted. Please wait for the preprocessing steps...", "warningMessage");
+
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/mosaic/launch_simulation/",
+        data: $(currentForm).serialize(),
+        traditional: true,
+        success: function (response) {
+            const result = $.parseJSON(response);
+            if ('error' in result) {
+                displayMessage(result.error, "errorMessage");
+                if (launchButton !== null) {
+                    launchButton.disabled = false;
+                }
+                return;
+            }
+            loadMosaicBurstHistory();
+            if ('id' in result) {
+                displayMosaicResultsTree(result.id);
+            }
+            displayMessage("Mosaic simulation launched.");
+        },
+        error: function () {
+            displayMessage("The Mosaic simulation could not be launched.", "errorMessage");
+            if (launchButton !== null) {
+                launchButton.disabled = false;
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- wizard stack
@@ -126,21 +245,46 @@ function displayMosaicResultsTree() {
  * Turn a form into the read-only record of a step that is already done: fields greyed out, buttons
  * hidden. This is what the classic cockpit does when you move on.
  */
+function _staysEnabled(element) {
+    // the Subnetwork selector keeps working on a finished step: switching Subnetwork is what rebuilds
+    // the steps configuring it, so locking it away would strand the user on the first one picked
+    return element.closest("[data-mosaic-keep-enabled]") !== null;
+}
+
+/**
+ * The forms making up the step the given form belongs to: every section of the Subnetwork editor for
+ * one of its forms, since the editor is locked and unlocked as a whole, and the form alone otherwise.
+ */
+function _mosaicStepForms(form) {
+    const editor = form.closest("[data-mosaic-editor]");
+    return editor === null ? [form] : Array.prototype.slice.call(editor.querySelectorAll("form"));
+}
+
 function _lockMosaicForm(form) {
-    form.querySelectorAll("button").forEach(function (button) {
-        button.style.visibility = "hidden";
-    });
-    form.querySelectorAll("fieldset").forEach(function (fieldset) {
-        fieldset.disabled = true;
+    _mosaicStepForms(form).forEach(function (stepForm) {
+        // for the styles telling a finished step apart, e.g. the Subnetwork tabs joining the editor
+        stepForm.classList.add("is-locked");
+        stepForm.querySelectorAll("button").forEach(function (button) {
+            // Set up region Model included: it is only offered while its section can be edited
+            if (!_staysEnabled(button)) {
+                button.style.visibility = "hidden";
+            }
+        });
+        stepForm.querySelectorAll("fieldset").forEach(function (fieldset) {
+            fieldset.disabled = true;
+        });
     });
 }
 
 function _unlockMosaicForm(form) {
-    form.querySelectorAll("button").forEach(function (button) {
-        button.style.visibility = "visible";
-    });
-    form.querySelectorAll("fieldset").forEach(function (fieldset) {
-        fieldset.disabled = false;
+    _mosaicStepForms(form).forEach(function (stepForm) {
+        stepForm.classList.remove("is-locked");
+        stepForm.querySelectorAll("button").forEach(function (button) {
+            button.style.visibility = "visible";
+        });
+        stepForm.querySelectorAll("fieldset").forEach(function (fieldset) {
+            fieldset.disabled = false;
+        });
     });
 }
 
@@ -246,15 +390,37 @@ function loadMosaicBurstHistory() {
  * replaced in place instead of being stacked on top of itself.
  */
 function mosaicSubmit(currentForm) {
+    mosaicSubmitTo(currentForm, $(currentForm).attr("action"));
+}
+
+/**
+ * Submit the current step to the given url and move to the next one. A step whose own action url does
+ * something other than moving on - the closing step of the Subnetwork configuration stores the dynamics
+ * there - needs this to say where forward is.
+ */
+function mosaicSubmitTo(currentForm, url) {
     // the wizard buttons are type="button" so nothing would submit anyway, but keep the guard for
     // any caller that does arrive through a real event. window.event only exists during dispatch.
     if (typeof event !== "undefined" && event !== null) {
         event.preventDefault();
     }
+    // A disabled fieldset is not serialized, and a read-only step is exactly that, so it is enabled for
+    // the length of the call. The classic wizzard_submit does the same.
+    const disabledFieldsets = Array.prototype.filter.call(
+        currentForm.querySelectorAll("fieldset"), function (fieldset) {
+            return fieldset.disabled;
+        });
+    disabledFieldsets.forEach(function (fieldset) {
+        fieldset.disabled = false;
+    });
     const formData = $(currentForm).serialize();
+    disabledFieldsets.forEach(function (fieldset) {
+        fieldset.disabled = true;
+    });
+
     doAjaxCall({
         type: "POST",
-        url: $(currentForm).attr("action"),
+        url: url,
         data: formData,
         traditional: true,
         success: function (response) {
@@ -267,8 +433,29 @@ function mosaicSubmit(currentForm) {
                 return;
             }
 
+            // An answer naming a step that is already on screen, above this one, is a refusal sending
+            // the user back there. That step is replaced and everything under it dropped, rather than a
+            // second copy of it being stacked at the bottom.
+            const earlierForm = newForm === null ? null : document.getElementById(newForm.id);
+            if (earlierForm !== null) {
+                _dropMosaicStepsAfter(earlierForm);
+                earlierForm.replaceWith(fragment);
+                _afterMosaicRender();
+                _showMosaicError(document.getElementById(newForm.id));
+                return;
+            }
+
             _lockMosaicForm(currentForm);
             _appendMosaicFragment(fragment);
+
+            // The Subnetwork dynamics step only holds the Subnetwork tabs, so arriving on it from the
+            // Subnetworks step goes straight on to the selected Subnetwork's editor, the way its own Next
+            // would, instead of waiting for that click.
+            const appended = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
+            if (newForm !== null && newForm.id === MOSAIC_DYNAMICS_STEP_URL && appended !== null &&
+                currentForm.id === MOSAIC_SUBNETWORKS_STEP_URL) {
+                mosaicSubmitTo(appended, MOSAIC_DYNAMICS_STEP_URL);
+            }
         },
         error: function () {
             displayMessage("Mosaic simulator parameters could not be submitted.", "errorMessage");
@@ -277,8 +464,9 @@ function mosaicSubmit(currentForm) {
 }
 
 /**
- * Step back: drop the current step and hand control back to the one above it, which is already on
- * screen. A form's id is its action url, which is how the previous step is found.
+ * Step back: drop the current step, and any step between it and the one it goes back to, and hand
+ * control back to that one, which is already on screen. A form's id is its action url, which is how the
+ * previous step is found.
  */
 function mosaicPreviousStep(currentForm, previousUrl) {
     // stepping back requests nothing from the server, so tell it which step a page reload should show
@@ -296,7 +484,9 @@ function mosaicPreviousStep(currentForm, previousUrl) {
         return;
     }
 
-    currentForm.remove();
+    // Everything under the step returned to goes: the current step - the Subnetwork editor as a whole,
+    // it is one step made of several forms - and any step Previous skips on its way up.
+    _dropMosaicStepsAfter(previousForm);
     _unlockMosaicForm(previousForm);
     _afterMosaicRender();
 }
@@ -330,3 +520,408 @@ function mosaicSaveSubnetworks() {
         }
     });
 }
+
+// ---------------------------------------------------------------- Subnetwork dynamics
+
+/** Drop every step stacked under the given one. */
+function _dropMosaicStepsAfter(form) {
+    const forms = _mosaicForms();
+    const from = forms.indexOf(form);
+    if (from === -1) {
+        return;
+    }
+    forms.slice(from + 1).forEach(function (later) {
+        // a section of the Subnetwork editor goes together with the editor holding it
+        const editor = later.closest("[data-mosaic-editor]");
+        (editor !== null ? editor : later).remove();
+    });
+}
+
+// ---------------------------------------------------------------- Subnetwork editor
+
+/**
+ * The requests touching the dynamics draft, run one at a time. Without this a click on a Subnetwork, or
+ * on Save, could reach the server before the apply of the field that lost focus to that click, and the
+ * edit would land on the wrong Subnetwork or miss the save.
+ *
+ * Each task receives a callback to call once its request is over, whichever way it ended.
+ */
+let MOSAIC_REQUEST_QUEUE = Promise.resolve();
+
+function _queueMosaicRequest(task) {
+    MOSAIC_REQUEST_QUEUE = MOSAIC_REQUEST_QUEUE.then(function () {
+        return new Promise(function (resolve) {
+            try {
+                task(resolve);
+            } catch (error) {
+                resolve();
+                throw error;
+            }
+        });
+    });
+}
+
+function _typesetMosaic(element) {
+    if (element !== null && typeof MathJax !== "undefined") {
+        MathJax.Hub.Queue(["Typeset", MathJax.Hub, element]);
+    }
+}
+
+/** Show the refusal a step answered with, when it carries one. */
+function _showMosaicError(form) {
+    const message = form === null ? "" : (form.dataset.mosaicError || "");
+    if (message !== "") {
+        displayMessage(message, "errorMessage");
+    }
+    return message !== "";
+}
+
+/**
+ * Apply one section of the Subnetwork editor onto the draft. A refused section answers with itself and
+ * its field errors, and replaces the one on screen; an accepted one answers with whatever follows it,
+ * which the editor has no use for. A changed class also changes which sections there are, so the editor
+ * is then rendered again from the draft.
+ */
+function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
+    _queueMosaicRequest(function (done) {
+        // looked up now rather than when the change happened: an earlier task may have replaced it
+        const section = document.getElementById(sectionUrl);
+        if (section === null || section.closest("[data-mosaic-editor]") === null) {
+            done();
+            return;
+        }
+
+        doAjaxCall({
+            type: "POST",
+            url: sectionUrl,
+            data: $(section).serialize(),
+            traditional: true,
+            success: function (response) {
+                const fragment = _asFragment(response);
+                const newForm = fragment.querySelector("form");
+
+                if (newForm !== null && newForm.id === sectionUrl) {
+                    section.replaceWith(fragment);
+                    _typesetMosaic(document.getElementById(sectionUrl));
+                    if (typeof setupMenuEvents === "function") {
+                        setupMenuEvents();
+                    }
+                    done();
+                    return;
+                }
+
+                if (classChanged) {
+                    _reloadMosaicEditor(isModelChange, function () {
+                        _refreshMosaicDynamicsStep(done);
+                    });
+                    return;
+                }
+                _refreshMosaicDynamicsStep(done);
+            },
+            error: function () {
+                displayMessage("This Subnetwork configuration could not be applied.", "errorMessage");
+                done();
+            }
+        });
+    });
+}
+
+/**
+ * Render the Subnetwork editor again from the draft, in place. After a Model change the Set up region
+ * Model panel is closed as well: it only offers configurations of the Model it was opened for.
+ */
+function _reloadMosaicEditor(closeRegionModel, done) {
+    doAjaxCall({
+        type: "GET",
+        url: MOSAIC_SUBNETWORK_EDITOR_URL,
+        success: function (response) {
+            const editor = document.querySelector("[data-mosaic-editor]");
+            const fragment = _asFragment(response);
+            if (editor === null || fragment.querySelector("[data-mosaic-editor]") === null) {
+                done();
+                return;
+            }
+            editor.replaceWith(fragment);
+            _typesetMosaic(document.querySelector("[data-mosaic-editor]"));
+            if (typeof setupMenuEvents === "function") {
+                setupMenuEvents();
+            }
+            if (closeRegionModel) {
+                _syncMosaicContextColumn();
+            }
+            done();
+        },
+        error: function () {
+            displayMessage("This Subnetwork configuration could not be reloaded.", "errorMessage");
+            done();
+        }
+    });
+}
+
+function _editorSectionOf(element) {
+    const section = element.closest("form.mosaic-editor-section");
+    return section !== null && section.closest("[data-mosaic-editor]") !== null ? section : null;
+}
+
+// The fields choosing the class of what a section configures. Every other field is one of that class's
+// parameters. They are told apart by name rather than by element: the Noise is chosen with radio
+// buttons, not with a select.
+const MOSAIC_CLASS_FIELDS = ["model", "integrator", "noise", "equation"];
+
+document.addEventListener("change", function (event) {
+    const section = _editorSectionOf(event.target);
+    if (section === null) {
+        return;
+    }
+    const classChanged = MOSAIC_CLASS_FIELDS.indexOf(event.target.name) !== -1;
+    const isModelChange = classChanged && section.id === "/burst/mosaic/set_subnetwork_model";
+    _applyMosaicEditorSection(section.id, classChanged, isModelChange);
+});
+
+// Enter in a field would submit its section as a page of its own; it is applied like a change instead.
+document.addEventListener("submit", function (event) {
+    const section = _editorSectionOf(event.target);
+    if (section !== null) {
+        event.preventDefault();
+        _applyMosaicEditorSection(section.id, false, false);
+    }
+});
+
+/**
+ * Configure another Subnetwork. Whatever was stacked under the Subnetwork dynamics step is dropped and
+ * the editor of the newly selected Subnetwork takes its place. What was edited for the Subnetwork being
+ * left is kept: the server holds the draft of every one.
+ */
+function mosaicSelectSubnetwork(subnetworkId) {
+    _queueMosaicRequest(function (done) {
+        const dynamicsForm = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
+        if (dynamicsForm === null) {
+            done();
+            return;
+        }
+
+        doAjaxCall({
+            type: "POST",
+            url: "/burst/mosaic/select_subnetwork/",
+            data: {subnetwork_id: subnetworkId},
+            success: function (response) {
+                _dropMosaicStepsAfter(dynamicsForm);
+                _appendMosaicFragment(_asFragment(response));
+                // the selector shows which Subnetwork is being configured, so it has to be redrawn too
+                _refreshMosaicDynamicsStep(done);
+            },
+            error: function () {
+                displayMessage("This Subnetwork could not be opened.", "errorMessage");
+                done();
+            }
+        });
+    });
+}
+
+/**
+ * Reload the Subnetwork dynamics step in place, keeping the steps stacked under it. That step carries
+ * the selector and what every Subnetwork is configured with, both of which change with the draft.
+ */
+function _refreshMosaicDynamicsStep(done) {
+    const finished = typeof done === "function" ? done : function () {
+    };
+    const dynamicsForm = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
+    if (dynamicsForm === null) {
+        finished();
+        return;
+    }
+
+    doAjaxCall({
+        type: "GET",
+        url: MOSAIC_DYNAMICS_STEP_URL,
+        success: function (response) {
+            const fragment = _asFragment(response);
+            const newForm = fragment.querySelector("form");
+            const currentForm = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
+            if (currentForm !== null && newForm !== null && newForm.id === MOSAIC_DYNAMICS_STEP_URL) {
+                const isLastStep = _activeMosaicForm() === currentForm;
+                currentForm.replaceWith(fragment);
+                if (!isLastStep) {
+                    // steps are still stacked under it, so it stays the read-only record of a finished step
+                    _lockMosaicForm(document.getElementById(MOSAIC_DYNAMICS_STEP_URL));
+                }
+            }
+            finished();
+        },
+        error: finished
+    });
+}
+
+/**
+ * Store the dynamics configured for every Subnetwork, then, for Save and continue, open the step the
+ * editor continues to. The answer is the Subnetwork dynamics step, which replaces the one on screen; a
+ * refused save carries its reason on it, and then nothing moves on.
+ */
+function mosaicSaveSubnetworkDynamics(continueUrl) {
+    _queueMosaicRequest(function (done) {
+        doAjaxCall({
+            type: "POST",
+            url: "/burst/mosaic/save_subnetwork_dynamics/",
+            success: function (response) {
+                const dynamicsForm = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
+                const fragment = _asFragment(response);
+                const newForm = fragment.querySelector("form");
+
+                if (dynamicsForm === null || newForm === null || newForm.id !== MOSAIC_DYNAMICS_STEP_URL) {
+                    // the configuration is no longer where we left it, e.g. the Connectivity went missing
+                    _replaceMosaicFragments(response);
+                    done();
+                    return;
+                }
+
+                // the selector on that step changes, the editor under it stays as it is
+                const isLastStep = _activeMosaicForm() === dynamicsForm;
+                dynamicsForm.replaceWith(fragment);
+                const savedForm = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
+                if (!isLastStep) {
+                    _lockMosaicForm(savedForm);
+                }
+
+                if (_showMosaicError(savedForm)) {
+                    done();
+                    return;
+                }
+                displayMessage("Subnetwork dynamics saved.");
+
+                const actionsForm = document.getElementById(MOSAIC_SAVE_DYNAMICS_URL);
+                if (continueUrl && actionsForm !== null) {
+                    mosaicSubmitTo(actionsForm, continueUrl);
+                }
+                done();
+            },
+            error: function () {
+                displayMessage("The Subnetwork dynamics could not be saved.", "errorMessage");
+                done();
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------- Projections
+
+const MOSAIC_PROJECTIONS_STEP_URL = "/burst/mosaic/set_projections";
+const MOSAIC_PROJECTION_EDITOR_ID = "mosaic-projection-editor";
+
+const MOSAIC_PROJECTIONS_CONFIG_ID = "mosaic-projections-config";
+
+/**
+ * Every Projection action answers with the Projections editor of the third column, which replaces the
+ * one on screen. When the answer follows a change of the configuration, the list on the step is reloaded
+ * as well. The field the user moved on to keeps the focus across the replacement; it is looked up inside
+ * the new editor, since a Model parameter elsewhere on the page may carry the same id.
+ */
+function _replaceMosaicProjectionsEditor(response, focusedId, done) {
+    const config = document.getElementById(MOSAIC_PROJECTIONS_CONFIG_ID);
+    if (config === null) {
+        done();
+        return;
+    }
+    config.replaceWith(_asFragment(response));
+    const newConfig = document.getElementById(MOSAIC_PROJECTIONS_CONFIG_ID);
+    _typesetMosaic(newConfig);
+    const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
+    if (focusedId && editor !== null) {
+        const field = editor.querySelector("#" + CSS.escape(focusedId));
+        if (field !== null) {
+            field.focus();
+        }
+    }
+    if (newConfig === null || newConfig.dataset.mosaicChanged !== "true") {
+        done();
+        return;
+    }
+    doAjaxCall({
+        type: "GET",
+        url: MOSAIC_PROJECTIONS_STEP_URL,
+        success: function (stepResponse) {
+            mosaicReplaceStep(MOSAIC_PROJECTIONS_STEP_URL, stepResponse);
+            done();
+        },
+        error: done
+    });
+}
+
+function _postMosaicProjection(url, data, failure) {
+    _queueMosaicRequest(function (done) {
+        doAjaxCall({
+            type: "POST",
+            url: url,
+            data: typeof data === "function" ? data() : data,
+            traditional: true,
+            success: function (response) {
+                // read now rather than when the change fired: a change fires before the focus moves on
+                const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
+                const focused = document.activeElement;
+                const focusedId = editor !== null && focused && editor.contains(focused) ? focused.id : null;
+                _replaceMosaicProjectionsEditor(response, focusedId, done);
+            },
+            error: function () {
+                displayMessage(failure, "errorMessage");
+                done();
+            }
+        });
+    });
+}
+
+/** Edit another Projection: its tab is selected, and its editor opens under it in the third column. */
+function mosaicSelectProjection(projectionKey) {
+    _postMosaicProjection("/burst/mosaic/select_projection/", {projection_key: projectionKey},
+        "This Projection could not be opened.");
+}
+
+/**
+ * Edit the InterProjection the Inter tab's From and To pickers point at. Changing the source alone
+ * opens that source's first InterProjection, since the chosen target may not be connected from it.
+ */
+function mosaicSelectInterProjection() {
+    const source = document.getElementById("mosaic-inter-source");
+    const target = document.getElementById("mosaic-inter-target");
+    if (source === null || target === null) {
+        return;
+    }
+    _postMosaicProjection("/burst/mosaic/select_inter_projection/",
+        {source_id: source.value, target_id: target.value}, "This Projection could not be opened.");
+}
+
+/** Add a Projection to the simulation, or remove it; it keeps its settings either way. */
+function mosaicSetProjectionIncluded(projectionKey, included) {
+    _postMosaicProjection("/burst/mosaic/set_projection_included/",
+        {projection_key: projectionKey, included: included}, "This Projection could not be changed.");
+}
+
+/**
+ * Apply what was just edited in the Projection editor. Its fields are read when the request is sent,
+ * not when it is queued, so a queued apply carries the latest values.
+ */
+function _applyMosaicProjection() {
+    _postMosaicProjection("/burst/mosaic/set_projection/", function () {
+        const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
+        if (editor === null) {
+            return "";
+        }
+        return $(editor).find(":input").serialize() + "&projection_key=" +
+            encodeURIComponent(editor.dataset.projectionKey);
+    }, "This Projection could not be changed.");
+}
+
+// The editor is not a form, so Enter would do nothing; it applies the field, the way a change does.
+document.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && event.target.tagName === "INPUT" &&
+        event.target.closest("#" + MOSAIC_PROJECTION_EDITOR_ID) !== null) {
+        event.preventDefault();
+        _applyMosaicProjection();
+    }
+});
+
+document.addEventListener("change", function (event) {
+    const editor = event.target.closest("#" + MOSAIC_PROJECTION_EDITOR_ID);
+    if (editor === null) {
+        return;
+    }
+    _applyMosaicProjection();
+});
