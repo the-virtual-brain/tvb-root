@@ -45,9 +45,6 @@ TVB_IMPORTER_CLASS = "TVBImporter"
 SIMULATOR_MODULE = "tvb.adapters.simulator.simulator_adapter"
 SIMULATOR_CLASS = "SimulatorAdapter"
 
-MOSAIC_SIMULATOR_MODULE = "tvb.adapters.simulator.mosaic_simulator_adapter"
-MOSAIC_SIMULATOR_CLASS = "MosaicSimulatorAdapter"
-
 CONNECTIVITY_CREATOR_MODULE = 'tvb.adapters.creators.connectivity_creator'
 CONNECTIVITY_CREATOR_CLASS = 'ConnectivityCreator'
 
