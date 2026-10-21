@@ -73,8 +73,8 @@ class MosaicSimulatorURLs(object):
     RENAME_SUBNETWORK_URL = '/burst/mosaic/rename_subnetwork'
     MOVE_REGIONS_URL = '/burst/mosaic/move_regions'
     SET_FRAGMENT_URL = '/burst/mosaic/set_fragment_url'
-    # the wizard steps, in order: the ones a page reload may bring back on screen
-    WIZARD_STEPS = (SET_CONNECTIVITY_URL, SET_SUBNETWORKS_URL)
+    # what every url of the Mosaic Simulator starts with, the steps remembered for a page reload included
+    MOSAIC_URL_PREFIX = '/burst/mosaic/'
     # the wizard step under which every Subnetwork's dynamics are configured, holding the shared dt
     SET_SUBNETWORK_DYNAMICS_URL = '/burst/mosaic/set_subnetwork_dynamics'
     SELECT_SUBNETWORK_URL = '/burst/mosaic/select_subnetwork'
@@ -153,6 +153,10 @@ class MosaicSimulatorFragmentRenderingRules(object):
         # somewhere else, and it may not equal the answer's url or the client would take the answer
         # for a rejection of this step rather than for the next one.
         self.next_form_action_url = None
+        # The url answering with the step after this one, followed after a page reload to bring the
+        # steps back on screen, the way the classic Cockpit follows each step's action url. None for
+        # the last step.
+        self.next_step_url = None
         # True for a step rendered as the record of something already configured: fields disabled and
         # buttons hidden, which is what the client's own locking does at runtime.
         self.is_read_only = False
@@ -339,8 +343,10 @@ class MosaicSimulatorController(BurstBaseController):
     def _connectivity_rendering_rules(form):
         # No context_form_url: the Connectivity step configures nothing in the third column, which is
         # what empties that column again when the user steps back to it.
-        return MosaicSimulatorFragmentRenderingRules(
+        rules = MosaicSimulatorFragmentRenderingRules(
             form, MosaicSimulatorURLs.SET_CONNECTIVITY_URL, is_first_fragment=True, fragment_title="Connectivity")
+        rules.next_step_url = MosaicSimulatorURLs.SET_SUBNETWORKS_URL
+        return rules
 
     @expose_page
     @settings
@@ -349,15 +355,15 @@ class MosaicSimulatorController(BurstBaseController):
         template_specification = dict(mainContent="burst/main_mosaic_simulator", title="Mosaic Simulator",
                                       includedResources='project/included_resources')
 
-        if self.context.last_loaded_fragment_url not in MosaicSimulatorURLs.WIZARD_STEPS:
+        if not self.context.last_loaded_fragment_url:
             self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_CONNECTIVITY_URL)
 
         form = self._prepare_connectivity_form()
         rendering_rules = self._connectivity_rendering_rules(form)
 
         template_specification['burst_list'] = self.get_available_mosaic_bursts(self.context.project.id)
-        # the step the user was configuring, which the page brings back on screen after a reload
-        template_specification['last_form_url'] = self.context.last_loaded_fragment_url
+        # the step the user was configuring, up to which the page brings the steps back after a reload
+        template_specification['last_form_url'] = self._last_step_on_screen()
         template_specification.update(**rendering_rules.to_dict())
 
         cherrypy.response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
@@ -371,10 +377,22 @@ class MosaicSimulatorController(BurstBaseController):
         """
         Remember the wizard step the user stepped back to, which is not otherwise requested from the server.
         """
-        if url in MosaicSimulatorURLs.WIZARD_STEPS:
+        if url is not None and url.startswith(MosaicSimulatorURLs.MOSAIC_URL_PREFIX):
             self.context.add_last_loaded_form_url_to_session(url)
         else:
             self.logger.error("Cannot remember '{}' as the last Mosaic Simulator step.".format(url))
+
+    def _last_step_on_screen(self):
+        """
+        The step the user was configuring. While a Subnetwork's dynamics are configured that is the
+        editor under the Subnetwork dynamics step, though the step is what is remembered: the editor is
+        opened by the step on its own, and Previous from the Projections goes back to its row of actions.
+        """
+        last_url = self.context.last_loaded_fragment_url
+        if last_url in (MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL,
+                        MosaicSimulatorURLs.SAVE_SUBNETWORK_DYNAMICS_URL):
+            return MosaicSimulatorURLs.SUBNETWORK_EDITOR_URL
+        return last_url
 
     @expose_fragment('burst/mosaic_burst_history')
     def load_mosaic_history(self):
@@ -814,6 +832,7 @@ class MosaicSimulatorController(BurstBaseController):
         # Next opens the Monitors step rather than submitting it: this step's own form carries nothing
         # for the Monitors, and submitting nothing would refuse them.
         rules.next_form_action_url = MosaicSimulatorURLs.OPEN_MONITORS_URL
+        rules.next_step_url = MosaicSimulatorURLs.SET_MONITORS_URL
         return rules
 
     def _projections_editor_rules(self, connectivity, subnetworks, projections, reset=(), edit=None,
@@ -1267,6 +1286,7 @@ class MosaicSimulatorController(BurstBaseController):
         rules = self._step_rules(form, url, previous_url)
         rules.monitor_name = self._monitor_legend(monitor, is_equation)
         rules.is_monitor_step = True
+        rules.next_step_url = self._monitor_step_after(mosaic_simulator, index)
         return rules.to_dict()
 
     @staticmethod
@@ -1294,7 +1314,18 @@ class MosaicSimulatorController(BurstBaseController):
         self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_MONITORS_URL)
         rules = self._step_rules(form, MosaicSimulatorURLs.SET_MONITORS_URL, MosaicSimulatorURLs.SET_PROJECTIONS_URL)
         rules.is_monitor_step = True
+        rules.next_step_url = self._monitor_step_after(self.context.mosaic_simulator, -1)
         return rules
+
+    def _monitor_step_after(self, mosaic_simulator, index):
+        """
+        :return: the url of the Monitor chain step after the given position, or of the closing summary
+                 once the chain is exhausted; -1 stands for the Monitors step opening the chain
+        """
+        chain = self._monitor_chain(mosaic_simulator)
+        if index + 1 < len(chain):
+            return chain[index + 1][0]
+        return MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL
 
     def _simulation_summary_step(self):
         """
@@ -1569,6 +1600,7 @@ class MosaicSimulatorController(BurstBaseController):
             dynamics_by_id=draft, selected_subnetwork=self._selected_subnetwork(subnetworks).id,
             is_modified=not self.mosaic_simulator_service.same_dynamics(subnetworks, draft))
         rules.error_message = error_message
+        rules.next_step_url = MosaicSimulatorURLs.SUBNETWORK_EDITOR_URL
         return rules
 
     @staticmethod
@@ -1627,6 +1659,7 @@ class MosaicSimulatorController(BurstBaseController):
         rules.is_subnetwork_editor = True
         rules.editor_subnetwork_name = subnetwork_name
         rules.editor_sections = sections
+        rules.next_step_url = MosaicSimulatorURLs.SET_PROJECTIONS_URL
         return rules
 
     def _model_step_rules(self, dynamics):
@@ -1730,7 +1763,7 @@ class MosaicSimulatorController(BurstBaseController):
     # ---------------------------------------------------------------- Helpers
 
     def _subnetworks_step_rules(self, region_labels, subnetworks, draft):
-        return MosaicSimulatorFragmentRenderingRules(
+        rules = MosaicSimulatorFragmentRenderingRules(
             MosaicSubnetworksFragment(), MosaicSimulatorURLs.SET_SUBNETWORKS_URL,
             MosaicSimulatorURLs.SET_CONNECTIVITY_URL, is_subnetworks_summary_fragment=True,
             fragment_title="Subnetworks", region_labels=region_labels, subnetworks=subnetworks,
@@ -1738,6 +1771,8 @@ class MosaicSimulatorController(BurstBaseController):
             is_modified=self._is_modified(subnetworks, draft),
             # The dynamics step configures the saved Subnetworks, so it only opens over a saved grouping.
             next_button_enabled=not self._is_modified(subnetworks, draft))
+        rules.next_step_url = MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL
+        return rules
 
     def _back_to_connectivity(self, message):
         common.set_error_message(message)
