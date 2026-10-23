@@ -182,7 +182,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'mosaicSaveSubnetworkDynamics()' in save_step_html
         assert 'Save Configuration' in save_step_html
         assert "mosaicSaveSubnetworkDynamics('/burst/mosaic/set_projections')" in save_step_html
-        assert 'Save and continue' in save_step_html
+        assert re.search(r'name="next"[^>]*>Next\s*</button>', save_step_html)
         assert "mosaicSubmitTo(this.parentElement, '/burst/mosaic/set_projections')" not in save_step_html
         assert 'This Subnetwork is configured' not in save_step_html
 
@@ -223,7 +223,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             last_form = html[html.rindex('<form'):]
             assert "mosaicPreviousStep(this.parentElement, '/burst/mosaic/set_subnetworks')" in last_form
             assert 'mosaicSaveSubnetworkDynamics()' in last_form
-            assert 'Save and continue' in last_form
+            assert re.search(r'name="next"[^>]*>Next\s*</button>', last_form)
         # the editor carries no title of its own: the selected tab names the Subnetwork
         assert 'Dynamics of' not in selected_html
         # the Model and Integrator sections are framed apart from the simulation wide fields, and the
