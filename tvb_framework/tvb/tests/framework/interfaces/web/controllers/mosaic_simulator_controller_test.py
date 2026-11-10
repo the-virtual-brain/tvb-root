@@ -44,8 +44,8 @@ from tvb.core.entities.model.model_burst import BurstConfiguration
 from tvb.core.entities.storage import dao
 from tvb.core.neocom import h5
 from tvb.interfaces.web.controllers.common import KEY_PROJECT, KEY_USER
-from tvb.interfaces.web.controllers.simulator.mosaic_simulator_controller import MosaicSimulatorController, \
-    MosaicSimulatorURLs
+from tvb.interfaces.web.controllers.simulator.mosaic_simulator_controller import MosaicSimulatorController
+from tvb.interfaces.web.controllers.simulator.mosaic_simulator_wizzard_urls import MosaicSimulatorURLs
 from tvb.interfaces.web.controllers.simulator.simulator_controller import SimulatorController
 from tvb.tests.framework.core.factory import TestFactory
 from tvb.tests.framework.interfaces.web.controllers.base_controller_test import BaseTransactionalControllerTest
