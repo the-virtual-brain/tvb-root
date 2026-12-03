@@ -644,6 +644,7 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_monitor_plan.hpp
   tvb/simulator/backend/cpp/src/tvb_monitor_engines.hpp
   tvb/simulator/backend/cpp/src/tvb_runner.hpp
+  tvb/simulator/backend/cpp/src/tvb_batch_runner.hpp
   tvb/simulator/backend/cpp/src/tvb_sweep.hpp
 )
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")

@@ -100,6 +100,13 @@ int dfun_dispatch_all(int model_id, int n_node, int n_modes, int n_parm,
         }
       }
       return 1;
+    case 13:
+      for (int j = 0; j < n_node; ++j) {
+        for (int m = 0; m < n_modes; ++m) {
+          dfun_ct_mhsa<W>(dx, x, j, m, n_node, n_modes, c, p, n_parm, derived);
+        }
+      }
+      return 1;
     default:
       return 0;
   }

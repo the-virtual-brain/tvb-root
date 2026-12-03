@@ -34,6 +34,7 @@
 #include "tvb_model_registry.hpp"
 #include "tvb_monitor_engines.hpp"
 #include "tvb_monitor_plan.hpp"
+#include "tvb_batch_runner.hpp"
 #include "tvb_runner.hpp"
 #include "tvb_sweep.hpp"
 
@@ -1564,9 +1565,24 @@ void bind_ir_module(nb::module_ &parent) {
             return CustomDfunHandle(sn.custom_kernel);
           });
 
+  nb::class_<CompiledProjection>(m, "CompiledProjection")
+      .def_ro("src_subnet", &CompiledProjection::src_subnet)
+      .def_ro("tgt_subnet", &CompiledProjection::tgt_subnet)
+      .def_ro("is_intra", &CompiledProjection::is_intra)
+      .def_ro("n_csr_rows", &CompiledProjection::n_csr_rows)
+      .def_ro("indptr", &CompiledProjection::indptr)
+      .def_ro("indices", &CompiledProjection::indices)
+      .def_ro("idelays", &CompiledProjection::idelays)
+      .def_ro("weights", &CompiledProjection::weights)
+      .def_ro("coupling_kind", &CompiledProjection::coupling_kind)
+      .def_ro("scale", &CompiledProjection::scale)
+      .def_ro("is_contiguous_identity_channels",
+              &CompiledProjection::is_contiguous_identity_channels);
+
   nb::class_<CompiledNetwork>(m, "CompiledNetwork")
       .def_ro("ir_version", &CompiledNetwork::ir_version)
       .def_ro("subnets", &CompiledNetwork::subnets)
+      .def_ro("projections", &CompiledNetwork::projections)
       .def_prop_ro("n_subnets",
                    [](const CompiledNetwork &net) {
                      return static_cast<int>(net.subnets.size());
@@ -1761,6 +1777,86 @@ void bind_ir_module(nb::module_ &parent) {
           },
           nb::arg("si"))
       .def(
+          "get_svar_slice",
+          [](const IrRunner &self, int si, int sv_begin, int sv_end) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrRunner::get_svar_slice: subnet index out of range");
+            }
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (sv_begin < 0 || sv_begin > sv_end || sv_end > sn.n_svar) {
+              throw std::out_of_range(
+                  "IrRunner::get_svar_slice: svar range out of range");
+            }
+            const size_t n_sv = static_cast<size_t>(sv_end - sv_begin);
+            auto arr = make_owned_array<float>(
+                {n_sv, static_cast<size_t>(sn.n_nodes),
+                 static_cast<size_t>(sn.n_modes)});
+            self.copy_svar_slice(si, sv_begin, sv_end,
+                                 n_sv > 0u ? arr.data() : nullptr,
+                                 n_sv * static_cast<size_t>(sn.n_nodes) *
+                                     static_cast<size_t>(sn.n_modes));
+            return arr;
+          },
+          nb::arg("si"), nb::arg("sv_begin"), nb::arg("sv_end"))
+      .def(
+          "set_coupling_drive",
+          [](IrRunner &self, int si, nb::handle drive) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrRunner::set_coupling_drive: subnet index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(drive, &shape);
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (shape.size() != 3 ||
+                shape[0] != static_cast<size_t>(sn.n_cvar) ||
+                shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                shape[2] != static_cast<size_t>(sn.n_modes)) {
+              throw std::invalid_argument(
+                  "IrRunner::set_coupling_drive: 3D shape must be (n_cvar, n_nodes, n_modes)");
+            }
+            self.set_coupling_drive(si, buf.empty() ? nullptr : buf.data(),
+                                    buf.size());
+          },
+          nb::arg("si"), nb::arg("drive"))
+      .def("clear_coupling_drive", &IrRunner::clear_coupling_drive,
+           nb::arg("si"))
+      .def(
+          "set_node_mask",
+          [](IrRunner &self, int si, nb::handle mask) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrRunner::set_node_mask: subnet index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(mask, &shape);
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (shape.size() != 1 ||
+                shape[0] != static_cast<size_t>(sn.n_nodes)) {
+              throw std::invalid_argument(
+                  "IrRunner::set_node_mask: 1D shape must be (n_nodes,)");
+            }
+            self.set_node_mask(si, buf.empty() ? nullptr : buf.data(),
+                               buf.size());
+          },
+          nb::arg("si"), nb::arg("mask"))
+      .def("clear_node_mask", &IrRunner::clear_node_mask, nb::arg("si"))
+      .def(
+          "update_derived_data",
+          [](IrRunner &self, int si, nb::handle data) {
+            std::vector<float> buf = to_float_vec(data);
+            self.update_derived_data(si, buf.empty() ? nullptr : buf.data(),
+                                     buf.size());
+          },
+          nb::arg("si"), nb::arg("data"))
+      .def(
           "coupling",
           [](const IrRunner &self, int si) {
             std::vector<float> vec = self.copy_coupling(si);
@@ -1804,12 +1900,16 @@ void bind_ir_module(nb::module_ &parent) {
             std::vector<float> buf = to_float_vec(x0, &shape);
             const CompiledSubnet &sn =
                 self.network()->subnets[static_cast<size_t>(si)];
-            if (shape.size() == 3 &&
-                (shape[0] != static_cast<size_t>(sn.n_svar) ||
-                 shape[1] != static_cast<size_t>(sn.n_nodes) ||
-                 shape[2] != static_cast<size_t>(sn.n_modes))) {
+            if (shape.size() == 3) {
+              if (shape[0] != static_cast<size_t>(sn.n_svar) ||
+                  shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[2] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "set_initial_state: 3D x0 shape must be (n_svar, n_nodes, n_modes)");
+              }
+            } else if (shape.size() != 1) {
               throw std::invalid_argument(
-                  "set_initial_state: 3D x0 shape must be (n_svar, n_nodes, n_modes)");
+                  "set_initial_state: expected 1D or 3D (n_svar, n_nodes, n_modes) x0");
             }
             self.set_initial_state(si, buf.data(), buf.size());
           },
@@ -1857,12 +1957,16 @@ void bind_ir_module(nb::module_ &parent) {
             const size_t expected_state = static_cast<size_t>(sn.n_svar) *
                                           static_cast<size_t>(sn.n_nodes) *
                                           static_cast<size_t>(sn.n_modes);
-            if (cur_shape.size() == 3 &&
-                (cur_shape[0] != static_cast<size_t>(sn.n_svar) ||
-                 cur_shape[1] != static_cast<size_t>(sn.n_nodes) ||
-                 cur_shape[2] != static_cast<size_t>(sn.n_modes))) {
+            if (cur_shape.size() == 3) {
+              if (cur_shape[0] != static_cast<size_t>(sn.n_svar) ||
+                  cur_shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                  cur_shape[2] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "set_initial_history: current_state 3D shape mismatch");
+              }
+            } else if (cur_shape.size() != 1) {
               throw std::invalid_argument(
-                  "set_initial_history: current_state 3D shape mismatch");
+                  "set_initial_history: current_state must be 1D or 3D");
             }
             if (cur_buf.size() != expected_state) {
               throw std::invalid_argument(
@@ -1895,12 +1999,16 @@ void bind_ir_module(nb::module_ &parent) {
             const size_t expected_state = static_cast<size_t>(sn.n_svar) *
                                           static_cast<size_t>(sn.n_nodes) *
                                           static_cast<size_t>(sn.n_modes);
-            if (cur_shape.size() == 3 &&
-                (cur_shape[0] != static_cast<size_t>(sn.n_svar) ||
-                 cur_shape[1] != static_cast<size_t>(sn.n_nodes) ||
-                 cur_shape[2] != static_cast<size_t>(sn.n_modes))) {
+            if (cur_shape.size() == 3) {
+              if (cur_shape[0] != static_cast<size_t>(sn.n_svar) ||
+                  cur_shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                  cur_shape[2] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrRunner::set_live_state: 3D state shape mismatch");
+              }
+            } else if (cur_shape.size() != 1) {
               throw std::invalid_argument(
-                  "IrRunner::set_live_state: 3D state shape mismatch");
+                  "IrRunner::set_live_state: state must be 1D or 3D");
             }
             if (cur_buf.size() != expected_state) {
               throw std::invalid_argument(
@@ -1936,13 +2044,17 @@ void bind_ir_module(nb::module_ &parent) {
             std::vector<size_t> shape;
             std::vector<float> buf = to_float_vec(stock, &shape);
             const CompiledMonitor &cm = mons[static_cast<size_t>(mi)];
-            if (shape.size() == 4 &&
-                (shape[0] != static_cast<size_t>(cm.istep) ||
-                 shape[1] != static_cast<size_t>(cm.n_voi) ||
-                 shape[2] != static_cast<size_t>(cm.n_space) ||
-                 shape[3] != static_cast<size_t>(cm.n_out_modes))) {
+            if (shape.size() == 4) {
+              if (shape[0] != static_cast<size_t>(cm.istep) ||
+                  shape[1] != static_cast<size_t>(cm.n_voi) ||
+                  shape[2] != static_cast<size_t>(cm.n_space) ||
+                  shape[3] != static_cast<size_t>(cm.n_out_modes)) {
+                throw std::invalid_argument(
+                    "set_monitor_classic_stock: 4D stock shape mismatch");
+              }
+            } else if (shape.size() != 1) {
               throw std::invalid_argument(
-                  "set_monitor_classic_stock: 4D stock shape mismatch");
+                  "set_monitor_classic_stock: stock must be 1D or 4D");
             }
             self.set_monitor_classic_stock(
                 mi, buf.empty() ? nullptr : buf.data(), buf.size(), m_step);
@@ -2504,6 +2616,285 @@ void bind_ir_module(nb::module_ &parent) {
       .def("result", &SweepRunner::result)
       .def("snapshot", &SweepRunner::snapshot)
       .def("restore", &SweepRunner::restore, nb::arg("ckpt"));
+
+  // -------------------------------------------------------------------------
+  // Layer 3c: Persistent Batched SIMD Session Runner (IrBatchRunner)
+  // -------------------------------------------------------------------------
+
+  nb::class_<BatchConfig>(m, "BatchConfig")
+      .def(nb::init<>())
+      .def_rw("batch_size", &BatchConfig::batch_size)
+      .def_rw("width", &BatchConfig::width)
+      .def_rw("n_threads", &BatchConfig::n_threads)
+      .def_rw("seed", &BatchConfig::seed)
+      .def_rw("has_seed", &BatchConfig::has_seed)
+      .def_rw("shared_noise", &BatchConfig::shared_noise);
+
+  nb::class_<IrBatchRunner>(m, "IrBatchRunner")
+      .def(nb::init<std::shared_ptr<const CompiledNetwork>,
+                    std::shared_ptr<const MonitorPlan>, BatchConfig>(),
+           nb::arg("net"), nb::arg("plan") = nb::none(),
+           nb::arg("config") = BatchConfig{})
+      .def_prop_ro("network", &IrBatchRunner::network)
+      .def_prop_ro("monitor_plan", &IrBatchRunner::monitor_plan)
+      .def_prop_ro("config", &IrBatchRunner::config)
+      .def_prop_ro("batch_size", &IrBatchRunner::batch_size)
+      .def_prop_ro("width", &IrBatchRunner::width)
+      .def_prop_ro("t_abs", &IrBatchRunner::t_abs)
+      .def_prop_ro("stim_step", &IrBatchRunner::stim_step)
+      .def("has_terminal_error", &IrBatchRunner::has_terminal_error)
+      .def("reset", &IrBatchRunner::reset)
+      .def(
+          "set_initial_states",
+          [](IrBatchRunner &self, int si, nb::handle x0) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::set_initial_states: subnet index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(x0, &shape);
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (shape.size() == 3) {
+              if (shape[0] != static_cast<size_t>(sn.n_svar) ||
+                  shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[2] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_initial_states: 3D shape must be (n_svar, n_nodes, n_modes)");
+              }
+            } else if (shape.size() == 4) {
+              if (shape[0] != static_cast<size_t>(self.batch_size()) ||
+                  shape[1] != static_cast<size_t>(sn.n_svar) ||
+                  shape[2] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[3] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_initial_states: 4D shape must be (batch_size, n_svar, n_nodes, n_modes)");
+              }
+            } else {
+              throw std::invalid_argument(
+                  "IrBatchRunner::set_initial_states: expected 3D or 4D array");
+            }
+            self.set_initial_states(si, buf.empty() ? nullptr : buf.data(),
+                                    buf.size());
+          },
+          nb::arg("si"), nb::arg("x0"))
+      .def(
+          "set_live_states",
+          [](IrBatchRunner &self, int si, nb::handle x) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::set_live_states: subnet index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(x, &shape);
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (shape.size() == 3) {
+              if (shape[0] != static_cast<size_t>(sn.n_svar) ||
+                  shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[2] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_live_states: 3D shape must be (n_svar, n_nodes, n_modes)");
+              }
+            } else if (shape.size() == 4) {
+              if (shape[0] != static_cast<size_t>(self.batch_size()) ||
+                  shape[1] != static_cast<size_t>(sn.n_svar) ||
+                  shape[2] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[3] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_live_states: 4D shape must be (batch_size, n_svar, n_nodes, n_modes)");
+              }
+            } else {
+              throw std::invalid_argument(
+                  "IrBatchRunner::set_live_states: expected 3D or 4D array");
+            }
+            self.set_live_states(si, buf.empty() ? nullptr : buf.data(),
+                                 buf.size());
+          },
+          nb::arg("si"), nb::arg("x"))
+      .def(
+          "set_coupling_drive",
+          [](IrBatchRunner &self, int si, nb::handle drive) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::set_coupling_drive: subnet index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(drive, &shape);
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (shape.size() == 3) {
+              if (shape[0] != static_cast<size_t>(sn.n_cvar) ||
+                  shape[1] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[2] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_coupling_drive: 3D shape must be (n_cvar, n_nodes, n_modes)");
+              }
+            } else if (shape.size() == 4) {
+              if (shape[0] != static_cast<size_t>(self.batch_size()) ||
+                  shape[1] != static_cast<size_t>(sn.n_cvar) ||
+                  shape[2] != static_cast<size_t>(sn.n_nodes) ||
+                  shape[3] != static_cast<size_t>(sn.n_modes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_coupling_drive: 4D shape must be (batch_size, n_cvar, n_nodes, n_modes)");
+              }
+            } else {
+              throw std::invalid_argument(
+                  "IrBatchRunner::set_coupling_drive: expected 3D or 4D array");
+            }
+            self.set_coupling_drive(si, buf.empty() ? nullptr : buf.data(),
+                                    buf.size());
+          },
+          nb::arg("si"), nb::arg("drive"))
+      .def("clear_coupling_drive", &IrBatchRunner::clear_coupling_drive,
+           nb::arg("si"))
+      .def(
+          "set_projection_weights_batch",
+          [](IrBatchRunner &self, int pi, nb::handle weights) {
+            if (pi < 0 ||
+                static_cast<size_t>(pi) >= self.network()->projections.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::set_projection_weights_batch: proj index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(weights, &shape);
+            const size_t nnz =
+                self.network()->projections[static_cast<size_t>(pi)].weights.size();
+            if (shape.size() != 2 ||
+                shape[0] != static_cast<size_t>(self.batch_size()) ||
+                shape[1] != nnz) {
+              throw std::invalid_argument(
+                  "IrBatchRunner::set_projection_weights_batch: 2D shape must be (batch_size, nnz)");
+            }
+            self.set_projection_weights_batch(
+                pi, buf.empty() ? nullptr : buf.data(), buf.size());
+          },
+          nb::arg("pi"), nb::arg("weights"))
+      .def("clear_projection_weights_batch",
+           &IrBatchRunner::clear_projection_weights_batch, nb::arg("pi"))
+      .def(
+          "set_node_mask",
+          [](IrBatchRunner &self, int si, nb::handle mask) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::set_node_mask: subnet index out of range");
+            }
+            std::vector<size_t> shape;
+            std::vector<float> buf = to_float_vec(mask, &shape);
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (shape.size() == 1) {
+              if (shape[0] != static_cast<size_t>(sn.n_nodes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_node_mask: 1D shape must be (n_nodes,)");
+              }
+            } else if (shape.size() == 2) {
+              if (shape[0] != static_cast<size_t>(self.batch_size()) ||
+                  shape[1] != static_cast<size_t>(sn.n_nodes)) {
+                throw std::invalid_argument(
+                    "IrBatchRunner::set_node_mask: 2D shape must be (batch_size, n_nodes)");
+              }
+            } else {
+              throw std::invalid_argument(
+                  "IrBatchRunner::set_node_mask: expected 1D or 2D array");
+            }
+            self.set_node_mask(si, buf.empty() ? nullptr : buf.data(),
+                               buf.size());
+          },
+          nb::arg("si"), nb::arg("mask"))
+      .def("clear_node_mask", &IrBatchRunner::clear_node_mask, nb::arg("si"))
+      .def(
+          "update_derived_data",
+          [](IrBatchRunner &self, int si, nb::handle data) {
+            std::vector<float> buf = to_float_vec(data);
+            self.update_derived_data(si, buf.empty() ? nullptr : buf.data(),
+                                     buf.size());
+          },
+          nb::arg("si"), nb::arg("data"))
+      .def(
+          "advance",
+          [](IrBatchRunner &self, int n_steps) {
+            nb::gil_scoped_release nogil;
+            return self.advance(n_steps);
+          },
+          nb::arg("n_steps"))
+      .def("drain",
+           [](IrBatchRunner &self) {
+             std::vector<BatchMonitorOutput> outs = self.drain();
+             nb::list res;
+             for (const BatchMonitorOutput &bm : outs) {
+               auto t_arr =
+                   make_owned_array<double>({static_cast<size_t>(bm.n_emit)});
+               if (!bm.times.empty()) {
+                 std::memcpy(t_arr.data(), bm.times.data(),
+                             bm.times.size() * sizeof(double));
+               }
+               auto d_arr = make_owned_array<float>(
+                   {static_cast<size_t>(bm.n_batch),
+                    static_cast<size_t>(bm.n_emit),
+                    static_cast<size_t>(bm.n_voi),
+                    static_cast<size_t>(bm.n_space),
+                    static_cast<size_t>(bm.n_modes)});
+               if (!bm.data.empty()) {
+                 std::memcpy(d_arr.data(), bm.data.data(),
+                             bm.data.size() * sizeof(float));
+               }
+               res.append(nb::make_tuple(t_arr, d_arr));
+             }
+             return res;
+           })
+      .def(
+          "state",
+          [](const IrBatchRunner &self, int si) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::state: subnet index out of range");
+            }
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            const size_t B = static_cast<size_t>(self.batch_size());
+            auto arr = make_owned_array<float>(
+                {B, static_cast<size_t>(sn.n_svar),
+                 static_cast<size_t>(sn.n_nodes),
+                 static_cast<size_t>(sn.n_modes)});
+            const size_t total = B * static_cast<size_t>(sn.n_svar) *
+                                 static_cast<size_t>(sn.n_nodes) *
+                                 static_cast<size_t>(sn.n_modes);
+            self.copy_states(si, total > 0u ? arr.data() : nullptr, total);
+            return arr;
+          },
+          nb::arg("si"))
+      .def(
+          "get_svar_slice",
+          [](const IrBatchRunner &self, int si, int sv_begin, int sv_end) {
+            if (si < 0 ||
+                static_cast<size_t>(si) >= self.network()->subnets.size()) {
+              throw std::out_of_range(
+                  "IrBatchRunner::get_svar_slice: subnet index out of range");
+            }
+            const CompiledSubnet &sn =
+                self.network()->subnets[static_cast<size_t>(si)];
+            if (sv_begin < 0 || sv_begin > sv_end || sv_end > sn.n_svar) {
+              throw std::out_of_range(
+                  "IrBatchRunner::get_svar_slice: svar range out of range");
+            }
+            const size_t B = static_cast<size_t>(self.batch_size());
+            const size_t n_sv = static_cast<size_t>(sv_end - sv_begin);
+            auto arr = make_owned_array<float>(
+                {B, n_sv, static_cast<size_t>(sn.n_nodes),
+                 static_cast<size_t>(sn.n_modes)});
+            const size_t total = B * n_sv * static_cast<size_t>(sn.n_nodes) *
+                                 static_cast<size_t>(sn.n_modes);
+            self.copy_svar_slice(si, sv_begin, sv_end,
+                                 total > 0u ? arr.data() : nullptr, total);
+            return arr;
+          },
+          nb::arg("si"), nb::arg("sv_begin"), nb::arg("sv_end"));
 }
 
 }  // namespace tvb::ir

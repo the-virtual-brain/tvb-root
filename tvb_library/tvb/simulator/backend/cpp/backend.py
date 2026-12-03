@@ -93,6 +93,9 @@ _MODEL_IDS = {
     "ZerlautAdaptationSecondOrder": 11,
     "CerebellarMF": 12,
 }
+_EXT_MODEL_IDS = {
+    "CorticoThalamicMHSA": 13,
+}
 # per-model parameter attribute order for hand-written kernels (must match C++)
 _MODEL_PARM_NAMES = {}
 _MODEL_ZERLAUT_BASE = [
@@ -140,6 +143,12 @@ _MODEL_PARM_NAMES["CerebellarMF"] = (
     + [f"P_mli:{k}" for k in range(5)]
     + [f"P_pc:{k}" for k in range(5)]
     + ["use_legacy_goc_e_e", "add_noise_mli_pc"])
+_MODEL_PARM_NAMES["CorticoThalamicMHSA"] = [
+    "n_heads", "d_k", "d_v", "d_model",
+    "lam", "leak", "tau", "tau_y",
+    "act_kind", "delta_rule", "norm_kq", "use_block_residual",
+    "use_ln", "input_sat", "bw_alpha", "bw_beta",
+]
 
 
 
@@ -3726,7 +3735,8 @@ class CppBackend:
     def _model_supported(name: str) -> bool:
         """Whether *name* has a kernel: hand-written, built-in generated, or in
         a runtime library compiled during this process."""
-        return (name in _MODEL_IDS or name in _builtin_model_table()
+        return (name in _MODEL_IDS or name in _EXT_MODEL_IDS
+                or name in _builtin_model_table()
                 or any(name in entry.ids for entry in _GEN_LIB.values()))
 
     @staticmethod
@@ -3841,9 +3851,10 @@ class CppBackend:
         neither covers.
         """
         name = type(model).__name__
-        if name in _MODEL_IDS:
+        if name in _MODEL_IDS or name in _EXT_MODEL_IDS:
             parm = _MODEL_PARM_NAMES[name]
-            return _MODEL_IDS[name], len(parm), None, None, parm
+            mid = _MODEL_IDS[name] if name in _MODEL_IDS else _EXT_MODEL_IDS[name]
+            return mid, len(parm), None, None, parm
         builtin = _builtin_model_table()
         if name in builtin:
             meta = builtin[name]

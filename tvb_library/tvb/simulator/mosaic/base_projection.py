@@ -142,6 +142,7 @@ class BaseProjection(t.HasTraits):
     cv = t.Float(required=False, default=None)
     dt = t.Float(required=False, default=None)
     cfun = t.Attr(object, required=False, default=None)
+    causal_lags = t.Attr(bool, default=False)
 
     # Internal attributes derived in __init__
     idelays = t.NArray(dtype=np.int_, required=False, default=None)
@@ -202,6 +203,44 @@ class BaseProjection(t.HasTraits):
             self.lengths = sp.csr_matrix(self.weights.shape, dtype=np.float64)
 
         r, c = self.weights.shape
+        orig_weights = self.weights.tocsr()
+        orig_nnz = int(orig_weights.nnz)
+        raw_explicit_idelays = self.idelays if kwargs.get("idelays") is not None else None
+        explicit_id_arr = (
+            np.asarray(raw_explicit_idelays, dtype=np.int_)
+            if raw_explicit_idelays is not None
+            else None
+        )
+        if explicit_id_arr is not None:
+            if explicit_id_arr.ndim == 2:
+                if explicit_id_arr.shape != (r, c):
+                    raise ValueError(
+                        f"2D idelays shape {explicit_id_arr.shape} must match weights shape {(r, c)}"
+                    )
+            elif explicit_id_arr.ndim == 1:
+                if not orig_weights.has_sorted_indices:
+                    new_id = np.empty_like(explicit_id_arr) if explicit_id_arr.size == orig_nnz else None
+                    sorted_w = orig_weights.copy()
+                    for row_i in range(r):
+                        p0, p1 = int(sorted_w.indptr[row_i]), int(sorted_w.indptr[row_i + 1])
+                        if p1 - p0 > 1:
+                            perm = np.argsort(sorted_w.indices[p0:p1], kind="stable")
+                            sorted_w.indices[p0:p1] = sorted_w.indices[p0:p1][perm]
+                            sorted_w.data[p0:p1] = sorted_w.data[p0:p1][perm]
+                            if new_id is not None:
+                                new_id[p0:p1] = explicit_id_arr[p0:p1][perm]
+                        elif new_id is not None and p1 - p0 == 1:
+                            new_id[p0] = explicit_id_arr[p0]
+                    sorted_w.has_sorted_indices = True
+                    orig_weights = sorted_w
+                    self.weights = sorted_w
+                    if new_id is not None:
+                        explicit_id_arr = new_id
+            else:
+                raise ValueError(
+                    f"idelays must be 1D or 2D array, got {explicit_id_arr.ndim}D with shape {explicit_id_arr.shape}"
+                )
+
         eps_val = 2 * np.finfo(self.weights.dtype).eps
         eps_data = np.full(r, eps_val, dtype=self.weights.dtype)
         row_indices = np.arange(r)
@@ -212,6 +251,8 @@ class BaseProjection(t.HasTraits):
             dtype=self.weights.dtype,
         )
         self.weights = self.weights + eps_matrix
+        if not self.weights.has_sorted_indices:
+            self.weights.sort_indices()
         # Apply epsilon to lengths only if lengths are not all zero, to maintain sparsity if L=0
         if np.any(self.lengths.data != 0):
             self.lengths = self.lengths + eps_matrix  # Add sparse matrices
@@ -243,20 +284,55 @@ class BaseProjection(t.HasTraits):
                 f"Mismatch nnz: weights {self.weights.nnz}, lengths {self.lengths.nnz}"
             )
 
-        # Modify idelays calculation to match original TVB simulator (round, no +2)
-        if self.cv is not None and self.dt is not None and self.lengths.nnz > 0:
+        # Modify idelays calculation to match original TVB simulator (round, no +2),
+        # preserving explicit idelays (1D pre-/post-epsilon CSR or 2D dense) or computing causal lags.
+        if explicit_id_arr is not None:
+            if explicit_id_arr.ndim == 2:
+                csr_rows = np.repeat(
+                    np.arange(self.weights.shape[0], dtype=np.int_),
+                    np.diff(self.weights.indptr),
+                )
+                self.idelays = explicit_id_arr[csr_rows, self.weights.indices].astype(np.int_)
+            elif explicit_id_arr.size == self.weights.nnz:
+                self.idelays = explicit_id_arr.ravel().astype(np.int_)
+            elif explicit_id_arr.size == orig_nnz:
+                mapped = np.zeros(self.weights.nnz, dtype=np.int_)
+                o_indptr, o_cols = orig_weights.indptr, orig_weights.indices
+                p_indptr, p_cols = self.weights.indptr, self.weights.indices
+                for row_i in range(r):
+                    po, po_end = int(o_indptr[row_i]), int(o_indptr[row_i + 1])
+                    pp, pp_end = int(p_indptr[row_i]), int(p_indptr[row_i + 1])
+                    while pp < pp_end and po < po_end:
+                        if o_cols[po] == p_cols[pp]:
+                            mapped[pp] = explicit_id_arr[po]
+                            po += 1
+                            pp += 1
+                        elif p_cols[pp] < o_cols[po]:
+                            mapped[pp] = 0
+                            pp += 1
+                        else:
+                            po += 1
+                self.idelays = mapped
+            else:
+                raise ValueError(
+                    f"1D idelays size ({explicit_id_arr.size}) matches neither original "
+                    f"weights.nnz ({orig_nnz}) nor post-padding nnz ({self.weights.nnz})"
+                )
+        elif self.cv is not None and self.dt is not None and self.lengths.nnz > 0:
             # Ensure lengths.data is not empty before division
             if self.lengths.data.size > 0:
-                self.idelays = np.round(self.lengths.data / self.cv / self.dt).astype(
-                    np.int_
-                )
+                raw_ratio = self.lengths.data / self.cv / self.dt
+                if bool(self.causal_lags):
+                    self.idelays = np.maximum(0, np.floor(raw_ratio).astype(np.int_) - 1)
+                else:
+                    self.idelays = np.round(raw_ratio).astype(np.int_)
             else:  # This case implies lengths.nnz > 0 but lengths.data is empty, which is inconsistent for CSR.
                 # However, to be safe, if lengths.data is empty, idelays should be empty or zero.
                 # Given lengths.nnz > 0, this path should ideally not be taken if CSR is valid.
                 # If lengths.nnz > 0 but lengths.data is empty, it implies an issue with lengths matrix construction.
                 # For robustness, treat as zero delays if data is unexpectedly empty despite nnz > 0.
                 self.idelays = np.zeros(self.weights.nnz, dtype=np.int_)
-        elif self.lengths.nnz > 0:  # lengths provided but cv or dt missing
+        elif self.lengths.nnz > 0 and np.any(self.lengths.data != 0):  # lengths provided but cv or dt missing
             raise ValueError(
                 "cv and dt must be provided if lengths are non-zero and non-empty."
             )

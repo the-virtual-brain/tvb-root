@@ -608,6 +608,295 @@ static inline void dfun_mpr_legacy(float *dx, const float *x, int node,
 }
 #endif
 
+template <int W>
+TVB_HW_NOINLINE static void dfun_ct_mhsa(
+    float *dx, const float *x, int node, int mode, int n_node, int n_modes,
+    const float *c, const float *p, int n_parm, const float *derived) {
+  (void)mode;
+  (void)n_modes;
+  if (!derived || n_parm < 16) {
+    return;
+  }
+
+  const size_t x_off0 = (size_t)TVB_HW_XOFF(0);
+  const size_t x_stride = (size_t)TVB_HW_XOFF(1) - x_off0;
+  const size_t c_off0 = (size_t)TVB_HW_COFF(0);
+  const size_t c_stride = (size_t)TVB_HW_COFF(1) - c_off0;
+  const float *x_node = x + x_off0;
+  float *dx_node = dx + x_off0;
+  const float *c_node = c + c_off0;
+  const float *pk = p + (size_t)node * (size_t)n_parm * (size_t)W;
+
+  const bool per_region = derived[0] >= 0.5f;
+  const float *w_base_all = derived + 1;
+
+  for (int i = 0; i < W; ++i) {
+    const double p0 = TVB_HW_CRBL(pk, 0);
+    const double p1 = TVB_HW_CRBL(pk, 1);
+    const double p2 = TVB_HW_CRBL(pk, 2);
+    const double p3 = TVB_HW_CRBL(pk, 3);
+    const double lam = TVB_HW_CRBL(pk, 4);
+    const double leak = TVB_HW_CRBL(pk, 5);
+    const double tau = TVB_HW_CRBL(pk, 6);
+    const double tau_y = TVB_HW_CRBL(pk, 7);
+    const double p8 = TVB_HW_CRBL(pk, 8);
+    if (!std::isfinite(p0) || !std::isfinite(p1) || !std::isfinite(p2) ||
+        !std::isfinite(p3) || !std::isfinite(tau) || !std::isfinite(tau_y) ||
+        !std::isfinite(p8)) {
+      continue;
+    }
+    const int H = (int)std::llround(p0);
+    const int d_k = (int)std::llround(p1);
+    const int d_v = (int)std::llround(p2);
+    const int D = (int)std::llround(p3);
+    const int act_kind = (int)std::llround(p8);
+    const bool delta_rule = TVB_HW_CRBL(pk, 9) != 0.0;
+    const bool norm_kq = TVB_HW_CRBL(pk, 10) != 0.0;
+    const bool use_block_residual = TVB_HW_CRBL(pk, 11) != 0.0;
+    const bool use_ln = TVB_HW_CRBL(pk, 12) != 0.0;
+    const double input_sat = TVB_HW_CRBL(pk, 13);
+    const double bw_alpha = TVB_HW_CRBL(pk, 14);
+    const double bw_beta = TVB_HW_CRBL(pk, 15);
+
+    if (H < 1 || H > 32 || d_k < 1 || d_k > 128 || d_v < 1 || d_v > 128 ||
+        D < 1 || D > 256) {
+      continue;
+    }
+    if (act_kind < 0 || act_kind > 3) {
+      const size_t n_svar_cur =
+          (size_t)D + (size_t)H * (size_t)d_v * (size_t)d_k + (size_t)H + 2u;
+      const float qnan = std::nanf("");
+      for (size_t sv = 0; sv < n_svar_cur; ++sv) {
+        dx_node[sv * x_stride + (size_t)i] = qnan;
+      }
+      continue;
+    }
+
+    const int N_w = per_region ? n_node : 1;
+    const int reg = (per_region && node < N_w) ? node : 0;
+
+    const size_t n_q = (size_t)N_w * (size_t)H * (size_t)D * (size_t)d_k;
+    const size_t n_v = (size_t)N_w * (size_t)H * (size_t)D * (size_t)d_v;
+    const size_t n_y = (size_t)N_w * (size_t)H * (size_t)d_v * (size_t)D;
+    const size_t n_A = (size_t)H * (size_t)d_k * (size_t)d_k;
+
+    const float *W_Q_all = w_base_all;
+    const float *W_K_all = W_Q_all + n_q;
+    const float *W_V_all = W_K_all + n_q;
+    const float *W_Y_all = W_V_all + n_v;
+    const float *A_all = W_Y_all + n_y;
+    const float *ln_gamma = A_all + n_A;
+    const float *ln_beta = ln_gamma + D;
+    const float *w_eeg = ln_beta + D;
+    const float *w_bw = w_eeg + D;
+
+    const float *W_Q_reg =
+        W_Q_all + (size_t)reg * (size_t)H * (size_t)D * (size_t)d_k;
+    const float *W_K_reg =
+        W_K_all + (size_t)reg * (size_t)H * (size_t)D * (size_t)d_k;
+    const float *W_V_reg =
+        W_V_all + (size_t)reg * (size_t)H * (size_t)D * (size_t)d_v;
+    const float *W_Y_reg =
+        W_Y_all + (size_t)reg * (size_t)H * (size_t)d_v * (size_t)D;
+
+    double x_in[256];
+    double y_acc[256];
+    if (input_sat > 0.0) {
+      const double inv_sat = 1.0 / input_sat;
+      for (int d = 0; d < D; ++d) {
+        const double raw = (double)c_node[(size_t)d * c_stride + (size_t)i];
+        x_in[d] = input_sat * std::tanh(raw * inv_sat);
+        y_acc[d] = 0.0;
+      }
+    } else {
+      for (int d = 0; d < D; ++d) {
+        x_in[d] = (double)c_node[(size_t)d * c_stride + (size_t)i];
+        y_acc[d] = 0.0;
+      }
+    }
+
+    const size_t m_base = (size_t)D;
+    const size_t s_base = (size_t)D + (size_t)H * (size_t)d_v * (size_t)d_k;
+    const size_t sv_eeg = s_base + (size_t)H;
+    const size_t sv_bw = sv_eeg + 1;
+    const bool discrete_m = (tau <= 0.0);
+    const double u_rate = discrete_m ? lam : (1.0 / tau);
+    const bool discrete_y = (tau_y <= 0.0);
+    const double inv_tau_y = discrete_y ? 1.0 : (1.0 / tau_y);
+
+    double s_sum = 0.0;
+
+    for (int h = 0; h < H; ++h) {
+      const float *wq_h = W_Q_reg + (size_t)h * (size_t)D * (size_t)d_k;
+      const float *wk_h = W_K_reg + (size_t)h * (size_t)D * (size_t)d_k;
+      const float *wv_h = W_V_reg + (size_t)h * (size_t)D * (size_t)d_v;
+      const float *wy_h = W_Y_reg + (size_t)h * (size_t)d_v * (size_t)D;
+      const float *A_h = A_all + (size_t)h * (size_t)d_k * (size_t)d_k;
+
+      double q[128], k[128], v[128], Aq[128];
+      for (int ki = 0; ki < d_k; ++ki) {
+        q[ki] = 0.0;
+        k[ki] = 0.0;
+      }
+      for (int vi = 0; vi < d_v; ++vi) {
+        v[vi] = 0.0;
+      }
+
+      for (int d = 0; d < D; ++d) {
+        const double xd = x_in[d];
+        const float *wq_d = wq_h + (size_t)d * (size_t)d_k;
+        const float *wk_d = wk_h + (size_t)d * (size_t)d_k;
+        const float *wv_d = wv_h + (size_t)d * (size_t)d_v;
+        for (int ki = 0; ki < d_k; ++ki) {
+          q[ki] += xd * (double)wq_d[ki];
+          k[ki] += xd * (double)wk_d[ki];
+        }
+        for (int vi = 0; vi < d_v; ++vi) {
+          v[vi] += xd * (double)wv_d[vi];
+        }
+      }
+
+      if (act_kind == 0) {
+        for (int ki = 0; ki < d_k; ++ki) {
+          if (k[ki] < 0.0) k[ki] = 0.0;
+          if (q[ki] < 0.0) q[ki] = 0.0;
+        }
+      } else if (act_kind == 1) {
+        for (int ki = 0; ki < d_k; ++ki) {
+          k[ki] = (k[ki] >= 0.0) ? (k[ki] + 1.0) : std::exp(k[ki]);
+          q[ki] = (q[ki] >= 0.0) ? (q[ki] + 1.0) : std::exp(q[ki]);
+        }
+      } else if (act_kind == 2) {
+        // linear feature map: identity on q and k
+      } else {
+        for (int ki = 0; ki < d_k; ++ki) {
+          k[ki] = std::tanh(k[ki]);
+          q[ki] = std::tanh(q[ki]);
+        }
+      }
+
+      if (norm_kq) {
+        double k_sq = 0.0, q_sq = 0.0;
+        for (int ki = 0; ki < d_k; ++ki) {
+          k_sq += k[ki] * k[ki];
+          q_sq += q[ki] * q[ki];
+        }
+        const double inv_k = 1.0 / (std::sqrt(k_sq) + 1e-3);
+        const double inv_q = 1.0 / (std::sqrt(q_sq) + 1e-3);
+        for (int ki = 0; ki < d_k; ++ki) {
+          k[ki] *= inv_k;
+          q[ki] *= inv_q;
+        }
+      }
+
+      for (int ki = 0; ki < d_k; ++ki) {
+        const float *A_row = A_h + (size_t)ki * (size_t)d_k;
+        double acc = 0.0;
+        for (int kj = 0; kj < d_k; ++kj) {
+          acc += (double)A_row[kj] * q[kj];
+        }
+        Aq[ki] = acc;
+      }
+
+      const size_t mh_off = m_base + (size_t)h * (size_t)d_v * (size_t)d_k;
+      double dm_sq = 0.0;
+      for (int vi = 0; vi < d_v; ++vi) {
+        const size_t row_off = mh_off + (size_t)vi * (size_t)d_k;
+        double pred_v = 0.0;
+        if (delta_rule) {
+          for (int ki = 0; ki < d_k; ++ki) {
+            const double m_old =
+                (double)x_node[(row_off + (size_t)ki) * x_stride + (size_t)i];
+            pred_v += m_old * k[ki];
+          }
+        }
+        const double err_v = v[vi] - pred_v;
+        double ov = 0.0;
+        for (int ki = 0; ki < d_k; ++ki) {
+          const size_t sv_idx = row_off + (size_t)ki;
+          const double m_old = (double)x_node[sv_idx * x_stride + (size_t)i];
+          const double target = err_v * k[ki];
+          const double dm = u_rate * (target - leak * m_old);
+          dm_sq += dm * dm;
+          const double m_eval = discrete_m ? (m_old + dm) : m_old;
+          dx_node[sv_idx * x_stride + (size_t)i] =
+              (float)(discrete_m ? m_eval : dm);
+          ov += m_eval * Aq[ki];
+        }
+        const float *wy_hv = wy_h + (size_t)vi * (size_t)D;
+        for (int d = 0; d < D; ++d) {
+          y_acc[d] += ov * (double)wy_hv[d];
+        }
+      }
+
+      const double s_h = std::sqrt(dm_sq);
+      s_sum += s_h;
+      const size_t s_sv = s_base + (size_t)h;
+      if (discrete_y) {
+        dx_node[s_sv * x_stride + (size_t)i] = (float)s_h;
+      } else {
+        const double s_old = (double)x_node[s_sv * x_stride + (size_t)i];
+        dx_node[s_sv * x_stride + (size_t)i] =
+            (float)((s_h - s_old) * inv_tau_y);
+      }
+    }
+
+    if (use_block_residual) {
+      for (int d = 0; d < D; ++d) {
+        y_acc[d] += x_in[d];
+      }
+    }
+
+    if (use_ln) {
+      double mean = 0.0;
+      for (int d = 0; d < D; ++d) mean += y_acc[d];
+      mean /= (double)D;
+      double var = 0.0;
+      for (int d = 0; d < D; ++d) {
+        const double diff = y_acc[d] - mean;
+        var += diff * diff;
+      }
+      var /= (double)D;
+      const double inv_std = 1.0 / std::sqrt(var + 1e-5);
+      for (int d = 0; d < D; ++d) {
+        y_acc[d] = (double)ln_gamma[d] * ((y_acc[d] - mean) * inv_std) +
+                   (double)ln_beta[d];
+      }
+    }
+
+    double eeg_raw = 0.0;
+    double y_sq = 0.0;
+    double w_bw_dot = 0.0;
+    for (int d = 0; d < D; ++d) {
+      const double yd = y_acc[d];
+      if (discrete_y) {
+        dx_node[(size_t)d * x_stride + (size_t)i] = (float)yd;
+      } else {
+        const double y_old = (double)x_node[(size_t)d * x_stride + (size_t)i];
+        dx_node[(size_t)d * x_stride + (size_t)i] =
+            (float)((yd - y_old) * inv_tau_y);
+      }
+      eeg_raw += (double)w_eeg[d] * yd;
+      y_sq += yd * yd;
+      w_bw_dot += (double)w_bw[d] * yd;
+    }
+
+    const double bw_raw = bw_alpha * std::sqrt(y_sq / (double)D) +
+                          bw_beta * (s_sum / (double)H) + w_bw_dot;
+    if (discrete_y) {
+      dx_node[sv_eeg * x_stride + (size_t)i] = (float)eeg_raw;
+      dx_node[sv_bw * x_stride + (size_t)i] = (float)bw_raw;
+    } else {
+      const double eeg_old = (double)x_node[sv_eeg * x_stride + (size_t)i];
+      const double bw_old = (double)x_node[sv_bw * x_stride + (size_t)i];
+      dx_node[sv_eeg * x_stride + (size_t)i] =
+          (float)((eeg_raw - eeg_old) * inv_tau_y);
+      dx_node[sv_bw * x_stride + (size_t)i] =
+          (float)((bw_raw - bw_old) * inv_tau_y);
+    }
+  }
+}
+
 #undef TVB_HW_CRBL
 #undef TVB_HW_XOFF
 #undef TVB_HW_COFF

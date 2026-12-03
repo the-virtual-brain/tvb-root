@@ -160,6 +160,8 @@ def _delay_model_imports():
     for mod, models in _module_models.items():
         for model in models:
             setattr(_Module, model.value, _delay_import_one(mod, model.value))
+    for extra_name in ("CorticoThalamicMHSA", "VariationalConnectivity"):
+        setattr(_Module, extra_name, _delay_import_one("ct_mhsa", extra_name))
     # register module object
     import sys
     module._module = sys.modules[module.__name__]

@@ -313,9 +313,17 @@ def _model_has_nonint_vars(model) -> bool:
     return False
 
 
-def _expected_derived_size(model_info, n_modes: int) -> int:
-    """Compute expected ``derived_data`` length, supporting dynamic ``n_modes`` for ReducedSet*."""
+def _expected_derived_size(
+    model_info,
+    n_modes: int,
+    *,
+    model=None,
+    n_nodes: Optional[int] = None,
+) -> int:
+    """Compute expected ``derived_data`` length, supporting dynamic ``n_modes`` and ``CorticoThalamicMHSA``."""
     name = str(getattr(model_info, "name", ""))
+    if name == "CorticoThalamicMHSA" and model is not None:
+        return int(model.expected_cpp_derived_size(n_nodes=n_nodes))
     nm = int(n_modes)
     if name == "ReducedSetFitzHughNagumo":
         if nm < 1:
@@ -326,6 +334,153 @@ def _expected_derived_size(model_info, n_modes: int) -> int:
             raise ValueError(f"{name}: number_of_modes must be >= 1, got {nm}")
         return 12 * nm + 3 * nm * nm
     return int(getattr(model_info, "derived_size", 0) or 0)
+
+
+_CT_MHSA_VALID_ACTS = frozenset({"relu", "elup1", "linear", "tanh"})
+
+
+def _is_ct_mhsa_weights_ready(model) -> bool:
+    """Return ``True`` iff all ``CorticoThalamicMHSA`` weight arrays are populated."""
+    for attr in ("W_Q", "W_K", "W_V", "W_Y", "A", "ln_gamma", "ln_beta", "w_eeg", "w_bw"):
+        val = getattr(model, attr, None)
+        if val is None or np.asarray(val).size == 0:
+            return False
+    return True
+
+
+def _validate_ct_mhsa_config(
+    model,
+    integrator=None,
+    n_nodes: Optional[int] = None,
+    *,
+    require_ready_weights: bool = False,
+) -> None:
+    """Validate ``CorticoThalamicMHSA`` config and optional weights without mutating ``model``."""
+    from tvb.simulator import integrators as tvb_integ
+
+    H = int(getattr(model, "n_heads", 0))
+    dk = int(getattr(model, "d_k", 0))
+    dv = int(getattr(model, "d_v", 0))
+    D = int(getattr(model, "d_model", 0))
+    if not (1 <= H <= 32 and 1 <= dk <= 128 and 1 <= dv <= 128 and 1 <= D <= 256):
+        raise ValueError(
+            f"CorticoThalamicMHSA dimensions out of range "
+            f"(1<=H<=32, 1<=d_k,d_v<=128, 1<=d_model<=256), got "
+            f"H={H}, d_k={dk}, d_v={dv}, d_model={D}"
+        )
+    act = str(getattr(model, "act", ""))
+    if act not in _CT_MHSA_VALID_ACTS:
+        raise ValueError(
+            f"CorticoThalamicMHSA.act={act!r} is unsupported; "
+            f"expected one of {sorted(_CT_MHSA_VALID_ACTS)}"
+        )
+
+    tau_arr = np.asarray(getattr(model, "tau", [0.0]), dtype=np.float64).ravel()
+    tau_y_arr = np.asarray(getattr(model, "tau_y", [0.0]), dtype=np.float64).ravel()
+    if tau_arr.size == 0 or tau_y_arr.size == 0:
+        raise ValueError("CorticoThalamicMHSA.tau and tau_y must be non-empty")
+    if not np.all(np.isfinite(tau_arr)) or not np.all(np.isfinite(tau_y_arr)):
+        raise ValueError("CorticoThalamicMHSA.tau and tau_y must be finite")
+
+    tau_disc = tau_arr <= 0.0
+    ty_disc = tau_y_arr <= 0.0
+    if not np.all(tau_disc == tau_disc[0]):
+        raise ValueError(
+            "CorticoThalamicMHSA.tau must have uniform sign (all <= 0 or all > 0) across nodes"
+        )
+    if not np.all(ty_disc == ty_disc[0]):
+        raise ValueError(
+            "CorticoThalamicMHSA.tau_y must have uniform sign (all <= 0 or all > 0) across nodes"
+        )
+    is_discrete = bool(tau_disc[0])
+    if bool(ty_disc[0]) != is_discrete:
+        raise ValueError(
+            "CorticoThalamicMHSA requires tau and tau_y to be both <= 0 (discrete) "
+            "or both > 0 (continuous)"
+        )
+
+    if integrator is not None:
+        is_identity = isinstance(
+            integrator, (tvb_integ.Identity, tvb_integ.IdentityStochastic)
+        )
+        if is_discrete and not is_identity:
+            raise ValueError(
+                "CorticoThalamicMHSA with tau <= 0 and tau_y <= 0 requires "
+                "Identity or IdentityStochastic integrator"
+            )
+        if not is_discrete and is_identity:
+            raise ValueError(
+                "CorticoThalamicMHSA with continuous tau > 0 and tau_y > 0 cannot use "
+                "Identity/IdentityStochastic integrator; use a continuous ODE integrator"
+            )
+
+    per_reg = bool(getattr(model, "per_region_weights", False))
+    n_eff = int(n_nodes) if (per_reg and n_nodes is not None) else 1
+    wq_val = getattr(model, "W_Q", None)
+    if per_reg and n_nodes is None and wq_val is not None:
+        wq_arr = np.asarray(wq_val)
+        if wq_arr.ndim == 4:
+            n_eff = int(wq_arr.shape[0])
+
+    weight_tails = (
+        ("W_Q", (H, D, dk)),
+        ("W_K", (H, D, dk)),
+        ("W_V", (H, D, dv)),
+        ("W_Y", (H, dv, D)),
+    )
+    for attr, tail in weight_tails:
+        val = getattr(model, attr, None)
+        if val is None or np.asarray(val).size == 0:
+            if require_ready_weights:
+                raise ValueError(f"CorticoThalamicMHSA.{attr} is unset")
+            continue
+        arr = np.asarray(val, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"CorticoThalamicMHSA.{attr} contains non-finite values")
+        if per_reg:
+            if n_nodes is not None:
+                if arr.shape not in (tail, (n_eff,) + tail):
+                    raise ValueError(
+                        f"CorticoThalamicMHSA.{attr}: expected shape {tail} or {(n_eff,) + tail}, got {arr.shape}"
+                    )
+            else:
+                if arr.shape != tail and not (
+                    arr.ndim == 4 and arr.shape[0] >= 1 and arr.shape[1:] == tail
+                ):
+                    raise ValueError(
+                        f"CorticoThalamicMHSA.{attr}: expected shape {tail} or (N, {H}, ...), got {arr.shape}"
+                    )
+        elif arr.shape != tail:
+            raise ValueError(
+                f"CorticoThalamicMHSA.{attr}: expected shape {tail}, got {arr.shape}"
+            )
+
+    a_val = getattr(model, "A", None)
+    if a_val is None or np.asarray(a_val).size == 0:
+        if require_ready_weights:
+            raise ValueError("CorticoThalamicMHSA.A is unset")
+    else:
+        a_arr = np.asarray(a_val, dtype=np.float32)
+        if not np.all(np.isfinite(a_arr)):
+            raise ValueError("CorticoThalamicMHSA.A contains non-finite values")
+        if a_arr.shape != (H, dk, dk):
+            raise ValueError(
+                f"CorticoThalamicMHSA.A: expected shape {(H, dk, dk)}, got {a_arr.shape}"
+            )
+
+    for attr in ("ln_gamma", "ln_beta", "w_eeg", "w_bw"):
+        val = getattr(model, attr, None)
+        if val is None or np.asarray(val).size == 0:
+            if require_ready_weights:
+                raise ValueError(f"CorticoThalamicMHSA.{attr} is unset")
+            continue
+        arr = np.asarray(val, dtype=np.float32).ravel()
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"CorticoThalamicMHSA.{attr} contains non-finite values")
+        if arr.size != D:
+            raise ValueError(
+                f"CorticoThalamicMHSA.{attr}: expected length {D}, got {arr.size}"
+            )
 
 
 def _is_stock_analytic_temporal_equation(eq) -> bool:
@@ -960,6 +1115,18 @@ def _lookup_model_info(model, *, allow_custom: bool = False):
     model_name = type(model).__name__
     info = ir.find_model_by_name(model_name)
     if info is not None:
+        if model_name == "CorticoThalamicMHSA":
+            return _CustomModelInfo(
+                name=str(info.name),
+                id=int(info.id),
+                n_svar=int(model.nvar),
+                n_cvar=int(len(model.cvar)),
+                n_parm=int(info.n_parm),
+                parm_names=tuple(str(p) for p in info.parm_names),
+                derived_size=0,
+                n_lc_channels=0,
+                custom_kernel=None,
+            )
         return info
     if not allow_custom:
         raise NotImplementedError(
@@ -2191,12 +2358,21 @@ def lower_classic_simulator(
     if getattr(sim, "history", None) is not None and getattr(sim.history, "buffer", None) is not None:
         sn.min_horizon = int(sim.history.buffer.shape[0])
     sn.integrator = _lower_integrator(sim.integrator)
+    if model_info.name == "CorticoThalamicMHSA":
+        _validate_ct_mhsa_config(
+            model,
+            integrator=sim.integrator,
+            n_nodes=n_nodes,
+            require_ready_weights=False,
+        )
     sn.params = _pack_model_params(model, n_nodes, model_info).ravel()
 
-    expected_derived = _expected_derived_size(model_info, n_modes)
+    expected_derived = _expected_derived_size(
+        model_info, n_modes, model=model, n_nodes=n_nodes
+    )
     if expected_derived > 0:
         packed_derived = np.ascontiguousarray(
-            dfungen.pack_derived_data(model), dtype=np.float32
+            dfungen.pack_derived_data(model, n_nodes=n_nodes), dtype=np.float32
         ).ravel()
         if packed_derived.size != expected_derived:
             raise ValueError(
@@ -3977,6 +4153,16 @@ def check_classic_cpp_support(
                         )
                         break
                 else:
+                    if (
+                        key == "act_kind"
+                        and cls_name == "CorticoThalamicMHSA"
+                        and str(getattr(model, "act", "")) not in _CT_MHSA_VALID_ACTS
+                    ):
+                        reasons.append(
+                            f"CorticoThalamicMHSA.act={getattr(model, 'act', None)!r} is unsupported; "
+                            f"expected one of {sorted(_CT_MHSA_VALID_ACTS)}"
+                        )
+                        break
                     val = getattr(model, key, None)
                     if val is None:
                         if key in derived_slots and hasattr(model, "update_derived_parameters"):
@@ -4009,28 +4195,46 @@ def check_classic_cpp_support(
                     f"Model {cls_name} has invalid number_of_modes={model_n_modes}"
                 )
             else:
+                eff_n_nodes = n_nodes_hint
+                if (
+                    eff_n_nodes is None
+                    and getattr(sim, "connectivity", None) is not None
+                    and getattr(sim.connectivity, "number_of_regions", None) is not None
+                ):
+                    eff_n_nodes = int(sim.connectivity.number_of_regions)
                 try:
-                    expected_derived = _expected_derived_size(model_info, model_n_modes)
+                    expected_derived = _expected_derived_size(
+                        model_info, model_n_modes, model=model, n_nodes=eff_n_nodes
+                    )
                 except ValueError as exc:
                     reasons.append(str(exc))
                     expected_derived = 0
                 if expected_derived > 0:
                     try:
-                        packed_derived = np.ascontiguousarray(
-                            dfungen.pack_derived_data(model), dtype=np.float32
-                        ).ravel()
-                        if packed_derived.size != expected_derived:
-                            reasons.append(
-                                f"Model {cls_name} derived_data size ({packed_derived.size}) "
-                                f"!= expected ({expected_derived}) for number_of_modes={model_n_modes}"
+                        if cls_name == "CorticoThalamicMHSA":
+                            _validate_ct_mhsa_config(
+                                model,
+                                integrator=None,
+                                n_nodes=eff_n_nodes,
+                                require_ready_weights=False,
                             )
-                        elif not np.all(np.isfinite(packed_derived)):
-                            reasons.append(
-                                f"Model {cls_name} derived_data contains non-finite values"
-                            )
-                    except (KeyError, ValueError, RuntimeError, AttributeError, NotImplementedError) as exc:
+                        else:
+                            packed_derived = np.ascontiguousarray(
+                                dfungen.pack_derived_data(model, n_nodes=eff_n_nodes),
+                                dtype=np.float32,
+                            ).ravel()
+                            if packed_derived.size != expected_derived:
+                                reasons.append(
+                                    f"Model {cls_name} derived_data size ({packed_derived.size}) "
+                                    f"!= expected ({expected_derived}) for number_of_modes={model_n_modes}"
+                                )
+                            elif not np.all(np.isfinite(packed_derived)):
+                                reasons.append(
+                                    f"Model {cls_name} derived_data contains non-finite values"
+                                )
+                    except (KeyError, ValueError, RuntimeError, AttributeError, NotImplementedError, TypeError) as exc:
                         reasons.append(
-                            f"Failed to pack derived data for {cls_name}: {exc}"
+                            f"Failed to validate/pack derived data for {cls_name}: {exc}"
                         )
 
     # d. Integrator
@@ -4097,6 +4301,17 @@ def check_classic_cpp_support(
                     reasons.append(
                         "CouplingStageMode.PerStage is not supported with RungeKutta4thOrderDeterministic"
                     )
+
+                if cls_name == "CorticoThalamicMHSA" and model is not None:
+                    try:
+                        _validate_ct_mhsa_config(
+                            model,
+                            integrator=integ,
+                            n_nodes=n_nodes_hint,
+                            require_ready_weights=False,
+                        )
+                    except (ValueError, KeyError, TypeError) as exc:
+                        reasons.append(str(exc))
 
                 # B5 / R1-B13: Validate integrator/model state_variable_boundaries (prefer cached).
                 if model is not None and model_n_svar is not None:
@@ -5322,17 +5537,26 @@ def lower_mosaic_network(
         sn_spec.n_modes = n_modes
         sn_spec.dt = float(sn.scheme.dt)
         sn_spec.integrator = _lower_integrator(sn.scheme)
+        if model_info.name == "CorticoThalamicMHSA":
+            _validate_ct_mhsa_config(
+                model,
+                integrator=sn.scheme,
+                n_nodes=n_nodes,
+                require_ready_weights=False,
+            )
         sn_spec.params = _pack_model_params(model, n_nodes, model_info).ravel()
 
-        expected_derived = _expected_derived_size(model_info, n_modes)
+        expected_derived = _expected_derived_size(
+            model_info, n_modes, model=model, n_nodes=n_nodes
+        )
         if expected_derived > 0:
             packed_derived = np.ascontiguousarray(
-                dfungen.pack_derived_data(model), dtype=np.float32
+                dfungen.pack_derived_data(model, n_nodes=n_nodes), dtype=np.float32
             ).ravel()
             if packed_derived.size == 0 and hasattr(model, "configure"):
                 model.configure()
                 packed_derived = np.ascontiguousarray(
-                    dfungen.pack_derived_data(model), dtype=np.float32
+                    dfungen.pack_derived_data(model, n_nodes=n_nodes), dtype=np.float32
                 ).ravel()
             if packed_derived.size != expected_derived:
                 raise ValueError(

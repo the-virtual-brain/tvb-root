@@ -1756,7 +1756,8 @@ def test_classic_edge_guards_negative_len_and_stimulus_configure_time():
 def test_all_30_stock_models_classic_auto_vs_python_parity():
     """All 30 registered stock models run on Simulator(backend='auto') matching Python."""
     reg_models = {m.name for m in ir.list_models()}
-    assert len(reg_models) == 30
+    assert "CorticoThalamicMHSA" in reg_models
+    assert len(reg_models - {"CorticoThalamicMHSA"}) == 30
 
     # Per-model precision budgets (stiff/chaotic models have looser float32 drift bounds)
     stiff_budgets = {
@@ -1831,7 +1832,9 @@ def test_all_30_stock_models_classic_auto_vs_python_parity():
         np.testing.assert_allclose(y_au, y_py, rtol=rtol, atol=atol, err_msg=f"Model {name}")
         tested.add(name)
 
-    assert tested == reg_models, f"Missing stock models: {reg_models - tested}"
+    assert tested == (reg_models - {"CorticoThalamicMHSA"}), (
+        f"Missing stock models: {(reg_models - {'CorticoThalamicMHSA'}) - tested}"
+    )
 
 
 def test_closed_loop_streaming_mutations_and_surface_difference_clamped():

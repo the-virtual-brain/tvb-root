@@ -124,6 +124,11 @@ inline SweepParamClass classify_sweep_param(const std::string &model_name,
     if (param_name == "dynamic") {
       return SweepParamClass::Structural;
     }
+  } else if (model_name == "CorticoThalamicMHSA") {
+    if (param_name == "n_heads" || param_name == "d_k" ||
+        param_name == "d_v" || param_name == "d_model") {
+      return SweepParamClass::Structural;
+    }
   }
 
   const ModelInfo *mi = ModelRegistry::instance().find_by_name(model_name);
@@ -1650,7 +1655,10 @@ class SweepWorkerState {
       eval_local_coupling_w(s, x_in);
     }
     const float *derived =
-        (pre_.subnet_has_derived[s] != 0u) ? sw.derived.data() : nullptr;
+        (sn.model_id == 13)
+            ? (sn.derived_data.empty() ? nullptr : sn.derived_data.data())
+            : ((pre_.subnet_has_derived[s] != 0u) ? sw.derived.data()
+                                                  : nullptr);
     const float *lc = sn.has_local_coupling ? sw.lc_val_buf.data() : nullptr;
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *p_ptr = sw.p.empty() ? nullptr : sw.p.data();
@@ -1917,6 +1925,79 @@ class SweepWorkerState {
           src_ring + (base + static_cast<size_t>(slot)) * static_cast<size_t>(W);
       for (int l = 0; l < W; ++l) dst_w[l] = ptr[l];
     };
+
+    if (!stage2 && p.is_contiguous_identity_channels && Ksrc == 1u) {
+      const size_t D = p.channels.size();
+      const size_t dw = D * static_cast<size_t>(W);
+      const size_t src_ch_stride = static_cast<size_t>(n_src_ring) *
+                                   static_cast<size_t>(src.H_cap) *
+                                   static_cast<size_t>(W);
+      csr_vec_buf_.resize(dw);
+      if (roi_rows) {
+        roi_c_buf_.resize(static_cast<size_t>(n_rows) * dw);
+      }
+      float ts_scale[W];
+      const float mm0 = p.mode_map[0];
+      for (int l = 0; l < W; ++l) {
+        ts_scale[l] = pw.scale[static_cast<size_t>(l)] * mm0;
+      }
+      for (int j = 0; j < n_rows; ++j) {
+        std::fill(csr_vec_buf_.begin(), csr_vec_buf_.end(), 0.0f);
+        const int i0 = p.indptr[static_cast<size_t>(j)];
+        const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+        for (int nz = i0; nz < i1; ++nz) {
+          const uint32_t slot = static_cast<uint32_t>(
+              (t_abs_cur - 1u -
+               static_cast<uint64_t>(p.idelays[static_cast<size_t>(nz)])) &
+              Hm1);
+          const int src_node = p.indices[static_cast<size_t>(nz)];
+          const float wgt = p.weights[static_cast<size_t>(nz)];
+          const size_t node_off =
+              (static_cast<size_t>(src_node) * static_cast<size_t>(src.H_cap) +
+               static_cast<size_t>(slot)) *
+              static_cast<size_t>(W);
+          for (size_t cv = 0; cv < D; ++cv) {
+            const float *b = src_ring + cv * src_ch_stride + node_off;
+            float *acc = csr_vec_buf_.data() + cv * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) acc[l] += wgt * b[l];
+          }
+        }
+        for (size_t cv = 0; cv < D; ++cv) {
+          float *cx = csr_vec_buf_.data() + cv * static_cast<size_t>(W);
+          tvb::cfun_post<W>(cfun_id, cx, cfp);
+          if (roi_rows) {
+            float *dst = roi_c_buf_.data() +
+                         (static_cast<size_t>(j) * D + cv) *
+                             static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) dst[l] = ts_scale[l] * cx[l];
+          } else {
+            float *dst = tgt_c + (cv * static_cast<size_t>(nn_tgt) +
+                                  static_cast<size_t>(j)) *
+                                     static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) dst[l] += ts_scale[l] * cx[l];
+          }
+        }
+      }
+      if (roi_rows) {
+        for (int v = 0; v < nn_tgt; ++v) {
+          const int r = tgt.region_mapping[static_cast<size_t>(v)];
+          for (size_t cv = 0; cv < D; ++cv) {
+            const float *src_r = roi_c_buf_.data() +
+                                 (static_cast<size_t>(r) * D + cv) *
+                                     static_cast<size_t>(W);
+            float *dst_v = tgt_c + (cv * static_cast<size_t>(nn_tgt) +
+                                    static_cast<size_t>(v)) *
+                                       static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) dst_v[l] += src_r[l];
+          }
+        }
+      }
+      return;
+    }
 
     for (const CompiledChannel &ch : p.channels) {
       float *out = tgt_c + static_cast<size_t>(ch.tgt_cvar) *
@@ -3352,6 +3433,7 @@ class SweepWorkerState {
   std::vector<float> src_xi_roi_buf_;
   std::vector<float> tgt_x_roi_buf_;
   std::vector<float> roi_c_buf_;
+  std::vector<float> csr_vec_buf_;
   std::vector<float> roi_c_scalar_buf_;
   std::vector<float> ps_theta_col_buf_;
   std::vector<float> ps_c0_buf_;
@@ -4289,7 +4371,11 @@ class SweepRunner {
 
     for (size_t s = 0; s < n_sn; ++s) {
       const CompiledSubnet &sn = net_->subnets[s];
-      if (!sn.derived_data.empty()) {
+      if (sn.model_id == 13) {
+        // CorticoThalamicMHSA reads un-strided sn.derived_data directly
+        // without (derived_size * W) per-worker replication.
+        pre_.subnet_derived_size[s] = static_cast<int>(sn.derived_data.size());
+      } else if (!sn.derived_data.empty()) {
         pre_.subnet_derived_size[s] = static_cast<int>(sn.derived_data.size());
         pre_.subnet_has_derived[s] = 1u;
       } else if (sn.derived_size > 0) {
@@ -4393,6 +4479,10 @@ class SweepRunner {
                 "SweepRunner: DerivedData subnet index out of range");
           }
           const size_t si = static_cast<size_t>(ov.index);
+          if (net_->subnets[si].model_id == 13) {
+            throw std::invalid_argument(
+                "SweepRunner: DerivedData override is not supported for CorticoThalamicMHSA");
+          }
           const int dsz = pre_.subnet_derived_size[si];
           if (dsz <= 0) {
             throw std::invalid_argument(
