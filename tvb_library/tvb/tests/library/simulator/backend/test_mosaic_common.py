@@ -169,3 +169,133 @@ def test_named_parameter_resolution_preserves_aliases_projection_and_model_order
         common._resolve_named_params(network, {"scale": [1], "slow.gamma": [1, 2]})
     with pytest.raises(ValueError, match="Cannot resolve"):
         common._resolve_named_params(network, {"not_a_parameter": [1]})
+
+
+def test_named_parameter_resolution_noise_and_obsnoise_scale():
+    from tvb.simulator import integrators, models, noise
+    from tvb.simulator.monitors import EEG
+    from tvb.simulator.mosaic.network import NetworkSet
+    from tvb.simulator.mosaic.subnetwork import Subnetwork
+
+    det_net = _network()
+    with pytest.raises(ValueError, match="no subnetwork has a stochastic"):
+        common._resolve_named_params(det_net, {"noise_scale": [1.0]})
+
+    stoch_net = NS(
+        subnets=[
+            NS(name="det", scheme=integrators.HeunDeterministic(dt=0.1), projections=[]),
+            NS(
+                name="stoch",
+                scheme=integrators.HeunStochastic(
+                    dt=0.1, noise=noise.Additive(nsig=np.array([0.05]))
+                ),
+                projections=[],
+            ),
+        ],
+        projections=[],
+    )
+    desc, vals = common._resolve_named_params(
+        stoch_net,
+        {
+            "noise_scale": [0.5, 2.0],
+            "stoch.noise_scale": [1.0, 1.5],
+            "stoch.nsig": [0.01, 0.02],
+            "stoch.nsig.V": [0.03, 0.04],
+            "stoch.nsig[1]": [0.05, 0.06],
+            "stoch.nsig.V[2]": [0.07, 0.08],
+        },
+    )
+    assert desc == [
+        {"type": "noise_scale", "subnet": "stoch"},
+        {"type": "noise_scale", "subnet": "stoch"},
+        {"type": "nsig", "subnet": "stoch", "svar": None, "node_idx": -1},
+        {"type": "nsig", "subnet": "stoch", "svar": "V", "node_idx": -1},
+        {"type": "nsig", "subnet": "stoch", "svar": None, "node_idx": 1},
+        {"type": "nsig", "subnet": "stoch", "svar": "V", "node_idx": 2},
+    ]
+    assert vals.shape == (2, 6)
+
+    two_stoch = NS(
+        subnets=[
+            NS(
+                name="s1",
+                scheme=integrators.HeunStochastic(
+                    dt=0.1, noise=noise.Additive(nsig=np.array([0.1]))
+                ),
+                projections=[],
+            ),
+            NS(
+                name="s2",
+                scheme=integrators.HeunStochastic(
+                    dt=0.1, noise=noise.Additive(nsig=np.array([0.1]))
+                ),
+                projections=[],
+            ),
+        ],
+        projections=[],
+    )
+    with pytest.raises(ValueError, match="Ambiguous sweep parameter 'noise_scale'"):
+        common._resolve_named_params(two_stoch, {"noise_scale": [1.0]})
+
+    # Monitor obsnoise_scale resolution & ambiguity checks
+    from tvb.simulator.monitors import Projection
+
+    mon_a = TemporalAverage(period=0.5)
+    mon_b = Projection(period=0.5, obsnoise=noise.Additive(nsig=np.array([0.2])))
+    mon_desc, _ = common._resolve_named_params(
+        stoch_net, {"Projection.obsnoise_scale": [0.0, 2.5]}, monitors=[mon_a, mon_b]
+    )
+    assert mon_desc == [
+        {"type": "obsnoise_scale", "monitor": "Projection", "monitor_idx": 1}
+    ]
+    with pytest.raises(ValueError, match="Unknown monitor"):
+        common._resolve_named_params(
+            stoch_net, {"Missing.obsnoise_scale": [1.0]}, monitors=[mon_a, mon_b]
+        )
+
+    dup_mons = [TemporalAverage(period=0.5), TemporalAverage(period=1.0)]
+    with pytest.raises(ValueError, match="Ambiguous monitor name"):
+        common._resolve_named_params(
+            stoch_net, {"TemporalAverage.obsnoise_scale": [1.0]}, monitors=dup_mons
+        )
+    idx_desc, _ = common._resolve_named_params(
+        stoch_net, {"TemporalAverage#1.obsnoise_scale": [2.0]}, monitors=dup_mons
+    )
+    assert idx_desc == [
+        {"type": "obsnoise_scale", "monitor": "TemporalAverage#1", "monitor_idx": 1}
+    ]
+
+    sn_mon_desc, _ = common._resolve_named_params(
+        stoch_net,
+        {"stoch.Projection.obsnoise_scale": [3.0]},
+        subnet_monitors={"stoch": [Projection(period=0.1, obsnoise=noise.Additive(nsig=np.array([0.1])))]},
+    )
+    assert sn_mon_desc == [
+        {"type": "obsnoise_scale", "monitor": "stoch.Projection", "monitor_idx": 0}
+    ]
+
+    # NetworkSet.available_sweep_params exposes noise_scale shorthand & obsnoise_scale
+    det_sn = Subnetwork(
+        name="det",
+        model=models.Linear(gamma=np.array([-0.5])),
+        scheme=integrators.HeunDeterministic(dt=0.1),
+        nnodes=2,
+    ).configure()
+    stoch_sn = Subnetwork(
+        name="mpr",
+        model=models.MontbrioPazoRoxin(),
+        scheme=integrators.HeunStochastic(
+            dt=0.1, noise=noise.Additive(nsig=np.array([0.0]))
+        ),
+        nnodes=2,
+    ).configure()
+    ns = NetworkSet(subnets=[det_sn, stoch_sn], projections=[]).configure()
+    avail = ns.available_sweep_params(
+        monitors=[mon_b, Projection(period=1.0, obsnoise=None)],
+        subnet_monitors={"det": [Projection(period=0.1, obsnoise=noise.Additive(nsig=np.array([0.1])))]},
+    )
+    assert "noise_scale" in avail["noise"]
+    assert "Projection#0.obsnoise_scale" in avail["noise"]
+    assert "det.Projection.obsnoise_scale" in avail["noise"]
+    assert "Projection#1.obsnoise_scale" not in avail["noise"]
+

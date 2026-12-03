@@ -1,4 +1,29 @@
 # -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
 """Notebook-friendly sugar over the SIMD C++ parameter sweep.
 
 Wraps :class:`CppBackend.sweep` with ergonomics for interactive use:
@@ -81,7 +106,7 @@ def default_width(n_sweeps: int, ns: "NetworkSet" = None) -> int:
     return w
 
 
-def available_sweep_params(ns: "NetworkSet"):
+def available_sweep_params(ns: "NetworkSet", monitors=None, subnet_monitors=None):
     """List valid swept-parameter keys for *ns*.
 
     Accepts a :class:`~tvb.simulator.mosaic.NetworkSet` or a
@@ -97,8 +122,12 @@ def available_sweep_params(ns: "NetworkSet"):
             "tvb.simulator.backend.cpp.ir_adapters.run_ir_sweep(sim, ...)."
         )
     if _is_mosaic_simulator(ns):
-        return ns.nets.available_sweep_params()
-    return ns.available_sweep_params()
+        return ns.nets.available_sweep_params(
+            monitors=monitors, subnet_monitors=subnet_monitors
+        )
+    return ns.available_sweep_params(
+        monitors=monitors, subnet_monitors=subnet_monitors
+    )
 
 
 def sweep(
@@ -124,6 +153,7 @@ def sweep(
     retain_traces: bool = True,
     n_steps: Optional[int] = None,
     simulation_length: Optional[float] = None,
+    feature_params: dict = None,
     **sweeps,
 ) -> SweepResult:
     """Run a multithreaded SIMD parameter sweep on *network_set*.
@@ -270,6 +300,7 @@ def sweep(
                 n_workers=workers,
                 retain_traces=bool(retain_traces),
                 features=features,
+                feature_params=feature_params,
                 shared_noise=bool(shared_noise),
                 seed=seed,
                 row_seeds=noise_seeds,
@@ -320,6 +351,8 @@ def sweep(
         sweep_kwargs["bw"] = bw
     if features is not None:
         sweep_kwargs["features"] = features
+    if feature_params is not None:
+        sweep_kwargs["feature_params"] = feature_params
     if eff_rng_mode is not None:
         sweep_kwargs["rng_mode"] = eff_rng_mode
     if seed is not None:
@@ -351,5 +384,7 @@ def sweep(
             )
             if opts.get("stimulus"):
                 msg += f"; stimulus {opts['stimulus'][:6]}"
+            if opts.get("noise"):
+                msg += f"; noise {opts['noise'][:6]}"
             raise ValueError(msg) from e
         raise

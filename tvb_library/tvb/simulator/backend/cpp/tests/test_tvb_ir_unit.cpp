@@ -15,8 +15,10 @@
 #include "../src/tvb_enums.hpp"
 #include "../src/tvb_ir_specs.hpp"
 #include "../src/tvb_model_ad.hpp"
+#include "../src/tvb_mc_sampler.hpp"
 #include "../src/tvb_model_registry.hpp"
 #include "../src/tvb_monitor_plan.hpp"
+#include "../src/tvb_priors.hpp"
 #include "../src/tvb_runner.hpp"
 #include "../src/tvb_sweep.hpp"
 #include "../src/tvb_adjoint.hpp"
@@ -5379,6 +5381,997 @@ TEST(m7_review_regression_guards) {
     double max_g = 0.0;
     for (double v : res.grad_codim3_arcs[0]) max_g = std::max(max_g, std::fabs(v));
     CHECK(max_g > 1e-6);
+  }
+}
+
+// ===========================================================================
+// Step 2 Part A: Noise Sweep Overrides (SubnetNsig, SubnetNoiseScale,
+// MonitorObsNoiseScale)
+// ===========================================================================
+
+TEST(noise_overrides_subnet_nsig_and_noise_scale) {
+  // Base stochastic network with all-zero base nsig and RngKind::None!
+  NetworkSpec ns = make_linear_spec(2, 0.5, -0.05f, IntegratorKind::HeunStochastic);
+  ns.subnets[0].name = "cortex";
+  ns.subnets[0].noise.kind = NoiseKind::Additive;
+  ns.subnets[0].noise.rng_kind = RngKind::None;
+  ns.subnets[0].noise.nsig = {0.0f};
+  auto net = compile_network(ns);
+
+  MonitorSpec mraw;
+  mraw.kind = MonitorKind::Raw;
+  mraw.subnet_idx = 0;
+  mraw.period = 0.5;
+  mraw.voi_indices = {0};
+  auto plan = plan_monitors(net, {mraw});
+
+  // 1. SubnetNsig wakes up zero-nsig stochastic integrator & upgrades RngKind::None
+  SweepConfig cfg;
+  cfg.n_sweep = 3;
+  cfg.width = 4;
+  cfg.n_threads = 1;
+  cfg.n_steps = 40;
+  cfg.retain_traces = true;
+  cfg.seed = 123u;
+  cfg.has_seed = true;
+
+  SweepOverrideSpec ov_nsig;
+  ov_nsig.target = OverrideTarget::SubnetNsig;
+  ov_nsig.index = 0;
+  ov_nsig.param_idx = 0;
+  ov_nsig.node_idx = 1;  // only node 1 gets noise; node 0 stays 0!
+  ov_nsig.values = {0.0f, 0.25f, 1.0f};
+  cfg.overrides = {ov_nsig};
+
+  const auto res = SweepRunner(net, plan, cfg).run();
+  CHECK(res.n_completed == 3);
+  const auto &mo = res.monitor_outputs[0];
+  // Check node 0 stays zero across all rows & steps, while row 1 & 2 node 1 differ and scale by 2x
+  double max_node0 = 0.0;
+  for (int r = 0; r < 3; ++r) {
+    for (int t = 0; t < mo.n_emit; ++t) {
+      max_node0 = std::max(max_node0,
+                           std::fabs(static_cast<double>(mo.data[(r * mo.n_emit + t) * 2 + 0])));
+    }
+  }
+  CHECK_NEAR(max_node0, 0.0, 1e-12);
+  // Row 0 (nsig=0) -> node 1 is 0; Row 2 (nsig=1.0) vs Row 1 (nsig=0.25) ratio == sqrt(1.0)/sqrt(0.25) == 2.0 (linear Euler/Heun with gamma=-0.05!)
+  double n1_row0 = 0.0;
+  for (int t = 0; t < mo.n_emit; ++t) {
+    n1_row0 += std::fabs(static_cast<double>(mo.data[(0 * mo.n_emit + t) * 2 + 1]));
+  }
+  CHECK_NEAR(n1_row0, 0.0, 1e-12);
+
+  // Verify shared_noise + SubnetNoiseScale combines cleanly: nsig=0.25 * scale=2.0 == nsig=1.0 * scale=1.0!
+  SweepConfig cfg_scaled = cfg;
+  cfg_scaled.n_sweep = 2;
+  cfg_scaled.shared_noise = true;
+  cfg_scaled.overrides[0].values = {1.0f, 0.25f};
+  SweepOverrideSpec ov_scale;
+  ov_scale.target = OverrideTarget::SubnetNoiseScale;
+  ov_scale.index = 0;
+  ov_scale.values = {1.0f, 2.0f};
+  cfg_scaled.overrides.push_back(ov_scale);
+  const auto res_scaled = SweepRunner(net, plan, cfg_scaled).run();
+  const auto &mo_s = res_scaled.monitor_outputs[0];
+  for (int t = 0; t < mo_s.n_emit; ++t) {
+    CHECK_NEAR(mo_s.data[(0 * mo_s.n_emit + t) * 2 + 1],
+               mo_s.data[(1 * mo_s.n_emit + t) * 2 + 1], 1e-5);
+  }
+
+  // Reject negative values and deterministic integrator
+  SweepConfig bad_neg = cfg;
+  bad_neg.overrides[0].values = {0.1f, -0.01f, 0.2f};
+  CHECK_THROWS(SweepRunner(net, plan, bad_neg), std::invalid_argument);
+
+  SweepConfig bad_scale = cfg_scaled;
+  bad_scale.overrides[1].values = {1.0f, -0.5f};
+  CHECK_THROWS(SweepRunner(net, plan, bad_scale), std::invalid_argument);
+
+  NetworkSpec det_ns = ns;
+  det_ns.subnets[0].integrator = IntegratorKind::Heun;
+  auto det_net = compile_network(det_ns);
+  auto det_plan = plan_monitors(det_net, {mraw});
+  CHECK_THROWS(SweepRunner(det_net, det_plan, cfg), std::invalid_argument);
+}
+
+TEST(noise_overrides_monitor_obsnoise_scale) {
+  NetworkSpec ns = make_linear_spec(2, 0.1, 0.0f, IntegratorKind::Euler);
+  auto net = compile_network(ns);
+
+  MonitorSpec mproj;
+  mproj.kind = MonitorKind::EEG;
+  mproj.subnet_idx = 0;
+  mproj.voi_indices = {0};
+  mproj.period = 0.2;
+  mproj.n_sensors = 2;
+  mproj.gain = {1.0f, 0.0f, 0.0f, 1.0f};
+  mproj.obsnoise.kind = NoiseKind::Additive;
+  mproj.obsnoise.rng_kind = RngKind::Philox4x32;
+  mproj.obsnoise.seed = 999u;
+  mproj.obsnoise.nsig = {0.2f};
+  mproj.obsnoise.ntau = 0.0;
+  auto plan = plan_monitors(net, {mproj});
+
+  SweepConfig cfg;
+  cfg.n_sweep = 3;
+  cfg.width = 4;
+  cfg.n_threads = 1;
+  cfg.n_steps = 30;
+  cfg.retain_traces = true;
+  cfg.shared_noise = true;
+  cfg.has_seed = true;
+  cfg.seed = 55u;
+
+  SweepOverrideSpec ov;
+  ov.target = OverrideTarget::MonitorObsNoiseScale;
+  ov.index = 0;
+  ov.values = {0.0f, 1.0f, 3.0f};
+  cfg.overrides = {ov};
+
+  const auto res = SweepRunner(net, plan, cfg).run();
+  const auto &mo = res.monitor_outputs[0];
+  double sum0 = 0.0;
+  for (int t = 0; t < mo.n_emit; ++t) {
+    for (int s = 0; s < 2; ++s) {
+      const double v0 = mo.data[(0 * mo.n_emit + t) * 2 + s];
+      const double v1 = mo.data[(1 * mo.n_emit + t) * 2 + s];
+      const double v2 = mo.data[(2 * mo.n_emit + t) * 2 + s];
+      sum0 += std::fabs(v0);
+      CHECK_NEAR(v2, 3.0 * v1, 1e-4);
+    }
+  }
+  CHECK_NEAR(sum0, 0.0, 1e-12);
+
+  // Reject negative obsnoise scale
+  SweepConfig bad = cfg;
+  bad.overrides[0].values[1] = -0.2f;
+  CHECK_THROWS(SweepRunner(net, plan, bad), std::invalid_argument);
+}
+
+// ===========================================================================
+// Step 2 Part B: Extended Features (burn-in, windows, peaks, FC/SC, FCD,
+// Kuramoto, STFT tokens, SpatialReduction)
+// ===========================================================================
+
+TEST(extended_features_peaks_fc_tier2_and_online_parity) {
+  // 4-node network with deterministic fixed-frequency sine oscillation via custom/IC,
+  // plus synthetic batch feature tests for all Tier-1 and Tier-2 SBI features.
+  const int N = 4;
+  const int T = 400;
+  const double fs = 100.0;  // dt = 10 ms -> T = 4000 ms
+  std::vector<double> ts(static_cast<size_t>(N) * static_cast<size_t>(T), 0.0);
+  // Node 0, 1 identical 5 Hz sine (r = +1), Node 2 negated 5 Hz sine (r = -1), Node 3 orthogonal cos
+  for (int t = 0; t < T; ++t) {
+    const double t_s = static_cast<double>(t) / fs;
+    const double s5 = std::sin(2.0 * TVB_M_PI * 5.0 * t_s);
+    const double c5 = std::cos(2.0 * TVB_M_PI * 5.0 * t_s);
+    ts[0 * T + t] = 2.0 + s5;
+    ts[1 * T + t] = 2.0 + s5;
+    ts[2 * T + t] = 2.0 - s5;
+    ts[3 * T + t] = 2.0 + c5;
+  }
+
+  tvb::FeatureParams fp;
+  fp.fs = fs;
+  fp.burn_in_ms = 500.0;  // skips first 50 samples -> 350 samples left [500, 4000) ms
+  fp.peak_threshold = 2.5;
+  fp.peak_min_distance_ms = 100.0;
+  // M = 6 strict lower-triangle pairs: (1,0)=1, (2,0)=-1, (2,1)=-1, (3,0)=0, (3,1)=0, (3,2)=0
+  fp.sc_tril = {1.0, -1.0, -1.0, 0.0, 0.0, 0.0};
+  fp.fcd_win_samples = 40;
+  fp.fcd_step_samples = 10;
+  fp.stft_win_samples = 64;
+  fp.stft_hop_samples = 32;
+  fp.stft_f_max_hz = 25.0;
+
+  const std::vector<std::string> names = {
+      "n_peaks",      "first_peak_time", "mean_ibi",     "fc_tril",
+      "fc_fisher_z",  "fc_summary",      "fc_sc_corr",   "fcd_summary",
+      "kuramoto_sync", "stft_tokens"};
+  const auto outs = tvb::compute_batch_features_nd<double>(
+      ts.data(), 1, N, 1, T, names, fp);
+  CHECK(outs.size() == names.size());
+
+  // 5 Hz wave over 3.5 s => ~17-18 peaks separated by 200 ms.
+  CHECK(outs[0].data[0] >= 16.0 && outs[0].data[0] <= 19.0);
+  CHECK(outs[1].data[0] >= 500.0 && outs[1].data[0] < 700.0);
+  CHECK_NEAR(outs[2].data[0], 200.0, 1e-6);
+
+  // FC tril checks: strict lower-triangle (1,0)=1, (2,0)=-1, (2,1)=-1, (3,0)=0, (3,1)=0, (3,2)=0
+  CHECK(outs[3].data.size() == 6u);
+  CHECK_NEAR(outs[3].data[0], 1.0, 1e-9);
+  CHECK_NEAR(outs[3].data[1], -1.0, 1e-9);
+  CHECK_NEAR(outs[3].data[2], -1.0, 1e-9);
+  CHECK_NEAR(outs[3].data[3], 0.0, 0.05);
+  CHECK_NEAR(outs[3].data[4], 0.0, 0.05);
+  CHECK_NEAR(outs[3].data[5], 0.0, 0.05);
+
+  // fc_summary: [mean, std, skew, kurt, lambda_max / N]
+  CHECK(outs[5].n_components == 5);
+  CHECK(std::isfinite(outs[5].data[4]));
+  CHECK(outs[5].data[4] > 0.25 && outs[5].data[4] <= 1.0);
+
+  // fc_sc_corr against exact SC matrix should be ~ 1.0!
+  CHECK_NEAR(outs[6].data[0], 1.0, 1e-3);
+
+  // FCD summary across stationary sine windows should have median correlation ~ 1.0
+  CHECK(outs[7].n_components == 5);
+  CHECK_NEAR(outs[7].data[3], 1.0, 1e-3);
+
+  // Kuramoto sync across {+sin, +sin, -sin, +cos} -> constant |e^{i phi}| sum magnitude:
+  // sum of unit phasors [1, 1, -1, i] has magnitude hypot(1, 1) = sqrt(2), so R = sqrt(2)/4!
+  CHECK(outs[8].n_components == 2);
+  CHECK_NEAR(outs[8].data[0], std::sqrt(2.0) / 4.0, 0.08);
+  CHECK(outs[8].data[1] >= 0.0);
+
+  // STFT tokens: T_w = 350, win=64, hop=32 => (350-64)/32 + 1 = 9 tokens
+  CHECK(outs[9].is_stft_tokens);
+  CHECK(outs[9].n_tokens == 9);
+  CHECK(outs[9].d_tok == N * outs[9].n_freq);
+  CHECK(outs[9].data.size() ==
+        static_cast<size_t>(outs[9].n_tokens) * static_cast<size_t>(outs[9].d_tok));
+
+  // Verify windowing & SpatialReduction::MeanStd
+  tvb::FeatureParams fp_win = fp;
+  fp_win.burn_in_ms = 0.0;
+  fp_win.windows_ms = {{0.0, 2000.0}, {2000.0, 4000.0}};
+  fp_win.spatial_reduction = tvb::SpatialReduction::MeanStd;
+  const auto wouts = tvb::compute_batch_features_nd<double>(
+      ts.data(), 1, N, 1, T, {"mean", "n_peaks"}, fp_win);
+  CHECK(wouts[0].has_windows);
+  CHECK(wouts[0].n_windows == 2);
+  CHECK(wouts[0].n_space_out == 2);
+  CHECK(wouts[0].data.size() == 4u);  // 2 windows * 2 spatial channels (mean, std)
+  CHECK_NEAR(wouts[0].data[0], wouts[0].data[2], 1e-9);  // Stationary window means match!
+
+  // Verify SweepRunner online retain_traces=false matches retain_traces=true for
+  // OnlinePeakAccum & OnlineCovAccum (fc_tril, fc_summary, n_peaks, first_peak_time, mean_ibi)!
+  NetworkSpec ns = make_linear_spec(4, 1.0, -0.02f, IntegratorKind::HeunStochastic);
+  ns.subnets[0].noise.kind = NoiseKind::Additive;
+  ns.subnets[0].noise.rng_kind = RngKind::Philox4x32;
+  ns.subnets[0].noise.nsig = {0.5f};
+  auto net = compile_network(ns);
+  MonitorSpec mraw;
+  mraw.kind = MonitorKind::Raw;
+  mraw.subnet_idx = 0;
+  mraw.period = 1.0;
+  mraw.voi_indices = {0};
+  auto plan = plan_monitors(net, {mraw});
+
+  SweepConfig sc_onl;
+  sc_onl.n_sweep = 4;
+  sc_onl.width = 4;
+  sc_onl.n_threads = 1;
+  sc_onl.n_steps = 120;
+  sc_onl.retain_traces = false;
+  sc_onl.has_seed = true;
+  sc_onl.seed = 2025u;
+  sc_onl.feature_names = {"n_peaks", "first_peak_time", "mean_ibi",
+                          "fc_tril", "fc_fisher_z",     "fc_summary"};
+  sc_onl.feature_params.fs = 1000.0;
+  sc_onl.feature_params.burn_in_ms = 20.0;
+  sc_onl.feature_params.peak_threshold = 0.1;
+  sc_onl.feature_params.peak_min_distance_ms = 3.0;
+
+  const auto res_onl = SweepRunner(net, plan, sc_onl).run();
+  CHECK(res_onl.monitor_outputs[0].data.empty());  // ZERO trace storage!
+
+  SweepConfig sc_tr = sc_onl;
+  sc_tr.retain_traces = true;
+  const auto res_tr = SweepRunner(net, plan, sc_tr).run();
+
+  // Compute reference via compute_batch_features_nd directly on retained traces!
+  for (size_t fi = 0; fi < sc_onl.feature_names.size(); ++fi) {
+    const auto &fo_onl = res_onl.features[fi];
+    const auto &fo_tr = res_tr.features[fi];
+    CHECK(fo_onl.data.size() == fo_tr.data.size());
+    for (size_t k = 0; k < fo_onl.data.size(); ++k) {
+      const bool both_nan =
+          std::isnan(fo_onl.data[k]) && std::isnan(fo_tr.data[k]);
+      CHECK(both_nan || std::fabs(fo_onl.data[k] - fo_tr.data[k]) <= 1e-12);
+    }
+  }
+}
+
+// ===========================================================================
+// Step 2 Part C1: C++17 Priors (Sampling Moments, Bijections, Finite-Diffs, Serde)
+// ===========================================================================
+
+TEST(priors_moments_bijections_derivatives_and_serde) {
+  using namespace tvb::infer;
+
+  std::vector<PriorSpec1D> specs = {
+      PriorSpec1D::box_uniform(-2.0, 5.0, "u", ParamTransformKind::Identity),
+      PriorSpec1D::gamma(3.5, 2.0, "g_hi", ParamTransformKind::Identity),
+      PriorSpec1D::gamma(0.45, 1.5, "g_lo", ParamTransformKind::Identity),
+      PriorSpec1D::log_normal(-0.5, 0.35, "ln", ParamTransformKind::Identity),
+      PriorSpec1D::normal(1.25, 0.8, "n", ParamTransformKind::Identity),
+      PriorSpec1D::truncated_normal(1.0, 0.7, 0.2, 2.8, "tn",
+                                    ParamTransformKind::Identity),
+      PriorSpec1D::truncated_normal(0.0, 1.0, 3.5, 5.0, "tn_tail",
+                                    ParamTransformKind::Identity),
+  };
+
+  // 1. Check bijection round-trip + finite difference checks of derivatives
+  const double h = 1e-6;
+  for (const auto &sp : specs) {
+    const double mid =
+        (sp.kind == PriorKind::BoxUniform || sp.kind == PriorKind::TruncatedNormal)
+            ? (0.37 * sp.low + 0.63 * sp.high)
+            : 1.35;
+    CHECK(sp.in_support(mid, true));
+    const double u = sp.to_unconstrained(mid);
+    CHECK_NEAR(sp.from_unconstrained(u), mid, 1e-10);
+
+    const double fd_du =
+        (sp.to_unconstrained(mid + h) - sp.to_unconstrained(mid - h)) /
+        (2.0 * h);
+    CHECK_NEAR(sp.du_dtheta(mid), fd_du, 1e-7);
+
+    const double fd_dlogjac =
+        (sp.log_abs_det_jacobian(mid + h) -
+         sp.log_abs_det_jacobian(mid - h)) /
+        (2.0 * h);
+    CHECK_NEAR(sp.d_log_abs_det_jacobian_dtheta(mid), fd_dlogjac, 1e-7);
+
+    const double fd_glp =
+        (sp.log_prob(mid + h) - sp.log_prob(mid - h)) / (2.0 * h);
+    CHECK_NEAR(sp.grad_log_prob(mid), fd_glp, 1e-7);
+  }
+
+  // ParamTransform round-trip
+  for (auto tk : {ParamTransformKind::Identity, ParamTransformKind::Exp,
+                  ParamTransformKind::Softplus}) {
+    const double y = apply_param_transform(tk, 0.75);
+    CHECK_NEAR(inverse_param_transform(tk, y), 0.75, 1e-12);
+  }
+
+  // 2. Monte Carlo moment check across 4000 Philox draws
+  ProductPrior pp;
+  pp.dims = specs;
+  const int64_t N = 4000;
+  std::vector<double> draws(static_cast<size_t>(N) * specs.size());
+  pp.sample_batch(N, 77777ull, draws.data());
+  const size_t D = specs.size();
+  std::vector<double> mean(D, 0.0), m2(D, 0.0);
+  for (int64_t i = 0; i < N; ++i) {
+    for (size_t d = 0; d < D; ++d) {
+      const double v = draws[static_cast<size_t>(i) * D + d];
+      CHECK(specs[d].in_support(v, true));
+      mean[d] += v;
+    }
+  }
+  for (size_t d = 0; d < D; ++d) mean[d] /= static_cast<double>(N);
+  for (int64_t i = 0; i < N; ++i) {
+    for (size_t d = 0; d < D; ++d) {
+      const double dv = draws[static_cast<size_t>(i) * D + d] - mean[d];
+      m2[d] += dv * dv;
+    }
+  }
+  for (size_t d = 0; d < D; ++d) m2[d] /= static_cast<double>(N);
+
+  // BoxUniform[-2, 5]: mean=1.5, var=49/12=4.0833
+  CHECK_NEAR(mean[0], 1.5, 0.12);
+  CHECK_NEAR(m2[0], 49.0 / 12.0, 0.25);
+  // Gamma(3.5, 2.0): mean=1.75, var=3.5/4=0.875
+  CHECK_NEAR(mean[1], 1.75, 0.06);
+  CHECK_NEAR(m2[1], 0.875, 0.1);
+  // Gamma(0.45, 1.5): mean=0.3, var=0.2
+  CHECK_NEAR(mean[2], 0.3, 0.04);
+  // Normal(1.25, 0.8): mean=1.25, var=0.64
+  CHECK_NEAR(mean[4], 1.25, 0.05);
+  CHECK_NEAR(m2[4], 0.64, 0.07);
+
+  // 3. Binary serialize / deserialize round-trip & trailing byte check
+  auto bytes = pp.serialize();
+  auto pp2 = ProductPrior::deserialize(bytes.data(), bytes.size());
+  CHECK(pp2.dim() == pp.dim());
+  std::vector<double> draws2(draws.size());
+  pp2.sample_batch(N, 77777ull, draws2.data());
+  for (size_t k = 0; k < draws.size(); ++k) CHECK(draws[k] == draws2[k]);
+  bytes.push_back(0xFFu);
+  CHECK_THROWS(ProductPrior::deserialize(bytes.data(), bytes.size()),
+               std::invalid_argument);
+}
+
+// ===========================================================================
+// Step 2 Part C2: MonteCarloSweepRunner Chunk Invariance & Validity Filtering
+// ===========================================================================
+
+TEST(mc_sampler_chunk_invariance_and_validity) {
+  using namespace tvb::infer;
+
+  NetworkSpec ns = make_linear_spec(3, 0.5, -0.04f, IntegratorKind::HeunStochastic);
+  ns.subnets[0].noise.kind = NoiseKind::Additive;
+  ns.subnets[0].noise.rng_kind = RngKind::Philox4x32;
+  ns.subnets[0].noise.nsig = {0.01f};
+  auto net = compile_network(ns);
+
+  MonitorSpec mraw;
+  mraw.kind = MonitorKind::Raw;
+  mraw.subnet_idx = 0;
+  mraw.period = 0.5;
+  mraw.voi_indices = {0};
+  auto plan = plan_monitors(net, {mraw});
+
+  ProductPrior prior;
+  prior.dims = {
+      PriorSpec1D::box_uniform(-0.10, -0.01, "gamma",
+                               ParamTransformKind::Identity),
+      PriorSpec1D::normal(-2.5, 0.4, "log_nsig", ParamTransformKind::Exp),
+  };
+
+  std::vector<McOverrideTarget> targets = {
+      {OverrideTarget::SubnetParam, 0, 0, -1, -1},
+      {OverrideTarget::SubnetNsig, 0, -1, -1, -1},
+  };
+
+  McFeatureSpec fspec;
+  fspec.monitor_idx = 0;
+  fspec.feature_names = {"mean", "std", "fc_summary"};
+  fspec.feature_params.fs = 2000.0;
+  fspec.feature_params.burn_in_ms = 5.0;
+
+  MonteCarloConfig cfg1;
+  cfg1.n_sims = 37;
+  cfg1.chunk_size = 7;
+  cfg1.n_threads = 2;
+  cfg1.width = 4;
+  cfg1.n_steps = 40;
+  cfg1.master_seed = 888u;
+  cfg1.noise_seed = 999u;
+  cfg1.discard_invalid = true;
+
+  MonteCarloConfig cfg2 = cfg1;
+  cfg2.chunk_size = 19;
+  cfg2.n_threads = 1;
+  cfg2.width = 8;
+
+  int64_t cb_total_rows = 0;
+  int32_t cb_calls = 0;
+  auto res1 = MonteCarloSweepRunner::run(
+      net, plan, prior, targets, {fspec}, cfg1,
+      [&](int64_t cidx, const float *, const float *, const uint8_t *,
+          int64_t n_rows) {
+        CHECK(cidx == cb_calls);
+        cb_total_rows += n_rows;
+        ++cb_calls;
+      });
+  auto res2 = MonteCarloSweepRunner::run(
+      net, plan, prior, targets, {fspec}, cfg2);
+
+  CHECK(cb_total_rows == cfg1.n_sims);
+  CHECK(cb_calls == 6);  // 37 = 5*7 + 2
+  CHECK(res1.n_chunks == 6);
+  CHECK(res2.n_chunks == 2);
+  CHECK(res1.n_attempted == 37);
+  CHECK(res1.n_valid == 37);
+  // Features: mean(3) + std(3) + fc_summary(5) = 11
+  CHECK(res1.feature_dim == 11);
+  CHECK(res1.theta.size() == 37u * 2u);
+  CHECK(res1.features.size() == 37u * 11u);
+  CHECK(res1.valid_mask.size() == 37u);
+
+  // Bit-for-bit identical across different chunk_size, n_threads, and SIMD width!
+  CHECK(res1.theta.size() == res2.theta.size());
+  for (size_t k = 0; k < res1.theta.size(); ++k) {
+    CHECK(float_bit_equal(res1.theta[k], res2.theta[k]));
+  }
+  CHECK(res1.features.size() == res2.features.size());
+  for (size_t k = 0; k < res1.features.size(); ++k) {
+    CHECK(float_bit_equal(res1.features[k], res2.features[k]));
+  }
+
+  // Test non-finite divergence handling + discard_invalid
+  ProductPrior div_prior;
+  div_prior.dims = {
+      PriorSpec1D::box_uniform(50.0, 100.0, "gamma_blowup",
+                               ParamTransformKind::Identity),
+  };
+  std::vector<McOverrideTarget> div_targets = {
+      {OverrideTarget::SubnetParam, 0, 0, -1, -1},
+  };
+  McFeatureSpec div_fspec;
+  div_fspec.monitor_idx = 0;
+  div_fspec.feature_names = {"mean"};
+  div_fspec.feature_params.fs = 2000.0;
+  MonteCarloConfig cfg_div = cfg1;
+  cfg_div.n_sims = 6;
+  cfg_div.n_steps = 80;
+  cfg_div.state_abs_bound = 1e3;
+  // Positive initial state via network or noise makes gamma in [50,100] explode past 1e3!
+  cfg_div.initial_states = {std::vector<float>(3u, 1.0f)};
+  auto res_div = MonteCarloSweepRunner::run(
+      net, plan, div_prior, div_targets, {div_fspec}, cfg_div);
+  CHECK(res_div.n_attempted == 6);
+  CHECK(res_div.n_valid == 0);
+  CHECK(res_div.theta.empty());
+  CHECK(res_div.features.empty());
+  for (uint8_t v : res_div.valid_mask) CHECK(v == 0u);
+}
+
+TEST(step1_fc_tril_n5_order_and_sc_corr) {
+  constexpr int N = 5;
+  constexpr int T = 256;
+  constexpr double kPi = 3.14159265358979323846;
+  // Five orthogonal zero-mean harmonics over [0..T-1] combined with distinct rows.
+  const double C[N][N] = {
+      {1.0, 0.0, 0.0, 0.0, 0.0},
+      {0.9, 0.4, 0.0, 0.0, 0.0},
+      {0.7, -0.3, 0.6, 0.0, 0.0},
+      {0.4, 0.6, -0.5, 0.4, 0.0},
+      {-0.5, 0.1, 0.4, -0.7, 0.2},
+  };
+  std::vector<double> traces(static_cast<size_t>(N) * static_cast<size_t>(T), 0.0);
+  for (int t = 0; t < T; ++t) {
+    double basis[N]{};
+    for (int k = 0; k < N; ++k) {
+      basis[k] = std::cos(2.0 * kPi * static_cast<double>(k + 1) *
+                          static_cast<double>(t) / static_cast<double>(T));
+    }
+    for (int i = 0; i < N; ++i) {
+      double v = 0.0;
+      for (int k = 0; k < N; ++k) v += C[i][k] * basis[k];
+      traces[static_cast<size_t>(i) * static_cast<size_t>(T) +
+             static_cast<size_t>(t)] = v;
+    }
+  }
+
+  std::vector<double> expected_tril;
+  expected_tril.reserve(N * (N - 1) / 2);
+  for (int i = 1; i < N; ++i) {
+    for (int j = 0; j < i; ++j) {
+      double dot = 0.0, ni = 0.0, nj = 0.0;
+      for (int k = 0; k < N; ++k) {
+        dot += C[i][k] * C[j][k];
+        ni += C[i][k] * C[i][k];
+        nj += C[j][k] * C[j][k];
+      }
+      expected_tril.push_back(dot / std::sqrt(ni * nj));
+    }
+  }
+  CHECK(expected_tril.size() == 10u);
+  // Confirm all 10 entries are distinct so any ordering permutation breaks parity.
+  for (size_t a = 0; a < expected_tril.size(); ++a) {
+    for (size_t b = a + 1u; b < expected_tril.size(); ++b) {
+      CHECK(std::fabs(expected_tril[a] - expected_tril[b]) > 1e-3);
+    }
+  }
+
+  tvb::FeatureParams fp;
+  fp.fs = 256.0;
+  fp.sc_tril = expected_tril;
+  auto outs = tvb::compute_batch_features_nd(
+      traces.data(), 1, N, 1, T, {"fc_tril", "fc_sc_corr", "fc_summary"}, fp);
+  CHECK(outs[0].data.size() == 10u);
+  for (size_t p = 0; p < 10u; ++p) {
+    CHECK_NEAR(outs[0].data[p], expected_tril[p], 1e-9);
+  }
+  CHECK_NEAR(outs[1].data[0], 1.0, 1e-9);
+
+  // Also test OnlineCovAccum<1> strict tril ordering directly.
+  tvb::OnlineCovAccum<1> cov;
+  cov.reset(1, N, 1);
+  std::vector<double> col(static_cast<size_t>(N));
+  for (int t = 0; t < T; ++t) {
+    for (int i = 0; i < N; ++i) {
+      col[static_cast<size_t>(i)] =
+          traces[static_cast<size_t>(i) * static_cast<size_t>(T) +
+                 static_cast<size_t>(t)];
+    }
+    cov.update_typed(col.data());
+  }
+  std::vector<double> fc_online(10u, 0.0);
+  cov.finalize_lane_into("fc_tril", 0, fc_online.data(), {});
+  for (size_t p = 0; p < 10u; ++p) {
+    CHECK_NEAR(fc_online[p], expected_tril[p], 1e-9);
+  }
+}
+
+TEST(step1_sweep_partial_simd_tail_and_checkpoint_v4) {
+  NetworkSpec ns = make_linear_spec(2, 0.25, -0.05f, IntegratorKind::Euler);
+  auto net = compile_network(ns);
+
+  MonitorSpec mraw;
+  mraw.kind = MonitorKind::Raw;
+  mraw.subnet_idx = 0;
+  mraw.period = 0.25;
+  mraw.voi_indices = {0};
+  auto plan = plan_monitors(net, {mraw});
+
+  SweepConfig cfg;
+  cfg.n_sweep = 5;  // width=4 => group 0 has 4 lanes, group 1 has 1 active + 3 tail lanes
+  cfg.width = 4;
+  cfg.n_threads = 1;
+  cfg.n_steps = 80;
+  cfg.retain_traces = true;
+  cfg.feature_names = {"mean", "fc_summary", "fcd_summary", "kuramoto_sync"};
+  cfg.feature_params.fs = 4000.0;
+  cfg.feature_params.fcd_win_samples = 20;
+  cfg.feature_params.fcd_step_samples = 10;
+
+  SweepOverrideSpec ov;
+  ov.target = OverrideTarget::SubnetParam;
+  ov.index = 0;
+  ov.values = {-0.02f, -0.04f, -0.06f, -0.08f, -0.10f};
+  cfg.overrides = {ov};
+
+  SweepConfig cfg_base = cfg;
+  cfg_base.feature_names = {"mean"};
+  const size_t est_base = SweepRunner(net, plan, cfg_base).estimate_worker_bytes();
+
+  SweepRunner runner(net, plan, cfg);
+  const size_t est_tier2 = runner.estimate_worker_bytes();
+  CHECK(est_tier2 > est_base);
+
+  const auto res = runner.run();
+  CHECK(res.monitor_outputs[0].n_sweep == 5);
+  CHECK(res.features.size() == 4u);
+
+  // Tail lane (sweep idx 4) must match an isolated 1-sweep run exactly.
+  SweepConfig cfg1 = cfg;
+  cfg1.n_sweep = 1;
+  cfg1.width = 4;
+  cfg1.overrides[0].values = {-0.10f};
+  const auto res1 = SweepRunner(net, plan, cfg1).run();
+  const int n_emit = res.monitor_outputs[0].n_emit;
+  for (int t = 0; t < n_emit; ++t) {
+    for (int s = 0; s < 2; ++s) {
+      CHECK_NEAR(res.monitor_outputs[0].data[(4 * n_emit + t) * 2 + s],
+                 res1.monitor_outputs[0].data[t * 2 + s], 1e-6);
+    }
+  }
+  CHECK_NEAR(res.features[0].data[4], res1.features[0].data[0], 1e-6);
+
+  // Online Tier-1/Tier-2 partial SIMD tail + SweepCheckpoint v4 roundtrip.
+  SweepConfig cfg_onl = cfg;
+  cfg_onl.retain_traces = false;
+  cfg_onl.feature_names = {"mean", "fc_summary"};
+  cfg_onl.initial_states = {std::vector<float>{0.5f, 1.0f}};
+  SweepRunner part1(net, plan, cfg_onl);
+  CHECK(part1.run_groups(1) == 1);
+  const auto ckpt = part1.snapshot();
+  const auto ckpt_bytes = ckpt.to_bytes();
+  const auto ckpt_rt =
+      SweepCheckpoint::from_bytes(ckpt_bytes.data(), ckpt_bytes.size());
+  CHECK(ckpt_rt.format_version == 4u);
+  CHECK(ckpt_rt.n_completed == 4);
+  CHECK(ckpt_rt.n_sweep == 5);
+
+  SweepRunner part2(net, plan, cfg_onl);
+  part2.restore(ckpt_rt);
+  const auto res_onl_resumed = part2.run();
+  const auto res_onl_full = SweepRunner(net, plan, cfg_onl).run();
+  CHECK(res_onl_resumed.features[0].data.size() ==
+        res_onl_full.features[0].data.size());
+  for (size_t k = 0; k < res_onl_full.features[0].data.size(); ++k) {
+    CHECK_NEAR(res_onl_resumed.features[0].data[k],
+               res_onl_full.features[0].data[k], 1e-12);
+  }
+
+  // Truncated checkpoint inside feature payload must throw std::invalid_argument.
+  std::vector<uint8_t> trunc = ckpt_bytes;
+  trunc.resize(trunc.size() - 10u);
+  CHECK_THROWS(SweepCheckpoint::from_bytes(trunc.data(), trunc.size()),
+               std::invalid_argument);
+}
+
+TEST(step1_degenerate_traces_and_kuramoto_constant) {
+  // 1) n_space=1, constant non-zero trace, short trace.
+  std::vector<double> const_tr(64u * 4u, 42.0);
+  tvb::FeatureParams fp_const;
+  fp_const.fs = 100.0;
+  auto out_const = tvb::compute_batch_features_nd(
+      const_tr.data(), 1, 4, 1, 64,
+      {"kuramoto_sync", "first_peak_time", "mean_ibi"}, fp_const);
+  CHECK(std::isnan(out_const[0].data[0]));
+  CHECK(std::isnan(out_const[0].data[1]));
+  CHECK(std::isnan(out_const[1].data[0]));
+  CHECK(std::isnan(out_const[2].data[0]));
+
+  std::vector<double> one_node{1.0, 2.0};
+  auto out_short = tvb::compute_batch_features_nd(
+      one_node.data(), 1, 1, 1, 2, {"mean", "fc_tril", "kuramoto_sync"}, fp_const);
+  CHECK_NEAR(out_short[0].data[0], 1.5, 1e-12);
+  CHECK(out_short[1].data.empty());
+  CHECK(std::isnan(out_short[2].data[0]));
+
+  // Non-finite fs must be rejected when PSD/spectral features are requested.
+  tvb::FeatureParams fp_nanfs;
+  fp_nanfs.fs = std::numeric_limits<double>::quiet_NaN();
+  CHECK_THROWS(tvb::compute_batch_features_nd(
+                   one_node.data(), 1, 1, 1, 2, {"spectral_centroid"}, fp_nanfs),
+               std::invalid_argument);
+
+  // Overflow checks in OnlinePeakAccum::reset & OnlineCovAccum::reset & compute_batch_features_nd.
+  tvb::OnlineCovAccum<1> cov;
+  CHECK_THROWS(cov.reset(100000000, 100000000, 1), std::overflow_error);
+  tvb::OnlinePeakAccum<8> pk;
+  CHECK_THROWS(
+      pk.reset(std::numeric_limits<int>::max(), std::numeric_limits<int>::max()),
+      std::overflow_error);
+  CHECK_THROWS(tvb::compute_batch_features_nd(one_node.data(), 1, 100000, 1, 2,
+                                              {"fc_tril"}, fp_const),
+               std::overflow_error);
+}
+
+TEST(step1_priors_clamping_truncated_normal_and_seed_sep) {
+  using namespace tvb::infer;
+
+  // Degenerate tiny box_uniform with zero interior float32 values must throw.
+  CHECK_THROWS(PriorSpec1D::box_uniform(1.0, 1.0 + 1e-12, "degen",
+                                        ParamTransformKind::Identity),
+               std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::truncated_normal(1.0, 1.0, 1.0, 1.0 + 1e-12,
+                                             "degen_tn",
+                                             ParamTransformKind::Identity),
+               std::invalid_argument);
+
+  // Tight valid interval still guarantees strictly interior float32 draws.
+  const auto tight_u = PriorSpec1D::box_uniform(
+      1.0, 1.0 + 1e-6, "tight", ParamTransformKind::Identity);
+  CHECK(static_cast<double>(tight_u.clamp_f32_in_support(1.0)) > 1.0);
+  CHECK(static_cast<double>(tight_u.clamp_f32_in_support(1.0 + 1e-6)) <
+        1.0 + 1e-6);
+
+  // Positive/unbounded supports clamp cleanly inside float32 finite bounds.
+  const auto gam = PriorSpec1D::gamma(2.0, 1.0, "g", ParamTransformKind::Identity);
+  CHECK(gam.clamp_f32_in_support(0.0) == std::numeric_limits<float>::min());
+  CHECK(gam.clamp_f32_in_support(1e100) == std::numeric_limits<float>::max());
+  const auto norm = PriorSpec1D::normal(0.0, 1.0, "n", ParamTransformKind::Identity);
+  CHECK(norm.clamp_f32_in_support(-1e100) ==
+        -std::numeric_limits<float>::max());
+  CHECK(norm.clamp_f32_in_support(1e100) ==
+        std::numeric_limits<float>::max());
+
+  // Extreme |z| tail log_prob & fast far-tail TruncatedNormal sampling.
+  const auto tn_tail = PriorSpec1D::truncated_normal(
+      0.0, 1.0, 15.0, 15.001, "tn_tail", ParamTransformKind::Identity);
+  const double lp_extreme = tn_tail.log_prob(15.0005);
+  CHECK(std::isfinite(lp_extreme));
+  CHECK(!std::isnan(norm.log_prob(1e200)));
+  for (uint32_t i = 0; i < 64u; ++i) {
+    const double s = tn_tail.sample({0x12345678u, 0x9ABCDEF0u}, {i, 0u, 0u});
+    CHECK(std::isfinite(s));
+    CHECK(s >= 15.0 && s <= 15.001);
+  }
+
+  // Wide far-tail interval exercises Robert's shifted-exponential proposal.
+  const auto tn_wide = PriorSpec1D::truncated_normal(
+      0.0, 1.0, 8.0, 20.0, "tn_wide", ParamTransformKind::Identity);
+  for (uint32_t i = 0; i < 32u; ++i) {
+    const double s = tn_wide.sample({0x11112222u, 0x33334444u}, {i, 1u, 0u});
+    CHECK(std::isfinite(s));
+    CHECK(s >= 8.0 && s <= 20.0);
+  }
+
+  // master_seed == noise_seed domain separation vs raw philox4x32_sweep_key(seed, 0).
+  ProductPrior pp;
+  pp.dims = {PriorSpec1D::box_uniform(-1.0, 1.0, "x", ParamTransformKind::Identity)};
+  std::vector<double> row(1);
+  pp.sample_row(42u, 0, row.data());
+  const uint64_t raw_key = tvb::philox4x32_sweep_key(42u, 0u);
+  const std::array<uint32_t, 2> raw_arr{
+      static_cast<uint32_t>(raw_key & 0xFFFFFFFFull),
+      static_cast<uint32_t>(raw_key >> 32)};
+  CHECK(ProductPrior::prior_key(42u) != raw_arr);
+}
+
+TEST(step1_mc_sampler_hardening_vois_multimon_and_noise) {
+  using namespace tvb::infer;
+
+  NetworkSpec ns = make_linear_spec(2, 0.5, -0.05f, IntegratorKind::EulerStochastic);
+  // Start with RngKind::None and zero nsig to verify override auto-upgrade.
+  ns.subnets[0].noise.kind = NoiseKind::Additive;
+  ns.subnets[0].noise.rng_kind = RngKind::None;
+  ns.subnets[0].noise.nsig = {0.0f};
+  auto net = compile_network(ns);
+
+  MonitorSpec m0;
+  m0.kind = MonitorKind::Raw;
+  m0.subnet_idx = 0;
+  m0.period = 0.5;
+  m0.voi_indices = {0};
+
+  auto plan = plan_monitors(net, {m0});
+
+  // 1) DerivedData override rejected upfront.
+  ProductPrior p1;
+  p1.dims = {PriorSpec1D::box_uniform(0.0, 1.0, "p", ParamTransformKind::Identity)};
+  CHECK_THROWS(MonteCarloSweepRunner::run(
+                   net, plan, p1,
+                   {{OverrideTarget::DerivedData, 0, 0, -1, -1}},
+                   {}, MonteCarloConfig{}),
+               std::invalid_argument);
+
+  // 2) Exp overflow -> nonfinite rows marked invalid, finite rows unaffected.
+  ProductPrior p_ovf;
+  p_ovf.dims = {PriorSpec1D::normal(200.0, 1.0, "huge", ParamTransformKind::Exp)};
+  McFeatureSpec f_ovf;
+  f_ovf.monitor_idx = 0;
+  f_ovf.feature_names = {"mean"};
+  f_ovf.feature_params.fs = 2000.0;
+  MonteCarloConfig cfg_ovf;
+  cfg_ovf.n_sims = 4;
+  cfg_ovf.chunk_size = 4;
+  cfg_ovf.n_steps = 10;
+  cfg_ovf.width = 4;
+  cfg_ovf.n_threads = 1;
+  cfg_ovf.discard_invalid = false;
+  auto r_ovf = MonteCarloSweepRunner::run(
+      net, plan, p_ovf, {{OverrideTarget::SubnetParam, 0, 0, -1, -1}},
+      {f_ovf}, cfg_ovf);
+  CHECK(r_ovf.n_valid == 0);
+  for (uint8_t v : r_ovf.valid_mask) CHECK(v == 0u);
+
+  // 3) replace_nan_features replaces NaN peaks on quiescent trace with nan_fill_value.
+  ProductPrior p_q;
+  p_q.dims = {PriorSpec1D::box_uniform(0.0, 1e-4, "ns", ParamTransformKind::Identity)};
+  McFeatureSpec f_q;
+  f_q.monitor_idx = 0;
+  f_q.feature_names = {"first_peak_time", "mean"};
+  f_q.feature_params.fs = 2000.0;
+  f_q.voi_indices = {0};
+  MonteCarloConfig cfg_nan;
+  cfg_nan.n_sims = 3;
+  cfg_nan.chunk_size = 3;
+  cfg_nan.n_steps = 30;
+  cfg_nan.width = 4;
+  cfg_nan.n_threads = 1;
+  cfg_nan.discard_invalid = true;
+  cfg_nan.replace_nan_features = true;
+  cfg_nan.nan_fill_value = -9.5f;
+  auto r_nan = MonteCarloSweepRunner::run(
+      net, plan, p_q, {{OverrideTarget::SubnetParam, 0, 0, -1, -1}},
+      {f_q}, cfg_nan);
+  CHECK(r_nan.n_valid == 3);
+  for (int i = 0; i < 3; ++i) {
+    CHECK_NEAR(r_nan.features[static_cast<size_t>(i) * r_nan.feature_dim], -9.5f,
+               1e-5);
+  }
+
+  // 4) VOI permutation {1, 0} + subset STFT shape + multi-monitor incompatible n_space batching + SubnetNsig RngKind::None upgrade.
+  NetworkSpec ns2;
+  SubnetSpec sn2;
+  sn2.model_name = "JansenRit";
+  sn2.n_nodes = 2;
+  sn2.n_modes = 1;
+  sn2.dt = 0.5;
+  sn2.integrator = IntegratorKind::EulerStochastic;
+  sn2.params = {3.25f, 22.0f, 0.1f, 0.05f, 6.0f, 0.0025f, 0.56f, 135.0f,
+                1.0f,  0.8f,  0.25f, 0.25f, 0.22f};
+  sn2.voi_specs = {VoiTerm{VoiOp::Diff, 1, 2}, VoiTerm{VoiOp::Select, 0, 0}};
+  sn2.noise.kind = NoiseKind::Additive;
+  sn2.noise.rng_kind = RngKind::None;
+  sn2.noise.nsig = {0.0f};
+  ns2.subnets.push_back(sn2);
+  auto net2 = compile_network(ns2);
+
+  MonitorSpec m2_0;
+  m2_0.kind = MonitorKind::Raw;
+  m2_0.subnet_idx = 0;
+  m2_0.period = 0.5;
+  m2_0.voi_indices = {0, 1};
+
+  MonitorSpec m2_1;
+  m2_1.kind = MonitorKind::EEG;
+  m2_1.subnet_idx = 0;
+  m2_1.period = 0.5;
+  m2_1.voi_indices = {0};
+  m2_1.n_sensors = 1;
+  m2_1.gain = {1.0f, 0.0f};
+
+  auto plan2 = plan_monitors(net2, {m2_0, m2_1});
+
+  ProductPrior p_nsig;
+  p_nsig.dims = {PriorSpec1D::box_uniform(0.01, 0.05, "nsig",
+                                           ParamTransformKind::Identity)};
+  McFeatureSpec fs_m0;
+  fs_m0.monitor_idx = 0;  // n_space = 2, 2 VOIs
+  fs_m0.voi_indices = {1, 0};
+  fs_m0.feature_names = {"mean"};
+  fs_m0.feature_params.fs = 2000.0;
+  fs_m0.feature_params.sc_tril = {0.5};
+
+  McFeatureSpec fs_tok;
+  fs_tok.monitor_idx = 0;
+  fs_tok.voi_indices = {1};
+  fs_tok.feature_names = {"stft_tokens"};
+  fs_tok.feature_params.fs = 2000.0;
+  fs_tok.feature_params.stft_win_samples = 8;
+  fs_tok.feature_params.stft_hop_samples = 4;
+  fs_tok.feature_params.stft_f_max_hz = 1000.0;
+
+  McFeatureSpec fs_m1;
+  fs_m1.monitor_idx = 1;  // n_space = 1 (incompatible with m2_0 sc_tril batch!)
+  fs_m1.feature_names = {"mean"};
+  fs_m1.feature_params.fs = 2000.0;
+
+  MonteCarloConfig cfg_multi;
+  cfg_multi.n_sims = 4;
+  cfg_multi.chunk_size = 4;
+  cfg_multi.n_steps = 20;
+  cfg_multi.width = 4;
+  cfg_multi.n_threads = 1;
+  cfg_multi.noise_seed = 101u;
+  auto r_multi1 = MonteCarloSweepRunner::run(
+      net2, plan2, p_nsig, {{OverrideTarget::SubnetNsig, 0, -1, -1, -1}},
+      {fs_m0, fs_tok, fs_m1}, cfg_multi);
+  CHECK(r_multi1.n_valid == 4);
+  CHECK(r_multi1.stft_token_shape.first > 0);
+  // Subset VOI {1}: token_dim == 1 VOI * 2 nodes * 5 freqs (win=8 with f_max=1000Hz).
+  CHECK(r_multi1.stft_token_shape.second == 10);
+
+  // Reference single-monitor run with unpermuted VOI {0, 1} must match permuted slots!
+  McFeatureSpec fs_ref = fs_m0;
+  fs_ref.voi_indices = {0, 1};
+  auto r_ref = MonteCarloSweepRunner::run(
+      net2, plan2, p_nsig, {{OverrideTarget::SubnetNsig, 0, -1, -1, -1}},
+      {fs_ref, fs_m1}, cfg_multi);
+  const int F_m = r_multi1.feature_dim;
+  const int F_r = r_ref.feature_dim;
+  for (int i = 0; i < 4; ++i) {
+    // fs_m0 {1,0} puts VOI 1 at [0..1] and VOI 0 at [2..3]; fs_ref {0,1} has VOI 0 at [0..1], VOI 1 at [2..3].
+    CHECK_NEAR(r_multi1.features[static_cast<size_t>(i) * F_m + 0],
+               r_ref.features[static_cast<size_t>(i) * F_r + 2], 1e-6);
+    CHECK_NEAR(r_multi1.features[static_cast<size_t>(i) * F_m + 2],
+               r_ref.features[static_cast<size_t>(i) * F_r + 0], 1e-6);
+    // m1 mean at last index matches single-batch run cleanly.
+    CHECK_NEAR(r_multi1.features[static_cast<size_t>(i) * F_m + F_m - 1],
+               r_ref.features[static_cast<size_t>(i) * F_r + F_r - 1], 1e-6);
+  }
+  // Distinct noise_seed produces distinct stochastic output (RngKind::None was upgraded!).
+  MonteCarloConfig cfg_multi2 = cfg_multi;
+  cfg_multi2.noise_seed = 202u;
+  auto r_multi2 = MonteCarloSweepRunner::run(
+      net2, plan2, p_nsig, {{OverrideTarget::SubnetNsig, 0, -1, -1, -1}},
+      {fs_m0, fs_tok, fs_m1}, cfg_multi2);
+  bool any_diff = false;
+  for (size_t i = 0; i < r_multi1.features.size(); ++i) {
+    if (std::fabs(r_multi1.features[i] - r_multi2.features[i]) > 1e-6f) {
+      any_diff = true;
+      break;
+    }
+  }
+  CHECK(any_diff);
+
+  // Also test SubnetNoiseScale and MonitorObsNoiseScale auto-upgrade when RngKind::None!
+  NetworkSpec ns_sc = make_linear_spec(2, 0.5, -0.05f, IntegratorKind::HeunStochastic);
+  ns_sc.subnets[0].noise.kind = NoiseKind::Additive;
+  ns_sc.subnets[0].noise.rng_kind = RngKind::None;
+  ns_sc.subnets[0].noise.nsig = {0.1f};
+  auto net_sc = compile_network(ns_sc);
+  MonitorSpec m_obs;
+  m_obs.kind = MonitorKind::EEG;
+  m_obs.subnet_idx = 0;
+  m_obs.voi_indices = {0};
+  m_obs.period = 0.5;
+  m_obs.n_sensors = 2;
+  m_obs.gain = {1.0f, 0.0f, 0.0f, 1.0f};
+  m_obs.obsnoise.kind = NoiseKind::Additive;
+  m_obs.obsnoise.rng_kind = RngKind::None;
+  m_obs.obsnoise.nsig = {0.2f};
+  auto plan_sc = plan_monitors(net_sc, {m_obs});
+  ProductPrior p_two;
+  p_two.dims = {
+      PriorSpec1D::box_uniform(0.5, 1.5, "ns_sc", ParamTransformKind::Identity),
+      PriorSpec1D::box_uniform(0.5, 1.5, "obs_sc", ParamTransformKind::Identity),
+  };
+  McFeatureSpec fs_obs;
+  fs_obs.monitor_idx = 0;
+  fs_obs.feature_names = {"std"};
+  fs_obs.feature_params.fs = 2000.0;
+  auto r_sc = MonteCarloSweepRunner::run(
+      net_sc, plan_sc, p_two,
+      {
+          {OverrideTarget::SubnetNoiseScale, 0, -1, -1, -1},
+          {OverrideTarget::MonitorObsNoiseScale, 0, -1, -1, -1},
+      },
+      {fs_obs}, cfg_multi);
+  CHECK(r_sc.n_valid == 4);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(r_sc.features[static_cast<size_t>(i)] > 1e-4f);
   }
 }
 

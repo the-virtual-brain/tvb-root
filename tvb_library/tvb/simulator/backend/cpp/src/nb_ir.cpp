@@ -2248,6 +2248,9 @@ void bind_ir_module(nb::module_ &parent) {
       .value("CouplingScale", OverrideTarget::CouplingScale)
       .value("StimScale", OverrideTarget::StimScale)
       .value("DerivedData", OverrideTarget::DerivedData)
+      .value("SubnetNsig", OverrideTarget::SubnetNsig)
+      .value("SubnetNoiseScale", OverrideTarget::SubnetNoiseScale)
+      .value("MonitorObsNoiseScale", OverrideTarget::MonitorObsNoiseScale)
       .value("ProjectionCv", OverrideTarget::ProjectionCv);
 
   nb::class_<SweepOverrideSpec>(m, "SweepOverrideSpec")
@@ -2278,11 +2281,62 @@ void bind_ir_module(nb::module_ &parent) {
             ov.values = to_float_vec(v);
           });
 
+  nb::enum_<tvb::SpatialReduction>(m, "SpatialReduction")
+      .value("None", tvb::SpatialReduction::None)
+      .value("Mean", tvb::SpatialReduction::Mean)
+      .value("MeanStd", tvb::SpatialReduction::MeanStd)
+      .value("RoiSubset", tvb::SpatialReduction::RoiSubset);
+
+  auto parse_spatial_reduction = [](nb::handle h) -> tvb::SpatialReduction {
+    if (h.is_none()) return tvb::SpatialReduction::None;
+    tvb::SpatialReduction sr{};
+    if (nb::try_cast(h, sr)) return sr;
+    if (nb::isinstance<nb::str>(h)) {
+      const std::string s = nb::cast<std::string>(h);
+      if (s == "none" || s == "None") return tvb::SpatialReduction::None;
+      if (s == "mean" || s == "Mean" || s == "region_mean")
+        return tvb::SpatialReduction::Mean;
+      if (s == "mean_std" || s == "MeanStd" || s == "region_mean_std")
+        return tvb::SpatialReduction::MeanStd;
+      if (s == "roi_subset" || s == "RoiSubset")
+        return tvb::SpatialReduction::RoiSubset;
+    }
+    throw std::invalid_argument(
+        "spatial_reduction must be None, 'mean', 'mean_std', 'roi_subset', or "
+        "SpatialReduction enum");
+  };
+
+  auto parse_windows_ms =
+      [](nb::handle h) -> std::vector<std::pair<double, double>> {
+    std::vector<std::pair<double, double>> out;
+    if (h.is_none()) return out;
+    if (!is_non_string_sequence(h)) {
+      throw std::invalid_argument("windows_ms must be a sequence of (start, end)");
+    }
+    nb::sequence seq = nb::borrow<nb::sequence>(h);
+    out.reserve(nb::len(seq));
+    for (nb::handle item : seq) {
+      if (!is_non_string_sequence(item) || nb::len(item) != 2) {
+        throw std::invalid_argument(
+            "each window in windows_ms must be a 2-element (start, end) pair");
+      }
+      nb::sequence pair = nb::borrow<nb::sequence>(item);
+      out.emplace_back(nb::cast<double>(pair[0]), nb::cast<double>(pair[1]));
+    }
+    return out;
+  };
+
   nb::class_<tvb::FeatureParams>(m, "FeatureParams")
       .def(
           "__init__",
-          [](tvb::FeatureParams *self, double fs, int bins, int order,
-             bool has_band, double lo, double hi) {
+          [parse_spatial_reduction, parse_windows_ms](
+              tvb::FeatureParams *self, double fs, int bins, int order,
+              bool has_band, double lo, double hi, double burn_in_ms,
+              nb::object windows_ms, double peak_threshold,
+              double peak_min_distance_ms, nb::object sc_tril,
+              int fcd_win_samples, int fcd_step_samples, int stft_win_samples,
+              int stft_hop_samples, double stft_f_max_hz,
+              nb::object spatial_reduction, nb::object roi_indices) {
             tvb::FeatureParams tmp;
             tmp.fs = fs;
             tmp.bins = bins;
@@ -2290,16 +2344,78 @@ void bind_ir_module(nb::module_ &parent) {
             tmp.has_band = has_band;
             tmp.lo = lo;
             tmp.hi = hi;
-            new (self) tvb::FeatureParams(tmp);
+            tmp.burn_in_ms = burn_in_ms;
+            tmp.windows_ms = parse_windows_ms(windows_ms);
+            tmp.peak_threshold = peak_threshold;
+            tmp.peak_min_distance_ms = peak_min_distance_ms;
+            if (!sc_tril.is_none()) tmp.sc_tril = to_double_vec(sc_tril);
+            tmp.fcd_win_samples = fcd_win_samples;
+            tmp.fcd_step_samples = fcd_step_samples;
+            tmp.stft_win_samples = stft_win_samples;
+            tmp.stft_hop_samples = stft_hop_samples;
+            tmp.stft_f_max_hz = stft_f_max_hz;
+            tmp.spatial_reduction = parse_spatial_reduction(spatial_reduction);
+            if (!roi_indices.is_none()) {
+              tmp.roi_indices = to_integer_vec<int32_t>(roi_indices);
+            }
+            tvb::validate_feature_params(tmp);
+            new (self) tvb::FeatureParams(std::move(tmp));
           },
           nb::arg("fs") = 1.0, nb::arg("bins") = 20, nb::arg("order") = 4,
-          nb::arg("has_band") = false, nb::arg("lo") = 0.0, nb::arg("hi") = 0.0)
+          nb::arg("has_band") = false, nb::arg("lo") = 0.0, nb::arg("hi") = 0.0,
+          nb::arg("burn_in_ms") = 0.0, nb::arg("windows_ms") = nb::none(),
+          nb::arg("peak_threshold") = 0.0,
+          nb::arg("peak_min_distance_ms") = 10.0, nb::arg("sc_tril") = nb::none(),
+          nb::arg("fcd_win_samples") = 10, nb::arg("fcd_step_samples") = 2,
+          nb::arg("stft_win_samples") = 64, nb::arg("stft_hop_samples") = 32,
+          nb::arg("stft_f_max_hz") = 60.0,
+          nb::arg("spatial_reduction") = nb::none(),
+          nb::arg("roi_indices") = nb::none())
       .def_rw("fs", &tvb::FeatureParams::fs)
       .def_rw("bins", &tvb::FeatureParams::bins)
       .def_rw("order", &tvb::FeatureParams::order)
       .def_rw("has_band", &tvb::FeatureParams::has_band)
       .def_rw("lo", &tvb::FeatureParams::lo)
-      .def_rw("hi", &tvb::FeatureParams::hi);
+      .def_rw("hi", &tvb::FeatureParams::hi)
+      .def_rw("burn_in_ms", &tvb::FeatureParams::burn_in_ms)
+      .def_prop_rw(
+          "windows_ms",
+          [](const tvb::FeatureParams &p) {
+            nb::list lst;
+            for (const auto &w : p.windows_ms) {
+              lst.append(nb::make_tuple(w.first, w.second));
+            }
+            return lst;
+          },
+          [parse_windows_ms](tvb::FeatureParams &p, nb::handle v) {
+            p.windows_ms = parse_windows_ms(v);
+          })
+      .def_rw("peak_threshold", &tvb::FeatureParams::peak_threshold)
+      .def_rw("peak_min_distance_ms",
+              &tvb::FeatureParams::peak_min_distance_ms)
+      .def_prop_rw(
+          "sc_tril", [](const tvb::FeatureParams &p) { return p.sc_tril; },
+          [](tvb::FeatureParams &p, nb::handle v) {
+            p.sc_tril = v.is_none() ? std::vector<double>{} : to_double_vec(v);
+          })
+      .def_rw("fcd_win_samples", &tvb::FeatureParams::fcd_win_samples)
+      .def_rw("fcd_step_samples", &tvb::FeatureParams::fcd_step_samples)
+      .def_rw("stft_win_samples", &tvb::FeatureParams::stft_win_samples)
+      .def_rw("stft_hop_samples", &tvb::FeatureParams::stft_hop_samples)
+      .def_rw("stft_f_max_hz", &tvb::FeatureParams::stft_f_max_hz)
+      .def_prop_rw(
+          "spatial_reduction",
+          [](const tvb::FeatureParams &p) { return p.spatial_reduction; },
+          [parse_spatial_reduction](tvb::FeatureParams &p, nb::handle v) {
+            p.spatial_reduction = parse_spatial_reduction(v);
+          })
+      .def_prop_rw(
+          "roi_indices",
+          [](const tvb::FeatureParams &p) { return p.roi_indices; },
+          [](tvb::FeatureParams &p, nb::handle v) {
+            p.roi_indices =
+                v.is_none() ? std::vector<int32_t>{} : to_integer_vec<int32_t>(v);
+          });
 
   nb::class_<SweepConfig>(m, "SweepConfig")
       .def(
@@ -2397,23 +2513,27 @@ void bind_ir_module(nb::module_ &parent) {
     nb::dict out;
     for (const SweepFeatureOutput &fo : fvec) {
       std::vector<size_t> shape;
-      if (fo.is_psd_raw) {
-        shape = {static_cast<size_t>(fo.n_sweep),
-                 static_cast<size_t>(fo.n_voi),
-                 static_cast<size_t>(fo.n_space),
-                 static_cast<size_t>(fo.n_modes),
-                 static_cast<size_t>(fo.n_freq)};
+      shape.push_back(static_cast<size_t>(fo.n_sweep));
+      if (fo.has_windows) {
+        shape.push_back(static_cast<size_t>(fo.n_windows));
+      }
+      if (fo.is_stft_tokens) {
+        shape.push_back(static_cast<size_t>(fo.n_tokens));
+        shape.push_back(static_cast<size_t>(fo.d_tok));
+      } else if (fo.is_psd_raw) {
+        shape.push_back(static_cast<size_t>(fo.n_voi));
+        shape.push_back(static_cast<size_t>(fo.n_space));
+        shape.push_back(static_cast<size_t>(fo.n_modes));
+        shape.push_back(static_cast<size_t>(fo.n_freq));
       } else if (fo.is_multi_component) {
-        shape = {static_cast<size_t>(fo.n_sweep),
-                 static_cast<size_t>(fo.n_components),
-                 static_cast<size_t>(fo.n_voi),
-                 static_cast<size_t>(fo.n_space),
-                 static_cast<size_t>(fo.n_modes)};
+        shape.push_back(static_cast<size_t>(fo.n_components));
+        shape.push_back(static_cast<size_t>(fo.n_voi));
+        shape.push_back(static_cast<size_t>(fo.n_space));
+        shape.push_back(static_cast<size_t>(fo.n_modes));
       } else {
-        shape = {static_cast<size_t>(fo.n_sweep),
-                 static_cast<size_t>(fo.n_voi),
-                 static_cast<size_t>(fo.n_space),
-                 static_cast<size_t>(fo.n_modes)};
+        shape.push_back(static_cast<size_t>(fo.n_voi));
+        shape.push_back(static_cast<size_t>(fo.n_space));
+        shape.push_back(static_cast<size_t>(fo.n_modes));
       }
       auto arr = make_owned_array<double>(shape);
       if (!fo.data.empty()) {
@@ -2492,6 +2612,28 @@ void bind_ir_module(nb::module_ &parent) {
             std::memcpy(arr.data(), ff.data(), ff.size() * sizeof(double));
           }
           res.append(arr);
+        }
+        return res;
+      })
+      .def_prop_ro("had_non_finite",
+                   [](const SweepResult &r) -> nb::object {
+                     auto arr = make_owned_array<bool>(
+                         {r.had_non_finite.size()});
+                     bool *dst = arr.data();
+                     for (size_t i = 0; i < r.had_non_finite.size(); ++i) {
+                       dst[i] = (r.had_non_finite[i] != 0u);
+                     }
+                     return nb::cast(arr, nb::rv_policy::move);
+                   })
+      .def_prop_ro("stft_token_shape",
+                   [](const SweepResult &r) {
+                     return nb::make_tuple(r.stft_token_shape.first,
+                                           r.stft_token_shape.second);
+                   })
+      .def_prop_ro("monitor_stft_token_shapes", [](const SweepResult &r) {
+        nb::list res;
+        for (const auto &sh : r.monitor_stft_token_shapes) {
+          res.append(nb::make_tuple(sh.first, sh.second));
         }
         return res;
       });
@@ -4747,6 +4889,118 @@ nb::dict compute_features_impl(
   return out;
 }
 
+template <typename T>
+nb::dict compute_features_v2_impl(
+    nb::ndarray<nb::numpy, const T, nb::ndim<4>, nb::c_contig> ts,
+    const std::vector<std::string> &names, const FeatureParams &params,
+    nb::object times_ms_obj) {
+  const size_t n_outer_sz = ts.shape(0);
+  const size_t n_space_sz = ts.shape(1);
+  const size_t n_modes_sz = ts.shape(2);
+  const size_t n_time_sz = ts.shape(3);
+  if (n_outer_sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n_space_sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n_modes_sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n_time_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error(
+        "compute_features_v2: input dimension exceeds INT_MAX");
+  }
+  const int n_outer = static_cast<int>(n_outer_sz);
+  const int n_space = static_cast<int>(n_space_sz);
+  const int n_modes = static_cast<int>(n_modes_sz);
+  const int n_time = static_cast<int>(n_time_sz);
+
+  std::vector<double> times_vec;
+  if (!times_ms_obj.is_none()) {
+    nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> t_arr;
+    if (nb::try_cast(times_ms_obj, t_arr)) {
+      times_vec.assign(t_arr.data(), t_arr.data() + t_arr.size());
+    } else {
+      auto np = nb::module_::import_("numpy");
+      nb::object c_arr =
+          np.attr("ascontiguousarray")(times_ms_obj, nb::arg("dtype") = "float64");
+      nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> ca =
+          nb::cast<
+              nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig>>(
+              c_arr);
+      times_vec.assign(ca.data(), ca.data() + ca.size());
+    }
+    if (times_vec.size() != n_time_sz) {
+      throw std::invalid_argument(
+          "compute_features_v2: times_ms length must match time axis");
+    }
+  }
+
+  const T *ptr = ts.data();
+  const double *tptr = times_vec.empty() ? nullptr : times_vec.data();
+  std::vector<BatchFeatureOutput> res;
+  {
+    nb::gil_scoped_release nogil;
+    res = compute_batch_features_nd<T>(ptr, n_outer, n_space, n_modes, n_time,
+                                       names, params, tptr);
+  }
+
+  nb::dict out;
+  for (const auto &bo : res) {
+    const int n_sp_out = (bo.n_space_out >= 0) ? bo.n_space_out : n_space;
+    std::vector<size_t> shape;
+    if (bo.has_windows) shape.push_back(static_cast<size_t>(bo.n_windows));
+
+    if (bo.name == "psd_raw") {
+      auto freqs_arr = make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      if (!bo.freqs.empty()) {
+        std::memcpy(freqs_arr.data(), bo.freqs.data(),
+                    bo.freqs.size() * sizeof(double));
+      }
+      shape.push_back(n_outer_sz);
+      shape.push_back(static_cast<size_t>(n_sp_out));
+      shape.push_back(n_modes_sz);
+      shape.push_back(static_cast<size_t>(bo.n_freq));
+      auto psd_arr = make_owned_array<double>(shape);
+      if (!bo.data.empty()) {
+        std::memcpy(psd_arr.data(), bo.data.data(),
+                    bo.data.size() * sizeof(double));
+      }
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, psd_arr);
+    } else if (bo.is_stft_tokens) {
+      auto freqs_arr = make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      if (!bo.freqs.empty()) {
+        std::memcpy(freqs_arr.data(), bo.freqs.data(),
+                    bo.freqs.size() * sizeof(double));
+      }
+      shape.push_back(static_cast<size_t>(bo.n_tokens));
+      shape.push_back(static_cast<size_t>(bo.d_tok));
+      auto tok_arr = make_owned_array<double>(shape);
+      if (!bo.data.empty()) {
+        std::memcpy(tok_arr.data(), bo.data.data(),
+                    bo.data.size() * sizeof(double));
+      }
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, tok_arr);
+    } else if (bo.n_components > 1 || bo.name == "moments" ||
+               bo.name == "spectrum_moments") {
+      shape.push_back(static_cast<size_t>(bo.n_components));
+      shape.push_back(n_outer_sz);
+      shape.push_back(static_cast<size_t>(n_sp_out));
+      shape.push_back(n_modes_sz);
+      auto arr = make_owned_array<double>(shape);
+      if (!bo.data.empty()) {
+        std::memcpy(arr.data(), bo.data.data(), bo.data.size() * sizeof(double));
+      }
+      out[nb::str(bo.name.c_str())] = arr;
+    } else {
+      shape.push_back(n_outer_sz);
+      shape.push_back(static_cast<size_t>(n_sp_out));
+      shape.push_back(n_modes_sz);
+      auto arr = make_owned_array<double>(shape);
+      if (!bo.data.empty()) {
+        std::memcpy(arr.data(), bo.data.data(), bo.data.size() * sizeof(double));
+      }
+      out[nb::str(bo.name.c_str())] = arr;
+    }
+  }
+  return out;
+}
+
 struct py_online_feature_accum {
   int width = 8;
   std::unique_ptr<OnlineFeatureAccum<1>> a1;
@@ -4852,6 +5106,10 @@ nb::dict generic_model_table() {
 
 }  // namespace tvb
 
+namespace tvb::cde {
+void bind_cde_and_infer_modules(nanobind::module_ &m);
+}  // namespace tvb::cde
+
 NB_MODULE(_cpp, m) {
   m.doc() = "TVB C++ simulator core (typed IR + runtime SIMD kernels)";
   m.def("active_isa", &tvb::active_isa_name);
@@ -4894,4 +5152,15 @@ NB_MODULE(_cpp, m) {
            nb::arg("names"), nb::arg("order") = 4);
 
   tvb::ir::bind_ir_module(m);
+
+  // Registered after `bind_ir_module` so `tvb::FeatureParams` is already in
+  // nanobind's type registry when the default argument is converted.
+  m.def("compute_features_v2", &tvb::compute_features_v2_impl<float>,
+        nb::arg("ts"), nb::arg("names"),
+        nb::arg("params") = tvb::FeatureParams{}, nb::arg("times_ms") = nb::none());
+  m.def("compute_features_v2", &tvb::compute_features_v2_impl<double>,
+        nb::arg("ts"), nb::arg("names"),
+        nb::arg("params") = tvb::FeatureParams{}, nb::arg("times_ms") = nb::none());
+
+  tvb::cde::bind_cde_and_infer_modules(m);
 }

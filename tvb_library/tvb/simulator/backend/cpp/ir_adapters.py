@@ -5384,28 +5384,28 @@ def _normalize_sweep_feature_dict(
 ) -> Dict[str, np.ndarray]:
     """Normalize v2 ``SweepFeatureOutput`` arrays to ``mosaic_common.SweepResult`` shapes.
 
-    Squeezes the singleton ``n_modes == 1`` axis so:
-      - ``psd_raw``: ``(n_sweep, n_voi, n_space, 1, n_freq)`` -> ``(n_sweep, n_voi, n_space, n_freq)``
-      - 5D multi-component (``moments``, ``spectrum_stats``, ``spectrum_moments``):
-        ``(n_sweep, n_comp, n_voi, n_space, 1)`` -> ``(n_sweep, n_comp, n_voi, n_space)``
-      - 4D scalar features (``mean``, ``std``, ``median``, ...):
-        ``(n_sweep, n_voi, n_space, 1)`` -> ``(n_sweep, n_voi, n_space)``
-    Preserves the ``n_modes`` axis when ``n_modes > 1``.
+    Squeezes the singleton ``n_modes == 1`` axis (except on ``stft_tokens`` whose
+    last axis is ``d_tok``) while preserving any ``n_windows`` axis and
+    ``n_modes > 1``.
     """
     out: Dict[str, np.ndarray] = {}
     for fname, raw in fdict.items():
         arr = np.asarray(raw, dtype=np.float64)
-        if fname == "psd_raw":
-            if arr.ndim == 5 and arr.shape[3] == 1:
+        if fname == "stft_tokens":
+            pass
+        elif fname == "psd_raw":
+            if arr.ndim == 6 and arr.shape[4] == 1:
+                arr = arr[:, :, :, :, 0, :]
+            elif arr.ndim == 5 and arr.shape[3] == 1:
                 arr = arr[:, :, :, 0, :]
-        elif arr.ndim in (4, 5) and arr.shape[-1] == 1:
+        elif arr.ndim in (4, 5, 6) and arr.shape[-1] == 1:
             arr = arr[..., 0]
         out[str(fname)] = arr
     return out
 
 
 _FS_DEPENDENT_FEATURES = frozenset(
-    {"auc_trapz", "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments"}
+    {"auc_trapz", "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments", "stft_tokens"}
 )
 _WELCH_FEATURES = frozenset(
     {"psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments"}
@@ -6202,6 +6202,9 @@ def _lower_feature_params(
                 lo_raw is not None and hi_raw is not None,
             )
         )
+        sc_raw = feature_params.get("sc_tril", None)
+        roi_raw = feature_params.get("roi_indices", None)
+        sr_raw = feature_params.get("spatial_reduction", None)
         return ir.FeatureParams(
             fs=float(feature_params.get("fs", 1.0)),
             bins=int(feature_params.get("bins", 20)),
@@ -6209,6 +6212,18 @@ def _lower_feature_params(
             has_band=has_band,
             lo=0.0 if lo_raw is None else float(lo_raw),
             hi=0.0 if hi_raw is None else float(hi_raw),
+            burn_in_ms=float(feature_params.get("burn_in_ms", 0.0)),
+            windows_ms=feature_params.get("windows_ms", None),
+            peak_threshold=float(feature_params.get("peak_threshold", 0.0)),
+            peak_min_distance_ms=float(feature_params.get("peak_min_distance_ms", 10.0)),
+            sc_tril=sc_raw,
+            fcd_win_samples=int(feature_params.get("fcd_win_samples", 10)),
+            fcd_step_samples=int(feature_params.get("fcd_step_samples", 2)),
+            stft_win_samples=int(feature_params.get("stft_win_samples", 64)),
+            stft_hop_samples=int(feature_params.get("stft_hop_samples", 32)),
+            stft_f_max_hz=float(feature_params.get("stft_f_max_hz", 60.0)),
+            spatial_reduction=sr_raw,
+            roi_indices=roi_raw,
         )
     raise TypeError(
         "feature_params must be ir.FeatureParams, dict, or None; "
@@ -6221,19 +6236,27 @@ def lower_sweep_overrides(
     net_spec: ir.NetworkSpec,
     compiled_net: ir.CompiledNetwork,
     param_grid: Optional[Mapping[str, Sequence[float]]],
+    *,
+    monitors: Optional[Sequence] = None,
+    mon_specs: Optional[Sequence[ir.MonitorSpec]] = None,
+    subnet_monitors: Optional[Mapping[str, Sequence]] = None,
 ) -> List[ir.SweepOverrideSpec]:
     """Lower a named parameter-sweep grid into typed ``ir.SweepOverrideSpec`` entries.
 
     Supported key formats (matching :class:`CppBackend` conventions):
       - ``"<subnet>.<param>"`` (or ``"<subnet>.<param>[<node_idx>]"``): subnet model
         parameter classified via ``ir.classify_sweep_param`` into ``LanePatchable``,
-        ``DerivedRecompute`` (re-running ``model.configure()`` per sweep row to emit
-        ``OverrideTarget.DerivedData`` and/or derived ``SubnetParam`` slots), or
-        ``Structural`` (raising ``ValueError`` before execution).
+        ``DerivedRecompute``, or ``Structural`` (raising ``ValueError`` before execution).
       - ``"<proj>.<cfun_attr>"``: coupling function parameter (``OverrideTarget.CouplingParam``).
       - ``"<proj>.scale"``: projection output scale (``OverrideTarget.CouplingScale``).
       - ``"<subnet>.stim.<stim_idx>.scale"`` (or ``"<subnet>.stim.scale"``):
         per-lane stimulus scale (``OverrideTarget.StimScale``).
+      - ``"<subnet>.nsig"``, ``"<subnet>.nsig.<svar>"`` (with optional ``[<node>]``):
+        subnet noise diffusion override (``OverrideTarget.SubnetNsig``).
+      - ``"<subnet>.noise_scale"`` / ``"noise_scale"`` (when unambiguous):
+        linear noise amplitude multiplier (``OverrideTarget.SubnetNoiseScale``).
+      - ``"<monitor>.obsnoise_scale"`` / ``"<subnet>.<monitor>.obsnoise_scale"``:
+        projection monitor observation noise scale (``OverrideTarget.MonitorObsNoiseScale``).
       - Legacy top-level coupling aliases (``"coupling_scale"``, ``"coupling_a"``,
         ``"coupling_b"``, ``"scale"``, ``"sigma"``, ``"midpoint"``).
     """
@@ -6262,13 +6285,21 @@ def lower_sweep_overrides(
 
     import types
 
+    from tvb.simulator.backend.mosaic_common import (
+        _build_monitor_registry,
+        _build_projection_registry,
+        _lookup_monitor_entry,
+        _lookup_projection_entry,
+    )
+
     if _is_mosaic_simulator(network_set):
         network_set = network_set.nets
 
     is_classic = _is_classic_simulator(network_set)
     if is_classic:
         m_cl = getattr(network_set, "model", None)
-        subnets_in = [types.SimpleNamespace(name="classic", model=m_cl)]
+        scheme_cl = getattr(network_set, "integrator", None)
+        subnets_in = [types.SimpleNamespace(name="classic", model=m_cl, scheme=scheme_cl)]
         subnet_index = {"classic": 0}
         if len(net_spec.projections) == 1:
             pspec0 = net_spec.projections[0]
@@ -6308,11 +6339,6 @@ def lower_sweep_overrides(
         subnet_index = {str(sn.name): si for si, sn in enumerate(subnets_in)}
 
         # Collect projections via the shared registry (exact lower_mosaic_network order).
-        from tvb.simulator.backend.mosaic_common import (
-            _build_projection_registry,
-            _lookup_projection_entry,
-        )
-
         proj_registry = _build_projection_registry(network_set)
         if len(proj_registry) != len(net_spec.projections):
             raise ValueError(
@@ -6334,6 +6360,19 @@ def lower_sweep_overrides(
             if entry is None:
                 return None
             return proj_lookup[int(entry["index"])]
+
+    mon_registry = _build_monitor_registry(
+        monitors=(monitors if monitors is not None else mon_specs),
+        subnet_monitors=(subnet_monitors if monitors is not None else None),
+        network_set=(None if is_classic else network_set),
+    )
+    stoch_subnet_indices = [
+        si
+        for si, sn in enumerate(subnets_in)
+        if getattr(sn, "scheme", None) is not None
+        and "Stochastic" in type(sn.scheme).__name__
+        and getattr(sn.scheme, "noise", None) is not None
+    ]
 
     proj_lookup_inter = [e for e in proj_lookup if e[4]]
     proj_lookup_intra = [e for e in proj_lookup if not e[4]]
@@ -6368,9 +6407,147 @@ def lower_sweep_overrides(
 
     for key, vals_f32 in parsed_grid:
         eff_key = key
+        parts = eff_key.split(".")
+
+        # 0. Noise overrides ("noise_scale", "{subnet}.noise_scale", "{subnet}.nsig*",
+        #    and "{monitor}.obsnoise_scale")
+        if key == "noise_scale":
+            if len(stoch_subnet_indices) != 1:
+                if not stoch_subnet_indices:
+                    raise ValueError(
+                        "Cannot resolve 'noise_scale': no subnetwork has a stochastic "
+                        "integrator with noise."
+                    )
+                cand_names = [subnets_in[i].name for i in stoch_subnet_indices]
+                raise ValueError(
+                    f"Ambiguous sweep key 'noise_scale': multiple stochastic subnetworks "
+                    f"{cand_names}; specify '<subnet>.noise_scale'."
+                )
+            if np.any(~np.isfinite(vals_f32)) or np.any(vals_f32 < 0.0):
+                raise ValueError(f"Sweep key {key!r} values must be finite and >= 0.")
+            overrides.append(
+                ir.SweepOverrideSpec(
+                    target=ir.OverrideTarget.SubnetNoiseScale,
+                    index=stoch_subnet_indices[0],
+                    param_idx=0,
+                    node_idx=-1,
+                    stim_idx=0,
+                    values=vals_f32,
+                )
+            )
+            continue
+
+        if parts[0] in subnet_index and len(parts) in (2, 3):
+            sname = parts[0]
+            si = subnet_index[sname]
+
+            def _require_stochastic_subnet():
+                sn_obj = subnets_in[si]
+                sn_spec = net_spec.subnets[si]
+                if (
+                    getattr(sn_obj, "scheme", None) is None
+                    or "Stochastic" not in type(sn_obj.scheme).__name__
+                    or sn_spec.noise.kind == _noise_kind_disabled()
+                ):
+                    raise ValueError(
+                        f"Sweep key {key!r} requires stochastic integrator with noise on subnet {sname!r}."
+                    )
+                return sn_obj
+
+            if len(parts) == 2 and parts[1] == "noise_scale":
+                if np.any(~np.isfinite(vals_f32)) or np.any(vals_f32 < 0.0):
+                    raise ValueError(f"Sweep key {key!r} values must be finite and >= 0.")
+                _require_stochastic_subnet()
+                overrides.append(
+                    ir.SweepOverrideSpec(
+                        target=ir.OverrideTarget.SubnetNoiseScale,
+                        index=si,
+                        param_idx=0,
+                        node_idx=-1,
+                        stim_idx=0,
+                        values=vals_f32,
+                    )
+                )
+                continue
+            head1, nidx1 = _parse_subnet_param_key(parts[1])
+            if (len(parts) == 2 and head1 == "nsig") or (
+                len(parts) == 3 and parts[1] == "nsig"
+            ):
+                if np.any(~np.isfinite(vals_f32)) or np.any(vals_f32 < 0.0):
+                    raise ValueError(f"Sweep key {key!r} values must be finite and >= 0.")
+                sn_obj = _require_stochastic_subnet()
+                n_nodes = int(compiled_net.subnets[si].n_nodes)
+                if len(parts) == 2:
+                    pidx = -1
+                    node_idx = nidx1
+                else:
+                    sv_name, node_idx = _parse_subnet_param_key(parts[2])
+                    sv_names = list(getattr(sn_obj.model, "state_variables", None) or ())
+                    if sv_name not in sv_names:
+                        raise ValueError(
+                            f"Unknown state variable {sv_name!r} for subnet {sname!r} "
+                            f"in sweep key {key!r}; expected one of {sv_names}."
+                        )
+                    nonint = set(
+                        getattr(sn_obj.model, "non_integrated_variables", None) or ()
+                    )
+                    if sv_name in nonint:
+                        raise ValueError(
+                            f"State variable {sv_name!r} on subnet {sname!r} is "
+                            "non-integrated and cannot receive noise."
+                        )
+                    pidx = sv_names.index(sv_name)
+                if node_idx != -1 and (node_idx < 0 or node_idx >= n_nodes):
+                    raise ValueError(
+                        f"Node index {node_idx} out of range for subnet {sname!r} "
+                        f"(n_nodes={n_nodes}) in sweep key {key!r}."
+                    )
+                overrides.append(
+                    ir.SweepOverrideSpec(
+                        target=ir.OverrideTarget.SubnetNsig,
+                        index=si,
+                        param_idx=pidx,
+                        node_idx=node_idx,
+                        stim_idx=0,
+                        values=vals_f32,
+                    )
+                )
+                continue
+
+        if len(parts) >= 2 and parts[-1] == "obsnoise_scale":
+            if np.any(~np.isfinite(vals_f32)) or np.any(vals_f32 < 0.0):
+                raise ValueError(f"Sweep key {key!r} values must be finite and >= 0.")
+            mon_key = key.rsplit(".", 1)[0]
+            mentry = _lookup_monitor_entry(mon_registry, mon_key)
+            if mentry is None:
+                raise ValueError(
+                    f"Unknown monitor {mon_key!r} in sweep key {key!r}; "
+                    f"available monitors: {[e['canonical'] for e in mon_registry]}."
+                )
+            mi = int(mentry["index"])
+            if mon_specs is not None and 0 <= mi < len(mon_specs):
+                if mon_specs[mi].obsnoise.kind == _noise_kind_disabled():
+                    raise ValueError(
+                        f"Monitor {mon_key!r} does not have observation noise configured."
+                    )
+            elif getattr(mentry["monitor"], "obsnoise", None) is None:
+                raise ValueError(
+                    f"Monitor {mon_key!r} does not have observation noise configured."
+                )
+            overrides.append(
+                ir.SweepOverrideSpec(
+                    target=ir.OverrideTarget.MonitorObsNoiseScale,
+                    index=mi,
+                    param_idx=0,
+                    node_idx=-1,
+                    stim_idx=0,
+                    values=vals_f32,
+                )
+            )
+            continue
+
         # 1. Stimulus scale: "<subnet>.stim.<idx>.scale", "<subnet>.stim.scale",
         #    or 1-subnet aliases "stimulus.scale", "stim.scale", "stim.<idx>.scale"
-        parts = eff_key.split(".")
         if (
             parts[-1] == "scale"
             and (
@@ -7384,7 +7561,15 @@ def run_ir_sweep(
 
     compiled_net = ir.compile_network(net_spec)
     mon_plan = ir.plan_monitors(compiled_net, mon_specs)
-    overrides = lower_sweep_overrides(override_target, net_spec, compiled_net, param_grid)
+    overrides = lower_sweep_overrides(
+        override_target,
+        net_spec,
+        compiled_net,
+        param_grid,
+        monitors=monitors,
+        mon_specs=mon_specs,
+        subnet_monitors=subnet_monitors,
+    )
 
     cfg = ir.SweepConfig()
     cfg.n_sweep = int(eff_n_sweep)
@@ -8491,14 +8676,26 @@ def run_ir_sweep_result(
         for fs_i, entries in banded_rerun_groups.items():
             grp_fmis = [e[0] for e in entries]
             grp_welch = sorted({fn for _, _, wlist in entries for fn in wlist})
-            grp_fp = ir.FeatureParams(
-                fs=float(fs_i),
-                bins=int(eff_fp.bins),
-                order=int(eff_fp.order),
-                has_band=bool(eff_fp.has_band),
-                lo=float(eff_fp.lo),
-                hi=float(eff_fp.hi),
-            )
+            grp_fp = _lower_feature_params({
+                "fs": float(fs_i),
+                "bins": int(eff_fp.bins),
+                "order": int(eff_fp.order),
+                "has_band": bool(eff_fp.has_band),
+                "lo": float(eff_fp.lo),
+                "hi": float(eff_fp.hi),
+                "burn_in_ms": float(eff_fp.burn_in_ms),
+                "windows_ms": list(eff_fp.windows_ms),
+                "peak_threshold": float(eff_fp.peak_threshold),
+                "peak_min_distance_ms": float(eff_fp.peak_min_distance_ms),
+                "sc_tril": list(eff_fp.sc_tril),
+                "fcd_win_samples": int(eff_fp.fcd_win_samples),
+                "fcd_step_samples": int(eff_fp.fcd_step_samples),
+                "stft_win_samples": int(eff_fp.stft_win_samples),
+                "stft_hop_samples": int(eff_fp.stft_hop_samples),
+                "stft_f_max_hz": float(eff_fp.stft_f_max_hz),
+                "spatial_reduction": eff_fp.spatial_reduction,
+                "roi_indices": list(eff_fp.roi_indices),
+            })
             sub_res = run_ir_sweep(
                 network_set,
                 nstep,
@@ -8554,6 +8751,8 @@ def run_ir_sweep_result(
     else:
         raw_times = None
 
+    hnf = getattr(ir_res, "had_non_finite", None)
+    stft_sh = getattr(ir_res, "stft_token_shape", None)
     return UnifiedSweepResult(
         tavg=tavg,
         merged_tavg=merged,
@@ -8570,6 +8769,8 @@ def run_ir_sweep_result(
         online_features=online_features,
         bw_global=bw_global,
         bw_local=bw_local,
+        had_non_finite=(np.asarray(hnf, dtype=bool) if hnf is not None else None),
+        stft_token_shape=(tuple(stft_sh) if stft_sh and stft_sh[1] > 0 else None),
     )
 
 

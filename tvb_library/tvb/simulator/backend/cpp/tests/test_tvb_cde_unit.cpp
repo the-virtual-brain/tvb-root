@@ -1,0 +1,1413 @@
+// Standalone pure-C++17 unit tests for TVB C++17 CDE Engine & Diagnostics
+// (tvb_linalg.hpp, tvb_cde.hpp, tvb_infer.hpp).
+// Zero Python / nanobind / external test-framework dependencies.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "../src/tvb_cde.hpp"
+#include "../src/tvb_infer.hpp"
+#include "../src/tvb_linalg.hpp"
+#include "../src/tvb_priors.hpp"
+
+namespace {
+
+struct TestCase {
+  const char *name;
+  void (*fn)();
+};
+
+std::vector<TestCase> &registry() {
+  static std::vector<TestCase> r;
+  return r;
+}
+
+int g_failures = 0;
+
+struct TestRegistrar {
+  TestRegistrar(const char *name, void (*fn)()) {
+    registry().push_back({name, fn});
+  }
+};
+
+void record_failure(const char *expr, const char *file, int line) {
+  std::cerr << "  FAIL " << file << ":" << line << ": " << expr << "\n";
+  ++g_failures;
+}
+
+#define CHECK(cond)                                         \
+  do {                                                      \
+    if (!(cond)) record_failure(#cond, __FILE__, __LINE__); \
+  } while (0)
+
+#define CHECK_NEAR(a, b, tol)                                             \
+  do {                                                                    \
+    const double _va = static_cast<double>(a);                            \
+    const double _vb = static_cast<double>(b);                            \
+    if (!(std::isfinite(_va) && std::isfinite(_vb) &&                     \
+          std::fabs(_va - _vb) <= (tol))) {                               \
+      std::cerr << "  FAIL " << __FILE__ << ":" << __LINE__ << ": "       \
+                << #a << " (" << _va << ") != " << #b << " (" << _vb      \
+                << ") within " << (tol) << "\n";                          \
+      ++g_failures;                                                       \
+    }                                                                     \
+  } while (0)
+
+#define CHECK_THROWS(expr, ExcType)                                       \
+  do {                                                                    \
+    bool _caught = false;                                                 \
+    try {                                                                 \
+      (void)(expr);                                                       \
+    } catch (const ExcType &) {                                           \
+      _caught = true;                                                     \
+    } catch (const std::exception &e) {                                   \
+      std::cerr << "  FAIL " << __FILE__ << ":" << __LINE__ << ": "       \
+                << #expr << " threw unexpected exception: " << e.what()   \
+                << "\n";                                                  \
+      ++g_failures;                                                       \
+      _caught = true;                                                     \
+    }                                                                     \
+    if (!_caught) {                                                       \
+      record_failure("expected throw " #ExcType " from " #expr, __FILE__, \
+                     __LINE__);                                           \
+    }                                                                     \
+  } while (0)
+
+#define TEST(name)                                      \
+  static void test_##name();                            \
+  static TestRegistrar reg_##name(#name, &test_##name); \
+  static void test_##name()
+
+using namespace tvb::cde;
+using namespace tvb::infer;
+
+// Helper to verify analytical parameter, theta, and x gradients against
+// central finite differences in double precision.
+template <typename Est>
+void verify_estimator_gradients_fd(Est &est, const double *theta,
+                                   const double *x, int64_t N, int x_width,
+                                   double tol = 1e-5, double h = 1e-6) {
+  std::vector<double *> params;
+  std::vector<size_t> sizes;
+  est.collect_params(params, sizes);
+
+  std::vector<std::vector<double>> grad_bufs(params.size());
+  std::vector<double *> grad_ptrs(params.size());
+  for (size_t ti = 0; ti < params.size(); ++ti) {
+    grad_bufs[ti].assign(sizes[ti], 0.0);
+    grad_ptrs[ti] = grad_bufs[ti].data();
+  }
+
+  const double loss0 = est.loss_and_grad_flat(theta, x, N, grad_ptrs);
+  CHECK(std::isfinite(loss0));
+
+  double max_param_err = 0.0;
+  for (size_t ti = 0; ti < params.size(); ++ti) {
+    double *w = params[ti];
+    for (size_t k = 0; k < sizes[ti]; ++k) {
+      const double orig = w[k];
+      w[k] = orig + h;
+      const double lp = est.eval_loss_flat(theta, x, N);
+      w[k] = orig - h;
+      const double lm = est.eval_loss_flat(theta, x, N);
+      w[k] = orig;
+      const double fd = (lp - lm) / (2.0 * h);
+      const double err = std::fabs(grad_bufs[ti][k] - fd);
+      if (err > max_param_err) max_param_err = err;
+    }
+  }
+  CHECK(max_param_err < tol);
+
+  // Check d(log_prob)/d(theta) and d(log_prob)/d(x).
+  const int D = est.param_dim();
+  std::vector<double> th_mut(theta, theta + static_cast<size_t>(N) * D);
+  std::vector<double> x_mut(x, x + static_cast<size_t>(N) * x_width);
+  std::vector<double> lp0(static_cast<size_t>(N));
+  std::vector<double> gth(static_cast<size_t>(N) * D);
+  std::vector<double> gx(static_cast<size_t>(N) * x_width);
+  est.log_prob_and_grad_theta_x(th_mut.data(),
+                                x_mut.empty() ? nullptr : x_mut.data(), N,
+                                lp0.data(), gth.data(),
+                                gx.empty() ? nullptr : gx.data());
+
+  std::vector<double> lp_p(static_cast<size_t>(N)),
+      lp_m(static_cast<size_t>(N));
+  double max_th_err = 0.0;
+  for (int64_t r = 0; r < N; ++r) {
+    for (int d = 0; d < D; ++d) {
+      const size_t idx = static_cast<size_t>(r) * D + d;
+      const double orig = th_mut[idx];
+      th_mut[idx] = orig + h;
+      est.log_prob(th_mut.data(), x_mut.empty() ? nullptr : x_mut.data(), N,
+                   lp_p.data());
+      th_mut[idx] = orig - h;
+      est.log_prob(th_mut.data(), x_mut.empty() ? nullptr : x_mut.data(), N,
+                   lp_m.data());
+      th_mut[idx] = orig;
+      const double fd = (lp_p[static_cast<size_t>(r)] -
+                         lp_m[static_cast<size_t>(r)]) /
+                        (2.0 * h);
+      max_th_err = std::max(max_th_err, std::fabs(gth[idx] - fd));
+    }
+  }
+  CHECK(max_th_err < tol);
+
+  double max_x_err = 0.0;
+  for (int64_t r = 0; r < N; ++r) {
+    for (int f = 0; f < x_width; ++f) {
+      const size_t idx = static_cast<size_t>(r) * x_width + f;
+      const double orig = x_mut[idx];
+      x_mut[idx] = orig + h;
+      est.log_prob(th_mut.data(), x_mut.data(), N, lp_p.data());
+      x_mut[idx] = orig - h;
+      est.log_prob(th_mut.data(), x_mut.data(), N, lp_m.data());
+      x_mut[idx] = orig;
+      const double fd = (lp_p[static_cast<size_t>(r)] -
+                         lp_m[static_cast<size_t>(r)]) /
+                        (2.0 * h);
+      max_x_err = std::max(max_x_err, std::fabs(gx[idx] - fd));
+    }
+  }
+  CHECK(max_x_err < tol);
+}
+
+// ===========================================================================
+// 1. tvb_linalg kernels
+// ===========================================================================
+
+TEST(linalg_gemm_trsv_layernorm_and_eigen) {
+  PhiloxRng rng(123u, 1u);
+  // Test sizes crossing blocking boundaries (BM=32, BN=32/64, BK=64).
+  const int M = 41, N = 37, K = 71;
+  std::vector<double> A(static_cast<size_t>(M) * K);
+  std::vector<double> B_nn(static_cast<size_t>(K) * N);
+  std::vector<double> B_nt(static_cast<size_t>(N) * K);
+  std::vector<double> A_tn(static_cast<size_t>(K) * M);
+  std::vector<double> bias(static_cast<size_t>(N));
+  for (double &v : A) v = rng.normal();
+  for (double &v : B_nn) v = rng.normal();
+  for (double &v : B_nt) v = rng.normal();
+  for (double &v : A_tn) v = rng.normal();
+  for (double &v : bias) v = rng.normal();
+
+  std::vector<double> C_init(static_cast<size_t>(M) * N);
+  for (double &v : C_init) v = rng.normal();
+
+  // gemm_nn
+  {
+    std::vector<double> C = C_init;
+    linalg::gemm_nn<double>(M, N, K, A.data(), K, B_nn.data(), N, C.data(), N,
+                            0.7, 0.3, bias.data());
+    for (int i = 0; i < M; ++i) {
+      for (int j = 0; j < N; ++j) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) {
+          acc += A[static_cast<size_t>(i) * K + k] *
+                 B_nn[static_cast<size_t>(k) * N + j];
+        }
+        const double ref =
+            0.7 * acc + 0.3 * C_init[static_cast<size_t>(i) * N + j] + bias[j];
+        CHECK_NEAR(C[static_cast<size_t>(i) * N + j], ref, 1e-11);
+      }
+    }
+  }
+
+  // gemm_tn
+  {
+    std::vector<double> C = C_init;
+    linalg::gemm_tn<double>(M, N, K, A_tn.data(), M, B_nn.data(), N, C.data(),
+                            N, 1.2, -0.5, bias.data());
+    for (int i = 0; i < M; ++i) {
+      for (int j = 0; j < N; ++j) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) {
+          acc += A_tn[static_cast<size_t>(k) * M + i] *
+                 B_nn[static_cast<size_t>(k) * N + j];
+        }
+        const double ref =
+            1.2 * acc - 0.5 * C_init[static_cast<size_t>(i) * N + j] + bias[j];
+        CHECK_NEAR(C[static_cast<size_t>(i) * N + j], ref, 1e-11);
+      }
+    }
+  }
+
+  // gemm_nt
+  {
+    std::vector<double> C = C_init;
+    linalg::gemm_nt<double>(M, N, K, A.data(), K, B_nt.data(), K, C.data(), N,
+                            -0.8, 0.4, bias.data());
+    for (int i = 0; i < M; ++i) {
+      for (int j = 0; j < N; ++j) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) {
+          acc += A[static_cast<size_t>(i) * K + k] *
+                 B_nt[static_cast<size_t>(j) * K + k];
+        }
+        const double ref =
+            -0.8 * acc + 0.4 * C_init[static_cast<size_t>(i) * N + j] + bias[j];
+        CHECK_NEAR(C[static_cast<size_t>(i) * N + j], ref, 1e-11);
+      }
+    }
+  }
+
+  // trsv_upper: L * x = rhs
+  {
+    const int D = 6;
+    std::vector<double> L(static_cast<size_t>(D) * D, 0.0);
+    for (int i = 0; i < D; ++i) {
+      L[static_cast<size_t>(i) * D + i] = 0.5 + std::fabs(rng.normal());
+      for (int j = i + 1; j < D; ++j) {
+        L[static_cast<size_t>(i) * D + j] = rng.normal();
+      }
+    }
+    std::vector<double> rhs(static_cast<size_t>(D)), x(static_cast<size_t>(D));
+    for (double &v : rhs) v = rng.normal();
+    linalg::trsv_upper<double>(D, L.data(), rhs.data(), x.data());
+    for (int i = 0; i < D; ++i) {
+      double ax = 0.0;
+      for (int j = i; j < D; ++j) {
+        ax += L[static_cast<size_t>(i) * D + j] * x[static_cast<size_t>(j)];
+      }
+      CHECK_NEAR(ax, rhs[static_cast<size_t>(i)], 1e-12);
+    }
+    // Check singular diagonal throws.
+    L[0] = 0.0;
+    CHECK_THROWS(linalg::trsv_upper<double>(D, L.data(), rhs.data(), x.data()),
+                 std::runtime_error);
+  }
+
+  // layer_norm forward / backward vs central finite differences
+  {
+    const int Nr = 7, D = 11;
+    std::vector<double> x(static_cast<size_t>(Nr) * D);
+    std::vector<double> g(static_cast<size_t>(D)), b(static_cast<size_t>(D));
+    std::vector<double> w_out(static_cast<size_t>(Nr) * D);
+    for (double &v : x) v = rng.normal();
+    for (double &v : g) v = 0.5 + rng.normal() * 0.2;
+    for (double &v : b) v = rng.normal() * 0.2;
+    for (double &v : w_out) v = rng.normal();
+
+    std::vector<double> y(x.size()), xhat(x.size()), rstd(static_cast<size_t>(Nr));
+    linalg::layer_norm_forward<double>(Nr, D, x.data(), g.data(), b.data(), 1e-5,
+                                       y.data(), xhat.data(), rstd.data());
+    std::vector<double> bx(x.size()), dg(static_cast<size_t>(D)),
+        db(static_cast<size_t>(D));
+    linalg::layer_norm_backward<double>(Nr, D, w_out.data(), xhat.data(),
+                                        rstd.data(), g.data(), bx.data(),
+                                        dg.data(), db.data());
+
+    auto scalar_obj = [&](const std::vector<double> &xv,
+                          const std::vector<double> &gv,
+                          const std::vector<double> &bv) {
+      std::vector<double> yv(xv.size()), xhv(xv.size()), rv(static_cast<size_t>(Nr));
+      linalg::layer_norm_forward<double>(Nr, D, xv.data(), gv.data(), bv.data(),
+                                         1e-5, yv.data(), xhv.data(), rv.data());
+      double s = 0.0;
+      for (size_t i = 0; i < yv.size(); ++i) s += yv[i] * w_out[i];
+      return s;
+    };
+    const double h = 1e-6;
+    for (size_t i = 0; i < x.size(); ++i) {
+      std::vector<double> xp = x, xm = x;
+      xp[i] += h;
+      xm[i] -= h;
+      const double fd = (scalar_obj(xp, g, b) - scalar_obj(xm, g, b)) / (2 * h);
+      CHECK_NEAR(bx[i], fd, 1e-7);
+    }
+    for (size_t j = 0; j < g.size(); ++j) {
+      std::vector<double> gp = g, gm = g, bp = b, bm = b;
+      gp[j] += h;
+      gm[j] -= h;
+      bp[j] += h;
+      bm[j] -= h;
+      CHECK_NEAR(dg[j],
+                 (scalar_obj(x, gp, b) - scalar_obj(x, gm, b)) / (2 * h), 1e-7);
+      CHECK_NEAR(db[j],
+                 (scalar_obj(x, g, bp) - scalar_obj(x, g, bm)) / (2 * h), 1e-7);
+    }
+  }
+
+  // symmetric_jacobi_eigen_desc
+  {
+    const int D = 5;
+    std::vector<double> H(static_cast<size_t>(D) * D, 0.0);
+    for (int i = 0; i < D; ++i) {
+      for (int j = i; j < D; ++j) {
+        double s = 0.0;
+        for (int k = 0; k < D; ++k) {
+          s += A[static_cast<size_t>(i) * K + k] *
+               A[static_cast<size_t>(j) * K + k];
+        }
+        H[static_cast<size_t>(i) * D + j] = s;
+        H[static_cast<size_t>(j) * D + i] = s;
+      }
+    }
+    std::vector<double> evals(static_cast<size_t>(D));
+    std::vector<double> evecs(static_cast<size_t>(D) * D);
+    linalg::symmetric_jacobi_eigen_desc(D, H.data(), evals.data(),
+                                        evecs.data());
+    for (int j = 0; j + 1 < D; ++j) CHECK(evals[j] >= evals[j + 1]);
+    for (int i = 0; i < D; ++i) {
+      for (int j = 0; j < D; ++j) {
+        double rec = 0.0;
+        double ortho = 0.0;
+        for (int k = 0; k < D; ++k) {
+          rec += evecs[static_cast<size_t>(i) * D + k] *
+                 evals[static_cast<size_t>(k)] *
+                 evecs[static_cast<size_t>(j) * D + k];
+          ortho += evecs[static_cast<size_t>(k) * D + i] *
+                   evecs[static_cast<size_t>(k) * D + j];
+        }
+        CHECK_NEAR(rec, H[static_cast<size_t>(i) * D + j], 1e-10);
+        CHECK_NEAR(ortho, (i == j ? 1.0 : 0.0), 1e-11);
+      }
+    }
+  }
+}
+
+// ===========================================================================
+// 2. Analytical Gradients vs Finite Differences (MDN, MAF, NSF, AttnMAF)
+// ===========================================================================
+
+TEST(mdn_gradients_match_finite_differences) {
+  PhiloxRng rng(7u, 1u);
+  const int64_t N = 12;
+  for (const std::vector<int> &hdims :
+       {std::vector<int>{10, 8}, std::vector<int>{}}) {
+    for (int D : {1, 3}) {
+      const int F = 2;
+      MdnEstimator<double> mdn(D, F, 4, hdims);
+      mdn.init_weights(99u);
+      // Perturb weights to non-zero output values so offdiag/diag are active.
+      std::vector<double *> ps;
+      std::vector<size_t> szs;
+      mdn.collect_params(ps, szs);
+      for (size_t ti = 0; ti < ps.size(); ++ti) {
+        for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.3;
+      }
+      std::vector<double> th(static_cast<size_t>(N) * D),
+          x(static_cast<size_t>(N) * F);
+      for (double &v : th) v = rng.normal();
+      for (double &v : x) v = rng.normal();
+      verify_estimator_gradients_fd(mdn, th.data(), x.data(), N, F, 1e-5);
+    }
+  }
+}
+
+TEST(maf_gradients_match_finite_differences) {
+  PhiloxRng rng(17u, 1u);
+  const int64_t N = 12;
+  for (int cu : {0, 6}) {
+    for (int D : {1, 3}) {
+      const int F = 2;
+      MafEstimator<double> maf(D, F, 3, {8, 8}, cu, 7.0, PermuteKind::Random);
+      maf.init_weights(42u);
+      std::vector<double *> ps;
+      std::vector<size_t> szs;
+      maf.collect_params(ps, szs);
+      for (size_t ti = 0; ti < ps.size(); ++ti) {
+        for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.25;
+      }
+      std::vector<double> th(static_cast<size_t>(N) * D),
+          x(static_cast<size_t>(N) * F);
+      for (double &v : th) v = rng.normal();
+      for (double &v : x) v = rng.normal();
+      verify_estimator_gradients_fd(maf, th.data(), x.data(), N, F, 1e-5);
+    }
+  }
+}
+
+TEST(nsf_rqs_inverse_and_gradients_match_finite_differences) {
+  // 1. Direct 1D spline round-trip across [-6, 6] (interior + tails)
+  PhiloxRng rng(29u, 1u);
+  const rqs_detail::RqsParams1D<double> cfg{4.0, 7, 1e-3, 1e-3, 1e-3};
+  std::vector<double> raw(static_cast<size_t>(3 * cfg.K - 1));
+  for (double &v : raw) v = rng.normal() * 1.2;
+  std::vector<double> pw, ph, W, H, xk, yk, dk, sig_s;
+  for (int i = 0; i <= 120; ++i) {
+    const double x = -6.0 + 0.1 * i;
+    double y = 0.0, ld = 0.0;
+    int bin = -1;
+    rqs_detail::rqs_forward_scalar(x, raw.data(), cfg, y, ld, bin, pw, ph, W, H,
+                                   xk, yk, dk, sig_s);
+    const double x_rec = rqs_detail::rqs_inverse_scalar(
+        y, raw.data(), cfg, pw, ph, W, H, xk, yk, dk, sig_s);
+    CHECK_NEAR(x_rec, x, 1e-11);
+  }
+
+  // 2. Full NsfEstimator parameter, theta, and x gradients vs FD
+  const int64_t N = 10;
+  for (int cu : {0, 6}) {
+    for (int D : {1, 3}) {
+      const int F = 2;
+      NsfEstimator<double> nsf(D, F, 3, {8, 8}, cu, 5, 3.5, PermuteKind::Random);
+      nsf.init_weights(55u);
+      std::vector<double *> ps;
+      std::vector<size_t> szs;
+      nsf.collect_params(ps, szs);
+      for (size_t ti = 0; ti < ps.size(); ++ti) {
+        for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.2;
+      }
+      std::vector<double> th(static_cast<size_t>(N) * D),
+          x(static_cast<size_t>(N) * F);
+      for (double &v : th) v = rng.normal() * 1.5;
+      for (double &v : x) v = rng.normal();
+      verify_estimator_gradients_fd(nsf, th.data(), x.data(), N, F, 1e-5);
+    }
+  }
+}
+
+TEST(attn_maf_gradients_softmax_bias_and_linear) {
+  PhiloxRng rng(71u, 1u);
+  const int64_t N = 6;
+  const int D = 2;
+  const int TS = 4;
+  const int FT = 3;
+
+  std::vector<double> th(static_cast<size_t>(N) * D);
+  std::vector<double> x_seq(static_cast<size_t>(N) * TS * FT);
+  for (double &v : th) v = rng.normal();
+  for (double &v : x_seq) v = rng.normal();
+
+  std::vector<double> bias(static_cast<size_t>(TS) * TS);
+  for (double &v : bias) v = rng.normal();
+
+  // Softmax attention with 2 blocks and structural attn_bias (tests e_bias_scale sum!)
+  {
+    AttnMafEstimator<double> est(D, TS, FT, /*d_model=*/8, /*n_heads=*/2,
+                                 /*enc_blocks=*/2, /*ffn_mult=*/2,
+                                 /*flow_blocks=*/2, {8}, AttnType::Softmax,
+                                 bias, 1);
+    est.init_weights(101u);
+    std::vector<double *> ps;
+    std::vector<size_t> szs;
+    est.collect_params(ps, szs);
+    for (size_t ti = 0; ti < ps.size(); ++ti) {
+      for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.2;
+    }
+    verify_estimator_gradients_fd(est, th.data(), x_seq.data(), N, TS * FT,
+                                  1e-5);
+  }
+
+  // Linear attention (elu+1 kernel)
+  {
+    AttnMafEstimator<double> est(D, TS, FT, /*d_model=*/8, /*n_heads=*/2,
+                                 /*enc_blocks=*/2, /*ffn_mult=*/2,
+                                 /*flow_blocks=*/2, {8}, AttnType::Linear);
+    est.init_weights(102u);
+    std::vector<double *> ps;
+    std::vector<size_t> szs;
+    est.collect_params(ps, szs);
+    for (size_t ti = 0; ti < ps.size(); ++ti) {
+      for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.2;
+    }
+    verify_estimator_gradients_fd(est, th.data(), x_seq.data(), N, TS * FT,
+                                  1e-5);
+  }
+}
+
+// ===========================================================================
+// 3. 2D Numerical Quadrature Integral == 1.0
+// ===========================================================================
+
+template <typename Est>
+double integrate_2d_cde(const Est &est, double x_val) {
+  const int M = 181;
+  const double lo = -8.5, hi = 8.5;
+  const double step = (hi - lo) / (M - 1);
+  std::vector<double> grid(static_cast<size_t>(M) * M * 2);
+  std::vector<double> x(static_cast<size_t>(M) * M, x_val);
+  std::vector<double> lp(static_cast<size_t>(M) * M);
+  for (int i = 0; i < M; ++i) {
+    for (int j = 0; j < M; ++j) {
+      const size_t idx = static_cast<size_t>(i) * M + j;
+      grid[idx * 2 + 0] = lo + i * step;
+      grid[idx * 2 + 1] = lo + j * step;
+    }
+  }
+  est.log_prob(grid.data(), x.data(), static_cast<int64_t>(M) * M, lp.data());
+  double total = 0.0;
+  for (int i = 0; i < M; ++i) {
+    const double wi = (i == 0 || i == M - 1) ? 0.5 : 1.0;
+    for (int j = 0; j < M; ++j) {
+      const double wj = (j == 0 || j == M - 1) ? 0.5 : 1.0;
+      total += wi * wj * std::exp(lp[static_cast<size_t>(i) * M + j]);
+    }
+  }
+  return total * step * step;
+}
+
+TEST(density_2d_quadrature_normalization) {
+  PhiloxRng rng(313u, 1u);
+  auto scramble = [&](auto &est) {
+    est.init_weights(7u);
+    std::vector<double *> ps;
+    std::vector<size_t> szs;
+    est.collect_params(ps, szs);
+    for (size_t ti = 0; ti < ps.size(); ++ti) {
+      for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.25;
+    }
+  };
+
+  {
+    MdnEstimator<double> mdn(2, 1, 4, {12, 12});
+    scramble(mdn);
+    CHECK_NEAR(integrate_2d_cde(mdn, 0.5), 1.0, 0.01);
+  }
+  {
+    MafEstimator<double> maf(2, 1, 3, {12, 12}, 6);
+    scramble(maf);
+    CHECK_NEAR(integrate_2d_cde(maf, -0.3), 1.0, 0.01);
+  }
+  {
+    NsfEstimator<double> nsf(2, 1, 3, {12, 12}, 6, 6, 4.0);
+    scramble(nsf);
+    CHECK_NEAR(integrate_2d_cde(nsf, 0.7), 1.0, 0.01);
+  }
+
+  // Transformed NpePosterior with BoxUniform[-2, 3] x Gamma(3.0, 2.0)
+  {
+    ProductPrior prior;
+    prior.dims = {
+        PriorSpec1D::box_uniform(-2.0, 3.0, "a"),
+        PriorSpec1D::gamma(3.0, 2.0, "b"),
+    };
+    const int64_t N = 400;
+    std::vector<double> th(static_cast<size_t>(N) * 2);
+    prior.sample_batch(N, 888u, th.data());
+    std::vector<double> x(static_cast<size_t>(N));
+    for (int64_t i = 0; i < N; ++i) {
+      x[static_cast<size_t>(i)] =
+          th[static_cast<size_t>(i) * 2] + th[static_cast<size_t>(i) * 2 + 1] +
+          0.3 * rng.normal();
+    }
+    NpePosterior post;
+    EstimatorParams ep;
+    ep.n_blocks = 3;
+    ep.hidden_dims = {16, 16};
+    ep.ensemble_size = 2;
+    TrainConfig tcfg;
+    tcfg.n_epochs = 40;
+    tcfg.batch_size = 64;
+    tcfg.learning_rate = 3e-3;
+    post.fit(prior, th.data(), x.data(), N, 1, CdeKind::NSF, ep, tcfg);
+
+    // 2D quadrature over [-2, 3] x (0, 6]
+    const int M1 = 121, M2 = 121;
+    const double h1 = 5.0 / (M1 - 1);
+    const double h2 = (6.0 - 1e-4) / (M2 - 1);
+    std::vector<double> grid(static_cast<size_t>(M1) * M2 * 2);
+    std::vector<double> lp(static_cast<size_t>(M1) * M2);
+    for (int i = 0; i < M1; ++i) {
+      for (int j = 0; j < M2; ++j) {
+        const size_t idx = static_cast<size_t>(i) * M2 + j;
+        grid[idx * 2 + 0] = -2.0 + i * h1;
+        grid[idx * 2 + 1] = 1e-4 + j * h2;
+      }
+    }
+    const double x_obs = 1.5;
+    post.log_prob(grid.data(), &x_obs, static_cast<int64_t>(M1) * M2, true,
+                  lp.data());
+    double integral = 0.0;
+    for (int i = 0; i < M1; ++i) {
+      const double wi = (i == 0 || i == M1 - 1) ? 0.5 : 1.0;
+      for (int j = 0; j < M2; ++j) {
+        const double wj = (j == 0 || j == M2 - 1) ? 0.5 : 1.0;
+        const double lpv = lp[static_cast<size_t>(i) * M2 + j];
+        if (std::isfinite(lpv)) integral += wi * wj * std::exp(lpv);
+      }
+    }
+    integral *= h1 * h2;
+    CHECK_NEAR(integral, 1.0, 0.02);
+
+    // Reject out-of-support points cleanly with -inf.
+    const double bad_pts[4] = {-2.5, 1.0, 0.5, -0.1};
+    double bad_lp[2] = {0.0, 0.0};
+    post.log_prob(bad_pts, &x_obs, 2, true, bad_lp);
+    CHECK(bad_lp[0] == -std::numeric_limits<double>::infinity());
+    CHECK(bad_lp[1] == -std::numeric_limits<double>::infinity());
+  }
+}
+
+// ===========================================================================
+// 4. Bimodal Recovery & Early Stopping
+// ===========================================================================
+
+TEST(bimodal_recovery_and_early_stopping) {
+  PhiloxRng rng(501u, 1u);
+  const int64_t N = 1500;
+  std::vector<float> th(static_cast<size_t>(N));
+  std::vector<float> x(static_cast<size_t>(N));
+  for (int64_t i = 0; i < N; ++i) {
+    const double xv = 0.5 + 1.5 * rng.uniform01();
+    const double sign = (rng.uniform01() < 0.5) ? -1.0 : 1.0;
+    const double yv = sign * 1.5 * xv + 0.15 * rng.normal();
+    x[static_cast<size_t>(i)] = static_cast<float>(xv);
+    th[static_cast<size_t>(i)] = static_cast<float>(yv);
+  }
+  // Inject a non-finite row to verify finite filtering in fit().
+  th[0] = std::numeric_limits<float>::quiet_NaN();
+
+  TrainConfig cfg;
+  cfg.n_epochs = 80;
+  cfg.batch_size = 128;
+  cfg.learning_rate = 5e-3;
+  cfg.validation_fraction = 0.15;
+  cfg.patience = 12;
+  cfg.seed = 42u;
+
+  const float x_q = 1.2f;  // modes at +/- 1.8
+  auto check_bimodal_samples = [](const std::vector<float> &smp) {
+    int pos_cnt = 0, neg_cnt = 0;
+    double abs_mean = 0.0;
+    for (float v : smp) {
+      if (v > 0.8f) ++pos_cnt;
+      if (v < -0.8f) ++neg_cnt;
+      abs_mean += std::fabs(static_cast<double>(v));
+    }
+    abs_mean /= static_cast<double>(smp.size());
+    CHECK(pos_cnt > 150 && neg_cnt > 150);
+    CHECK_NEAR(abs_mean, 1.8, 0.35);
+  };
+
+  {
+    MdnEstimator<float> mdn(1, 1, 4, {24, 24});
+    const auto hist = mdn.fit(th.data(), x.data(), N, cfg);
+    CHECK(!hist.loss_history.empty());
+    CHECK(!hist.val_loss_history.empty());
+    std::vector<float> smp(600);
+    mdn.sample(&x_q, 1, 600, 1u, smp.data());
+    check_bimodal_samples(smp);
+  }
+  {
+    NsfEstimator<float> nsf(1, 1, 3, {24, 24}, 12, 8, 5.0);
+    TrainConfig nsf_cfg = cfg;
+    nsf_cfg.n_epochs = 120;
+    nsf.fit(th.data(), x.data(), N, nsf_cfg);
+    std::vector<float> smp(600);
+    nsf.sample(&x_q, 1, 600, 3u, smp.data());
+    check_bimodal_samples(smp);
+  }
+  // 2D conditional bimodal distribution for MAF (a 1D affine MAF is unimodal,
+  // whereas 2D MAF couples dimensions to capture two separated modes!).
+  {
+    const int64_t N2 = 1500;
+    std::vector<float> th2(static_cast<size_t>(N2) * 2);
+    std::vector<float> x2(static_cast<size_t>(N2));
+    for (int64_t i = 0; i < N2; ++i) {
+      const double xv = 0.5 + 1.5 * rng.uniform01();
+      const double sign = (rng.uniform01() < 0.5) ? -1.0 : 1.0;
+      x2[static_cast<size_t>(i)] = static_cast<float>(xv);
+      th2[static_cast<size_t>(i) * 2 + 0] =
+          static_cast<float>(sign * 1.2 + 0.2 * rng.normal());
+      th2[static_cast<size_t>(i) * 2 + 1] =
+          static_cast<float>(sign * 1.5 * xv + 0.15 * rng.normal());
+    }
+    MafEstimator<float> maf2(2, 1, 5, {24, 24}, 12);
+    TrainConfig mcfg = cfg;
+    mcfg.n_epochs = 120;
+    maf2.fit(th2.data(), x2.data(), N2, mcfg);
+    std::vector<float> smp2(600 * 2);
+    maf2.sample(&x_q, 1, 600, 2u, smp2.data());
+    int q_pp = 0, q_nn = 0;
+    for (int s = 0; s < 600; ++s) {
+      if (smp2[static_cast<size_t>(s) * 2 + 0] > 0.5f &&
+          smp2[static_cast<size_t>(s) * 2 + 1] > 0.8f) {
+        ++q_pp;
+      }
+      if (smp2[static_cast<size_t>(s) * 2 + 0] < -0.5f &&
+          smp2[static_cast<size_t>(s) * 2 + 1] < -0.8f) {
+        ++q_nn;
+      }
+    }
+    CHECK(q_pp > 150 && q_nn > 150);
+  }
+
+  // Early stopping check with tiny patience on over-parameterized noise
+  TrainConfig es_cfg;
+  es_cfg.n_epochs = 200;
+  es_cfg.batch_size = 32;
+  es_cfg.learning_rate = 1e-2;
+  es_cfg.validation_fraction = 0.25;
+  es_cfg.patience = 3;
+  es_cfg.seed = 77u;
+  MdnEstimator<float> mdn_es(1, 1, 6, {32, 32});
+  const auto es_hist = mdn_es.fit(th.data(), x.data(), 120, es_cfg);
+  CHECK(static_cast<int>(es_hist.loss_history.size()) < 200);
+  CHECK(es_hist.best_epoch >= 0);
+  double min_v = std::numeric_limits<double>::infinity();
+  for (double v : es_hist.val_loss_history) min_v = std::min(min_v, v);
+  CHECK_NEAR(es_hist.best_val_loss, min_v, 1e-12);
+}
+
+// ===========================================================================
+// 5. NpePosterior Ensembles, Physical Gradients, Active Subspace & Serde
+// ===========================================================================
+
+TEST(npe_ensemble_grad_active_subspace_and_serde) {
+  PhiloxRng rng(909u, 1u);
+  ProductPrior prior;
+  prior.dims = {
+      PriorSpec1D::box_uniform(-2.0, 2.0, "theta1"),
+      PriorSpec1D::box_uniform(-2.0, 2.0, "theta2"),
+  };
+
+  // Ridge model: x = theta1 + theta2 + 0.1 * eps => sensitive along [1, 1]/sqrt(2)
+  const int64_t N = 1200;
+  std::vector<double> th(static_cast<size_t>(N) * 2);
+  // Domain separation changed prior_key(seed); use seed=1234u whose interior ridge draws avoid the +/-2 logit wall.
+  prior.sample_batch(N, 1234u, th.data());
+  std::vector<double> x(static_cast<size_t>(N));
+  for (int64_t i = 0; i < N; ++i) {
+    x[static_cast<size_t>(i)] =
+        th[static_cast<size_t>(i) * 2] + th[static_cast<size_t>(i) * 2 + 1] +
+        0.1 * rng.normal();
+  }
+
+  NpePosterior post;
+  EstimatorParams ep;
+  ep.n_components = 4;
+  ep.hidden_dims = {24, 24};
+  ep.ensemble_size = 3;
+  TrainConfig tcfg;
+  tcfg.n_epochs = 80;
+  tcfg.batch_size = 128;
+  tcfg.learning_rate = 5e-3;
+  tcfg.patience = 10;
+  tcfg.seed = 12u;
+  tcfg.n_threads = 2;
+
+  post.fit(prior, th.data(), x.data(), N, 1, CdeKind::MDN, ep, tcfg);
+  CHECK(post.ensemble_size() == 3);
+
+  // Verify NpePosterior physical grad_log_prob vs central finite difference.
+  const double x_obs = 0.5;
+  const double th_test[4] = {0.2, 0.3, -0.4, 0.9};
+  double g_an[4] = {};
+  double lp0[2] = {};
+  post.grad_log_prob(th_test, &x_obs, 2, true, g_an, lp0);
+  const double h = 1e-4;
+  for (int r = 0; r < 2; ++r) {
+    for (int d = 0; d < 2; ++d) {
+      double tp[2] = {th_test[r * 2 + 0], th_test[r * 2 + 1]};
+      double tm[2] = {th_test[r * 2 + 0], th_test[r * 2 + 1]};
+      tp[d] += h;
+      tm[d] -= h;
+      double lpp = 0.0, lpm = 0.0;
+      post.log_prob(tp, &x_obs, 1, true, &lpp);
+      post.log_prob(tm, &x_obs, 1, true, &lpm);
+      const double fd = (lpp - lpm) / (2.0 * h);
+      CHECK_NEAR(g_an[r * 2 + d], fd, 5e-3);  // float32 model weights
+    }
+  }
+
+  // Active subspace ridge recovery
+  std::vector<double> smp(400 * 2);
+  post.sample(&x_obs, 1, 400, 99u, smp.data());
+  std::vector<double> H, evals, evecs;
+  post.active_subspace_matrix(&x_obs, smp.data(), 400, H, evals, evecs);
+  CHECK(evals[0] > 5.0 * evals[1]);
+  const double v0_0 = evecs[0 * 2 + 0];
+  const double v0_1 = evecs[1 * 2 + 0];
+  const double dot_ridge =
+      std::fabs(v0_0 * (1.0 / std::sqrt(2.0)) + v0_1 * (1.0 / std::sqrt(2.0)));
+  CHECK(dot_ridge > 0.97);
+
+  // TVBN v1 binary serialization round-trip + corruption checks
+  const auto bytes = post.to_bytes();
+  const NpePosterior loaded = NpePosterior::from_bytes(bytes.data(), bytes.size());
+  CHECK(loaded.ensemble_size() == 3);
+  double lp_loaded[2] = {};
+  loaded.log_prob(th_test, &x_obs, 2, true, lp_loaded);
+  CHECK_NEAR(lp_loaded[0], lp0[0], 1e-12);
+  CHECK_NEAR(lp_loaded[1], lp0[1], 1e-12);
+
+  // Corrupt TVBN tests
+  CHECK_THROWS(NpePosterior::from_bytes(bytes.data(), 6u), std::runtime_error);
+  CHECK_THROWS(NpePosterior::from_bytes(bytes.data(), 10u), std::invalid_argument);
+  auto bad_magic = bytes;
+  bad_magic[0] = 'X';
+  CHECK_THROWS(NpePosterior::from_bytes(bad_magic.data(), bad_magic.size()),
+               std::runtime_error);
+  auto bad_ver = bytes;
+  bad_ver[4] = 99u;
+  CHECK_THROWS(NpePosterior::from_bytes(bad_ver.data(), bad_ver.size()),
+               std::runtime_error);
+  auto trailing = bytes;
+  trailing.push_back(0xAAu);
+  CHECK_THROWS(NpePosterior::from_bytes(trailing.data(), trailing.size()),
+               std::runtime_error);
+
+  // Also check TVBC round-trip & corruption on AttnMafEstimator & NsfEstimator
+  NsfEstimator<float> nsf(2, 1, 2, {8}, 4, 4, 3.0);
+  nsf.init_weights(7u);
+  const auto cbytes = nsf.to_bytes();
+  const auto nsf2 = CdeModel<float>::from_bytes(cbytes.data(), cbytes.size());
+  CHECK(nsf2.kind() == CdeKind::NSF);
+  float th_f[2] = {0.2f, -0.3f}, x_f = 0.1f, lp_c1 = 0.0f, lp_c2 = 0.0f;
+  nsf.log_prob(th_f, &x_f, 1, &lp_c1);
+  nsf2.log_prob(th_f, &x_f, 1, &lp_c2);
+  CHECK_NEAR(lp_c1, lp_c2, 1e-12);
+  auto c_trunc = cbytes;
+  c_trunc.pop_back();
+  CHECK_THROWS(CdeModel<float>::from_bytes(c_trunc.data(), c_trunc.size()),
+               std::runtime_error);
+  auto c_trail = cbytes;
+  c_trail.push_back(0x01u);
+  CHECK_THROWS(CdeModel<float>::from_bytes(c_trail.data(), c_trail.size()),
+               std::runtime_error);
+
+  AttnMafEstimator<float> amaf(2, 3, 2, 4, 2, 1, 2, 2, {8}, AttnType::Softmax,
+                               std::vector<float>(9, 0.1f), 1);
+  amaf.init_weights(5u);
+  const auto abytes = amaf.to_bytes();
+  const auto amaf2 = AttnMafEstimator<float>::from_bytes(abytes.data(),
+                                                         abytes.size());
+  std::vector<float> seq(6, 0.25f);
+  float alp1 = 0.0f, alp2 = 0.0f;
+  amaf.log_prob(th_f, seq.data(), 1, &alp1);
+  amaf2.log_prob(th_f, seq.data(), 1, &alp2);
+  CHECK_NEAR(alp1, alp2, 1e-12);
+}
+
+// ===========================================================================
+// 6. Parallel Calibration & MCMC Diagnostics (SBC, HPD, Coverage, R-hat, ESS)
+// ===========================================================================
+
+TEST(diagnostics_parallel_sbc_hpd_coverage_and_mcmc) {
+  PhiloxRng rng(707u, 1u);
+  ProductPrior prior;
+  prior.dims = {PriorSpec1D::box_uniform(-3.0, 3.0, "theta")};
+
+  const int64_t N = 1500;
+  std::vector<double> th(static_cast<size_t>(N));
+  prior.sample_batch(N, 123u, th.data());
+  std::vector<double> x(static_cast<size_t>(N));
+  for (int64_t i = 0; i < N; ++i) {
+    x[static_cast<size_t>(i)] =
+        th[static_cast<size_t>(i)] + 0.4 * rng.normal();
+  }
+
+  NpePosterior post;
+  EstimatorParams ep;
+  ep.n_blocks = 3;
+  ep.hidden_dims = {20, 20};
+  TrainConfig tcfg;
+  tcfg.n_epochs = 70;
+  tcfg.batch_size = 128;
+  tcfg.learning_rate = 5e-3;
+  tcfg.seed = 9u;
+  post.fit(prior, th.data(), x.data(), N, 1, CdeKind::MAF, ep, tcfg);
+
+  const int64_t n_cal = 120;
+  std::vector<double> th_cal(static_cast<size_t>(n_cal));
+  prior.sample_batch(n_cal, 456u, th_cal.data());
+  std::vector<double> x_cal(static_cast<size_t>(n_cal));
+  for (int64_t i = 0; i < n_cal; ++i) {
+    x_cal[static_cast<size_t>(i)] =
+        th_cal[static_cast<size_t>(i)] + 0.4 * rng.normal();
+  }
+
+  // Deterministic SBC ranks across n_threads=1 vs n_threads=4
+  const auto r1 = sbc_ranks_parallel(post, th_cal.data(), x_cal.data(), n_cal,
+                                     99, 77u, 1);
+  const auto r4 = sbc_ranks_parallel(post, th_cal.data(), x_cal.data(), n_cal,
+                                     99, 77u, 4);
+  CHECK(r1 == r4);
+
+  const double levels[2] = {0.5, 0.9};
+  const auto ccov =
+      central_coverage_from_ranks(r1.data(), n_cal, 1, 99, levels, 2);
+  CHECK_NEAR(ccov[0], 0.5, 0.15);
+  CHECK_NEAR(ccov[1], 0.9, 0.12);
+
+  const auto hcov = hpd_coverage_parallel(post, th_cal.data(), x_cal.data(),
+                                          n_cal, levels, 2, 99, 78u, 2);
+  CHECK_NEAR(hcov[0], 0.5, 0.15);
+  CHECK_NEAR(hcov[1], 0.9, 0.12);
+
+  // Shrinkage & z-score on analytical draws
+  std::vector<double> fake_draws(5000);
+  for (double &v : fake_draws) v = 2.0 + 0.5 * rng.normal();
+  const double th_true = 2.0, pstd = 2.0;
+  std::vector<double> shr, zs;
+  shrinkage_zscore(fake_draws.data(), &th_true, &pstd, 1, 5000, 1, shr, zs);
+  CHECK_NEAR(shr[0], 1.0 - 0.25 / 4.0, 0.03);
+  CHECK(std::fabs(zs[0]) < 0.08);
+
+  // R-hat and ESS on AR(1) and shifted/scaled chains
+  const int C = 4, T = 2000;
+  std::vector<double> chains(static_cast<size_t>(C) * T, 0.0);
+  for (int c = 0; c < C; ++c) {
+    for (int t = 1; t < T; ++t) {
+      chains[static_cast<size_t>(c) * T + t] =
+          0.9 * chains[static_cast<size_t>(c) * T + t - 1] + rng.normal();
+    }
+  }
+  const auto rh_ok = rhat(chains.data(), C, T, 1);
+  const auto eb_ok = ess_bulk(chains.data(), C, T, 1);
+  const auto et_ok = ess_tail(chains.data(), C, T, 1);
+  CHECK(rh_ok[0] < 1.03);
+  const double expected_ess = C * T * (1.0 - 0.9) / (1.0 + 0.9);
+  CHECK_NEAR(eb_ok[0], expected_ess, 0.35 * expected_ess);
+  CHECK(et_ok[0] > 100.0);
+
+  auto shifted = chains;
+  for (int t = 0; t < T; ++t) shifted[static_cast<size_t>(t)] += 8.0;
+  CHECK(rhat(shifted.data(), C, T, 1)[0] > 1.3);
+
+  auto scaled = chains;
+  for (int t = 0; t < T; ++t) scaled[static_cast<size_t>(t)] *= 4.0;
+  CHECK(rhat(scaled.data(), C, T, 1)[0] > 1.1);
+}
+
+TEST(step1_cde_hardening_serde_and_exception_safety) {
+  using namespace tvb::cde;
+  using namespace tvb::infer;
+
+  // 1) Invalid fit(hidden_dims={32, -1}) leaves estimator untrained & uncorrupted.
+  std::vector<float> th_tiny{0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f, 0.7f, -0.8f};
+  std::vector<float> x_tiny{1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, -1.0f, 0.0f,
+                            0.2f, 0.3f, -0.2f, 0.4f, 0.5f, -0.1f, -0.4f, 0.6f};
+  TrainConfig bad_cfg;
+  bad_cfg.hidden_dims = {32, -1};
+  bad_cfg.n_epochs = 2;
+  bad_cfg.batch_size = 4;
+
+  {
+    MdnEstimator<float> mdn(1, 2, 2, {16});
+    CHECK(!mdn.is_trained());
+    CHECK_THROWS(mdn.fit(th_tiny.data(), x_tiny.data(), 8, bad_cfg),
+                 std::invalid_argument);
+    CHECK(!mdn.is_trained());
+    CHECK(mdn.hidden_dims() == std::vector<int>{16});
+    // Also verify invalid set_hidden_dims on an already-trained estimator preserves weights/dims.
+    mdn.init_weights(7u);
+    CHECK(mdn.is_trained());
+    CHECK_THROWS(mdn.set_hidden_dims({32, -1}), std::invalid_argument);
+    CHECK(mdn.is_trained());
+    CHECK(mdn.hidden_dims() == std::vector<int>{16});
+    mdn.set_hidden_dims({12});
+    CHECK(!mdn.is_trained());
+  }
+  {
+    MafEstimator<float> maf(2, 2, 2, {16}, 4);
+    std::vector<float> th2(16u, 0.1f);
+    CHECK_THROWS(maf.fit(th2.data(), x_tiny.data(), 8, bad_cfg),
+                 std::invalid_argument);
+    CHECK(!maf.is_trained());
+    CHECK(maf.hidden_dims() == std::vector<int>{16});
+  }
+  {
+    NsfEstimator<float> nsf(2, 2, 2, {16}, 4, 4);
+    std::vector<float> th2(16u, 0.1f);
+    CHECK_THROWS(nsf.fit(th2.data(), x_tiny.data(), 8, bad_cfg),
+                 std::invalid_argument);
+    CHECK(!nsf.is_trained());
+    CHECK(nsf.hidden_dims() == std::vector<int>{16});
+  }
+  {
+    AttnMafEstimator<float> amaf(2, 2, 2, 8, 2, 1, 2, 2, {16});
+    std::vector<float> th2(16u, 0.1f);
+    std::vector<float> x_seq(32u, 0.2f);
+    CHECK_THROWS(amaf.fit(th2.data(), x_seq.data(), 8, bad_cfg),
+                 std::invalid_argument);
+    CHECK(!amaf.is_trained());
+  }
+
+  // 2) TVBC & TVBN adversarial header, overflow, state, and kind checks.
+  auto patch_i32 = [](std::vector<uint8_t> &b, size_t off, int32_t v) {
+    uint32_t u = static_cast<uint32_t>(v);
+    for (int i = 0; i < 4; ++i) b[off + static_cast<size_t>(i)] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+  };
+  auto patch_u32 = [](std::vector<uint8_t> &b, size_t off, uint32_t u) {
+    for (int i = 0; i < 4; ++i) b[off + static_cast<size_t>(i)] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+  };
+
+  MdnEstimator<float> mdn_ok(1, 2, 2, {8});
+  mdn_ok.init_weights(11u);
+  const auto mdn_bytes = mdn_ok.to_bytes();
+  {
+    auto bad = mdn_bytes;
+    patch_i32(bad, 12u, 70000);  // param_dim > 65536
+    CHECK_THROWS(CdeModel<float>::from_bytes(bad.data(), bad.size()),
+                 std::runtime_error);
+  }
+  {
+    auto bad = mdn_bytes;
+    patch_i32(bad, 20u, 1);  // unexpected seq_len for MDN
+    CHECK_THROWS(CdeModel<float>::from_bytes(bad.data(), bad.size()),
+                 std::runtime_error);
+  }
+  {
+    auto bad = mdn_bytes;
+    patch_i32(bad, 36u, 70000);  // mdn.K > 65536
+    CHECK_THROWS(CdeModel<float>::from_bytes(bad.data(), bad.size()),
+                 std::runtime_error);
+  }
+
+  AttnMafEstimator<float> amaf_ok(2, 2, 3, 8, 2, 1, 2, 2, {8});
+  amaf_ok.init_weights(13u);
+  const auto amaf_bytes = amaf_ok.to_bytes();
+  {
+    // Mutate nested flow TVBC header is_trained=0 while outer is_trained=1.
+    auto bad = amaf_bytes;
+    size_t nested_off = 0u;
+    for (size_t i = 36u; i + 36u <= bad.size(); ++i) {
+      if (bad[i] == 'T' && bad[i + 1] == 'V' && bad[i + 2] == 'B' &&
+          bad[i + 3] == 'C') {
+        nested_off = i;
+        break;
+      }
+    }
+    CHECK(nested_off > 0u);
+    patch_u32(bad, nested_off + 32u, 0u);
+    CHECK_THROWS(CdeModel<float>::from_bytes(bad.data(), bad.size()),
+                 std::runtime_error);
+  }
+  {
+    auto bad = amaf_bytes;
+    patch_i32(bad, 16u, 999);  // feature_dim != seq_len * token_dim
+    CHECK_THROWS(CdeModel<float>::from_bytes(bad.data(), bad.size()),
+                 std::runtime_error);
+  }
+
+  // Synthesize TVBN blobs for Standardizer & NpePosterior::from_bytes hardening.
+  auto make_tvbn_blob = [](const ProductPrior &pr, const Standardizer &sc,
+                           uint32_t ens_sz, int64_t n_train,
+                           const std::vector<std::vector<uint8_t>> &members) {
+    std::vector<uint8_t> out;
+    out.push_back('T');
+    out.push_back('V');
+    out.push_back('B');
+    out.push_back('N');
+    serde_detail::append_u32(out, 1u);
+    pr.serialize_into(out);
+    sc.serialize_into(out);
+    serde_detail::append_u32(out, ens_sz);
+    serde_detail::append_i64(out, n_train);
+    for (const auto &mb : members) {
+      serde_detail::append_u64(out, static_cast<uint64_t>(mb.size()));
+      out.insert(out.end(), mb.begin(), mb.end());
+    }
+    return out;
+  };
+
+  ProductPrior pr1;
+  pr1.dims = {PriorSpec1D::normal(0.0, 1.0, "p", ParamTransformKind::Identity)};
+  Standardizer sc1;
+  sc1.param_dim = 1;
+  sc1.feature_dim = 2;
+  sc1.theta_mean = {0.0};
+  sc1.theta_std = {1.0};
+  sc1.x_mean = {0.0, 0.0};
+  sc1.x_std = {1.0, 1.0};
+
+  // n_train <= 0 rejected
+  {
+    auto b = make_tvbn_blob(pr1, sc1, 1u, 0, {mdn_bytes});
+    CHECK_THROWS(NpePosterior::from_bytes(b.data(), b.size()),
+                 std::runtime_error);
+  }
+  // untrained member rejected
+  {
+    MdnEstimator<float> mdn_un(1, 2, 2, {8});
+    auto b = make_tvbn_blob(pr1, sc1, 1u, 10, {mdn_un.to_bytes()});
+    CHECK_THROWS(NpePosterior::from_bytes(b.data(), b.size()),
+                 std::runtime_error);
+  }
+  // mixed CdeKind members rejected
+  {
+    MafEstimator<float> maf1(1, 2, 2, {8}, 0);
+    maf1.init_weights(3u);
+    auto b = make_tvbn_blob(pr1, sc1, 2u, 10, {mdn_bytes, maf1.to_bytes()});
+    CHECK_THROWS(NpePosterior::from_bytes(b.data(), b.size()),
+                 std::runtime_error);
+  }
+  // token_mode=false with AttnMAF rejected
+  {
+    ProductPrior pr2;
+    pr2.dims = {PriorSpec1D::normal(0.0, 1.0, "a", ParamTransformKind::Identity),
+                PriorSpec1D::normal(0.0, 1.0, "b", ParamTransformKind::Identity)};
+    Standardizer sc_nt;
+    sc_nt.param_dim = 2;
+    sc_nt.feature_dim = 6;
+    sc_nt.token_mode = false;
+    sc_nt.theta_mean = {0.0, 0.0};
+    sc_nt.theta_std = {1.0, 1.0};
+    sc_nt.x_mean.assign(6u, 0.0);
+    sc_nt.x_std.assign(6u, 1.0);
+    auto b1 = make_tvbn_blob(pr2, sc_nt, 1u, 10, {amaf_bytes});
+    CHECK_THROWS(NpePosterior::from_bytes(b1.data(), b1.size()),
+                 std::runtime_error);
+
+    // token_mode=true with non-AttnMAF rejected
+    Standardizer sc_tok = sc_nt;
+    sc_tok.token_mode = true;
+    sc_tok.seq_len = 2;
+    sc_tok.token_dim = 3;
+    sc_tok.x_mean = {0.0, 0.0, 0.0};
+    sc_tok.x_std = {1.0, 1.0, 1.0};
+    MafEstimator<float> maf6(2, 6, 2, {8}, 0);
+    maf6.init_weights(5u);
+    auto b2 = make_tvbn_blob(pr2, sc_tok, 1u, 10, {maf6.to_bytes()});
+    CHECK_THROWS(NpePosterior::from_bytes(b2.data(), b2.size()),
+                 std::runtime_error);
+
+    // token_mode=true with seq_len/token_dim swapped (3,2 vs 2,3) rejected
+    Standardizer sc_swap = sc_tok;
+    sc_swap.seq_len = 3;
+    sc_swap.token_dim = 2;
+    sc_swap.x_mean = {0.0, 0.0};
+    sc_swap.x_std = {1.0, 1.0};
+    auto b3 = make_tvbn_blob(pr2, sc_swap, 1u, 10, {amaf_bytes});
+    CHECK_THROWS(NpePosterior::from_bytes(b3.data(), b3.size()),
+                 std::runtime_error);
+
+    // Invalid Standardizer fields (negative min_std, NaN theta_mean, non-zero seq_len when !token_mode)
+    Standardizer sc_bad = sc_nt;
+    sc_bad.min_std = -1.0;
+    auto b4 = make_tvbn_blob(pr2, sc_bad, 1u, 10, {maf6.to_bytes()});
+    CHECK_THROWS(NpePosterior::from_bytes(b4.data(), b4.size()),
+                 std::runtime_error);
+
+    Standardizer sc_bad2 = sc_nt;
+    sc_bad2.theta_mean[0] = std::numeric_limits<double>::quiet_NaN();
+    auto b5 = make_tvbn_blob(pr2, sc_bad2, 1u, 10, {maf6.to_bytes()});
+    CHECK_THROWS(NpePosterior::from_bytes(b5.data(), b5.size()),
+                 std::runtime_error);
+
+    Standardizer sc_bad3 = sc_nt;
+    sc_bad3.seq_len = 2;
+    auto b6 = make_tvbn_blob(pr2, sc_bad3, 1u, 10, {maf6.to_bytes()});
+    CHECK_THROWS(NpePosterior::from_bytes(b6.data(), b6.size()),
+                 std::runtime_error);
+  }
+}
+
+TEST(step1_numerics_attention_ensemble_and_diagnostics) {
+  using namespace tvb::cde;
+  using namespace tvb::infer;
+
+  // 1) parallel_for_index worker exception rethrow.
+  CHECK_THROWS(infer_detail::parallel_for_index(
+                   16, 4,
+                   [](int64_t i) {
+                     if (i == 5) throw std::runtime_error("worker_boom");
+                   }),
+               std::runtime_error);
+
+  // 2) AttnEncoder<float> AttnType::Linear with extreme negative tokens (-30f, -60f)
+  //    must produce finite outputs and finite gradients in forward + backward.
+  {
+    AttnEncoder<float> enc(4, 3, 8, 2, 1, 2, AttnType::Linear);
+    PhiloxRng rng(91u, 1u);
+    enc.init(rng);
+    for (float val : {-30.0f, -60.0f}) {
+      std::vector<float> tokens(2u * 4u * 3u, val);
+      std::vector<float> ctx(2u * 8u, 0.0f);
+      AttnEncoder<float>::Cache cache;
+      enc.forward(2, tokens.data(), ctx.data(), cache);
+      for (float c : ctx) CHECK(std::isfinite(c));
+
+      std::vector<float *> pptrs;
+      std::vector<size_t> psizes;
+      enc.collect_params(pptrs, psizes);
+      std::vector<std::vector<float>> gbuf(pptrs.size());
+      std::vector<float *> gptrs(pptrs.size());
+      for (size_t i = 0; i < pptrs.size(); ++i) {
+        gbuf[i].assign(psizes[i], 0.0f);
+        gptrs[i] = gbuf[i].data();
+      }
+      std::vector<float> bar_ctx(2u * 8u, 1.0f);
+      std::vector<float> bar_tok(tokens.size(), 0.0f);
+      enc.backward(cache, bar_ctx.data(), gptrs, bar_tok.data(), true);
+      for (float g : bar_tok) CHECK(std::isfinite(g));
+      for (const auto &gv : gbuf) {
+        for (float g : gv) CHECK(std::isfinite(g));
+      }
+    }
+  }
+
+  // 3) -inf rows in log_softmax_rows, softmax_rows, MdnEstimator backward, and Jacobi NaN safety.
+  {
+    const float inf = std::numeric_limits<float>::infinity();
+    std::vector<float> in{-inf, -inf, -inf, 0.0f, 1.0f, -inf};
+    std::vector<float> lp(6u), p(6u);
+    linalg::log_softmax_rows<float>(2, 3, in.data(), lp.data(), p.data());
+    CHECK_NEAR(p[0], 1.0f / 3.0f, 1e-6);
+    CHECK_NEAR(p[1], 1.0f / 3.0f, 1e-6);
+    CHECK_NEAR(p[2], 1.0f / 3.0f, 1e-6);
+    CHECK(p[5] == 0.0f);
+
+    std::vector<float> p2(6u);
+    linalg::softmax_rows<float>(2, 3, in.data(), p2.data());
+    CHECK_NEAR(p2[0], 1.0f / 3.0f, 1e-6);
+    CHECK(std::isfinite(p2[3]) && p2[5] == 0.0f);
+
+    // MdnEstimator extreme outlier theta -> all components log_joint = -inf -> no NaN in grads!
+    MdnEstimator<float> mdn(1, 1, 3, {8});
+    mdn.init_weights(17u);
+    float th_far = 1e15f;
+    float x_zero = 0.0f;
+    float lp_out = 0.0f, gth_out = 0.0f;
+    mdn.log_prob_and_grad_theta(&th_far, &x_zero, 1, &lp_out, &gth_out);
+    CHECK(!std::isnan(gth_out));
+
+    // symmetric_jacobi_eigen_desc on NaN matrix must not invoke UB or crash comparator.
+    double nan_v = std::numeric_limits<double>::quiet_NaN();
+    double A[9] = {nan_v, 0.1, 0.2, 0.1, 2.0, 0.3, 0.2, 0.3, 1.0};
+    double evals[3]{}, evecs[9]{};
+    linalg::symmetric_jacobi_eigen_desc(3, A, evals, evecs);
+    CHECK(std::isnan(evals[2]));
+  }
+
+  // 4) Ensemble M=4, n_samples=1 uniformity across seeds (fixes rem bias).
+  {
+    const double centers[4] = {-9.0, -3.0, 3.0, 9.0};
+    std::vector<std::vector<uint8_t>> mblobs(4u);
+    for (int m = 0; m < 4; ++m) {
+      MdnEstimator<float> est(1, 1, 1, {8});
+      std::vector<float> th(48u, static_cast<float>(centers[m]));
+      std::vector<float> xv(48u, 0.0f);
+      TrainConfig cfg;
+      cfg.n_epochs = 120;
+      cfg.batch_size = 48;
+      cfg.learning_rate = 0.05;
+      cfg.patience = 120;
+      cfg.seed = 100u + static_cast<uint64_t>(m);
+      est.fit(th.data(), xv.data(), 48, cfg);
+      mblobs[static_cast<size_t>(m)] = est.to_bytes();
+    }
+    std::vector<uint8_t> tvbn;
+    tvbn.push_back('T');
+    tvbn.push_back('V');
+    tvbn.push_back('B');
+    tvbn.push_back('N');
+    serde_detail::append_u32(tvbn, 1u);
+    ProductPrior pr;
+    pr.dims = {PriorSpec1D::normal(0.0, 1.0, "p", ParamTransformKind::Identity)};
+    pr.serialize_into(tvbn);
+    Standardizer sc;
+    sc.param_dim = 1;
+    sc.feature_dim = 1;
+    sc.theta_mean = {0.0};
+    sc.theta_std = {1.0};
+    sc.x_mean = {0.0};
+    sc.x_std = {1.0};
+    sc.serialize_into(tvbn);
+    serde_detail::append_u32(tvbn, 4u);
+    serde_detail::append_i64(tvbn, 48);
+    for (const auto &mb : mblobs) {
+      serde_detail::append_u64(tvbn, static_cast<uint64_t>(mb.size()));
+      tvbn.insert(tvbn.end(), mb.begin(), mb.end());
+    }
+    auto post = NpePosterior::from_bytes(tvbn.data(), tvbn.size());
+
+    // NpePosterior::grad_log_prob with extreme theta -> lse == -inf fallback to finite grad / zero NaN.
+    double th_ext = 1e15;
+    double x0 = 0.0, g_ext = 0.0;
+    post.grad_log_prob(&th_ext, &x0, 1, true, &g_ext);
+    CHECK(!std::isnan(g_ext));
+
+    int counts[4] = {0, 0, 0, 0};
+    for (uint64_t seed = 0u; seed < 64u; ++seed) {
+      double draw = 0.0;
+      post.sample(&x0, 1, 1, seed, &draw);
+      int best_m = 0;
+      double best_d = std::fabs(draw - centers[0]);
+      for (int m = 1; m < 4; ++m) {
+        const double dm = std::fabs(draw - centers[m]);
+        if (dm < best_d) {
+          best_d = dm;
+          best_m = m;
+        }
+      }
+      counts[best_m] += 1;
+    }
+    for (int m = 0; m < 4; ++m) CHECK(counts[m] > 0);
+  }
+
+  // 5) rhat/ess_bulk/ess_tail with n_draws < 4, finite bulk + NaN tail, and shrinkage_zscore clamping.
+  {
+    std::vector<double> ch_short(2u * 3u, 1.0);
+    for (int nd = 1; nd <= 3; ++nd) {
+      CHECK(std::isnan(rhat(ch_short.data(), 2, nd, 1)[0]));
+      CHECK(std::isnan(ess_bulk(ch_short.data(), 2, nd, 1)[0]));
+      CHECK(std::isnan(ess_tail(ch_short.data(), 2, nd, 1)[0]));
+    }
+    CHECK_THROWS(rhat(ch_short.data(), 2, 0, 1), std::invalid_argument);
+    CHECK_THROWS(ess_bulk(nullptr, 2, 4, 1), std::invalid_argument);
+    CHECK_THROWS(ess_tail(ch_short.data(), 0, 4, 1), std::invalid_argument);
+
+    // Symmetric two-value chains: |x - med| is identically 1.0 (tail NaN), while bulk split halves vary.
+    std::vector<double> ch_bt{
+        -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0,
+        -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0};
+    const auto r_bt = rhat(ch_bt.data(), 2, 8, 1);
+    CHECK(std::isfinite(r_bt[0]));
+
+    // Zero posterior variance and zero prior std must clamp cleanly to 1e-12.
+    std::vector<double> const_samps(5u, 2.0);
+    double th_true = 2.0, pstd = 0.0;
+    std::vector<double> shr, zs;
+    shrinkage_zscore(const_samps.data(), &th_true, &pstd, 1, 5, 1, shr, zs);
+    CHECK(std::isfinite(shr[0]) && std::isfinite(zs[0]));
+    CHECK_NEAR(zs[0], 0.0, 1e-12);
+    CHECK_THROWS(shrinkage_zscore(nullptr, &th_true, &pstd, 1, 5, 1, shr, zs),
+                 std::invalid_argument);
+    double lvl = 0.9;
+    CHECK_THROWS(central_coverage(const_samps.data(), nullptr, 1, 5, 1, &lvl, 1),
+                 std::invalid_argument);
+    CHECK_THROWS(central_coverage_from_ranks(nullptr, 1, 1, 5, &lvl, 1),
+                 std::invalid_argument);
+  }
+
+  // 6) rqs_backward_scalar boundary knot safety (xi = 0 and xi = 1).
+  {
+    rqs_detail::RqsParams1D<double> cfg;
+    cfg.K = 4;
+    cfg.tail_bound = 2.0;
+    std::vector<double> raw(static_cast<size_t>(3 * cfg.K - 1), 0.0);
+    std::vector<double> braw(raw.size(), 0.0);
+    std::vector<double> pw, ph, W, H, xk, yk, dk, sig_s;
+    for (double x_b : {-2.0, -1.0, 0.0, 1.0, 2.0}) {
+      double bx = 0.0;
+      rqs_detail::rqs_backward_scalar(x_b, raw.data(), cfg, 1.0, 0.5, bx,
+                                      braw.data(), pw, ph, W, H, xk, yk, dk,
+                                      sig_s);
+      CHECK(std::isfinite(bx));
+      for (double v : braw) CHECK(std::isfinite(v));
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  int passed = 0;
+  for (const auto &tc : registry()) {
+    const int before = g_failures;
+    tc.fn();
+    if (g_failures == before) {
+      std::cout << "[PASS] " << tc.name << "\n";
+      ++passed;
+    } else {
+      std::cerr << "[FAIL] " << tc.name << "\n";
+    }
+  }
+  std::cout << passed << "/" << registry().size() << " tests passed";
+  if (g_failures > 0) {
+    std::cout << " (" << g_failures << " assertion failures)";
+  }
+  std::cout << "\n";
+  return (g_failures == 0) ? 0 : 1;
+}

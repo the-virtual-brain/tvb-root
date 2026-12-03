@@ -1,0 +1,1305 @@
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Prior distributions with smooth unconstrained bijections, analytical
+derivatives, deterministic sampling, JSON serialization, and ``_cpp.infer``
+conversion for TVB Simulation-Based Inference.
+
+Parameter space convention:
+    All prior distributions operate on **prior-support space** ``theta``
+    (stored in ``SimulationBank.theta`` and ``PosteriorResult.samples``).
+    When a prior specifies a non-identity ``transform`` (e.g. ``"exp"`` or
+    ``"softplus"``), simulator evaluations receive ``prior.apply_transform(...)``
+    (or ``prior.apply_transform_batch(...)`` for 2D batches) while inference,
+    densities, and bijections remain defined directly over ``theta``.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+from scipy import special, stats
+
+__all__ = [
+    "BoxUniform",
+    "Gamma",
+    "LogNormal",
+    "Normal",
+    "TruncatedNormal",
+    "ProductPrior",
+    "prior_from_dict",
+]
+
+_VALID_TRANSFORMS = ("identity", "exp", "softplus")
+_HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
+
+
+def _get_cpp_infer():
+    try:
+        from tvb.simulator.backend.cpp import _cpp
+
+        return getattr(_cpp, "infer", None)
+    except Exception:
+        return None
+
+
+def _normalize_transform(t: Optional[str]) -> str:
+    if t is None:
+        return "identity"
+    s = str(t).strip().lower()
+    if s not in _VALID_TRANSFORMS:
+        raise ValueError(
+            f"Unsupported parameter transform {t!r}; expected one of {_VALID_TRANSFORMS}."
+        )
+    return s
+
+
+def _normalize_names(
+    dim: int,
+    name: Optional[str] = None,
+    names: Optional[Sequence[str]] = None,
+    prefix: str = "theta",
+) -> List[str]:
+    if names is not None:
+        out = [str(n) for n in names]
+        if len(out) != dim:
+            raise ValueError(f"Expected {dim} parameter names, got {len(out)}.")
+        return out
+    if name is not None:
+        if dim == 1:
+            return [str(name)]
+        return [f"{name}_{i}" for i in range(dim)]
+    if dim == 1:
+        return [f"{prefix}_0"]
+    return [f"{prefix}_{i}" for i in range(dim)]
+
+
+def _normalize_transforms(
+    dim: int,
+    transform: Optional[str] = None,
+    transforms: Optional[Sequence[str]] = None,
+) -> List[str]:
+    if transforms is not None:
+        if isinstance(transforms, str):
+            return [_normalize_transform(transforms)] * dim
+        out = [_normalize_transform(t) for t in transforms]
+        if len(out) != dim:
+            raise ValueError(f"Expected {dim} parameter transforms, got {len(out)}.")
+        return out
+    return [_normalize_transform(transform)] * dim
+
+
+def _apply_transform_1d(kind: str, vals: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vals, dtype=np.float64)
+    if kind == "identity":
+        return arr
+    if kind == "exp":
+        return np.exp(arr)
+    if kind == "softplus":
+        return np.where(arr > 32.0, arr, np.where(arr < -32.0, np.exp(arr), np.log1p(np.exp(np.minimum(arr, 32.0)))))
+    raise ValueError(f"Unsupported transform kind {kind!r}.")
+
+
+def _log_norm_cdf_diff(alpha: float, beta: float) -> float:
+    """Numerically stable ``log(Phi(beta) - Phi(alpha))`` matching ``tvb_priors.hpp``."""
+    if not (alpha < beta):
+        return -np.inf
+    if alpha >= 0.0:
+        diff = 0.5 * (math.erfc(alpha * math.sqrt(0.5)) - math.erfc(beta * math.sqrt(0.5)))
+    elif beta <= 0.0:
+        diff = 0.5 * (math.erfc(-beta * math.sqrt(0.5)) - math.erfc(-alpha * math.sqrt(0.5)))
+    else:
+        diff = 0.5 * (math.erf(beta * math.sqrt(0.5)) - math.erf(alpha * math.sqrt(0.5)))
+    if diff > 1e-300 and math.isfinite(diff):
+        return math.log(diff)
+    a, b = (alpha, beta) if alpha <= 0.0 else (-beta, -alpha)
+    lcb = float(special.log_ndtr(b))
+    lca = float(special.log_ndtr(a))
+    if not math.isfinite(lcb):
+        return -np.inf
+    delta = (lca - lcb) if math.isfinite(lca) else -np.inf
+    if delta >= 0.0:
+        return -np.inf
+    if delta > -1e-12:
+        return lcb + math.log(max(1e-300, -math.expm1(delta)))
+    return lcb + math.log1p(-math.exp(delta))
+
+
+def _sample_truncnorm_1d_numpy(
+    mu: float,
+    sigma: float,
+    low: float,
+    high: float,
+    alpha: float,
+    beta: float,
+    n: int,
+    rng,
+) -> np.ndarray:
+    """Draw ``n`` samples from scalar N(mu, sigma^2) truncated to ``[low, high]``."""
+    if n <= 0:
+        return np.empty(0, dtype=np.float64)
+    flip = alpha > 0.0
+    if flip:
+        alpha, beta = -beta, -alpha
+    log_mass = _log_norm_cdf_diff(alpha, beta)
+    if log_mass >= -14.0:
+        pa = float(special.ndtr(alpha))
+        mass = math.exp(log_mass)
+        u = rng.uniform(0.0, 1.0, size=n)
+        p = np.clip(pa + u * mass, 1e-300, 1.0 - 1e-16)
+        z = np.clip(special.ndtri(p), alpha, beta)
+    else:
+        neg_flipped = beta <= 0.0
+        a_pos = -beta if neg_flipped else 0.0
+        b_pos = -alpha if neg_flipped else beta
+        z = np.empty(n, dtype=np.float64)
+        filled = 0
+        max_rounds = 10000
+        if a_pos > 0.0:
+            w = b_pos - a_pos
+            if w > 2.0:
+                a_star = 0.5 * (a_pos + math.hypot(a_pos, 2.0))
+                rnd = 0
+                while filled < n and rnd < max_rounds:
+                    rnd += 1
+                    batch = max(64, (n - filled) * 2)
+                    u1 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
+                    u2 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
+                    cand = a_pos - np.log(u1) / a_star
+                    diff = cand - a_star
+                    acc = (cand <= b_pos) & (np.log(u2) <= -0.5 * diff * diff)
+                    vals = cand[acc]
+                    take = min(vals.size, n - filled)
+                    if take > 0:
+                        z[filled : filled + take] = -vals[:take] if neg_flipped else vals[:take]
+                        filled += take
+                if filled < n:
+                    raise RuntimeError("TruncatedNormal: exceeded Robert rejection iterations.")
+            else:
+                e_m_aw = math.expm1(-a_pos * w)
+                rnd = 0
+                while filled < n and rnd < max_rounds:
+                    rnd += 1
+                    batch = max(64, (n - filled) * 2)
+                    u1 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
+                    u2 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
+                    if e_m_aw == 0.0:
+                        t = u1 * w
+                    else:
+                        t = np.minimum(w, -np.log1p(u1 * e_m_aw) / a_pos)
+                    acc = np.log(u2) <= -0.5 * t * t
+                    cand = a_pos + t[acc]
+                    take = min(cand.size, n - filled)
+                    if take > 0:
+                        z[filled : filled + take] = -cand[:take] if neg_flipped else cand[:take]
+                        filled += take
+                if filled < n:
+                    mid = a_pos + 0.5 * w
+                    z[filled:] = -mid if neg_flipped else mid
+        else:
+            z_mode = (
+                0.0
+                if (alpha <= 0.0 <= beta)
+                else (alpha if abs(alpha) < abs(beta) else beta)
+            )
+            log_pmax = -0.5 * z_mode * z_mode
+            rnd = 0
+            while filled < n and rnd < max_rounds:
+                rnd += 1
+                batch = max(64, (n - filled) * 2)
+                u1 = rng.uniform(0.0, 1.0, size=batch)
+                u2 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
+                cand = alpha + (beta - alpha) * u1
+                acc = np.log(u2) <= (-0.5 * cand * cand - log_pmax)
+                vals = cand[acc]
+                take = min(vals.size, n - filled)
+                if take > 0:
+                    z[filled : filled + take] = vals[:take]
+                    filled += take
+            if filled < n:
+                z[filled:] = 0.5 * (alpha + beta)
+    if flip:
+        z = -z
+    return np.clip(mu + sigma * z, np.nextafter(low, high), np.nextafter(high, low))
+
+
+def _truncnorm_far_tail_logpdf_1d(
+    z: np.ndarray,
+    sigma: float,
+    alpha: float,
+    beta: float,
+) -> np.ndarray:
+    """Asymptotic Mills-ratio log-density fallback matching ``tvb_priors.hpp``."""
+    flip = alpha > 0.0
+    a = -beta if flip else alpha
+    b = -alpha if flip else beta
+    z_f = -z if flip else z
+    if not (a < b < -10.0):
+        return np.full(z.shape, -np.inf, dtype=np.float64)
+    diff_zb = 0.5 * (b - z_f) * (z_f + b)
+    inv_b = 1.0 / b
+    inv_b2 = inv_b * inv_b
+    mb = max(1e-300, 1.0 - inv_b2 * (1.0 - inv_b2 * (3.0 - inv_b2 * 15.0)))
+    inv_a = 1.0 / a
+    inv_a2 = inv_a * inv_a
+    ma = max(1e-300, 1.0 - inv_a2 * (1.0 - inv_a2 * (3.0 - inv_a2 * 15.0)))
+    diff_ab = 0.5 * (b - a) * (a + b)
+    log_sub = 0.0
+    if math.isfinite(diff_ab) and diff_ab > -745.0:
+        log_term = diff_ab + math.log((b / a) * (ma / mb))
+        if log_term >= 0.0:
+            return np.full(z.shape, -np.inf, dtype=np.float64)
+        if log_term > -1e-12:
+            log_sub = math.log(max(1e-300, -math.expm1(log_term)))
+        else:
+            log_sub = math.log1p(-math.exp(log_term))
+    out = -math.log(sigma) + diff_zb + math.log(-b) - math.log(mb) - log_sub
+    return np.where(np.isfinite(diff_zb), out, -np.inf)
+
+
+def _clamp_strict_open(x: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarray:
+    """Clamp values strictly inside ``(low, high)`` in float64."""
+    lo_next = np.nextafter(low, high)
+    hi_next = np.nextafter(high, low)
+    return np.clip(x, lo_next, hi_next)
+
+
+class _PriorBase:
+    """
+    Base interface shared by 1D (``Prior1D``) and heterogeneous ``ProductPrior``.
+
+    All densities, support checks, bijections, ``SimulationBank.theta``, and
+    ``PosteriorResult.samples`` operate in **prior-support space** ``theta``.
+    Simulator parameter overrides are mapped via :meth:`apply_transform` /
+    :meth:`apply_transform_batch` right before executing forward simulations.
+    """
+
+    dim: int
+    names: List[str]
+    transforms: List[str]
+
+    def _check_shape(self, arr, name: str = "theta") -> Tuple[np.ndarray, bool]:
+        a = np.asarray(arr, dtype=np.float64)
+        if a.ndim == 0:
+            if self.dim != 1:
+                raise ValueError(
+                    f"Scalar {name} is only valid for dim=1 priors, got dim={self.dim}."
+                )
+            return a.reshape(1, 1), True
+        is_1d = a.ndim == 1
+        if is_1d:
+            if a.shape[0] != self.dim:
+                raise ValueError(
+                    f"1D {name} length ({a.shape[0]}) must match prior.dim ({self.dim})."
+                )
+            return a.reshape(1, self.dim), True
+        if a.ndim == 2:
+            if a.shape[1] != self.dim:
+                raise ValueError(
+                    f"{name}.shape[1] ({a.shape[1]}) must match prior.dim ({self.dim})."
+                )
+            return a, False
+        raise ValueError(f"{name} must be 1D (D,) or 2D (N, D), got shape {a.shape}.")
+
+    def to_unbounded(self, theta):
+        """Alias for :meth:`to_unconstrained`."""
+        return self.to_unconstrained(theta)
+
+    def from_unbounded(self, u):
+        """Alias for :meth:`from_unconstrained`."""
+        return self.from_unconstrained(u)
+
+    def _apply_transform_2d(self, th2: np.ndarray) -> np.ndarray:
+        out = np.empty_like(th2, dtype=np.float64)
+        for j, tk in enumerate(self.transforms):
+            out[:, j] = _apply_transform_1d(tk, th2[:, j])
+        return out
+
+    def apply_transform(self, theta):
+        """
+        Map prior-support parameters ``theta`` to physical simulator overrides.
+
+        ``SimulationBank.theta`` and ``PosteriorResult.samples`` always remain
+        in prior-support space; this transform is applied only when populating
+        simulator overrides.
+        """
+        arr = np.asarray(theta, dtype=np.float64)
+        th2, was_1d = self._check_shape(arr, "theta")
+        out = self._apply_transform_2d(th2)
+        if arr.ndim == 0:
+            return float(out[0, 0])
+        return out[0] if was_1d else out
+
+    def apply_transform_batch(self, theta) -> np.ndarray:
+        """
+        Batch transform mapping ``theta`` of shape ``(N, dim)`` (or ``(dim,)``)
+        in prior-support space to physical simulator overrides of shape ``(N, dim)``.
+        """
+        th2, _ = self._check_shape(theta, "theta")
+        return self._apply_transform_2d(th2)
+
+    def _resolve_rng_or_seed(self, seed=None, rng=None):
+        if rng is not None:
+            return rng, None
+        if isinstance(seed, (np.random.RandomState, np.random.Generator)):
+            return seed, None
+        if seed is None:
+            return None, 42
+        return None, int(seed)
+
+    def sample(self, n: int, seed: Union[int, np.random.RandomState, np.random.Generator, None] = None, *, rng=None):
+        """Draw ``(n, dim)`` samples from the prior."""
+        n_int = int(n)
+        if n_int < 0:
+            raise ValueError(f"n must be >= 0, got {n_int}.")
+        rng_obj, seed_int = self._resolve_rng_or_seed(seed=seed, rng=rng)
+        if rng_obj is None:
+            cpp_inf = _get_cpp_infer()
+            if cpp_inf is not None:
+                return np.asarray(self.to_cpp().sample(n_int, int(seed_int)), dtype=np.float64)
+            rng_obj = np.random.default_rng(int(seed_int))
+        return self._sample_numpy(n_int, rng_obj)
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        raise NotImplementedError
+
+    def _to_cpp_specs(self) -> list:
+        raise NotImplementedError
+
+    def to_cpp(self):
+        """Convert this prior into a C++ ``_cpp.infer.ProductPrior``."""
+        cpp_inf = _get_cpp_infer()
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        return cpp_inf.ProductPrior(self._to_cpp_specs())
+
+    def _to_spec_dicts(self) -> List[dict]:
+        raise NotImplementedError
+
+    def to_dict(self) -> dict:
+        """Serialize this prior into a JSON-compatible dictionary."""
+        return {
+            "kind": "ProductPrior",
+            "dim": int(self.dim),
+            "names": list(self.names),
+            "transforms": list(self.transforms),
+            "dims": self._to_spec_dicts(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict):
+        """Reconstruct a prior from :meth:`to_dict` output."""
+        return prior_from_dict(data)
+
+
+class BoxUniform(_PriorBase):
+    """Independent uniform prior on ``[low, high]`` with logit unconstrained bijection."""
+
+    def __init__(
+        self,
+        low,
+        high,
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.low = np.asarray(low, dtype=np.float64).reshape(-1)
+        self.high = np.asarray(high, dtype=np.float64).reshape(-1)
+        if self.low.shape != self.high.shape or self.low.size == 0:
+            raise ValueError("low and high must be non-empty arrays with the same shape.")
+        if np.any(~np.isfinite(self.low)) or np.any(~np.isfinite(self.high)) or np.any(self.high <= self.low):
+            raise ValueError("BoxUniform requires finite low < high in every dimension.")
+        self.dim = int(self.low.size)
+        self.names = _normalize_names(self.dim, names=names)
+        self.transforms = _normalize_transforms(self.dim, transforms=transforms)
+
+    @property
+    def mean(self) -> np.ndarray:
+        return 0.5 * (self.low + self.high)
+
+    @property
+    def std(self) -> np.ndarray:
+        return (self.high - self.low) / math.sqrt(12.0)
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        if strict:
+            ok = np.all((th2 > self.low) & (th2 < self.high) & np.isfinite(th2), axis=-1)
+        else:
+            ok = np.all((th2 >= self.low) & (th2 <= self.high) & np.isfinite(th2), axis=-1)
+        return bool(ok[0]) if was_single else ok
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        return rng.uniform(self.low, self.high, size=(n, self.dim)).astype(np.float64)
+
+    def log_prob(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        inside = self.in_support(th2, strict=False)
+        lp_val = -float(np.sum(np.log(self.high - self.low)))
+        return np.where(inside, lp_val, -np.inf)
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        out = np.where(ok[:, None], np.zeros_like(th2, dtype=np.float64), np.nan)
+        return out[0] if was_1d else out
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        if np.any((th2 < self.low) | (th2 > self.high) | ~np.isfinite(th2)):
+            raise ValueError("BoxUniform.to_unconstrained: theta outside support [low, high].")
+        th_c = _clamp_strict_open(th2, self.low, self.high)
+        u = np.log(th_c - self.low) - np.log(self.high - th_c)
+        return u[0] if was_1d else u
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        s = special.expit(u2)
+        th = _clamp_strict_open(self.low + (self.high - self.low) * s, self.low, self.high)
+        return th[0] if was_1d else th
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = (self.high - self.low) / ((th2 - self.low) * (self.high - th2))
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        th_c = _clamp_strict_open(th2, self.low, self.high)
+        val = np.sum(
+            np.log(self.high - self.low)
+            - np.log(th_c - self.low)
+            - np.log(self.high - th_c),
+            axis=-1,
+        )
+        return np.where(ok, val, np.nan)
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -1.0 / (th2 - self.low) + 1.0 / (self.high - th2)
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def _to_cpp_specs(self) -> list:
+        cpp_inf = _get_cpp_infer()
+        tk_map = {
+            "identity": cpp_inf.ParamTransformKind.Identity,
+            "exp": cpp_inf.ParamTransformKind.Exp,
+            "softplus": cpp_inf.ParamTransformKind.Softplus,
+        }
+        return [
+            cpp_inf.PriorSpec1D.box_uniform(
+                float(self.low[j]),
+                float(self.high[j]),
+                name=self.names[j],
+                transform_kind=tk_map[self.transforms[j]],
+            )
+            for j in range(self.dim)
+        ]
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "BoxUniform",
+                "low": float(self.low[j]),
+                "high": float(self.high[j]),
+                "name": self.names[j],
+                "transform": self.transforms[j],
+            }
+            for j in range(self.dim)
+        ]
+
+
+class Gamma(_PriorBase):
+    """Independent Gamma prior on ``(0, +inf)`` with log unconstrained bijection."""
+
+    def __init__(
+        self,
+        shape,
+        rate,
+        name: Optional[str] = None,
+        transform: str = "identity",
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.shape = np.asarray(shape, dtype=np.float64).reshape(-1)
+        self.rate = np.asarray(rate, dtype=np.float64).reshape(-1)
+        if self.shape.shape != self.rate.shape or self.shape.size == 0:
+            raise ValueError("shape and rate must be non-empty arrays with the same shape.")
+        if (
+            np.any(~np.isfinite(self.shape))
+            or np.any(~np.isfinite(self.rate))
+            or np.any(self.shape <= 0.0)
+            or np.any(self.rate <= 0.0)
+        ):
+            raise ValueError("Gamma requires finite shape > 0 and rate > 0.")
+        self.dim = int(self.shape.size)
+        self.names = _normalize_names(self.dim, name=name, names=names)
+        self.transforms = _normalize_transforms(
+            self.dim, transform=transform, transforms=transforms
+        )
+
+    @property
+    def mean(self) -> np.ndarray:
+        return self.shape / self.rate
+
+    @property
+    def std(self) -> np.ndarray:
+        return np.sqrt(self.shape) / self.rate
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        ok = np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
+        return bool(ok[0]) if was_single else ok
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        return rng.gamma(self.shape, 1.0 / self.rate, size=(n, self.dim)).astype(np.float64)
+
+    def log_prob(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lp = np.sum(
+                self.shape * np.log(self.rate)
+                - special.gammaln(self.shape)
+                + (self.shape - 1.0) * np.log(th2)
+                - self.rate * th2,
+                axis=-1,
+            )
+        return np.where(ok, lp, -np.inf)
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = (self.shape - 1.0) / th2 - self.rate
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        if not np.all(self.in_support(th2, strict=True)):
+            raise ValueError("Gamma.to_unconstrained: theta must be finite and > 0.")
+        u = np.log(th2)
+        return u[0] if was_1d else u
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        th = np.exp(np.clip(u2, -700.0, 700.0))
+        return th[0] if was_1d else th
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = 1.0 / th2
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -np.sum(np.log(th2), axis=-1)
+        return np.where(ok, val, np.nan)
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -1.0 / th2
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def _to_cpp_specs(self) -> list:
+        cpp_inf = _get_cpp_infer()
+        tk_map = {
+            "identity": cpp_inf.ParamTransformKind.Identity,
+            "exp": cpp_inf.ParamTransformKind.Exp,
+            "softplus": cpp_inf.ParamTransformKind.Softplus,
+        }
+        return [
+            cpp_inf.PriorSpec1D.gamma(
+                float(self.shape[j]),
+                float(self.rate[j]),
+                name=self.names[j],
+                transform_kind=tk_map[self.transforms[j]],
+            )
+            for j in range(self.dim)
+        ]
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "Gamma",
+                "shape": float(self.shape[j]),
+                "rate": float(self.rate[j]),
+                "name": self.names[j],
+                "transform": self.transforms[j],
+            }
+            for j in range(self.dim)
+        ]
+
+
+class LogNormal(_PriorBase):
+    """Independent Log-Normal prior on ``(0, +inf)`` with log unconstrained bijection."""
+
+    def __init__(
+        self,
+        mu,
+        sigma,
+        name: Optional[str] = None,
+        transform: str = "identity",
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.mu = np.asarray(mu, dtype=np.float64).reshape(-1)
+        self.sigma = np.asarray(sigma, dtype=np.float64).reshape(-1)
+        if self.mu.shape != self.sigma.shape or self.mu.size == 0:
+            raise ValueError("mu and sigma must be non-empty arrays with the same shape.")
+        if (
+            np.any(~np.isfinite(self.mu))
+            or np.any(~np.isfinite(self.sigma))
+            or np.any(self.sigma <= 0.0)
+        ):
+            raise ValueError("LogNormal requires finite mu and sigma > 0.")
+        self.dim = int(self.mu.size)
+        self.names = _normalize_names(self.dim, name=name, names=names)
+        self.transforms = _normalize_transforms(
+            self.dim, transform=transform, transforms=transforms
+        )
+
+    @property
+    def mean(self) -> np.ndarray:
+        return np.exp(self.mu + 0.5 * self.sigma ** 2)
+
+    @property
+    def std(self) -> np.ndarray:
+        s2 = self.sigma ** 2
+        return np.sqrt((np.exp(s2) - 1.0) * np.exp(2.0 * self.mu + s2))
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        ok = np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
+        return bool(ok[0]) if was_single else ok
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        z = rng.standard_normal((n, self.dim))
+        return np.exp(np.clip(self.mu + self.sigma * z, -700.0, 700.0)).astype(np.float64)
+
+    def log_prob(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = (np.log(th2) - self.mu) / self.sigma
+            lp = np.sum(
+                -np.log(th2) - np.log(self.sigma) - _HALF_LOG_2PI - 0.5 * z ** 2,
+                axis=-1,
+            )
+        return np.where(ok, lp, -np.inf)
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = (np.log(th2) - self.mu) / self.sigma
+            val = -(1.0 + z / self.sigma) / th2
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        if not np.all(self.in_support(th2, strict=True)):
+            raise ValueError("LogNormal.to_unconstrained: theta must be finite and > 0.")
+        u = np.log(th2)
+        return u[0] if was_1d else u
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        th = np.exp(np.clip(u2, -700.0, 700.0))
+        return th[0] if was_1d else th
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = 1.0 / th2
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -np.sum(np.log(th2), axis=-1)
+        return np.where(ok, val, np.nan)
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -1.0 / th2
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def _to_cpp_specs(self) -> list:
+        cpp_inf = _get_cpp_infer()
+        tk_map = {
+            "identity": cpp_inf.ParamTransformKind.Identity,
+            "exp": cpp_inf.ParamTransformKind.Exp,
+            "softplus": cpp_inf.ParamTransformKind.Softplus,
+        }
+        return [
+            cpp_inf.PriorSpec1D.log_normal(
+                float(self.mu[j]),
+                float(self.sigma[j]),
+                name=self.names[j],
+                transform_kind=tk_map[self.transforms[j]],
+            )
+            for j in range(self.dim)
+        ]
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "LogNormal",
+                "mu": float(self.mu[j]),
+                "sigma": float(self.sigma[j]),
+                "name": self.names[j],
+                "transform": self.transforms[j],
+            }
+            for j in range(self.dim)
+        ]
+
+
+class Normal(_PriorBase):
+    """Independent Gaussian prior on ``(-inf, +inf)`` with identity bijection."""
+
+    def __init__(
+        self,
+        mu,
+        sigma,
+        name: Optional[str] = None,
+        transform: str = "identity",
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.mu = np.asarray(mu, dtype=np.float64).reshape(-1)
+        self.sigma = np.asarray(sigma, dtype=np.float64).reshape(-1)
+        if self.mu.shape != self.sigma.shape or self.mu.size == 0:
+            raise ValueError("mu and sigma must be non-empty arrays with the same shape.")
+        if (
+            np.any(~np.isfinite(self.mu))
+            or np.any(~np.isfinite(self.sigma))
+            or np.any(self.sigma <= 0.0)
+        ):
+            raise ValueError("Normal requires finite mu and sigma > 0.")
+        self.dim = int(self.mu.size)
+        self.names = _normalize_names(self.dim, name=name, names=names)
+        self.transforms = _normalize_transforms(
+            self.dim, transform=transform, transforms=transforms
+        )
+
+    @property
+    def mean(self) -> np.ndarray:
+        return self.mu.copy()
+
+    @property
+    def std(self) -> np.ndarray:
+        return self.sigma.copy()
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        ok = np.all(np.isfinite(th2), axis=-1)
+        return bool(ok[0]) if was_single else ok
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        return (self.mu + self.sigma * rng.standard_normal((n, self.dim))).astype(np.float64)
+
+    def log_prob(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        z = (th2 - self.mu) / self.sigma
+        lp = np.sum(-np.log(self.sigma) - _HALF_LOG_2PI - 0.5 * z ** 2, axis=-1)
+        return np.where(ok, lp, -np.inf)
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        val = -(th2 - self.mu) / (self.sigma ** 2)
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        if not np.all(np.isfinite(th2)):
+            raise ValueError("Normal.to_unconstrained: theta must be finite.")
+        return th2[0].copy() if was_1d else th2.copy()
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        if not np.all(np.isfinite(u2)):
+            raise ValueError("Normal.from_unconstrained: u must be finite.")
+        return u2[0].copy() if was_1d else u2.copy()
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        out = np.where(ok[:, None], 1.0, np.nan)
+        return out[0] if was_1d else out
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        return np.where(ok, 0.0, np.nan)
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        out = np.where(ok[:, None], 0.0, np.nan)
+        return out[0] if was_1d else out
+
+    def _to_cpp_specs(self) -> list:
+        cpp_inf = _get_cpp_infer()
+        tk_map = {
+            "identity": cpp_inf.ParamTransformKind.Identity,
+            "exp": cpp_inf.ParamTransformKind.Exp,
+            "softplus": cpp_inf.ParamTransformKind.Softplus,
+        }
+        return [
+            cpp_inf.PriorSpec1D.normal(
+                float(self.mu[j]),
+                float(self.sigma[j]),
+                name=self.names[j],
+                transform_kind=tk_map[self.transforms[j]],
+            )
+            for j in range(self.dim)
+        ]
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "Normal",
+                "mu": float(self.mu[j]),
+                "sigma": float(self.sigma[j]),
+                "name": self.names[j],
+                "transform": self.transforms[j],
+            }
+            for j in range(self.dim)
+        ]
+
+
+class TruncatedNormal(_PriorBase):
+    """Independent Truncated Normal prior on ``[low, high]`` with logit bijection."""
+
+    def __init__(
+        self,
+        mu,
+        sigma,
+        low,
+        high,
+        name: Optional[str] = None,
+        transform: str = "identity",
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.mu = np.asarray(mu, dtype=np.float64).reshape(-1)
+        self.sigma = np.asarray(sigma, dtype=np.float64).reshape(-1)
+        self.low = np.asarray(low, dtype=np.float64).reshape(-1)
+        self.high = np.asarray(high, dtype=np.float64).reshape(-1)
+        if not (self.mu.shape == self.sigma.shape == self.low.shape == self.high.shape) or self.mu.size == 0:
+            raise ValueError("mu, sigma, low, high must be non-empty arrays with the same shape.")
+        if (
+            np.any(~np.isfinite(self.mu))
+            or np.any(~np.isfinite(self.sigma))
+            or np.any(self.sigma <= 0.0)
+            or np.any(~np.isfinite(self.low))
+            or np.any(~np.isfinite(self.high))
+            or np.any(self.high <= self.low)
+        ):
+            raise ValueError("TruncatedNormal requires finite mu, sigma > 0, and finite low < high.")
+        self.dim = int(self.mu.size)
+        self.names = _normalize_names(self.dim, name=name, names=names)
+        self.transforms = _normalize_transforms(
+            self.dim, transform=transform, transforms=transforms
+        )
+        self._alpha = (self.low - self.mu) / self.sigma
+        self._beta = (self.high - self.mu) / self.sigma
+        self._log_norm_z = np.array(
+            [_log_norm_cdf_diff(float(self._alpha[j]), float(self._beta[j])) for j in range(self.dim)],
+            dtype=np.float64,
+        )
+
+    @property
+    def mean(self) -> np.ndarray:
+        return np.asarray(
+            stats.truncnorm.mean(self._alpha, self._beta, loc=self.mu, scale=self.sigma),
+            dtype=np.float64,
+        ).reshape(self.dim)
+
+    @property
+    def std(self) -> np.ndarray:
+        return np.asarray(
+            stats.truncnorm.std(self._alpha, self._beta, loc=self.mu, scale=self.sigma),
+            dtype=np.float64,
+        ).reshape(self.dim)
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        if strict:
+            ok = np.all((th2 > self.low) & (th2 < self.high) & np.isfinite(th2), axis=-1)
+        else:
+            ok = np.all((th2 >= self.low) & (th2 <= self.high) & np.isfinite(th2), axis=-1)
+        return bool(ok[0]) if was_single else ok
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        out = np.empty((n, self.dim), dtype=np.float64)
+        for j in range(self.dim):
+            out[:, j] = _sample_truncnorm_1d_numpy(
+                float(self.mu[j]),
+                float(self.sigma[j]),
+                float(self.low[j]),
+                float(self.high[j]),
+                float(self._alpha[j]),
+                float(self._beta[j]),
+                n,
+                rng,
+            )
+        return _clamp_strict_open(out, self.low, self.high)
+
+    def log_prob(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=False)
+        lp = np.zeros(th2.shape[0], dtype=np.float64)
+        for j in range(self.dim):
+            z = (th2[:, j] - self.mu[j]) / self.sigma[j]
+            log_z = float(self._log_norm_z[j])
+            with np.errstate(over="ignore", invalid="ignore"):
+                log_pdf = -_HALF_LOG_2PI - 0.5 * z ** 2
+            if math.isfinite(log_z) and np.all(np.isfinite(log_pdf[ok])):
+                lp += -math.log(float(self.sigma[j])) + log_pdf - log_z
+            else:
+                col_lp = _truncnorm_far_tail_logpdf_1d(
+                    z,
+                    float(self.sigma[j]),
+                    float(self._alpha[j]),
+                    float(self._beta[j]),
+                )
+                if math.isfinite(log_z):
+                    direct = -math.log(float(self.sigma[j])) + log_pdf - log_z
+                    col_lp = np.where(np.isfinite(direct), direct, col_lp)
+                lp += col_lp
+        return np.where(ok, lp, -np.inf)
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        val = -(th2 - self.mu) / (self.sigma ** 2)
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        if np.any((th2 < self.low) | (th2 > self.high) | ~np.isfinite(th2)):
+            raise ValueError("TruncatedNormal.to_unconstrained: theta outside support [low, high].")
+        th_c = _clamp_strict_open(th2, self.low, self.high)
+        u = np.log(th_c - self.low) - np.log(self.high - th_c)
+        return u[0] if was_1d else u
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        s = special.expit(u2)
+        th = _clamp_strict_open(self.low + (self.high - self.low) * s, self.low, self.high)
+        return th[0] if was_1d else th
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = (self.high - self.low) / ((th2 - self.low) * (self.high - th2))
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        th_c = _clamp_strict_open(th2, self.low, self.high)
+        val = np.sum(
+            np.log(self.high - self.low)
+            - np.log(th_c - self.low)
+            - np.log(self.high - th_c),
+            axis=-1,
+        )
+        return np.where(ok, val, np.nan)
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        ok = self.in_support(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -1.0 / (th2 - self.low) + 1.0 / (self.high - th2)
+        out = np.where(ok[:, None], val, np.nan)
+        return out[0] if was_1d else out
+
+    def _to_cpp_specs(self) -> list:
+        cpp_inf = _get_cpp_infer()
+        tk_map = {
+            "identity": cpp_inf.ParamTransformKind.Identity,
+            "exp": cpp_inf.ParamTransformKind.Exp,
+            "softplus": cpp_inf.ParamTransformKind.Softplus,
+        }
+        return [
+            cpp_inf.PriorSpec1D.truncated_normal(
+                float(self.mu[j]),
+                float(self.sigma[j]),
+                float(self.low[j]),
+                float(self.high[j]),
+                name=self.names[j],
+                transform_kind=tk_map[self.transforms[j]],
+            )
+            for j in range(self.dim)
+        ]
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "TruncatedNormal",
+                "mu": float(self.mu[j]),
+                "sigma": float(self.sigma[j]),
+                "low": float(self.low[j]),
+                "high": float(self.high[j]),
+                "name": self.names[j],
+                "transform": self.transforms[j],
+            }
+            for j in range(self.dim)
+        ]
+
+
+def _flatten_marginals(marginals: Sequence[_PriorBase]) -> List[_PriorBase]:
+    """Expand any multi-D or nested ProductPrior marginals into scalar 1D priors."""
+    flat: List[_PriorBase] = []
+    for m in marginals:
+        if isinstance(m, ProductPrior):
+            flat.extend(m.marginals)
+        elif isinstance(m, _PriorBase):
+            if m.dim == 1:
+                flat.append(m)
+            else:
+                for sd in m._to_spec_dicts():
+                    flat.append(_prior_1d_from_spec_dict(sd))
+        else:
+            raise TypeError(
+                f"Expected a TVB inference prior instance, got {type(m).__name__}."
+            )
+    if not flat:
+        raise ValueError("ProductPrior requires at least one marginal prior.")
+    return flat
+
+
+class ProductPrior(_PriorBase):
+    """
+    Independent product of heterogeneous 1D priors with mixed bijections and transforms.
+
+    Samples, densities, ``SimulationBank.theta``, and ``PosteriorResult.samples``
+    live in **prior-support space** ``theta``; use :meth:`apply_transform` or
+    :meth:`apply_transform_batch` to map ``theta`` into physical simulator
+    override values when a marginal configures ``transform`` as ``"exp"`` or
+    ``"softplus"``.
+    """
+
+    def __init__(
+        self,
+        marginals: Sequence[_PriorBase],
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.marginals = _flatten_marginals(marginals)
+        self.dim = len(self.marginals)
+        if names is not None:
+            self.names = _normalize_names(self.dim, names=names)
+            for m, nm in zip(self.marginals, self.names):
+                m.names = [nm]
+        else:
+            self.names = [m.names[0] for m in self.marginals]
+        if transforms is not None:
+            self.transforms = _normalize_transforms(self.dim, transforms=transforms)
+            for m, tk in zip(self.marginals, self.transforms):
+                m.transforms = [tk]
+        else:
+            self.transforms = [m.transforms[0] for m in self.marginals]
+
+    @property
+    def mean(self) -> np.ndarray:
+        return np.array([float(m.mean[0]) for m in self.marginals], dtype=np.float64)
+
+    @property
+    def std(self) -> np.ndarray:
+        return np.array([float(m.std[0]) for m in self.marginals], dtype=np.float64)
+
+    @property
+    def low(self) -> np.ndarray:
+        vals = []
+        for m in self.marginals:
+            if hasattr(m, "low"):
+                vals.append(float(m.low[0]))
+            elif isinstance(m, (Gamma, LogNormal)):
+                vals.append(0.0)
+            else:
+                vals.append(-np.inf)
+        return np.array(vals, dtype=np.float64)
+
+    @property
+    def high(self) -> np.ndarray:
+        vals = []
+        for m in self.marginals:
+            if hasattr(m, "high"):
+                vals.append(float(m.high[0]))
+            else:
+                vals.append(np.inf)
+        return np.array(vals, dtype=np.float64)
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        ok = np.ones(th2.shape[0], dtype=bool)
+        for j, m in enumerate(self.marginals):
+            ok &= m.in_support(th2[:, j : j + 1], strict=strict)
+        return bool(ok[0]) if was_single else ok
+
+    def apply_transform_batch(self, theta) -> np.ndarray:
+        """
+        Map a batch of prior-support parameters ``theta`` to physical
+        simulator overrides of shape ``(N, dim)``.
+        """
+        th2, _ = self._check_shape(theta, "theta")
+        return self._apply_transform_2d(th2)
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        cols = [m._sample_numpy(n, rng) for m in self.marginals]
+        return np.hstack(cols).astype(np.float64)
+
+    def log_prob(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        lp = np.zeros(th2.shape[0], dtype=np.float64)
+        for j, m in enumerate(self.marginals):
+            lp += m.log_prob(th2[:, j : j + 1])
+        return lp
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        out = np.hstack([m.grad_log_prob(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
+        return out[0] if was_1d else out
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        out = np.hstack([m.to_unconstrained(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
+        return out[0] if was_1d else out
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        out = np.hstack([m.from_unconstrained(u2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
+        return out[0] if was_1d else out
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        out = np.hstack([m.du_dtheta(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
+        return out[0] if was_1d else out
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        th2, _ = self._check_shape(theta, "theta")
+        acc = np.zeros(th2.shape[0], dtype=np.float64)
+        for j, m in enumerate(self.marginals):
+            acc += m.log_abs_det_jacobian(th2[:, j : j + 1])
+        return acc
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        out = np.hstack(
+            [m.d_log_abs_det_jacobian_dtheta(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+        )
+        return out[0] if was_1d else out
+
+    def _to_cpp_specs(self) -> list:
+        specs = []
+        for m in self.marginals:
+            specs.extend(m._to_cpp_specs())
+        return specs
+
+    def _to_spec_dicts(self) -> List[dict]:
+        out = []
+        for m in self.marginals:
+            out.extend(m._to_spec_dicts())
+        return out
+
+
+def _prior_1d_from_spec_dict(d: dict) -> _PriorBase:
+    kind = d["kind"]
+    name = d.get("name")
+    transform = d.get("transform", "identity")
+    if kind == "BoxUniform":
+        return BoxUniform(
+            [d["low"]],
+            [d["high"]],
+            names=[name] if name is not None else None,
+            transforms=[transform],
+        )
+    if kind == "Gamma":
+        return Gamma(d["shape"], d["rate"], name=name, transform=transform)
+    if kind == "LogNormal":
+        return LogNormal(d["mu"], d["sigma"], name=name, transform=transform)
+    if kind == "Normal":
+        return Normal(d["mu"], d["sigma"], name=name, transform=transform)
+    if kind == "TruncatedNormal":
+        return TruncatedNormal(
+            d["mu"], d["sigma"], d["low"], d["high"], name=name, transform=transform
+        )
+    raise ValueError(f"Unknown 1D prior kind {kind!r} in prior specification.")
+
+
+def prior_from_dict(data: dict) -> _PriorBase:
+    """Reconstruct a prior instance from a dictionary produced by ``to_dict()``."""
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected dict for prior_from_dict, got {type(data).__name__}.")
+    kind = data.get("kind", "ProductPrior")
+    if kind == "ProductPrior":
+        dims = data.get("dims")
+        if not dims:
+            raise ValueError("ProductPrior dict must contain non-empty 'dims'.")
+        marginals = [_prior_1d_from_spec_dict(spec) for spec in dims]
+        return ProductPrior(
+            marginals,
+            names=data.get("names"),
+            transforms=data.get("transforms"),
+        )
+    return _prior_1d_from_spec_dict(data)

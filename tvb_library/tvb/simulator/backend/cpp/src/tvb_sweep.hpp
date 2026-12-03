@@ -148,6 +148,9 @@ enum class OverrideTarget : int32_t {
   CouplingScale = 2,
   StimScale = 3,
   DerivedData = 4,
+  SubnetNsig = 5,
+  SubnetNoiseScale = 6,
+  MonitorObsNoiseScale = 7,
   ProjectionCv = 8,
 };
 
@@ -206,10 +209,16 @@ struct SweepFeatureOutput {
   int n_voi = 0;
   int n_space = 0;
   int n_modes = 1;
+  int n_windows = 1;
+  bool has_windows = false;
+  int n_tokens = 0;
+  int d_tok = 0;
+  bool is_stft_tokens = false;
   // Row-major contiguous float64:
-  //   scalar:          (n_sweep, n_voi, n_space, n_modes)
-  //   multi-component: (n_sweep, n_components, n_voi, n_space, n_modes)
-  //   psd_raw:         (n_sweep, n_voi, n_space, n_modes, n_freq)
+  //   scalar:          (n_sweep, [n_windows,] n_voi, n_space, n_modes)
+  //   multi-component: (n_sweep, [n_windows,] n_components, n_voi, n_space, n_modes)
+  //   psd_raw:         (n_sweep, [n_windows,] n_voi, n_space, n_modes, n_freq)
+  //   stft_tokens:     (n_sweep, [n_windows,] n_tokens, d_tok)
   std::vector<double> data;
 };
 
@@ -222,19 +231,28 @@ struct SweepResult {
   std::vector<double> feature_freqs;
   std::vector<std::vector<SweepFeatureOutput>> monitor_features;
   std::vector<std::vector<double>> monitor_feature_freqs;
+  std::vector<uint8_t> had_non_finite;
+  std::pair<int, int> stft_token_shape{0, 0};
+  std::vector<std::pair<int, int>> monitor_stft_token_shapes;
 };
 
 struct SweepFeatureCheckpoint {
   std::string name;
   int n_components = 1;
   int n_freq = 0;
+  int n_space = 0;
+  int n_windows = 1;
+  bool has_windows = false;
+  int n_tokens = 0;
+  int d_tok = 0;
   bool is_multi_component = false;
   bool is_psd_raw = false;
+  bool is_stft_tokens = false;
   std::vector<double> data;
 };
 
 struct SweepCheckpoint {
-  static constexpr uint32_t kFormatVersion = 3u;
+  static constexpr uint32_t kFormatVersion = 4u;
 
   uint32_t format_version = kFormatVersion;
   uint64_t network_hash = 0;
@@ -249,6 +267,9 @@ struct SweepCheckpoint {
   int feature_monitor_idx = 0;
   std::vector<int> feature_monitor_indices;
   std::vector<uint8_t> completed_groups;
+  std::vector<uint8_t> had_non_finite;
+  std::pair<int, int> stft_token_shape{0, 0};
+  std::vector<std::pair<int, int>> monitor_stft_token_shapes;
   std::vector<std::vector<float>> mon_data;
   std::vector<SweepFeatureCheckpoint> features;
   std::vector<double> feature_freqs;
@@ -312,8 +333,14 @@ struct SweepCheckpoint {
         out.insert(out.end(), fc.name.begin(), fc.name.end());
         push_i32(static_cast<int32_t>(fc.n_components));
         push_i32(static_cast<int32_t>(fc.n_freq));
+        push_i32(static_cast<int32_t>(fc.n_space));
+        push_i32(static_cast<int32_t>(fc.n_windows));
+        push_i32(static_cast<int32_t>(fc.n_tokens));
+        push_i32(static_cast<int32_t>(fc.d_tok));
         const uint32_t flags = (fc.is_multi_component ? 1u : 0u) |
-                               (fc.is_psd_raw ? 2u : 0u);
+                               (fc.is_psd_raw ? 2u : 0u) |
+                               (fc.has_windows ? 4u : 0u) |
+                               (fc.is_stft_tokens ? 8u : 0u);
         push_u32(flags);
         push_f64_vec(fc.data);
       }
@@ -343,6 +370,16 @@ struct SweepCheckpoint {
 
     push_u64(static_cast<uint64_t>(completed_groups.size()));
     out.insert(out.end(), completed_groups.begin(), completed_groups.end());
+
+    push_u64(static_cast<uint64_t>(had_non_finite.size()));
+    out.insert(out.end(), had_non_finite.begin(), had_non_finite.end());
+    push_i32(static_cast<int32_t>(stft_token_shape.first));
+    push_i32(static_cast<int32_t>(stft_token_shape.second));
+    push_u32(static_cast<uint32_t>(monitor_stft_token_shapes.size()));
+    for (const auto &sh : monitor_stft_token_shapes) {
+      push_i32(static_cast<int32_t>(sh.first));
+      push_i32(static_cast<int32_t>(sh.second));
+    }
 
     push_u32(static_cast<uint32_t>(mon_data.size()));
     for (const auto &md : mon_data) {
@@ -437,8 +474,9 @@ struct SweepCheckpoint {
     auto read_feat_vec =
         [&](const char *ctx) -> std::vector<SweepFeatureCheckpoint> {
       const uint32_t n_feat = read_u32(ctx);
-      // Each feature record needs at least 28 bytes (name_len + 3*u32 + data_len).
-      if (static_cast<size_t>(n_feat) > (len - off) / 28u) {
+      // Each v4 feature record needs at least 44 bytes:
+      // u64 name_len (8) + 6*i32 metadata (24) + u32 flags (4) + u64 data_len (8).
+      if (static_cast<size_t>(n_feat) > (len - off) / 44u) {
         throw std::invalid_argument(
             std::string("SweepCheckpoint::from_bytes: invalid count for ") +
             ctx);
@@ -456,13 +494,19 @@ struct SweepCheckpoint {
         fvec[f].n_components =
             static_cast<int>(read_i32("feature.n_components"));
         fvec[f].n_freq = static_cast<int>(read_i32("feature.n_freq"));
+        fvec[f].n_space = static_cast<int>(read_i32("feature.n_space"));
+        fvec[f].n_windows = static_cast<int>(read_i32("feature.n_windows"));
+        fvec[f].n_tokens = static_cast<int>(read_i32("feature.n_tokens"));
+        fvec[f].d_tok = static_cast<int>(read_i32("feature.d_tok"));
         const uint32_t flags = read_u32("feature.flags");
-        if (flags > 3u) {
+        if (flags > 15u) {
           throw std::invalid_argument(
               "SweepCheckpoint::from_bytes: invalid feature flags");
         }
         fvec[f].is_multi_component = ((flags & 1u) != 0u);
         fvec[f].is_psd_raw = ((flags & 2u) != 0u);
+        fvec[f].has_windows = ((flags & 4u) != 0u);
+        fvec[f].is_stft_tokens = ((flags & 8u) != 0u);
         fvec[f].data = read_f64_vec("feature.data");
       }
       return fvec;
@@ -514,6 +558,31 @@ struct SweepCheckpoint {
         throw std::invalid_argument(
             "SweepCheckpoint::from_bytes: invalid completed_groups bit");
       }
+    }
+
+    const uint64_t n_hnf = read_u64("had_non_finite.size");
+    if (n_hnf > len - off) {
+      throw std::invalid_argument(
+          "SweepCheckpoint::from_bytes: truncated had_non_finite");
+    }
+    ckpt.had_non_finite.assign(data + off,
+                               data + off + static_cast<size_t>(n_hnf));
+    off += static_cast<size_t>(n_hnf);
+    ckpt.stft_token_shape.first =
+        static_cast<int>(read_i32("stft_token_shape.first"));
+    ckpt.stft_token_shape.second =
+        static_cast<int>(read_i32("stft_token_shape.second"));
+    const uint32_t n_msh = read_u32("n_monitor_stft_token_shapes");
+    if (static_cast<size_t>(n_msh) > (len - off) / 8u) {
+      throw std::invalid_argument(
+          "SweepCheckpoint::from_bytes: invalid n_monitor_stft_token_shapes");
+    }
+    ckpt.monitor_stft_token_shapes.resize(n_msh);
+    for (uint32_t i = 0; i < n_msh; ++i) {
+      ckpt.monitor_stft_token_shapes[i].first =
+          static_cast<int>(read_i32("monitor_stft_token_shape.first"));
+      ckpt.monitor_stft_token_shapes[i].second =
+          static_cast<int>(read_i32("monitor_stft_token_shape.second"));
     }
 
     const uint32_t n_mon = read_u32("n_monitors");
@@ -570,6 +639,9 @@ inline bool valid_override_target(OverrideTarget t) {
     case OverrideTarget::CouplingScale:
     case OverrideTarget::StimScale:
     case OverrideTarget::DerivedData:
+    case OverrideTarget::SubnetNsig:
+    case OverrideTarget::SubnetNoiseScale:
+    case OverrideTarget::MonitorObsNoiseScale:
     case OverrideTarget::ProjectionCv:
       return true;
   }
@@ -592,12 +664,15 @@ inline uint32_t mix_mt_seed(uint64_t base_seed, uint64_t row,
 }
 
 inline bool is_tier1_feature(const std::string &name) {
-  return tvb::OnlineFeatureAccum<1>::is_online_feature(name);
+  return tvb::OnlineFeatureAccum<1>::is_online_feature(name) ||
+         tvb::detail::is_peak_feature(name) ||
+         tvb::detail::is_fc_feature(name);
 }
 
 inline bool is_tier2_feature(const std::string &name) {
   return tvb::detail::is_order_feature(name) ||
-         tvb::detail::is_welch_feature(name);
+         tvb::detail::is_welch_feature(name) ||
+         tvb::detail::is_tier2_sbi_feature(name);
 }
 
 inline bool is_known_feature(const std::string &name) {
@@ -606,7 +681,8 @@ inline bool is_known_feature(const std::string &name) {
 
 inline bool is_multi_component_feature(const std::string &name) {
   return name == "moments" || name == "spectrum_stats" ||
-         name == "spectrum_moments";
+         name == "spectrum_moments" || name == "fc_summary" ||
+         name == "fcd_summary" || name == "kuramoto_sync";
 }
 
 inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
@@ -686,11 +762,24 @@ struct SweepPrecomputed {
   std::vector<int> feature_monitor_indices;
   std::vector<std::vector<size_t>> mon_to_feat_slots;
   std::vector<int> feat_mon_n_freq;
+  std::vector<int> feat_mon_n_space_eff;
+  std::vector<std::pair<int, int>> feat_mon_stft_shapes;
+  std::vector<int> feat_mon_stft_n_f_tok;
+  std::vector<double> win_start_ms;
+  std::vector<double> win_end_ms;
+  int n_windows = 1;
+  bool has_windows = false;
   bool has_tier1 = false;
+  bool has_t1_stats = false;
+  bool has_peaks = false;
+  bool has_fc = false;
+  bool has_fcd = false;
+  bool has_kura = false;
   bool has_order = false;
   bool needs_tier2 = false;
   bool has_welch = false;
   bool has_psd_raw = false;
+  bool has_stft = false;
   int max_t1_components = 1;
   int n_freq = 0;
 
@@ -701,13 +790,21 @@ struct SweepPrecomputed {
   std::vector<uint8_t> subnet_has_derived;
   std::vector<uint32_t> eff_H_cap;
 
+  // Noise & RNG precomputed runtime flags (respecting SubnetNsig overrides).
+  std::vector<uint8_t> subnet_noise_active;
+  std::vector<uint8_t> subnet_has_nsig_ov;
+  std::vector<RngKind> subnet_eff_rng_kind;
+
   // Indexed override lists for fast per-group patching.
   std::vector<std::vector<size_t>> subnet_param_ovs;
   std::vector<std::vector<size_t>> subnet_stim_ovs;
   std::vector<std::vector<size_t>> subnet_derived_ovs;
+  std::vector<std::vector<size_t>> subnet_nsig_ovs;
+  std::vector<std::vector<size_t>> subnet_noise_scale_ovs;
   std::vector<std::vector<size_t>> proj_param_ovs;
   std::vector<std::vector<size_t>> proj_scale_ovs;
   std::vector<std::vector<size_t>> proj_cv_ovs;
+  std::vector<std::vector<size_t>> mon_obsnoise_scale_ovs;
 };
 
 // ---------------------------------------------------------------------------
@@ -824,11 +921,15 @@ class SweepWorkerState {
             0.0f);
       }
 
-      sw.noise_active = detail::is_stochastic_integrator(sn.integrator) &&
-                        sn.noise.kind != NoiseKind::None &&
-                        sn.noise.rng_kind != RngKind::None;
+      sw.noise_active = (pre_.subnet_noise_active[s] != 0u);
+      sw.has_nsig_ov = (pre_.subnet_has_nsig_ov[s] != 0u);
+      sw.eff_rng_kind = pre_.subnet_eff_rng_kind[s];
+      sw.noise_scale.fill(1.0f);
       if (sw.noise_active) {
         sw.noise_buf.assign(state_w, 0.0f);
+        if (sw.has_nsig_ov) {
+          sw.g_base_w.assign(state_w, 0.0);
+        }
         if (sn.noise.ntau > 0.0) {
           sw.E = std::exp(-sn.dt / sn.noise.ntau);
           sw.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - sw.E * sw.E));
@@ -877,9 +978,10 @@ class SweepWorkerState {
     mon_engines_.resize(n_mon);
     for (size_t mi = 0; mi < n_mon; ++mi) {
       const CompiledMonitor &cm = plan_.monitors[mi];
+      const bool force_obs_rng = !pre_.mon_obsnoise_scale_ovs[mi].empty();
       for (int l = 0; l < W; ++l) {
         MonitorEngine &eng = mon_engines_[mi][static_cast<size_t>(l)];
-        eng = make_monitor_engine(cm);
+        eng = make_monitor_engine(cm, force_obs_rng);
         if (auto *bw = std::get_if<BwMon>(&eng)) {
           bw->poison_on_error = true;
         }
@@ -890,46 +992,74 @@ class SweepWorkerState {
     // Feature buffers: strictly request-driven, per requested feature monitor!
     if (!pre_.unique_feature_names.empty()) {
       const size_t n_fslots = pre_.feature_monitor_indices.size();
+      const size_t n_win = static_cast<size_t>(pre_.n_windows);
+      const bool has_sr = (cfg_.feature_params.spatial_reduction !=
+                           tvb::SpatialReduction::None);
       if (!pre_.needs_tier2) {
         // Tier-1 online path: ZERO time-series storage!
         online_accums_.resize(n_fslots);
+        peak_accums_.resize(n_fslots);
+        cov_accums_.resize(n_fslots);
         online_obs_rows_.resize(n_fslots);
+        spatial_obs_rows_.resize(n_fslots);
         for (size_t slot = 0; slot < n_fslots; ++slot) {
           const int fmi = pre_.feature_monitor_indices[slot];
           const CompiledMonitor &fm =
               plan_.monitors[static_cast<size_t>(fmi)];
-          const size_t n_series = detail::checked_mul(
+          const size_t n_series_raw = detail::checked_mul(
               detail::checked_mul(static_cast<size_t>(fm.n_voi),
                                   static_cast<size_t>(fm.n_space),
-                                  "SweepWorkerState: feat n_series"),
+                                  "SweepWorkerState: feat n_series_raw"),
               static_cast<size_t>(fm.n_out_modes),
-              "SweepWorkerState: feat n_series");
+              "SweepWorkerState: feat n_series_raw");
           online_obs_rows_[slot].assign(
-              detail::checked_mul(n_series, static_cast<size_t>(W),
+              detail::checked_mul(n_series_raw, static_cast<size_t>(W),
                                   "SweepWorkerState: online_obs_row"),
               0.0f);
+          if (has_sr) {
+            const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
+            const size_t n_series_eff = detail::checked_mul(
+                detail::checked_mul(static_cast<size_t>(fm.n_voi),
+                                    static_cast<size_t>(n_sp_eff),
+                                    "SweepWorkerState: feat n_series_eff"),
+                static_cast<size_t>(fm.n_out_modes),
+                "SweepWorkerState: feat n_series_eff");
+            spatial_obs_rows_[slot].assign(
+                detail::checked_mul(n_series_eff, static_cast<size_t>(W),
+                                    "SweepWorkerState: spatial_obs_row"),
+                0.0f);
+          }
+          if (pre_.has_t1_stats) online_accums_[slot].resize(n_win);
+          if (pre_.has_peaks) peak_accums_[slot].resize(n_win);
+          if (pre_.has_fc) cov_accums_[slot].resize(n_win);
         }
       } else if (!cfg_.retain_traces) {
-        // Tier-2 without trace retention: reusable per-worker (W * n_series, n_emit)
+        // Tier-2 without trace retention: reusable per-worker (W * n_series_eff, n_emit)
         // buffer per feature monitor (validated against worker_scratch_budget_bytes).
         worker_ts_bufs_.resize(n_fslots);
+        size_t max_eff_elems = 0u;
         for (size_t slot = 0; slot < n_fslots; ++slot) {
           const int fmi = pre_.feature_monitor_indices[slot];
           const CompiledMonitor &fm =
               plan_.monitors[static_cast<size_t>(fmi)];
-          const size_t n_series = detail::checked_mul(
+          const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
+          const size_t n_series_eff = detail::checked_mul(
               detail::checked_mul(static_cast<size_t>(fm.n_voi),
-                                  static_cast<size_t>(fm.n_space),
-                                  "SweepWorkerState: feat n_series"),
+                                  static_cast<size_t>(n_sp_eff),
+                                  "SweepWorkerState: feat n_series_eff"),
               static_cast<size_t>(fm.n_out_modes),
-              "SweepWorkerState: feat n_series");
+              "SweepWorkerState: feat n_series_eff");
+          if (n_series_eff > max_eff_elems) max_eff_elems = n_series_eff;
           const size_t n_emit =
               static_cast<size_t>(pre_.mon_n_emit[static_cast<size_t>(fmi)]);
           const size_t elems = detail::checked_mul(
-              detail::checked_mul(static_cast<size_t>(W), n_series,
+              detail::checked_mul(static_cast<size_t>(W), n_series_eff,
                                   "SweepWorkerState: worker_ts_buf"),
               n_emit, "SweepWorkerState: worker_ts_buf");
           worker_ts_bufs_[slot].assign(elems, 0.0f);
+        }
+        if (has_sr && max_eff_elems > 0u) {
+          lane_reduced_buf_.assign(max_eff_elems, 0.0f);
         }
       } else {
         // Tier-2 with trace retention: single-row transpose scratch (n_series, n_emit).
@@ -950,6 +1080,24 @@ class SweepWorkerState {
               detail::checked_mul(n_series, n_emit,
                                   "SweepWorkerState: row_ts_buf"),
               0.0f);
+        }
+      }
+    }
+  }
+
+  void check_lane_states_finite(int active_lanes) {
+    const size_t n_sn = net_.subnets.size();
+    for (size_t s = 0; s < n_sn; ++s) {
+      const float *x = subnets_[s].x.data();
+      const size_t n_elems = subnets_[s].x.size() / static_cast<size_t>(W);
+      for (int l = 0; l < active_lanes; ++l) {
+        if (lane_nonfinite_[static_cast<size_t>(l)]) continue;
+        for (size_t k = 0; k < n_elems; ++k) {
+          if (!std::isfinite(x[k * static_cast<size_t>(W) +
+                               static_cast<size_t>(l)])) {
+            lane_nonfinite_[static_cast<size_t>(l)] = 1u;
+            break;
+          }
         }
       }
     }
@@ -978,11 +1126,18 @@ class SweepWorkerState {
         step_per_stage(t_abs, stim_step);
       }
       step_monitors(t_abs, base_row, active_lanes, result);
+      check_lane_states_finite(active_lanes);
       ++t_abs;
       ++stim_step;
     }
 
     finalize_monitors(base_row, active_lanes, result);
+    for (int l = 0; l < active_lanes; ++l) {
+      if (base_row + static_cast<size_t>(l) < result.had_non_finite.size()) {
+        result.had_non_finite[base_row + static_cast<size_t>(l)] =
+            lane_nonfinite_[static_cast<size_t>(l)];
+      }
+    }
 
     if (!pre_.unique_feature_names.empty()) {
       finalize_group_features(base_row, active_lanes, result);
@@ -1014,7 +1169,11 @@ class SweepWorkerState {
 
     // Noise runtime
     bool noise_active = false;
+    bool has_nsig_ov = false;
+    RngKind eff_rng_kind = RngKind::None;
     std::vector<float> noise_buf;
+    std::vector<double> g_base_w;
+    std::array<float, W> noise_scale{};
     std::vector<double> ou_eta;
     std::array<tvb::NumPyMT19937, W> mt_lanes;
     std::array<uint64_t, W> lane_seed{};
@@ -1034,6 +1193,7 @@ class SweepWorkerState {
   };
 
   void setup_group(size_t base_row, int active_lanes) {
+    lane_nonfinite_.fill(0u);
     const size_t n_sn = net_.subnets.size();
     for (size_t s = 0; s < n_sn; ++s) {
       const CompiledSubnet &sn = net_.subnets[s];
@@ -1144,8 +1304,62 @@ class SweepWorkerState {
         std::fill(sw.post_c.begin(), sw.post_c.end(), 0.0f);
       }
 
-      // 5. Initialize per-lane stochastic RNG & OU state.
+      // 5. Initialize per-lane stochastic RNG, OU state, and noise overrides.
       if (sw.noise_active) {
+        const size_t node_modes =
+            static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_modes);
+        if (sw.has_nsig_ov) {
+          for (size_t k = 0; k < state_sz; ++k) {
+            const double base_nsig =
+                (k < sn.noise.nsig_full.size())
+                    ? static_cast<double>(sn.noise.nsig_full[k])
+                    : 0.0;
+            const double g0 = std::sqrt(2.0 * base_nsig);
+            double *dst = sw.g_base_w.data() + k * static_cast<size_t>(W);
+            for (int l = 0; l < W; ++l) dst[l] = g0;
+          }
+          for (size_t ov_i : pre_.subnet_nsig_ovs[s]) {
+            const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
+            const int sv_beg = (ov.param_idx == -1) ? 0 : ov.param_idx;
+            const int sv_end =
+                (ov.param_idx == -1) ? sn.n_svar : (ov.param_idx + 1);
+            const int nd_beg = (ov.node_idx == -1) ? 0 : ov.node_idx;
+            const int nd_end =
+                (ov.node_idx == -1) ? sn.n_nodes : (ov.node_idx + 1);
+            for (int sv = sv_beg; sv < sv_end; ++sv) {
+              for (int nd = nd_beg; nd < nd_end; ++nd) {
+                for (int md = 0; md < sn.n_modes; ++md) {
+                  const size_t flat_idx =
+                      static_cast<size_t>(sv) * node_modes +
+                      static_cast<size_t>(nd) * static_cast<size_t>(sn.n_modes) +
+                      static_cast<size_t>(md);
+                  double *dst =
+                      sw.g_base_w.data() + flat_idx * static_cast<size_t>(W);
+                  for (int l = 0; l < active_lanes; ++l) {
+                    const double nv = static_cast<double>(
+                        ov.values[base_row + static_cast<size_t>(l)]);
+                    dst[l] = std::sqrt(2.0 * (nv > 0.0 ? nv : 0.0));
+                  }
+                  for (int l = active_lanes; l < W; ++l) {
+                    dst[l] = dst[0];
+                  }
+                }
+              }
+            }
+          }
+        }
+        sw.noise_scale.fill(1.0f);
+        for (size_t ov_i : pre_.subnet_noise_scale_ovs[s]) {
+          const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
+          for (int l = 0; l < active_lanes; ++l) {
+            sw.noise_scale[static_cast<size_t>(l)] *=
+                ov.values[base_row + static_cast<size_t>(l)];
+          }
+          for (int l = active_lanes; l < W; ++l) {
+            sw.noise_scale[static_cast<size_t>(l)] = sw.noise_scale[0];
+          }
+        }
+
         const bool has_row_seeds = !cfg_.row_seeds.empty();
         for (int l = 0; l < W; ++l) {
           const size_t row = (l < active_lanes)
@@ -1156,7 +1370,7 @@ class SweepWorkerState {
                 cfg_.shared_noise ? cfg_.row_seeds[0] : cfg_.row_seeds[row];
             sw.lane_seed[static_cast<size_t>(l)] = rseed;
             sw.lane_sweep_idx[static_cast<size_t>(l)] = uint64_t{0};
-            if (sn.noise.rng_kind == RngKind::NumPyMT19937) {
+            if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
               sw.mt_lanes[static_cast<size_t>(l)].seed(
                   sweep_detail::mix_mt_seed(rseed, 0u,
                                             static_cast<uint64_t>(s),
@@ -1166,7 +1380,7 @@ class SweepWorkerState {
             sw.lane_seed[static_cast<size_t>(l)] = cfg_.seed;
             sw.lane_sweep_idx[static_cast<size_t>(l)] =
                 cfg_.shared_noise ? uint64_t{0} : static_cast<uint64_t>(row);
-            if (sn.noise.rng_kind == RngKind::NumPyMT19937) {
+            if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
               if (!cfg_.has_seed && sn.noise.has_mt_state &&
                   (cfg_.n_sweep == 1 || cfg_.shared_noise)) {
                 sw.mt_lanes[static_cast<size_t>(l)].set_state(
@@ -1195,7 +1409,7 @@ class SweepWorkerState {
               for (int l = 0; l < W; ++l) dst[l] = e;
             }
           } else if (int_elems > 0u) {
-            if (sn.noise.rng_kind == RngKind::NumPyMT19937) {
+            if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
               for (int l = 0; l < W; ++l) {
                 auto &mt = sw.mt_lanes[static_cast<size_t>(l)];
                 for (size_t k = 0; k < int_elems; ++k) {
@@ -1203,7 +1417,7 @@ class SweepWorkerState {
                       mt.next_gauss();
                 }
               }
-            } else if (sn.noise.rng_kind == RngKind::Philox4x32) {
+            } else if (sw.eff_rng_kind == RngKind::Philox4x32) {
               if (cfg_.shared_noise) {
                 size_t k = 0u;
                 while (k < int_elems) {
@@ -1295,15 +1509,22 @@ class SweepWorkerState {
     // 7. Reset per-lane monitor engines & per-group feature accumulators.
     for (size_t mi = 0; mi < plan_.monitors.size(); ++mi) {
       const CompiledMonitor &cm = plan_.monitors[mi];
+      const bool force_obs_rng = !pre_.mon_obsnoise_scale_ovs[mi].empty();
       emit_cursors_[mi] = 0;
       for (int l = 0; l < active_lanes; ++l) {
         MonitorEngine &eng = mon_engines_[mi][static_cast<size_t>(l)];
-        reset_monitor_engine(eng, cm, 0u);
+        reset_monitor_engine(eng, cm, 0u, force_obs_rng);
         if (auto *bw = std::get_if<BwMon>(&eng)) {
           bw->poison_on_error = true;
         }
-        // Apply per-row observation noise seeding for Projection monitors.
+        // Apply per-row observation noise scaling & seeding for Projection monitors.
         if (auto *pm = std::get_if<ProjectionMon>(&eng)) {
+          pm->obsnoise_scale = 1.0;
+          for (size_t ov_i : pre_.mon_obsnoise_scale_ovs[mi]) {
+            const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
+            pm->obsnoise_scale *= static_cast<double>(
+                ov.values[base_row + static_cast<size_t>(l)]);
+          }
           if (pm->has_obsnoise) {
             const uint64_t row =
                 static_cast<uint64_t>(base_row + static_cast<size_t>(l));
@@ -1384,13 +1605,17 @@ class SweepWorkerState {
 
     if (!pre_.unique_feature_names.empty() && !pre_.needs_tier2) {
       const double dt_samp =
-          (cfg_.feature_params.fs > 0.0) ? (1.0 / cfg_.feature_params.fs) : 1.0;
+          (std::isfinite(cfg_.feature_params.fs) && cfg_.feature_params.fs > 0.0)
+              ? (1.0 / cfg_.feature_params.fs)
+              : 1.0;
+      const size_t n_win = static_cast<size_t>(pre_.n_windows);
       for (size_t slot = 0; slot < pre_.feature_monitor_indices.size();
            ++slot) {
         const CompiledMonitor &fm =
             plan_.monitors[static_cast<size_t>(pre_.feature_monitor_indices[slot])];
+        const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
         const size_t n_nodes_modes = detail::checked_mul(
-            static_cast<size_t>(std::max(0, fm.n_space)),
+            static_cast<size_t>(std::max(0, n_sp_eff)),
             static_cast<size_t>(std::max(0, fm.n_out_modes)),
             "SweepRunner: feature n_space * n_out_modes");
         if (n_nodes_modes >
@@ -1398,8 +1623,21 @@ class SweepWorkerState {
           throw std::overflow_error(
               "SweepRunner: feature n_space * n_out_modes exceeds int::max");
         }
-        online_accums_[slot].reset(fm.n_voi, static_cast<int>(n_nodes_modes),
-                                   dt_samp);
+        for (size_t wi = 0; wi < n_win; ++wi) {
+          if (pre_.has_t1_stats) {
+            online_accums_[slot][wi].reset(
+                fm.n_voi, static_cast<int>(n_nodes_modes), dt_samp);
+          }
+          if (pre_.has_peaks) {
+            peak_accums_[slot][wi].reset(
+                fm.n_voi, static_cast<int>(n_nodes_modes),
+                cfg_.feature_params.peak_threshold,
+                cfg_.feature_params.peak_min_distance_ms);
+          }
+          if (pre_.has_fc) {
+            cov_accums_[slot][wi].reset(fm.n_voi, n_sp_eff, fm.n_out_modes);
+          }
+        }
       }
     }
   }
@@ -1538,7 +1776,7 @@ class SweepWorkerState {
     float *out = sw.noise_buf.data();
     const bool coloured = (sn.noise.ntau > 0.0);
     const bool is_mul = (sn.noise.kind == NoiseKind::Multiplicative);
-    const bool use_mt = (sn.noise.rng_kind == RngKind::NumPyMT19937);
+    const bool use_mt = (sw.eff_rng_kind == RngKind::NumPyMT19937);
 
     std::array<std::array<float, 4>, W> philox_quads{};
     std::array<float, 4> shared_quad{};
@@ -1557,8 +1795,18 @@ class SweepWorkerState {
               sv_base +
               static_cast<size_t>(node) * static_cast<size_t>(sn.n_modes) +
               static_cast<size_t>(mode);
-          const double g_base =
-              std::sqrt(2.0 * static_cast<double>(sn.noise.nsig_full[flat_idx]));
+          const double g_base_scalar =
+              sw.has_nsig_ov
+                  ? 0.0
+                  : std::sqrt(2.0 *
+                              static_cast<double>(
+                                  flat_idx < sn.noise.nsig_full.size()
+                                      ? sn.noise.nsig_full[flat_idx]
+                                      : 0.0f));
+          const double *g_base_lane =
+              sw.has_nsig_ov
+                  ? (sw.g_base_w.data() + flat_idx * static_cast<size_t>(W))
+                  : nullptr;
 
           if (!use_mt && (elem_idx & 3u) == 0u) {
             const uint32_t qidx = static_cast<uint32_t>(elem_idx >> 2);
@@ -1603,7 +1851,9 @@ class SweepWorkerState {
               dw = sw.sqrt_dt * z;
             }
 
-            double g = g_base;
+            double g =
+                (g_base_lane != nullptr ? g_base_lane[l] : g_base_scalar) *
+                static_cast<double>(sw.noise_scale[static_cast<size_t>(l)]);
             if (is_mul) {
               g *= eval_equation(sn.noise.mul_equation,
                                  static_cast<double>(xw[l]));
@@ -2699,7 +2949,7 @@ class SweepWorkerState {
         push_state_to_ring(s, slot);
       } else if (net_.profile == ScientificProfile::MosaicLegacy &&
                  sn.K > 1u && subnets_[s].noise_active &&
-                 sn.noise.rng_kind == RngKind::NumPyMT19937) {
+                 pre_.subnet_eff_rng_kind[s] == RngKind::NumPyMT19937) {
         // Multi-dt Rule 11 (MosaicLegacy): draw and discard normals on off-ticks
         // so NumPyMT19937 advances on every master tick just like v1.
         const size_t n_discard =
@@ -3167,6 +3417,8 @@ class SweepWorkerState {
                                   static_cast<size_t>(cm.n_out_modes);
       const size_t n_emit = static_cast<size_t>(pre_.mon_n_emit[mi]);
       const size_t e_idx = static_cast<size_t>(emit_cursors_[mi]);
+      const bool has_sr =
+          (cfg_.feature_params.spatial_reduction != tvb::SpatialReduction::None);
       bool emitted_any = false;
 
       for (int l = 0; l < active_lanes; ++l) {
@@ -3178,51 +3430,101 @@ class SweepWorkerState {
                               mon_sample_buf_.data(), tmp_drain_);
         if (tmp_drain_.n_emit > 0) {
           emitted_any = true;
-          if (cfg_.retain_traces && sample_elems > 0u) {
-            const size_t row = base_row + static_cast<size_t>(l);
-            float *dst = result.monitor_outputs[mi].data.data() +
-                         (row * n_emit + e_idx) * sample_elems;
-            std::memcpy(dst, tmp_drain_.data.data(),
-                        sample_elems * sizeof(float));
-          }
-          if (is_feat_mon && sample_elems > 0u) {
-            for (size_t slot : fslots) {
-              if (pre_.needs_tier2 && !cfg_.retain_traces) {
-                float *lane_base =
-                    worker_ts_bufs_[slot].data() +
-                    static_cast<size_t>(l) * sample_elems * n_emit;
-                for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
-                  lane_base[s_idx * n_emit + e_idx] = tmp_drain_.data[s_idx];
-                }
-              } else if (!pre_.needs_tier2) {
-                for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
-                  online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
-                                         static_cast<size_t>(l)] =
-                      tmp_drain_.data[s_idx];
-                }
-              }
-            }
-          }
+          handle_emitted_lane(mi, fslots, is_feat_mon, has_sr, cm, l,
+                              base_row, e_idx, n_emit, sample_elems, result);
         }
       }
 
       if (emitted_any) {
-        if (is_feat_mon && !pre_.needs_tier2) {
-          for (size_t slot : fslots) {
-            if (active_lanes < W && sample_elems > 0u) {
-              for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
-                const float v0 =
-                    online_obs_rows_[slot][s_idx * static_cast<size_t>(W)];
-                for (int l = active_lanes; l < W; ++l) {
-                  online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
-                                         static_cast<size_t>(l)] = v0;
-                }
-              }
-            }
-            online_accums_[slot].update(online_obs_rows_[slot].data());
+        flush_emitted_group(mi, fslots, is_feat_mon, has_sr, cm, active_lanes,
+                            e_idx, sample_elems);
+        emit_cursors_[mi] += 1;
+      }
+    }
+  }
+
+  void handle_emitted_lane(size_t mi, const std::vector<size_t> &fslots,
+                           bool is_feat_mon, bool has_sr,
+                           const CompiledMonitor &cm, int l, size_t base_row,
+                           size_t e_idx, size_t n_emit, size_t sample_elems,
+                           SweepResult &result) {
+    if (!lane_nonfinite_[static_cast<size_t>(l)]) {
+      for (float v : tmp_drain_.data) {
+        if (!std::isfinite(v)) {
+          lane_nonfinite_[static_cast<size_t>(l)] = 1u;
+          break;
+        }
+      }
+    }
+    if (cfg_.retain_traces && sample_elems > 0u) {
+      const size_t row = base_row + static_cast<size_t>(l);
+      float *dst = result.monitor_outputs[mi].data.data() +
+                   (row * n_emit + e_idx) * sample_elems;
+      std::memcpy(dst, tmp_drain_.data.data(), sample_elems * sizeof(float));
+    }
+    if (is_feat_mon && sample_elems > 0u) {
+      for (size_t slot : fslots) {
+        if (pre_.needs_tier2 && !cfg_.retain_traces) {
+          const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
+          const size_t eff_elems = static_cast<size_t>(cm.n_voi) *
+                                   static_cast<size_t>(n_sp_eff) *
+                                   static_cast<size_t>(cm.n_out_modes);
+          const float *src_lane = tmp_drain_.data.data();
+          if (has_sr) {
+            tvb::detail::reduce_obs_row_spatial<1>(
+                tmp_drain_.data.data(), cm.n_voi, cm.n_space, cm.n_out_modes,
+                cfg_.feature_params, lane_reduced_buf_.data());
+            src_lane = lane_reduced_buf_.data();
+          }
+          float *lane_base = worker_ts_bufs_[slot].data() +
+                             static_cast<size_t>(l) * eff_elems * n_emit;
+          for (size_t s_idx = 0; s_idx < eff_elems; ++s_idx) {
+            lane_base[s_idx * n_emit + e_idx] = src_lane[s_idx];
+          }
+        } else if (!pre_.needs_tier2) {
+          for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
+            online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
+                                   static_cast<size_t>(l)] =
+                tmp_drain_.data[s_idx];
           }
         }
-        emit_cursors_[mi] += 1;
+      }
+    }
+  }
+
+  void flush_emitted_group(size_t mi, const std::vector<size_t> &fslots,
+                           bool is_feat_mon, bool has_sr,
+                           const CompiledMonitor &cm, int active_lanes,
+                           size_t e_idx, size_t sample_elems) {
+    if (!(is_feat_mon && !pre_.needs_tier2)) return;
+    const double t_ms =
+        (e_idx < pre_.mon_times[mi].size()) ? pre_.mon_times[mi][e_idx] : 0.0;
+    const size_t n_win = static_cast<size_t>(pre_.n_windows);
+
+    for (size_t slot : fslots) {
+      if (active_lanes < W && sample_elems > 0u) {
+        for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
+          const float v0 =
+              online_obs_rows_[slot][s_idx * static_cast<size_t>(W)];
+          for (int l = active_lanes; l < W; ++l) {
+            online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
+                                   static_cast<size_t>(l)] = v0;
+          }
+        }
+      }
+      const float *eff_ptr = online_obs_rows_[slot].data();
+      if (has_sr) {
+        tvb::detail::reduce_obs_row_spatial<W>(
+            online_obs_rows_[slot].data(), cm.n_voi, cm.n_space, cm.n_out_modes,
+            cfg_.feature_params, spatial_obs_rows_[slot].data());
+        eff_ptr = spatial_obs_rows_[slot].data();
+      }
+      for (size_t wi = 0; wi < n_win; ++wi) {
+        if (t_ms >= pre_.win_start_ms[wi] && t_ms < pre_.win_end_ms[wi]) {
+          if (pre_.has_t1_stats) online_accums_[slot][wi].update(eff_ptr);
+          if (pre_.has_peaks) peak_accums_[slot][wi].update(eff_ptr, t_ms);
+          if (pre_.has_fc) cov_accums_[slot][wi].update(eff_ptr);
+        }
       }
     }
   }
@@ -3231,6 +3533,8 @@ class SweepWorkerState {
                          SweepResult &result) {
     if (plan_.monitors.empty()) return;
     const bool have_features = !pre_.unique_feature_names.empty();
+    const bool has_sr =
+        (cfg_.feature_params.spatial_reduction != tvb::SpatialReduction::None);
     for (size_t mi = 0; mi < plan_.monitors.size(); ++mi) {
       const CompiledMonitor &cm = plan_.monitors[mi];
       if (!cm.flush_partial_tail) continue;
@@ -3252,50 +3556,14 @@ class SweepWorkerState {
                                 tmp_drain_);
         if (tmp_drain_.n_emit > 0) {
           emitted_any = true;
-          if (cfg_.retain_traces && sample_elems > 0u) {
-            const size_t row = base_row + static_cast<size_t>(l);
-            float *dst = result.monitor_outputs[mi].data.data() +
-                         (row * n_emit + e_idx) * sample_elems;
-            std::memcpy(dst, tmp_drain_.data.data(),
-                        sample_elems * sizeof(float));
-          }
-          if (is_feat_mon && sample_elems > 0u) {
-            for (size_t slot : fslots) {
-              if (pre_.needs_tier2 && !cfg_.retain_traces) {
-                float *lane_base =
-                    worker_ts_bufs_[slot].data() +
-                    static_cast<size_t>(l) * sample_elems * n_emit;
-                for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
-                  lane_base[s_idx * n_emit + e_idx] = tmp_drain_.data[s_idx];
-                }
-              } else if (!pre_.needs_tier2) {
-                for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
-                  online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
-                                         static_cast<size_t>(l)] =
-                      tmp_drain_.data[s_idx];
-                }
-              }
-            }
-          }
+          handle_emitted_lane(mi, fslots, is_feat_mon, has_sr, cm, l,
+                              base_row, e_idx, n_emit, sample_elems, result);
         }
       }
 
       if (emitted_any) {
-        if (is_feat_mon && !pre_.needs_tier2) {
-          for (size_t slot : fslots) {
-            if (active_lanes < W && sample_elems > 0u) {
-              for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
-                const float v0 =
-                    online_obs_rows_[slot][s_idx * static_cast<size_t>(W)];
-                for (int l = active_lanes; l < W; ++l) {
-                  online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
-                                         static_cast<size_t>(l)] = v0;
-                }
-              }
-            }
-            online_accums_[slot].update(online_obs_rows_[slot].data());
-          }
-        }
+        flush_emitted_group(mi, fslots, is_feat_mon, has_sr, cm, active_lanes,
+                            e_idx, sample_elems);
         emit_cursors_[mi] += 1;
       }
     }
@@ -3306,10 +3574,15 @@ class SweepWorkerState {
                                         SweepResult &result) {
     const int fmi = pre_.feature_monitor_indices[slot];
     const CompiledMonitor &fm = plan_.monitors[static_cast<size_t>(fmi)];
-    const size_t n_series = static_cast<size_t>(fm.n_voi) *
-                            static_cast<size_t>(fm.n_space) *
-                            static_cast<size_t>(fm.n_out_modes);
+    const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
+    const size_t n_series_raw = static_cast<size_t>(fm.n_voi) *
+                                static_cast<size_t>(fm.n_space) *
+                                static_cast<size_t>(fm.n_out_modes);
+    const size_t n_series_eff = static_cast<size_t>(fm.n_voi) *
+                                static_cast<size_t>(n_sp_eff) *
+                                static_cast<size_t>(fm.n_out_modes);
     const int n_emit = pre_.mon_n_emit[static_cast<size_t>(fmi)];
+    const size_t n_win = static_cast<size_t>(pre_.n_windows);
     auto &slot_feats = result.monitor_features[slot];
 
     auto mirror_primary = [&](size_t fi, size_t row_elems) {
@@ -3322,76 +3595,97 @@ class SweepWorkerState {
     };
 
     if (!pre_.needs_tier2) {
-      // Tier-1 online path.
+      // Tier-1 online path (stats, peaks, FC accumulators).
       for (size_t fi = 0; fi < slot_feats.size(); ++fi) {
         SweepFeatureOutput &fo = slot_feats[fi];
-        const size_t n_comp = static_cast<size_t>(fo.n_components);
-        const size_t total_w = n_series * static_cast<size_t>(W);
-        online_tmp_.resize(n_comp * total_w);
-        online_accums_[slot].finalize_into(fo.name, online_tmp_.data(),
-                                           cfg_.feature_params.order);
-        for (int l = 0; l < active_lanes; ++l) {
-          const size_t row = base_row + static_cast<size_t>(l);
-          for (size_t c = 0; c < n_comp; ++c) {
-            double *dst = fo.data.data() + (row * n_comp + c) * n_series;
-            const double *src = online_tmp_.data() + c * total_w;
-            for (size_t s = 0; s < n_series; ++s) {
-              dst[s] = src[s * static_cast<size_t>(W) + static_cast<size_t>(l)];
+        const size_t row_elems =
+            (fo.n_sweep > 0) ? (fo.data.size() / static_cast<size_t>(fo.n_sweep))
+                             : 0u;
+        const size_t win_elems = (n_win > 0u) ? (row_elems / n_win) : 0u;
+
+        if (tvb::detail::is_fc_feature(fo.name)) {
+          for (size_t wi = 0; wi < n_win; ++wi) {
+            for (int l = 0; l < active_lanes; ++l) {
+              const size_t row = base_row + static_cast<size_t>(l);
+              if (win_elems > 0u) {
+                cov_accums_[slot][wi].finalize_lane_into(
+                    fo.name, l, fo.data.data() + row * row_elems + wi * win_elems,
+                    cfg_.feature_params.sc_tril);
+              }
+            }
+          }
+        } else if (tvb::detail::is_peak_feature(fo.name)) {
+          const size_t total_w = n_series_eff * static_cast<size_t>(W);
+          online_tmp_.resize(total_w);
+          for (size_t wi = 0; wi < n_win; ++wi) {
+            peak_accums_[slot][wi].finalize_into(fo.name, online_tmp_.data());
+            for (int l = 0; l < active_lanes; ++l) {
+              const size_t row = base_row + static_cast<size_t>(l);
+              double *dst = fo.data.data() + row * row_elems + wi * win_elems;
+              for (size_t s = 0; s < n_series_eff; ++s) {
+                dst[s] = online_tmp_[s * static_cast<size_t>(W) +
+                                     static_cast<size_t>(l)];
+              }
+            }
+          }
+        } else {
+          const size_t n_comp = static_cast<size_t>(fo.n_components);
+          const size_t total_w = n_series_eff * static_cast<size_t>(W);
+          online_tmp_.resize(n_comp * total_w);
+          for (size_t wi = 0; wi < n_win; ++wi) {
+            online_accums_[slot][wi].finalize_into(fo.name, online_tmp_.data(),
+                                                   cfg_.feature_params.order);
+            for (int l = 0; l < active_lanes; ++l) {
+              const size_t row = base_row + static_cast<size_t>(l);
+              for (size_t c = 0; c < n_comp; ++c) {
+                double *dst = fo.data.data() + row * row_elems +
+                              wi * win_elems + c * n_series_eff;
+                const double *src = online_tmp_.data() + c * total_w;
+                for (size_t s = 0; s < n_series_eff; ++s) {
+                  dst[s] =
+                      src[s * static_cast<size_t>(W) + static_cast<size_t>(l)];
+                }
+              }
             }
           }
         }
-        mirror_primary(fi, n_comp * n_series);
+        mirror_primary(fi, row_elems);
       }
       return;
     }
 
+    const double *times_ptr = pre_.mon_times[static_cast<size_t>(fmi)].empty()
+                                  ? nullptr
+                                  : pre_.mon_times[static_cast<size_t>(fmi)].data();
+
     if (!cfg_.retain_traces) {
-      // Tier-2 batch directly from worker_ts_bufs_[slot] laid out as
-      // (active_lanes * n_series, n_emit).
-      const size_t ns_grp_sz = detail::checked_mul(
-          static_cast<size_t>(active_lanes), n_series,
-          "SweepWorkerState::finalize_group_features: ns_grp");
-      if (ns_grp_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument(
-            "SweepWorkerState::finalize_group_features: ns_grp exceeds int max");
-      }
-      const int ns_grp = static_cast<int>(ns_grp_sz);
-      const auto batch = tvb::compute_batch_features<float>(
-          worker_ts_bufs_[slot].empty() ? nullptr : worker_ts_bufs_[slot].data(),
-          ns_grp, n_emit, pre_.unique_feature_names, cfg_.feature_params);
-      for (size_t fi = 0; fi < slot_feats.size(); ++fi) {
-        SweepFeatureOutput &fo = slot_feats[fi];
-        const tvb::BatchFeatureOutput &bo = batch[fi];
-        if (fo.is_psd_raw) {
-          const size_t row_elems = n_series * static_cast<size_t>(fo.n_freq);
-          if (fo.n_freq > 0 && n_series > 0u) {
-            std::memcpy(fo.data.data() + base_row * row_elems, bo.data.data(),
-                        static_cast<size_t>(active_lanes) * row_elems *
-                            sizeof(double));
+      // Tier-2 without trace retention: spatial reduction was already applied
+      // while streaming into worker_ts_bufs_[slot] as (active_lanes, n_series_eff, n_emit).
+      tvb::FeatureParams fp_post = cfg_.feature_params;
+      fp_post.spatial_reduction = tvb::SpatialReduction::None;
+      fp_post.roi_indices.clear();
+      const size_t n_emit_sz = static_cast<size_t>(n_emit);
+      for (int l = 0; l < active_lanes; ++l) {
+        const size_t row = base_row + static_cast<size_t>(l);
+        const float *lane_ptr =
+            (worker_ts_bufs_[slot].empty() || n_emit == 0 || n_series_eff == 0u)
+                ? nullptr
+                : (worker_ts_bufs_[slot].data() +
+                   static_cast<size_t>(l) * n_series_eff * n_emit_sz);
+        const auto batch = tvb::compute_batch_features_nd<float>(
+            lane_ptr, fm.n_voi, n_sp_eff, fm.n_out_modes, n_emit,
+            pre_.unique_feature_names, fp_post, times_ptr);
+        for (size_t fi = 0; fi < slot_feats.size(); ++fi) {
+          SweepFeatureOutput &fo = slot_feats[fi];
+          const tvb::BatchFeatureOutput &bo = batch[fi];
+          if (bo.data.empty()) continue;
+          const size_t row_elems = bo.data.size();
+          std::memcpy(fo.data.data() + row * row_elems, bo.data.data(),
+                      row_elems * sizeof(double));
+          if (slot == 0u && fi < result.features.size()) {
+            std::memcpy(result.features[fi].data.data() + row * row_elems,
+                        bo.data.data(), row_elems * sizeof(double));
           }
-          mirror_primary(fi, row_elems);
-        } else if (fo.is_multi_component) {
-          const size_t n_comp = static_cast<size_t>(fo.n_components);
-          for (int l = 0; l < active_lanes; ++l) {
-            const size_t row = base_row + static_cast<size_t>(l);
-            for (size_t c = 0; c < n_comp; ++c) {
-              double *dst = fo.data.data() + (row * n_comp + c) * n_series;
-              const double *src =
-                  bo.data.data() + c * ns_grp_sz +
-                  static_cast<size_t>(l) * n_series;
-              if (n_series > 0u) {
-                std::memcpy(dst, src, n_series * sizeof(double));
-              }
-            }
-          }
-          mirror_primary(fi, n_comp * n_series);
-        } else {
-          if (n_series > 0u) {
-            std::memcpy(fo.data.data() + base_row * n_series, bo.data.data(),
-                        static_cast<size_t>(active_lanes) * n_series *
-                            sizeof(double));
-          }
-          mirror_primary(fi, n_series);
         }
       }
       return;
@@ -3399,7 +3693,7 @@ class SweepWorkerState {
 
     // Tier-2 with retain_traces == true: transpose one row at a time from
     // mon_data[fmi] to keep worker scratch tiny.
-    if (n_series > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    if (n_series_raw > static_cast<size_t>(std::numeric_limits<int>::max())) {
       throw std::invalid_argument(
           "SweepWorkerState::finalize_group_features: n_series exceeds int max");
     }
@@ -3409,29 +3703,24 @@ class SweepWorkerState {
     auto &row_ts = row_ts_bufs_[slot];
     for (int l = 0; l < active_lanes; ++l) {
       const size_t row = base_row + static_cast<size_t>(l);
-      if (n_emit > 0 && n_series > 0u) {
-        const float *src_row = mo.data.data() + row * n_emit_sz * n_series;
+      if (n_emit > 0 && n_series_raw > 0u) {
+        const float *src_row = mo.data.data() + row * n_emit_sz * n_series_raw;
         for (size_t t = 0; t < n_emit_sz; ++t) {
-          const float *src_t = src_row + t * n_series;
-          for (size_t s = 0; s < n_series; ++s) {
+          const float *src_t = src_row + t * n_series_raw;
+          for (size_t s = 0; s < n_series_raw; ++s) {
             row_ts[s * n_emit_sz + t] = src_t[s];
           }
         }
       }
-      const auto batch = tvb::compute_batch_features<float>(
-          row_ts.empty() ? nullptr : row_ts.data(),
-          static_cast<int>(n_series), n_emit, pre_.unique_feature_names,
-          cfg_.feature_params);
+      const auto batch = tvb::compute_batch_features_nd<float>(
+          row_ts.empty() ? nullptr : row_ts.data(), fm.n_voi, fm.n_space,
+          fm.n_out_modes, n_emit, pre_.unique_feature_names,
+          cfg_.feature_params, times_ptr);
       for (size_t fi = 0; fi < slot_feats.size(); ++fi) {
         SweepFeatureOutput &fo = slot_feats[fi];
         const tvb::BatchFeatureOutput &bo = batch[fi];
         if (bo.data.empty()) continue;
-        size_t row_elems = n_series;
-        if (fo.is_psd_raw) {
-          row_elems = n_series * static_cast<size_t>(fo.n_freq);
-        } else if (fo.is_multi_component) {
-          row_elems = static_cast<size_t>(fo.n_components) * n_series;
-        }
+        const size_t row_elems = bo.data.size();
         std::memcpy(fo.data.data() + row * row_elems, bo.data.data(),
                     row_elems * sizeof(double));
         if (slot == 0u && fi < result.features.size()) {
@@ -3459,6 +3748,7 @@ class SweepWorkerState {
   std::vector<ProjWork> projs_;
   std::vector<std::array<MonitorEngine, W>> mon_engines_;
   std::vector<int> emit_cursors_;
+  std::array<uint8_t, W> lane_nonfinite_{};
 
   // Reusable per-worker scratch (zero steady-state heap allocations).
   std::vector<uint8_t> has_sd_buf_;
@@ -3480,8 +3770,12 @@ class SweepWorkerState {
   DrainOutput tmp_drain_;
 
   // Feature accumulators / scratch (per requested feature monitor slot).
-  std::vector<tvb::OnlineFeatureAccum<W>> online_accums_;
+  std::vector<std::vector<tvb::OnlineFeatureAccum<W>>> online_accums_;
+  std::vector<std::vector<tvb::OnlinePeakAccum<W>>> peak_accums_;
+  std::vector<std::vector<tvb::OnlineCovAccum<W>>> cov_accums_;
   std::vector<std::vector<float>> online_obs_rows_;
+  std::vector<std::vector<float>> spatial_obs_rows_;
+  std::vector<float> lane_reduced_buf_;
   std::vector<double> online_tmp_;
   std::vector<std::vector<float>> worker_ts_bufs_;
   std::vector<std::vector<float>> row_ts_bufs_;
@@ -3548,6 +3842,8 @@ class SweepRunner {
     BusyGuard guard(busy_);
     std::fill(completed_groups_.begin(), completed_groups_.end(), uint8_t{0});
     result_.n_completed = 0;
+    std::fill(result_.had_non_finite.begin(), result_.had_non_finite.end(),
+              uint8_t{0});
     done_.store(false, std::memory_order_release);
     for (auto &mo : result_.monitor_outputs) {
       if (mo.retained) {
@@ -3581,6 +3877,9 @@ class SweepRunner {
     ckpt.feature_monitor_idx = cfg_.feature_monitor_idx;
     ckpt.feature_monitor_indices = pre_.feature_monitor_indices;
     ckpt.completed_groups = completed_groups_;
+    ckpt.had_non_finite = result_.had_non_finite;
+    ckpt.stft_token_shape = result_.stft_token_shape;
+    ckpt.monitor_stft_token_shapes = result_.monitor_stft_token_shapes;
 
     ckpt.mon_data.resize(result_.monitor_outputs.size());
     for (size_t m = 0; m < result_.monitor_outputs.size(); ++m) {
@@ -3593,8 +3892,14 @@ class SweepRunner {
         dst[f].name = src[f].name;
         dst[f].n_components = src[f].n_components;
         dst[f].n_freq = src[f].n_freq;
+        dst[f].n_space = src[f].n_space;
+        dst[f].n_windows = src[f].n_windows;
+        dst[f].has_windows = src[f].has_windows;
+        dst[f].n_tokens = src[f].n_tokens;
+        dst[f].d_tok = src[f].d_tok;
         dst[f].is_multi_component = src[f].is_multi_component;
         dst[f].is_psd_raw = src[f].is_psd_raw;
+        dst[f].is_stft_tokens = src[f].is_stft_tokens;
         dst[f].data = src[f].data;
       }
       return dst;
@@ -3649,6 +3954,15 @@ class SweepRunner {
       throw std::invalid_argument(
           "SweepRunner::restore: completed_groups size mismatch");
     }
+    if (ckpt.had_non_finite.size() != result_.had_non_finite.size()) {
+      throw std::invalid_argument(
+          "SweepRunner::restore: had_non_finite size mismatch");
+    }
+    if (ckpt.stft_token_shape != result_.stft_token_shape ||
+        ckpt.monitor_stft_token_shapes != result_.monitor_stft_token_shapes) {
+      throw std::invalid_argument(
+          "SweepRunner::restore: stft_token_shape mismatch");
+    }
 
     int expected_completed = 0;
     for (size_t g = 0; g < ckpt.completed_groups.size(); ++g) {
@@ -3692,8 +4006,14 @@ class SweepRunner {
         if (src_f.name != dst_f.name ||
             src_f.n_components != dst_f.n_components ||
             src_f.n_freq != dst_f.n_freq ||
+            src_f.n_space != dst_f.n_space ||
+            src_f.n_windows != dst_f.n_windows ||
+            src_f.has_windows != dst_f.has_windows ||
+            src_f.n_tokens != dst_f.n_tokens ||
+            src_f.d_tok != dst_f.d_tok ||
             src_f.is_multi_component != dst_f.is_multi_component ||
             src_f.is_psd_raw != dst_f.is_psd_raw ||
+            src_f.is_stft_tokens != dst_f.is_stft_tokens ||
             src_f.data.size() != dst_f.data.size()) {
           throw std::invalid_argument(
               "SweepRunner::restore: feature metadata or size mismatch");
@@ -3769,6 +4089,7 @@ class SweepRunner {
 
     // Stage copies before mutating any member (atomic commit).
     auto next_completed_groups = ckpt.completed_groups;
+    auto next_had_non_finite = ckpt.had_non_finite;
     auto next_mon_data = ckpt.mon_data;
     std::vector<std::vector<double>> next_feat_data(ckpt.features.size());
     for (size_t f = 0; f < ckpt.features.size(); ++f) {
@@ -3787,6 +4108,7 @@ class SweepRunner {
 
     // All checks and allocations passed; commit non-throwingly.
     completed_groups_ = std::move(next_completed_groups);
+    result_.had_non_finite = std::move(next_had_non_finite);
     result_.n_completed = ckpt.n_completed;
     for (size_t m = 0; m < next_mon_data.size(); ++m) {
       result_.monitor_outputs[m].data = std::move(next_mon_data[m]);
@@ -3887,6 +4209,24 @@ class SweepRunner {
     h.update_u32(cfg_.feature_params.has_band ? 1u : 0u);
     h.update_f64(cfg_.feature_params.lo);
     h.update_f64(cfg_.feature_params.hi);
+    h.update_f64(cfg_.feature_params.burn_in_ms);
+    h.update_u64(static_cast<uint64_t>(cfg_.feature_params.windows_ms.size()));
+    for (const auto &win : cfg_.feature_params.windows_ms) {
+      h.update_f64(win.first);
+      h.update_f64(win.second);
+    }
+    h.update_f64(cfg_.feature_params.peak_threshold);
+    h.update_f64(cfg_.feature_params.peak_min_distance_ms);
+    h.update_u64(static_cast<uint64_t>(cfg_.feature_params.sc_tril.size()));
+    for (double sc_v : cfg_.feature_params.sc_tril) h.update_f64(sc_v);
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.fcd_win_samples));
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.fcd_step_samples));
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.stft_win_samples));
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.stft_hop_samples));
+    h.update_f64(cfg_.feature_params.stft_f_max_hz);
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.spatial_reduction));
+    h.update_u64(static_cast<uint64_t>(cfg_.feature_params.roi_indices.size()));
+    for (int32_t ridx : cfg_.feature_params.roi_indices) h.update_i32(ridx);
     h.update_u64(static_cast<uint64_t>(cfg_.initial_states.size()));
     for (const auto &ic : cfg_.initial_states) {
       h.update_u64(static_cast<uint64_t>(ic.size()));
@@ -3924,6 +4264,7 @@ class SweepRunner {
     return h.digest();
   }
 
+ public:
   size_t estimate_worker_bytes() const {
     const size_t W = static_cast<size_t>(cfg_.width);
     size_t total = 0u;
@@ -4010,12 +4351,16 @@ class SweepRunner {
       // Inline std::array<tvb::NumPyMT19937, W> mt_lanes always lives in SubnetWork.
       add_bytes(detail::checked_mul(W, sizeof(tvb::NumPyMT19937),
                                     "SweepRunner: budget subnet mt_lanes"));
-      const bool noise_active =
-          detail::is_stochastic_integrator(sn.integrator) &&
-          sn.noise.kind != NoiseKind::None &&
-          sn.noise.rng_kind != RngKind::None;
+      const bool noise_active = (pre_.subnet_noise_active[s] != 0u);
       if (noise_active) {
         add_bytes(state_bytes);  // noise_buf
+        if (pre_.subnet_has_nsig_ov[s] != 0u) {
+          add_bytes(detail::checked_mul(
+              static_cast<size_t>(sn.n_svar) * node_modes,
+              detail::checked_mul(W, sizeof(double),
+                                  "SweepRunner: budget g_base_w elem"),
+              "SweepRunner: budget g_base_w"));
+        }
         if (sn.noise.ntau > 0.0) {
           const size_t ou_w = detail::checked_mul(
               detail::checked_mul(static_cast<size_t>(sn.n_int_svar),
@@ -4057,7 +4402,8 @@ class SweepRunner {
     add_bytes(max_ps_scratch);
 
     // 3. W * MonitorEngine internal stocks & accumulators
-    for (const CompiledMonitor &cm : plan_->monitors) {
+    for (size_t mi = 0; mi < plan_->monitors.size(); ++mi) {
+      const CompiledMonitor &cm = plan_->monitors[mi];
       const size_t sample_elems = detail::checked_mul(
           detail::checked_mul(static_cast<size_t>(cm.n_voi),
                               static_cast<size_t>(cm.n_space),
@@ -4107,8 +4453,10 @@ class SweepRunner {
             static_cast<size_t>(cm.n_voi), static_cast<size_t>(cm.n_sensors),
             "SweepRunner: budget proj out_elems");
         size_t n_dvecs = 2u;  // accum + sample_buf
-        if (cm.obsnoise.kind != NoiseKind::None &&
-            cm.obsnoise.rng_kind != RngKind::None) {
+        const bool has_obs_rng =
+            (cm.obsnoise.rng_kind != RngKind::None) ||
+            !pre_.mon_obsnoise_scale_ovs[mi].empty();
+        if (cm.obsnoise.kind != NoiseKind::None && has_obs_rng) {
           n_dvecs += 1u;  // noise_z_buf
           if (cm.obsnoise.ntau > 0.0) n_dvecs += 1u;  // ou_eta
         }
@@ -4253,28 +4601,83 @@ class SweepRunner {
            ++slot) {
         const int fmi = pre_.feature_monitor_indices[slot];
         const CompiledMonitor &fm = plan_->monitors[static_cast<size_t>(fmi)];
-        const size_t n_series = detail::checked_mul(
+        const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
+        const size_t n_series_raw = detail::checked_mul(
             detail::checked_mul(static_cast<size_t>(fm.n_voi),
                                 static_cast<size_t>(fm.n_space),
+                                "SweepRunner: budget feat n_series_raw"),
+            static_cast<size_t>(fm.n_out_modes),
+            "SweepRunner: budget feat n_series_raw");
+        const size_t n_series = detail::checked_mul(
+            detail::checked_mul(static_cast<size_t>(fm.n_voi),
+                                static_cast<size_t>(n_sp_eff),
                                 "SweepRunner: budget feat n_series"),
             static_cast<size_t>(fm.n_out_modes),
             "SweepRunner: budget feat n_series");
         const size_t n_emit =
             static_cast<size_t>(pre_.mon_n_emit[static_cast<size_t>(fmi)]);
+        const size_t n_win = static_cast<size_t>(pre_.n_windows);
         if (!pre_.needs_tier2) {
-          // online_obs_row_ + OnlineFeatureAccum<W> (12 double arrays + 1 uint8 array)
-          // + reusable online_tmp_ (max_t1_components * n_series * W doubles).
+          const size_t sw_raw = detail::checked_mul(
+              n_series_raw, W, "SweepRunner: budget online n_series_raw*W");
           const size_t sw = detail::checked_mul(
               n_series, W, "SweepRunner: budget online n_series*W");
-          add_bytes(detail::checked_mul(sw, sizeof(float),
+          add_bytes(detail::checked_mul(sw_raw, sizeof(float),
                                         "SweepRunner: budget online_obs_row"));
-          const size_t accum_b = sweep_detail::checked_add(
-              detail::checked_mul(
-                  detail::checked_mul(size_t{12u}, sw,
-                                      "SweepRunner: budget online accum"),
-                  sizeof(double), "SweepRunner: budget online accum bytes"),
-              sw, "SweepRunner: budget online nonfinite");
-          add_bytes(accum_b);
+          if (cfg_.feature_params.spatial_reduction !=
+              tvb::SpatialReduction::None) {
+            add_bytes(detail::checked_mul(sw, sizeof(float),
+                                          "SweepRunner: budget spatial_obs"));
+          }
+          if (pre_.has_t1_stats) {
+            const size_t accum_b = detail::checked_mul(
+                n_win,
+                sweep_detail::checked_add(
+                    detail::checked_mul(
+                        detail::checked_mul(size_t{12u}, sw,
+                                            "SweepRunner: budget online accum"),
+                        sizeof(double), "SweepRunner: budget online accum b"),
+                    sw, "SweepRunner: budget online nonfinite"),
+                "SweepRunner: budget win t1");
+            add_bytes(accum_b);
+          }
+          if (pre_.has_peaks) {
+            const size_t peak_b = detail::checked_mul(
+                n_win,
+                sweep_detail::checked_add(
+                    detail::checked_mul(
+                        detail::checked_mul(size_t{6u}, sw,
+                                            "SweepRunner: budget peak accum"),
+                        sizeof(double), "SweepRunner: budget peak accum b"),
+                    sw, "SweepRunner: budget peak nonfinite"),
+                "SweepRunner: budget win peak");
+            add_bytes(peak_b);
+          }
+          if (pre_.has_fc) {
+            const size_t ngw = detail::checked_mul(
+                static_cast<size_t>(fm.n_voi) *
+                    static_cast<size_t>(fm.n_out_modes),
+                W, "SweepRunner: budget fc ngw");
+            const size_t n_pairs =
+                (n_sp_eff >= 2)
+                    ? (detail::checked_mul(static_cast<size_t>(n_sp_eff),
+                                           static_cast<size_t>(n_sp_eff - 1),
+                                           "SweepRunner: budget fc n_pairs") /
+                       2u)
+                    : 0u;
+            const size_t fc_elems = sweep_detail::checked_add(
+                detail::checked_mul(size_t{2u}, sw,
+                                    "SweepRunner: budget fc mean+m2"),
+                detail::checked_mul(ngw, n_pairs,
+                                    "SweepRunner: budget fc C_tril"),
+                "SweepRunner: budget fc elems");
+            const size_t fc_b = detail::checked_mul(
+                n_win,
+                detail::checked_mul(fc_elems, sizeof(double),
+                                    "SweepRunner: budget fc bytes"),
+                "SweepRunner: budget win fc");
+            add_bytes(fc_b);
+          }
           const size_t tmp_b = detail::checked_mul(
               detail::checked_mul(
                   static_cast<size_t>(std::max(1, pre_.max_t1_components)), sw,
@@ -4282,26 +4685,25 @@ class SweepRunner {
               sizeof(double), "SweepRunner: budget online_tmp bytes");
           if (tmp_b > max_online_tmp_bytes) max_online_tmp_bytes = tmp_b;
         } else {
-          size_t ns_batch = n_series;
+          const size_t ns_batch = n_series;
           if (!cfg_.retain_traces) {
-            ns_batch = detail::checked_mul(
+            const size_t w_ns = detail::checked_mul(
                 W, n_series, "SweepRunner: budget tier2 W*n_series");
             const size_t ts_elems = detail::checked_mul(
-                ns_batch, n_emit, "SweepRunner: budget worker_ts_buf");
+                w_ns, n_emit, "SweepRunner: budget worker_ts_buf");
             add_bytes(detail::checked_mul(
                 ts_elems, sizeof(float),
                 "SweepRunner: budget worker_ts_buf bytes"));
           } else {
             const size_t ts_elems = detail::checked_mul(
-                n_series, n_emit, "SweepRunner: budget row_ts_buf");
+                n_series_raw, n_emit, "SweepRunner: budget row_ts_buf");
             add_bytes(detail::checked_mul(
                 ts_elems, sizeof(float),
                 "SweepRunner: budget row_ts_buf bytes"));
           }
-          // Temporary compute_batch_features scratch for this slot (slots
-          // finalize sequentially, so peak is max across slots).
+          // Temporary compute_batch_features_nd scratch for 1 row at a time.
           size_t slot_temp = 0u;
-          if (pre_.has_tier1 && ns_batch > 0u && n_emit > 0u) {
+          if (pre_.has_t1_stats && ns_batch > 0u && n_emit > 0u) {
             const size_t t1_b = sweep_detail::checked_add(
                 detail::checked_mul(
                     detail::checked_mul(size_t{12u}, ns_batch,
@@ -4312,8 +4714,6 @@ class SweepRunner {
                 slot_temp, t1_b, "SweepRunner: budget slot_temp");
           }
           if (pre_.has_order && ns_batch > 0u && n_emit > 0u) {
-            // compute_order_stats allocates 5*ns_batch results + work(n_emit) +
-            // dev(n_emit) + entropy hist(bins).
             const size_t hist_b = detail::checked_mul(
                 static_cast<size_t>(std::max(1, cfg_.feature_params.bins)),
                 sizeof(int), "SweepRunner: budget entropy hist");
@@ -4335,7 +4735,6 @@ class SweepRunner {
           if (pre_.has_welch && ns_batch > 0u && n_emit > 0u) {
             const size_t nf =
                 static_cast<size_t>(std::max(0, pre_.feat_mon_n_freq[slot]));
-            // psd_raw peak holds both welch_res.psd and BatchFeatureOutput bo.data
             const size_t psd_copies = pre_.has_psd_raw ? size_t{2u} : size_t{1u};
             const size_t psd_b = sweep_detail::checked_add(
                 detail::checked_mul(
@@ -4362,6 +4761,101 @@ class SweepRunner {
               }
             }
           }
+          if (pre_.has_stft && ns_batch > 0u && n_emit > 0u) {
+            const auto &sh = pre_.feat_mon_stft_shapes[slot];
+            const size_t stft_b = detail::checked_mul(
+                n_win,
+                detail::checked_mul(
+                    static_cast<size_t>(std::max(0, sh.first)),
+                    detail::checked_mul(
+                        static_cast<size_t>(std::max(0, sh.second)),
+                        sizeof(double), "SweepRunner: budget stft bytes"),
+                    "SweepRunner: budget stft row"),
+                "SweepRunner: budget stft win");
+            slot_temp = sweep_detail::checked_add(
+                slot_temp, stft_b, "SweepRunner: budget slot_temp stft");
+          }
+          if (pre_.has_fc && n_sp_eff >= 2 && n_emit >= 2) {
+            const size_t n_pairs =
+                detail::checked_mul(static_cast<size_t>(n_sp_eff),
+                                    static_cast<size_t>(n_sp_eff - 1),
+                                    "SweepRunner: budget tier2 fc n_pairs") /
+                2u;
+            const size_t ng = detail::checked_mul(
+                static_cast<size_t>(fm.n_voi),
+                static_cast<size_t>(fm.n_out_modes),
+                "SweepRunner: budget tier2 fc ng");
+            const size_t grp_tr = detail::checked_mul(
+                static_cast<size_t>(n_sp_eff), n_emit,
+                "SweepRunner: budget tier2 fc group_traces");
+            const size_t all_tril = detail::checked_mul(
+                ng, n_pairs, "SweepRunner: budget tier2 all_fc_tril");
+            const size_t slice_work = sweep_detail::checked_add(
+                detail::checked_mul(size_t{4u}, static_cast<size_t>(n_sp_eff),
+                                    "SweepRunner: budget tier2 fc slice"),
+                n_pairs, "SweepRunner: budget tier2 fc slice");
+            const size_t fc_elems = sweep_detail::checked_add(
+                sweep_detail::checked_add(grp_tr, all_tril,
+                                          "SweepRunner: budget tier2 fc sum"),
+                slice_work, "SweepRunner: budget tier2 fc sum");
+            slot_temp = sweep_detail::checked_add(
+                slot_temp,
+                detail::checked_mul(fc_elems, sizeof(double),
+                                    "SweepRunner: budget tier2 fc bytes"),
+                "SweepRunner: budget slot_temp fc");
+          }
+          if (pre_.has_fcd && n_sp_eff >= 3 &&
+              n_emit >= static_cast<size_t>(cfg_.feature_params.fcd_win_samples)) {
+            const size_t n_pairs =
+                detail::checked_mul(static_cast<size_t>(n_sp_eff),
+                                    static_cast<size_t>(n_sp_eff - 1),
+                                    "SweepRunner: budget fcd n_pairs") /
+                2u;
+            const size_t fcd_win =
+                static_cast<size_t>(cfg_.feature_params.fcd_win_samples);
+            const size_t fcd_step =
+                static_cast<size_t>(cfg_.feature_params.fcd_step_samples);
+            const size_t n_fcd_win = (n_emit - fcd_win) / fcd_step + 1u;
+            const size_t n_fcd_pairs =
+                (n_fcd_win >= 2u)
+                    ? (detail::checked_mul(n_fcd_win, n_fcd_win - 1u,
+                                           "SweepRunner: budget fcd pairs") /
+                       2u)
+                    : 0u;
+            const size_t grp_tr = detail::checked_mul(
+                static_cast<size_t>(n_sp_eff), n_emit,
+                "SweepRunner: budget fcd group_traces");
+            const size_t fc_vecs = detail::checked_mul(
+                n_fcd_win, n_pairs, "SweepRunner: budget fcd fc_vecs");
+            const size_t fcd_elems = sweep_detail::checked_add(
+                sweep_detail::checked_add(grp_tr, fc_vecs,
+                                          "SweepRunner: budget fcd sum"),
+                sweep_detail::checked_add(
+                    detail::checked_mul(size_t{2u}, n_fcd_win,
+                                        "SweepRunner: budget fcd stats"),
+                    n_fcd_pairs, "SweepRunner: budget fcd sum"),
+                "SweepRunner: budget fcd elems");
+            slot_temp = sweep_detail::checked_add(
+                slot_temp,
+                detail::checked_mul(fcd_elems, sizeof(double),
+                                    "SweepRunner: budget fcd bytes"),
+                "SweepRunner: budget slot_temp fcd");
+          }
+          if (pre_.has_kura && n_sp_eff >= 2 && n_emit >= 2) {
+            const size_t grp_tr = detail::checked_mul(
+                static_cast<size_t>(n_sp_eff), n_emit,
+                "SweepRunner: budget kura group_traces");
+            // ArbitraryRealDftPlan (up to ~4*T Bluestein buffers) + Kuramoto vectors
+            const size_t dft_elems = detail::checked_mul(
+                size_t{24u}, n_emit, "SweepRunner: budget kura dft");
+            const size_t kura_elems = sweep_detail::checked_add(
+                grp_tr, dft_elems, "SweepRunner: budget kura sum");
+            slot_temp = sweep_detail::checked_add(
+                slot_temp,
+                detail::checked_mul(kura_elems, sizeof(double),
+                                    "SweepRunner: budget kura bytes"),
+                "SweepRunner: budget slot_temp kura");
+          }
           if (slot_temp > max_t2_temp_bytes) {
             max_t2_temp_bytes = slot_temp;
           }
@@ -4372,6 +4866,8 @@ class SweepRunner {
     }
     return total;
   }
+
+ private:
 
   void validate_and_prepare() {
     if (cfg_.n_sweep <= 0) {
@@ -4405,12 +4901,18 @@ class SweepRunner {
 
     pre_.subnet_derived_size.assign(n_sn, 0);
     pre_.subnet_has_derived.assign(n_sn, 0u);
+    pre_.subnet_noise_active.assign(n_sn, 0u);
+    pre_.subnet_has_nsig_ov.assign(n_sn, 0u);
+    pre_.subnet_eff_rng_kind.resize(n_sn);
     pre_.subnet_param_ovs.resize(n_sn);
     pre_.subnet_stim_ovs.resize(n_sn);
     pre_.subnet_derived_ovs.resize(n_sn);
+    pre_.subnet_nsig_ovs.resize(n_sn);
+    pre_.subnet_noise_scale_ovs.resize(n_sn);
     pre_.proj_param_ovs.resize(n_proj);
     pre_.proj_scale_ovs.resize(n_proj);
     pre_.proj_cv_ovs.assign(n_proj, {});
+    pre_.mon_obsnoise_scale_ovs.resize(n_mon);
     pre_.eff_H_cap.resize(n_sn);
     for (size_t s = 0; s < n_sn; ++s) {
       pre_.eff_H_cap[s] = net_->subnets[s].H_cap;
@@ -4418,6 +4920,13 @@ class SweepRunner {
 
     for (size_t s = 0; s < n_sn; ++s) {
       const CompiledSubnet &sn = net_->subnets[s];
+      pre_.subnet_eff_rng_kind[s] = sn.noise.rng_kind;
+      pre_.subnet_noise_active[s] =
+          (detail::is_stochastic_integrator(sn.integrator) &&
+           sn.noise.kind != NoiseKind::None &&
+           sn.noise.rng_kind != RngKind::None)
+              ? uint8_t{1u}
+              : uint8_t{0u};
       if (!sn.derived_data.empty()) {
         pre_.subnet_derived_size[s] = static_cast<int>(sn.derived_data.size());
         pre_.subnet_has_derived[s] = 1u;
@@ -4587,6 +5096,101 @@ class SweepRunner {
           pre_.proj_cv_ovs[static_cast<size_t>(ov.index)].push_back(oi);
           break;
         }
+        case OverrideTarget::SubnetNsig: {
+          if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_sn) {
+            throw std::out_of_range(
+                "SweepRunner: SubnetNsig subnet index out of range");
+          }
+          const size_t si = static_cast<size_t>(ov.index);
+          const CompiledSubnet &sn = net_->subnets[si];
+          if (!detail::is_stochastic_integrator(sn.integrator) ||
+              sn.noise.kind == NoiseKind::None) {
+            throw std::invalid_argument(
+                "SweepRunner: SubnetNsig requires a stochastic integrator "
+                "with NoiseKind != None");
+          }
+          if (ov.param_idx < -1 || ov.param_idx >= sn.n_svar) {
+            throw std::out_of_range(
+                "SweepRunner: SubnetNsig param_idx out of range");
+          }
+          if (ov.node_idx < -1 || ov.node_idx >= sn.n_nodes) {
+            throw std::out_of_range(
+                "SweepRunner: SubnetNsig node_idx out of range");
+          }
+          if (ov.values.size() != static_cast<size_t>(cfg_.n_sweep)) {
+            throw std::invalid_argument(
+                "SweepRunner: SubnetNsig values length must equal n_sweep");
+          }
+          for (float v : ov.values) {
+            if (v < 0.0f) {
+              throw std::invalid_argument(
+                  "SweepRunner: SubnetNsig values must be >= 0");
+            }
+          }
+          pre_.subnet_has_nsig_ov[si] = 1u;
+          pre_.subnet_noise_active[si] = 1u;
+          if (pre_.subnet_eff_rng_kind[si] == RngKind::None) {
+            pre_.subnet_eff_rng_kind[si] = RngKind::Philox4x32;
+          }
+          pre_.subnet_nsig_ovs[si].push_back(oi);
+          break;
+        }
+        case OverrideTarget::SubnetNoiseScale: {
+          if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_sn) {
+            throw std::out_of_range(
+                "SweepRunner: SubnetNoiseScale subnet index out of range");
+          }
+          const size_t si = static_cast<size_t>(ov.index);
+          const CompiledSubnet &sn = net_->subnets[si];
+          if (!detail::is_stochastic_integrator(sn.integrator) ||
+              sn.noise.kind == NoiseKind::None) {
+            throw std::invalid_argument(
+                "SweepRunner: SubnetNoiseScale requires a stochastic integrator "
+                "with NoiseKind != None");
+          }
+          if (ov.values.size() != static_cast<size_t>(cfg_.n_sweep)) {
+            throw std::invalid_argument(
+                "SweepRunner: SubnetNoiseScale values length must equal n_sweep");
+          }
+          for (float v : ov.values) {
+            if (v < 0.0f) {
+              throw std::invalid_argument(
+                  "SweepRunner: SubnetNoiseScale values must be >= 0");
+            }
+          }
+          pre_.subnet_noise_active[si] = 1u;
+          if (pre_.subnet_eff_rng_kind[si] == RngKind::None) {
+            pre_.subnet_eff_rng_kind[si] = RngKind::Philox4x32;
+          }
+          pre_.subnet_noise_scale_ovs[si].push_back(oi);
+          break;
+        }
+        case OverrideTarget::MonitorObsNoiseScale: {
+          if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_mon) {
+            throw std::out_of_range(
+                "SweepRunner: MonitorObsNoiseScale monitor index out of range");
+          }
+          const size_t mi = static_cast<size_t>(ov.index);
+          const CompiledMonitor &cm = plan_->monitors[mi];
+          if (!detail::is_projection_monitor(cm.kind) ||
+              cm.obsnoise.kind == NoiseKind::None) {
+            throw std::invalid_argument(
+                "SweepRunner: MonitorObsNoiseScale requires a projection "
+                "monitor with obsnoise");
+          }
+          if (ov.values.size() != static_cast<size_t>(cfg_.n_sweep)) {
+            throw std::invalid_argument(
+                "SweepRunner: MonitorObsNoiseScale values length must equal n_sweep");
+          }
+          for (float v : ov.values) {
+            if (v < 0.0f) {
+              throw std::invalid_argument(
+                  "SweepRunner: MonitorObsNoiseScale values must be >= 0");
+            }
+          }
+          pre_.mon_obsnoise_scale_ovs[mi].push_back(oi);
+          break;
+        }
       }
     }
 
@@ -4633,16 +5237,29 @@ class SweepRunner {
           cm, cfg_.n_steps, pre_.mon_times[m]);
     }
 
-    // Validate requested features & precompute Welch plans BEFORE allocating
-    // result buffers so budget failures fail fast without allocating outputs.
+    // Validate requested features & precompute Welch/STFT/window plans BEFORE
+    // allocating result buffers so budget failures fail fast.
     pre_.unique_feature_names.clear();
     pre_.feature_monitor_indices.clear();
     pre_.feat_mon_n_freq.clear();
+    pre_.feat_mon_n_space_eff.clear();
+    pre_.feat_mon_stft_shapes.clear();
+    pre_.feat_mon_stft_n_f_tok.clear();
+    pre_.win_start_ms.clear();
+    pre_.win_end_ms.clear();
+    pre_.n_windows = 1;
+    pre_.has_windows = false;
     pre_.has_tier1 = false;
+    pre_.has_t1_stats = false;
+    pre_.has_peaks = false;
+    pre_.has_fc = false;
+    pre_.has_fcd = false;
+    pre_.has_kura = false;
     pre_.has_order = false;
     pre_.needs_tier2 = false;
     pre_.has_welch = false;
     pre_.has_psd_raw = false;
+    pre_.has_stft = false;
     pre_.max_t1_components = 1;
     pre_.n_freq = 0;
 
@@ -4674,6 +5291,28 @@ class SweepRunner {
         throw std::invalid_argument(
             "SweepRunner: feature_params band lo/hi must be finite");
       }
+      tvb::validate_feature_params(cfg_.feature_params);
+
+      pre_.has_windows = !cfg_.feature_params.windows_ms.empty();
+      pre_.n_windows =
+          pre_.has_windows
+              ? static_cast<int>(cfg_.feature_params.windows_ms.size())
+              : 1;
+      for (int wi = 0; wi < pre_.n_windows; ++wi) {
+        const double w0 =
+            pre_.has_windows
+                ? std::max(cfg_.feature_params.burn_in_ms,
+                           cfg_.feature_params
+                               .windows_ms[static_cast<size_t>(wi)]
+                               .first)
+                : cfg_.feature_params.burn_in_ms;
+        const double w1 =
+            pre_.has_windows
+                ? cfg_.feature_params.windows_ms[static_cast<size_t>(wi)].second
+                : std::numeric_limits<double>::infinity();
+        pre_.win_start_ms.push_back(w0);
+        pre_.win_end_ms.push_back(w1);
+      }
 
       for (const std::string &fn : cfg_.feature_names) {
         if (!sweep_detail::is_known_feature(fn)) {
@@ -4692,11 +5331,23 @@ class SweepRunner {
           throw std::invalid_argument(
               "SweepRunner: entropy bins must be > 0");
         }
-        if (sweep_detail::is_tier1_feature(fn)) {
+        if (tvb::OnlineFeatureAccum<1>::is_online_feature(fn)) {
+          pre_.has_t1_stats = true;
           pre_.has_tier1 = true;
           const int nc =
               (fn == "moments") ? (cfg_.feature_params.order + 1) : 1;
           if (nc > pre_.max_t1_components) pre_.max_t1_components = nc;
+        }
+        if (tvb::detail::is_peak_feature(fn)) {
+          pre_.has_peaks = true;
+          pre_.has_tier1 = true;
+        }
+        if (tvb::detail::is_fc_feature(fn)) {
+          pre_.has_fc = true;
+          pre_.has_tier1 = true;
+          if (fn == "fc_summary" && 5 > pre_.max_t1_components) {
+            pre_.max_t1_components = 5;
+          }
         }
         if (tvb::detail::is_order_feature(fn)) {
           pre_.has_order = true;
@@ -4712,6 +5363,20 @@ class SweepRunner {
         if (fn == "psd_raw") {
           pre_.has_psd_raw = true;
         }
+        if (fn == "stft_tokens") {
+          if (!std::isfinite(cfg_.feature_params.fs) ||
+              cfg_.feature_params.fs <= 0.0) {
+            throw std::invalid_argument(
+                "SweepRunner: stft_tokens requires finite fs > 0");
+          }
+          pre_.has_stft = true;
+        }
+        if (fn == "fcd_summary") {
+          pre_.has_fcd = true;
+        }
+        if (fn == "kuramoto_sync") {
+          pre_.has_kura = true;
+        }
         if (sweep_detail::is_tier2_feature(fn)) {
           pre_.needs_tier2 = true;
         }
@@ -4724,15 +5389,91 @@ class SweepRunner {
 
       const size_t n_fslots = pre_.feature_monitor_indices.size();
       pre_.feat_mon_n_freq.assign(n_fslots, 0);
+      pre_.feat_mon_n_space_eff.assign(n_fslots, 0);
+      pre_.feat_mon_stft_shapes.assign(n_fslots, {0, 0});
+      pre_.feat_mon_stft_n_f_tok.assign(n_fslots, 0);
       planned_mon_freqs.resize(n_fslots);
+
       for (size_t slot = 0; slot < n_fslots; ++slot) {
         const int fmi = pre_.feature_monitor_indices[slot];
-        const int n_emit = pre_.mon_n_emit[static_cast<size_t>(fmi)];
-        if (pre_.has_welch && n_emit > 0) {
-          tvb::detail::WelchPlan wp;
-          wp.init(n_emit, cfg_.feature_params.fs);
-          pre_.feat_mon_n_freq[slot] = wp.n_freq;
-          planned_mon_freqs[slot] = std::move(wp.freqs);
+        const CompiledMonitor &fm = plan_->monitors[static_cast<size_t>(fmi)];
+        tvb::validate_feature_params(cfg_.feature_params, fm.n_space);
+        const int n_sp_eff =
+            tvb::effective_spatial_count(cfg_.feature_params, fm.n_space);
+        pre_.feat_mon_n_space_eff[slot] = n_sp_eff;
+        const size_t n_pairs_eff =
+            (n_sp_eff >= 2)
+                ? (detail::checked_mul(static_cast<size_t>(n_sp_eff),
+                                       static_cast<size_t>(n_sp_eff - 1),
+                                       "SweepRunner: n_pairs_eff") /
+                   2u)
+                : 0u;
+        if (!cfg_.feature_params.sc_tril.empty() && n_pairs_eff > 0u &&
+            cfg_.feature_params.sc_tril.size() != n_pairs_eff &&
+            std::find(pre_.unique_feature_names.begin(),
+                      pre_.unique_feature_names.end(),
+                      "fc_sc_corr") != pre_.unique_feature_names.end()) {
+          throw std::invalid_argument(
+              "SweepRunner: sc_tril size does not match "
+              "n_space * (n_space - 1) / 2");
+        }
+
+        const auto &mtimes = pre_.mon_times[static_cast<size_t>(fmi)];
+        std::vector<int> win_counts(static_cast<size_t>(pre_.n_windows), 0);
+        for (int wi = 0; wi < pre_.n_windows; ++wi) {
+          int cnt = 0;
+          for (double tm : mtimes) {
+            if (tm >= pre_.win_start_ms[static_cast<size_t>(wi)] &&
+                tm < pre_.win_end_ms[static_cast<size_t>(wi)]) {
+              ++cnt;
+            }
+          }
+          win_counts[static_cast<size_t>(wi)] = cnt;
+        }
+
+        if (pre_.has_welch) {
+          int max_nf = 0;
+          std::vector<double> freqs_w;
+          for (int wi = 0; wi < pre_.n_windows; ++wi) {
+            const int T_w = win_counts[static_cast<size_t>(wi)];
+            if (T_w > 0) {
+              tvb::detail::WelchPlan wp;
+              wp.init(T_w, cfg_.feature_params.fs);
+              if (wp.n_freq > max_nf) {
+                max_nf = wp.n_freq;
+                freqs_w = std::move(wp.freqs);
+              }
+            }
+          }
+          pre_.feat_mon_n_freq[slot] = max_nf;
+          planned_mon_freqs[slot] = std::move(freqs_w);
+        }
+
+        if (pre_.has_stft) {
+          tvb::detail::StftPlan sp;
+          sp.init(cfg_.feature_params.stft_win_samples,
+                  cfg_.feature_params.stft_hop_samples, cfg_.feature_params.fs,
+                  cfg_.feature_params.stft_f_max_hz);
+          int max_tok = 0;
+          for (int wi = 0; wi < pre_.n_windows; ++wi) {
+            const int nt = sp.num_tokens(win_counts[static_cast<size_t>(wi)]);
+            if (nt > max_tok) max_tok = nt;
+          }
+          const size_t d_tok_sz = detail::checked_mul(
+              detail::checked_mul(static_cast<size_t>(std::max(0, fm.n_voi)),
+                                  static_cast<size_t>(std::max(0, n_sp_eff)),
+                                  "SweepRunner: stft d_tok"),
+              detail::checked_mul(static_cast<size_t>(std::max(0, fm.n_out_modes)),
+                                  static_cast<size_t>(std::max(0, sp.n_f_tok)),
+                                  "SweepRunner: stft d_tok"),
+              "SweepRunner: stft d_tok");
+          if (d_tok_sz >
+              static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("SweepRunner: stft d_tok exceeds INT_MAX");
+          }
+          const int d_tok = static_cast<int>(d_tok_sz);
+          pre_.feat_mon_stft_shapes[slot] = {max_tok, d_tok};
+          pre_.feat_mon_stft_n_f_tok[slot] = sp.n_f_tok;
         }
       }
       pre_.n_freq = pre_.feat_mon_n_freq[0];
@@ -4753,6 +5494,9 @@ class SweepRunner {
     result_.n_sweep = cfg_.n_sweep;
     result_.n_completed = 0;
     result_.width = cfg_.width;
+    result_.had_non_finite.assign(static_cast<size_t>(cfg_.n_sweep), uint8_t{0});
+    result_.stft_token_shape = {0, 0};
+    result_.monitor_stft_token_shapes.clear();
     result_.monitor_outputs.resize(n_mon);
     for (size_t m = 0; m < n_mon; ++m) {
       const CompiledMonitor &cm = plan_->monitors[m];
@@ -4791,19 +5535,38 @@ class SweepRunner {
 
     if (!pre_.unique_feature_names.empty()) {
       const size_t n_fslots = pre_.feature_monitor_indices.size();
+      const size_t n_win = static_cast<size_t>(pre_.n_windows);
       result_.monitor_features.resize(n_fslots);
       result_.monitor_feature_freqs = std::move(planned_mon_freqs);
+      result_.monitor_stft_token_shapes = pre_.feat_mon_stft_shapes;
+      result_.stft_token_shape = result_.monitor_stft_token_shapes[0];
       const double nan_v = tvb::quiet_nan();
 
       for (size_t slot = 0; slot < n_fslots; ++slot) {
         const int fmi = pre_.feature_monitor_indices[slot];
         const CompiledMonitor &fm = plan_->monitors[static_cast<size_t>(fmi)];
-        const size_t n_series = detail::checked_mul(
+        const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
+        const size_t n_pairs_sz =
+            (n_sp_eff >= 2)
+                ? (detail::checked_mul(static_cast<size_t>(n_sp_eff),
+                                       static_cast<size_t>(n_sp_eff - 1),
+                                       "SweepRunner: n_pairs_eff") /
+                   2u)
+                : 0u;
+        if (n_pairs_sz >
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+          throw std::overflow_error(
+              "SweepRunner: n_pairs_eff exceeds INT_MAX");
+        }
+        const int n_pairs_eff = static_cast<int>(n_pairs_sz);
+        const size_t n_series_eff = detail::checked_mul(
             detail::checked_mul(static_cast<size_t>(fm.n_voi),
-                                static_cast<size_t>(fm.n_space),
-                                "SweepRunner: feat n_series"),
+                                static_cast<size_t>(n_sp_eff),
+                                "SweepRunner: feat n_series_eff"),
             static_cast<size_t>(fm.n_out_modes),
-            "SweepRunner: feat n_series");
+            "SweepRunner: feat n_series_eff");
+        const size_t ng = static_cast<size_t>(fm.n_voi) *
+                          static_cast<size_t>(fm.n_out_modes);
 
         auto &slot_feats = result_.monitor_features[slot];
         slot_feats.resize(pre_.unique_feature_names.size());
@@ -4813,41 +5576,72 @@ class SweepRunner {
           fo.name = fn;
           fo.n_sweep = cfg_.n_sweep;
           fo.n_voi = fm.n_voi;
-          fo.n_space = fm.n_space;
           fo.n_modes = fm.n_out_modes;
+          fo.n_windows = pre_.n_windows;
+          fo.has_windows = pre_.has_windows;
           fo.is_psd_raw = (fn == "psd_raw");
+          fo.is_stft_tokens = (fn == "stft_tokens");
           fo.is_multi_component = sweep_detail::is_multi_component_feature(fn);
 
+          size_t per_win = 0u;
           if (fo.is_psd_raw) {
+            fo.n_space = n_sp_eff;
             fo.n_components = 1;
             fo.n_freq = pre_.feat_mon_n_freq[slot];
-            const size_t total = detail::checked_mul(
-                detail::checked_mul(static_cast<size_t>(cfg_.n_sweep), n_series,
-                                    "SweepRunner: psd_raw n_sweep*n_series"),
-                static_cast<size_t>(fo.n_freq),
-                "SweepRunner: psd_raw total");
-            fo.data.assign(total, nan_v);
-          } else if (fo.is_multi_component) {
-            if (fn == "spectrum_stats") {
-              fo.n_components = 3;
-            } else {
-              fo.n_components = cfg_.feature_params.order + 1;
-            }
-            fo.n_freq = 0;
-            const size_t total = detail::checked_mul(
-                detail::checked_mul(static_cast<size_t>(cfg_.n_sweep),
-                                    static_cast<size_t>(fo.n_components),
-                                    "SweepRunner: multi-comp n_sweep*n_comp"),
-                n_series, "SweepRunner: multi-comp total");
-            fo.data.assign(total, nan_v);
-          } else {
+            per_win = detail::checked_mul(n_series_eff,
+                                          static_cast<size_t>(fo.n_freq),
+                                          "SweepRunner: psd_raw win elems");
+          } else if (fo.is_stft_tokens) {
+            fo.n_space = n_sp_eff;
+            fo.n_components = 1;
+            fo.n_freq = pre_.feat_mon_stft_n_f_tok[slot];
+            fo.n_tokens = pre_.feat_mon_stft_shapes[slot].first;
+            fo.d_tok = pre_.feat_mon_stft_shapes[slot].second;
+            per_win = detail::checked_mul(static_cast<size_t>(fo.n_tokens),
+                                          static_cast<size_t>(fo.d_tok),
+                                          "SweepRunner: stft win elems");
+          } else if (fn == "fc_tril" || fn == "fc_fisher_z") {
+            fo.n_space = n_pairs_eff;
             fo.n_components = 1;
             fo.n_freq = 0;
-            const size_t total = detail::checked_mul(
-                static_cast<size_t>(cfg_.n_sweep), n_series,
-                "SweepRunner: scalar feature total");
-            fo.data.assign(total, nan_v);
+            per_win = detail::checked_mul(ng, static_cast<size_t>(n_pairs_eff),
+                                          "SweepRunner: fc_tril win elems");
+          } else if (fn == "fc_sc_corr") {
+            fo.n_space = 1;
+            fo.n_components = 1;
+            fo.n_freq = 0;
+            per_win = ng;
+          } else if (fn == "fc_summary" || fn == "fcd_summary") {
+            fo.n_space = 1;
+            fo.n_components = 5;
+            fo.n_freq = 0;
+            per_win = detail::checked_mul(size_t{5u}, ng,
+                                          "SweepRunner: fc_summary win elems");
+          } else if (fn == "kuramoto_sync") {
+            fo.n_space = 1;
+            fo.n_components = 2;
+            fo.n_freq = 0;
+            per_win = detail::checked_mul(size_t{2u}, ng,
+                                          "SweepRunner: kuramoto win elems");
+          } else if (fo.is_multi_component) {
+            fo.n_space = n_sp_eff;
+            fo.n_components =
+                (fn == "spectrum_stats") ? 3 : (cfg_.feature_params.order + 1);
+            fo.n_freq = 0;
+            per_win = detail::checked_mul(static_cast<size_t>(fo.n_components),
+                                          n_series_eff,
+                                          "SweepRunner: multi-comp win elems");
+          } else {
+            fo.n_space = n_sp_eff;
+            fo.n_components = 1;
+            fo.n_freq = 0;
+            per_win = n_series_eff;
           }
+          const size_t total = detail::checked_mul(
+              detail::checked_mul(static_cast<size_t>(cfg_.n_sweep), n_win,
+                                  "SweepRunner: feat n_sweep*n_win"),
+              per_win, "SweepRunner: feat total");
+          fo.data.assign(total, nan_v);
         }
       }
 
@@ -4904,6 +5698,12 @@ class SweepRunner {
     reset_feat_vec(result_.features);
     for (auto &mf : result_.monitor_features) {
       reset_feat_vec(mf);
+    }
+    if (base + active <= result_.had_non_finite.size()) {
+      std::fill(result_.had_non_finite.begin() + static_cast<std::ptrdiff_t>(base),
+                result_.had_non_finite.begin() +
+                    static_cast<std::ptrdiff_t>(base + active),
+                uint8_t{0});
     }
   }
 
