@@ -1,0 +1,378 @@
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Unit tests for ``tvb.inference.features_pipeline``: offline extraction,
+serialization, STFT token reshaping, Mosaic & Classic ``compile_simulator_for_mc``,
+and C++ online vs. offline feature parity.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from scipy import sparse
+
+from tvb.datatypes.connectivity import Connectivity
+from tvb.inference.features_pipeline import FeaturePipeline, compile_simulator_for_mc
+from tvb.inference.priors import BoxUniform
+from tvb.simulator import coupling, integrators, models, monitors, mosaic, noise
+from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+
+def _has_cpp_infer() -> bool:
+    try:
+        from tvb.simulator.backend.cpp import _cpp
+
+        return getattr(_cpp, "infer", None) is not None
+    except Exception:
+        return False
+
+
+def _make_conn(n_nodes: int = 4) -> Connectivity:
+    w = np.ones((n_nodes, n_nodes), dtype=np.float64) - np.eye(n_nodes)
+    tl = np.ones((n_nodes, n_nodes), dtype=np.float64) * 10.0
+    conn = Connectivity(
+        number_of_regions=n_nodes,
+        weights=w,
+        tract_lengths=tl,
+        region_labels=np.array([f"R{i}" for i in range(n_nodes)]),
+        centres=np.zeros((n_nodes, 3)),
+    )
+    conn.configure()
+    return conn
+
+
+def _make_mosaic_net(use_classic_sjr: bool = False):
+    conn = _make_conn(4)
+    if use_classic_sjr:
+        cfun = mosaic.SigmoidalJansenRit(a=np.array([0.1]), use_classic=True)
+    else:
+        cfun = mosaic.Linear(a=np.array([0.1]))
+    proj = mosaic.IntraProjection(
+        weights=sparse.csr_matrix(conn.weights),
+        lengths=sparse.csr_matrix(conn.tract_lengths),
+        dt=0.5,
+        cv=3.0,
+        cfun=cfun,
+        source_cvar=np.array([0]),
+        target_cvar=np.array([0]),
+    )
+    sn = mosaic.Subnetwork(
+        name="r",
+        model=models.Generic2dOscillator(),
+        nnodes=4,
+        scheme=integrators.HeunStochastic(
+            dt=0.5, noise=noise.Additive(nsig=np.array([0.01]))
+        ),
+        monitors=[mosaic.Recorder(monitor=monitors.TemporalAverage(period=1.0))],
+        projections=[proj],
+    )
+    net = mosaic.NetworkSet(subnets=[sn])
+    net.configure()
+    return net, conn
+
+
+def _make_classic_sim():
+    conn = _make_conn(4)
+    sim = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunStochastic(
+            dt=0.5, noise=noise.Additive(nsig=np.array([0.01]))
+        ),
+        monitors=(monitors.TemporalAverage(period=1.0),),
+        simulation_length=20.0,
+    )
+    sim.configure()
+    return sim, conn
+
+
+def test_offline_transform_and_roundtrip():
+    rng = np.random.default_rng(1)
+    traces = rng.normal(size=(5, 40, 1, 4, 1))
+    sc_tril = np.ones(6, dtype=np.float64)
+    fp = FeaturePipeline(
+        ["mean", "std", "fc_summary"],
+        sc_tril=sc_tril,
+        burn_in_ms=5.0,
+        spatial_reduction="roi_subset",
+        roi_indices=[0, 1, 2],
+        feature_params={"fs": 1000.0},
+    )
+    feats = fp.transform(traces)
+    assert feats.shape[0] == 5
+    assert feats.dtype == np.float32
+    assert len(fp.last_feature_names) == feats.shape[1]
+
+    d = fp.to_dict()
+    fp2 = FeaturePipeline.from_dict(d)
+    feats2 = fp2.transform(traces)
+    np.testing.assert_allclose(feats2, feats, rtol=1e-6, atol=1e-6)
+
+
+def test_stft_tokens_and_custom_callable():
+    rng = np.random.default_rng(2)
+    traces = rng.normal(size=(3, 128, 1, 2, 1))
+    fp_tok = FeaturePipeline(
+        ["stft_tokens"],
+        stft_win_samples=32,
+        stft_hop_samples=16,
+        stft_f_max_hz=100.0,
+        spatial_reduction="mean",
+        feature_params={"fs": 1000.0},
+    )
+    assert fp_tok.is_stft_only()
+    toks = fp_tok.transform(traces)
+    assert toks.ndim == 3
+    assert toks.shape[0] == 3
+    assert fp_tok.last_token_shape == toks.shape[1:]
+
+    fp_cust = FeaturePipeline([lambda tr: np.array([np.mean(tr), np.max(tr) - np.min(tr)])])
+    assert fp_cust.has_only_callables()
+    out_cust = fp_cust.transform(traces)
+    assert out_cust.shape == (3, 2)
+
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_compile_mosaic_and_classic_for_mc_and_sjr_guard():
+    from tvb.simulator.backend.cpp import _cpp
+
+    net, conn = _make_mosaic_net()
+    sc_tril = conn.weights[np.tril_indices(4, -1)]
+    fp = FeaturePipeline(["mean", "std", "fc_summary"], sc_tril=sc_tril)
+    cnet, ovs, mcf, scfg = compile_simulator_for_mc(
+        net, ["r.a", "r.intra.a", "r.noise_scale"], fp, simulation_length=20.0
+    )
+    assert len(ovs) == 3
+    assert ovs[0].target == _cpp.ir.OverrideTarget.SubnetParam
+    assert ovs[1].target == _cpp.ir.OverrideTarget.CouplingParam
+    assert ovs[2].target == _cpp.ir.OverrideTarget.SubnetNoiseScale
+    assert len(mcf) == 1
+    assert scfg["kind"] == "mosaic"
+
+    prior = BoxUniform([-0.3, 0.05, 0.2], [0.3, 0.25, 1.5], names=["r.a", "r.intra.a", "r.noise_scale"]).to_cpp()
+    cfg = _cpp.infer.MonteCarloConfig(
+        n_sims=4, chunk_size=2, n_steps=scfg["n_steps"], master_seed=11, noise_seed=22
+    )
+    res = _cpp.infer.run_monte_carlo(cnet, scfg["monitor_plan"], prior, ovs, mcf, cfg)
+    assert res.theta.shape == (4, 3)
+    assert res.features.shape[0] == 4
+    assert np.all(np.isfinite(res.features))
+
+    prior_c = BoxUniform([-0.3, 0.05], [0.3, 0.25], names=["a", "coupling.a"]).to_cpp()
+
+    # Verify Classic Simulator compilation + MC run
+    sim, conn_c = _make_classic_sim()
+    fp_c = FeaturePipeline(["mean", "std"])
+    cnet_c, ovs_c, mcf_c, scfg_c = compile_simulator_for_mc(
+        sim, ["a", "coupling.a"], fp_c, simulation_length=20.0
+    )
+    assert scfg_c["kind"] == "classic"
+    cfg_c = _cpp.infer.MonteCarloConfig(
+        n_sims=4,
+        chunk_size=2,
+        n_steps=scfg_c["n_steps"],
+        master_seed=11,
+        noise_seed=22,
+        initial_states=scfg_c["initial_states"],
+    )
+    res_c = _cpp.infer.run_monte_carlo(
+        cnet_c, scfg_c["monitor_plan"], prior_c, ovs_c, mcf_c, cfg_c
+    )
+    assert res_c.n_valid == 4
+    assert res_c.features.shape[0] == 4
+
+    # Verify SigmoidalJansenRitLegacy(use_classic=True) param 0 guard
+    net_sjr, _ = _make_mosaic_net(use_classic_sjr=True)
+    with pytest.raises(NotImplementedError, match="use_classic"):
+        compile_simulator_for_mc(net_sjr, ["r.a", "r.intra.a"], fp, simulation_length=10.0)
+
+
+def test_sc_tril_5x5_fc_sc_corr_unity_offline_and_online():
+    from tvb.inference import sample_prior_predictive
+
+    n_nodes = 5
+    tril_r, tril_c = np.tril_indices(n_nodes, -1)
+    distinct_vals = np.linspace(0.1, 1.0, tril_r.size)
+    c_mat = np.zeros((n_nodes, n_nodes), dtype=np.float64)
+    c_mat[tril_r, tril_c] = distinct_vals
+    c_mat[tril_c, tril_r] = distinct_vals
+    sc_tril = c_mat[np.tril_indices(n_nodes, -1)]
+
+    # Build a synthetic trace whose empirical Pearson FC has off-diagonals proportional to sc_tril
+    rng = np.random.default_rng(55)
+    corr_target = np.eye(n_nodes) + 0.05 * c_mat
+    chol = np.linalg.cholesky(corr_target)
+    z = rng.normal(size=(256, n_nodes))
+    z -= np.mean(z, axis=0, keepdims=True)
+    q, _ = np.linalg.qr(z)
+    x_exact = (q * np.sqrt(256.0)) @ chol.T
+    trace = x_exact[:, None, :, None]
+
+    fp_off = FeaturePipeline(["fc_sc_corr"], sc_tril=sc_tril)
+    val_off = fp_off.transform(trace, fs=1000.0)
+    assert val_off.shape == (1, 1)
+    np.testing.assert_allclose(val_off[0, 0], 1.0, rtol=1e-5, atol=1e-5)
+
+    # Online check: 5-node coupled deterministic network -> extract fc_tril -> pass as sc_tril -> fc_sc_corr == 1.0
+    tl = np.ones((n_nodes, n_nodes), dtype=np.float64) * 5.0
+    np.fill_diagonal(tl, 0.0)
+    conn5 = Connectivity(
+        number_of_regions=n_nodes,
+        weights=c_mat,
+        tract_lengths=tl,
+        region_labels=np.array([f"R{i}" for i in range(n_nodes)]),
+        centres=np.zeros((n_nodes, 3)),
+    )
+    conn5.configure()
+    sn5 = mosaic.Subnetwork(
+        name="ctx",
+        model=models.Generic2dOscillator(),
+        nnodes=n_nodes,
+        node_indices=np.arange(n_nodes),
+        scheme=integrators.HeunStochastic(dt=0.5, noise=noise.Additive(nsig=np.array([0.02]))),
+        monitors=[mosaic.Recorder(monitor=monitors.TemporalAverage(period=1.0))],
+    )
+    net5 = mosaic.NetworkSet.from_connectivity(
+        conn5, [sn5], intra_coupling=mosaic.Linear(a=np.array([0.2]))
+    )
+    prior1 = BoxUniform([0.2], [0.2001], names=["ctx.a"])
+    fp_tril = FeaturePipeline(["fc_tril"])
+    for bk in (["cpp", "numpy"] if _has_cpp_infer() else ["numpy"]):
+        bank_tril = sample_prior_predictive(
+            net5, prior1, feature_pipeline=fp_tril, n_sims=1, seed=7, noise_seed=77, simulation_length=80.0, backend=bk
+        )
+        observed_tril = np.asarray(bank_tril.features[0], dtype=np.float64)
+        assert observed_tril.size == 10
+        fp_corr = FeaturePipeline(["fc_sc_corr"], sc_tril=observed_tril)
+        bank_corr = sample_prior_predictive(
+            net5, prior1, feature_pipeline=fp_corr, n_sims=1, seed=7, noise_seed=77, simulation_length=80.0, backend=bk
+        )
+        np.testing.assert_allclose(bank_corr.features[0, 0], 1.0, rtol=1e-4, atol=1e-4)
+
+
+def test_multirate_pipeline_fs_persistence_tuple_traces_and_nan_fill():
+    from tvb.inference import sample_prior_predictive
+
+    conn = _make_conn(2)
+    sn = mosaic.Subnetwork(
+        name="r",
+        model=models.Generic2dOscillator(),
+        nnodes=2,
+        scheme=integrators.HeunStochastic(dt=0.5, noise=noise.Additive(nsig=np.array([0.0]))),
+        projections=[
+            mosaic.IntraProjection(
+                weights=sparse.csr_matrix(conn.weights),
+                lengths=sparse.csr_matrix(conn.tract_lengths),
+                dt=0.5,
+                cv=3.0,
+                cfun=mosaic.Linear(a=np.array([0.1])),
+                source_cvar=np.array([0]),
+                target_cvar=np.array([0]),
+            )
+        ],
+    )
+    net = mosaic.NetworkSet(subnets=[sn]).configure()
+    mon_ta = monitors.TemporalAverage(period=10.0)  # 100 Hz
+    mon_bold = monitors.Bold(period=200.0)          # 5 Hz
+
+    fp = FeaturePipeline(
+        {"TemporalAverage": ["spectrum_auc", "mean"], "Bold": ["spectrum_auc", "mean"]},
+        feature_params={"lo": 0.1, "hi": 2.0},
+    )
+    assert fp.fs is None
+
+    if _has_cpp_infer():
+        compile_simulator_for_mc(
+            net, ["r.a"], fp, simulation_length=1000.0, monitors=[mon_ta, mon_bold]
+        )
+    else:
+        sample_prior_predictive(
+            net,
+            BoxUniform([-0.1], [0.1], names=["r.a"]),
+            feature_pipeline=fp,
+            n_sims=1,
+            simulation_length=1000.0,
+            monitors=[mon_ta, mon_bold],
+            backend="numpy",
+        )
+
+    assert pytest.approx(fp.monitor_fs["TemporalAverage"]) == 100.0
+    assert pytest.approx(fp.monitor_fs["Bold"]) == 5.0
+
+    # Roundtrip through to_dict/from_dict preserves per-monitor fs
+    import json
+
+    fp_reloaded = FeaturePipeline.from_dict(json.loads(json.dumps(fp.to_dict())))
+
+    rng = np.random.default_rng(12)
+    t_ta = np.arange(100, dtype=np.float64) * 10.0 + 5.0
+    y_ta = rng.normal(size=(100, 1, 2, 1))
+    t_b = np.arange(10, dtype=np.float64) * 200.0 + 100.0
+    y_b = rng.normal(size=(10, 1, 2, 1))
+
+    # Pass (t_ms, data) tuples directly without explicit fs or times_ms
+    f_auto = fp_reloaded.transform({"TemporalAverage": (t_ta, y_ta), "Bold": (t_b, y_b)})
+    f_expl = fp_reloaded.transform(
+        {"TemporalAverage": y_ta, "Bold": y_b},
+        fs={"TemporalAverage": 100.0, "Bold": 5.0},
+        times_ms={"TemporalAverage": t_ta, "Bold": t_b},
+    )
+    np.testing.assert_allclose(f_auto, f_expl, rtol=1e-6, atol=1e-6)
+
+    # nan_fill_value replaces NaN features on finite traces (e.g. mean_ibi with 0 peaks),
+    # while leaving diverged traces with non-finite inputs invalid.
+    flat_sig = np.zeros((32, 1, 2, 1), dtype=np.float64)
+    div_sig = flat_sig.copy()
+    div_sig[5, 0, 0, 0] = np.nan
+
+    fp_nan = FeaturePipeline(["mean", "mean_ibi"], peak_threshold=1.0, nan_fill_value=-77.5)
+    out_batch = fp_nan.transform(np.concatenate([flat_sig[None, ...], div_sig[None, ...]], axis=0))
+    assert out_batch.shape == (2, 4)
+    np.testing.assert_allclose(out_batch[0, 2:], [-77.5, -77.5], rtol=1e-5, atol=1e-5)
+    assert not np.all(np.isfinite(out_batch[1]))
+
+    prior_det = BoxUniform([-0.2], [0.2], names=["r.a"])
+    for bk in (["cpp", "numpy"] if _has_cpp_infer() else ["numpy"]):
+        bank_fill = sample_prior_predictive(
+            net,
+            prior_det,
+            feature_pipeline=FeaturePipeline(["mean", "mean_ibi"], peak_threshold=50.0),
+            n_sims=2,
+            seed=3,
+            noise_seed=4,
+            simulation_length=30.0,
+            monitors=[monitors.TemporalAverage(period=1.0)],
+            discard_invalid=False,
+            nan_fill_value=-12.5,
+            backend=bk,
+        )
+        assert bank_fill.n_valid == 2
+        assert np.all(bank_fill.valid_mask)
+        # mean_ibi columns are filled with -12.5
+        np.testing.assert_allclose(bank_fill.features[:, 2:], -12.5, rtol=1e-4, atol=1e-4)

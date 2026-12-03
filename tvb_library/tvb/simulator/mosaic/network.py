@@ -43,11 +43,16 @@ from __future__ import annotations
 
 import collections
 import numpy as np
+import scipy.sparse as sp
 import tvb.basic.neotraits.api as t
+from tvb.simulator.integrators import IntegratorStochastic
+from tvb.simulator.monitors import Monitor
 from .subnetwork import Subnetwork
 from .inter_projection import InterProjection
 from .intra_projection import IntraProjection
-from .base_projection import BaseProjection
+from .base_projection import BaseProjection, _deepcopy_mosaic_hastraits
+from .coupling import from_classic_coupling
+from .recorder import Recorder
 from .local_projection import (
     pool_surface_to_rois,
     broadcast_rois_to_surface,
@@ -120,12 +125,38 @@ class NetworkSet(t.HasTraits):
     States: collections.namedtuple = None
     # TODO consider typing this as a tuple[ndarray[float]]?
 
+    def __deepcopy__(self, memodict=None):
+        copied = _deepcopy_mosaic_hastraits(self, memodict)
+        copied._rebuild_states()
+        return copied
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.States = collections.namedtuple(
-            "States", " ".join([_.name for _ in self.subnets])
-        )
+        self._rebuild_states()
+
+    def _rebuild_states(self):
+        """Build or refresh the dynamic ``States`` namedtuple from ``self.subnets``."""
+        subnets = getattr(self, "subnets", None) or ()
+        names = []
+        for sn in subnets:
+            name = getattr(sn, "name", None)
+            if not name:
+                self.States = None
+                return
+            names.append(name)
+        self.States = collections.namedtuple("States", names)
         self.States.shape = property(lambda self: [_.shape for _ in self])
+
+    def _ensure_states(self):
+        """Ensure ``self.States`` matches the current ``self.subnets`` names."""
+        subnets = getattr(self, "subnets", None) or ()
+        expected = tuple(getattr(sn, "name", None) for sn in subnets)
+        if any(not n for n in expected):
+            raise ValueError(
+                "All subnetworks must have a non-empty name before building States."
+            )
+        if self.States is None or getattr(self.States, "_fields", None) != expected:
+            self._rebuild_states()
 
     @staticmethod
     def _is_roi_source(p: InterProjection) -> bool:
@@ -152,6 +183,8 @@ class NetworkSet(t.HasTraits):
     def _configure_inter_projection(self, p: InterProjection):
         """Configure an InterProjection buffer in ROI space or node space as appropriate."""
         if self._is_roi_source(p) and p.source and p.source.model:
+            p._ensure_mode_map()
+            BaseProjection.configure(p)
             p.configure_buffer(
                 p.source.model.nvar,
                 p.source.n_rois,
@@ -162,6 +195,7 @@ class NetworkSet(t.HasTraits):
 
     def configure(self):
         """Configure all inter-subnetwork projections within the network set."""
+        self._rebuild_states()
         for p in self.projections:  # These are InterProjection instances
             if isinstance(p, IntraProjection):
                 continue
@@ -195,6 +229,7 @@ class NetworkSet(t.HasTraits):
         States
             Named tuple containing initial states for each subnetwork
         """
+        self._ensure_states()
         if initial_states is not None:
             if len(initial_states) != len(self.subnets):
                 raise ValueError(
@@ -221,6 +256,7 @@ class NetworkSet(t.HasTraits):
         States
             Named tuple containing zero coupling variables for each subnetwork
         """
+        self._ensure_states()
         return self.States(*[_.zero_cvars() for _ in self.subnets])
 
     def random_states(self, rng=None) -> States:
@@ -244,6 +280,7 @@ class NetworkSet(t.HasTraits):
             shape ``(nvar, nnodes, modes)`` drawn from
             ``model.state_variable_range``.
         """
+        self._ensure_states()
         return self.States(*[sn.random_states(rng) for sn in self.subnets])
 
     def observe(self, states: States, flat=False) -> np.ndarray:
@@ -262,6 +299,7 @@ class NetworkSet(t.HasTraits):
             Array of observations. When flat=True, returns shape (total_vois, total_nodes, total_modes)
             where subnetwork observations are properly positioned.
         """
+        self._ensure_states()
         obs = self.States(
             *[
                 sn.model.observe(x).sum(axis=-1)[..., None]
@@ -269,6 +307,8 @@ class NetworkSet(t.HasTraits):
             ]
         )
         if flat:
+            if not self.subnets:
+                return np.empty((0, 0, 0))
             total_modes = self.subnets[0].model.number_of_modes
             if self._is_merged_mode():
                 # All subnets carry node_indices and share the same VOI count:
@@ -602,10 +642,516 @@ class NetworkSet(t.HasTraits):
             **kwargs,
         )
 
-    def available_sweep_params(self) -> dict:
+    @staticmethod
+    def _validate_node_indices(raw_indices, n_regions: int, subnet_name: str) -> np.ndarray:
+        """Validate 1-D integer region indices in ``[0, n_regions)``."""
+        if raw_indices is None:
+            raise ValueError(
+                f"Subnetwork '{subnet_name}' must provide node_indices."
+            )
+        arr = np.asarray(raw_indices)
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError(
+                f"Subnetwork '{subnet_name}' node_indices must be a non-empty 1-D sequence, "
+                f"got shape {arr.shape}."
+            )
+        if arr.dtype == bool or not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(
+                f"Subnetwork '{subnet_name}' node_indices must have integer dtype, "
+                f"got {arr.dtype}."
+            )
+        idx = arr.astype(np.int64)
+        if int(idx.min()) < 0 or int(idx.max()) >= n_regions:
+            raise ValueError(
+                f"Subnetwork '{subnet_name}' node_indices must lie in [0, {n_regions}), "
+                f"got range [{int(idx.min())}, {int(idx.max())}]."
+            )
+        if len(np.unique(idx)) != len(idx):
+            raise ValueError(
+                f"Subnetwork '{subnet_name}' node_indices contains duplicate indices."
+            )
+        return idx
+
+    @staticmethod
+    def _resolve_coupling_spec(spec, key):
+        """Resolve a global or keyed coupling spec, converting classic couplings."""
+        if spec is None:
+            return None
+        if isinstance(spec, dict):
+            candidates = [key]
+            if isinstance(key, tuple) and len(key) == 2:
+                src_name, tgt_name = key
+                candidates.extend([
+                    f"{src_name}_to_{tgt_name}",
+                    f"{src_name}->{tgt_name}",
+                ])
+            chosen = None
+            for cand in candidates:
+                if cand in spec:
+                    chosen = spec[cand]
+                    break
+            return from_classic_coupling(chosen)
+        return from_classic_coupling(spec)
+
+    @staticmethod
+    def _default_projection_cvars(src_model, tgt_model, cfun):
+        """Derive compatible default ``(source_cvar, target_cvar)`` arrays."""
+        src_cvar = np.asarray(src_model.cvar, dtype=np.int_).copy()
+        if getattr(cfun, "n_cvar_in", 1) == 2 and len(src_cvar) == 2:
+            tgt_cvar = np.array([0], dtype=np.int_)
+        elif len(src_cvar) == len(tgt_model.cvar):
+            tgt_cvar = np.arange(len(tgt_model.cvar), dtype=np.int_)
+        else:
+            tgt_cvar = np.array([0], dtype=np.int_)
+        return src_cvar, tgt_cvar
+
+    @classmethod
+    def _build_subnet_from_entry(cls, entry, n_regions: int) -> Subnetwork:
+        """Normalize and validate one ``from_connectivity`` subnetwork entry."""
+        if isinstance(entry, Subnetwork):
+            sn = entry
+            name = getattr(sn, "name", None)
+            if not name:
+                raise ValueError("Every Subnetwork must have a non-empty name.")
+            if getattr(sn, "model", None) is None or getattr(sn, "scheme", None) is None:
+                raise ValueError(
+                    f"Subnetwork '{name}' must have both model and scheme set."
+                )
+            idx = cls._validate_node_indices(
+                getattr(sn, "node_indices", None), n_regions, name
+            )
+            if sn.nnodes == 0:
+                sn.nnodes = len(idx)
+            elif sn.nnodes != len(idx):
+                raise ValueError(
+                    f"Subnetwork '{name}': nnodes={sn.nnodes} does not match "
+                    f"len(node_indices)={len(idx)}."
+                )
+            sn.node_indices = idx
+            sn.model.configure()
+            return sn
+
+        if not isinstance(entry, dict):
+            raise TypeError(
+                f"subnetworks entries must be Subnetwork or dict, got {type(entry)}"
+            )
+
+        missing = [
+            k for k in ("name", "node_indices", "model", "scheme")
+            if k not in entry or entry[k] is None
+        ]
+        if missing:
+            raise ValueError(f"Subnetwork dict missing required keys: {missing}")
+
+        name = str(entry["name"])
+        if not name:
+            raise ValueError("Subnetwork dict 'name' must be non-empty.")
+
+        idx = cls._validate_node_indices(entry["node_indices"], n_regions, name)
+        if "nnodes" in entry and entry["nnodes"] is not None:
+            if int(entry["nnodes"]) != len(idx):
+                raise ValueError(
+                    f"Subnetwork '{name}': nnodes={entry['nnodes']} does not match "
+                    f"len(node_indices)={len(idx)}."
+                )
+
+        sn_kwargs = {
+            "name": name,
+            "model": entry["model"],
+            "scheme": entry["scheme"],
+            "nnodes": len(idx),
+            "node_indices": idx,
+        }
+        for opt_key in (
+            "local_connectivity",
+            "surface_region_mapping",
+            "n_rois",
+            "n_vertices",
+        ):
+            if opt_key in entry and entry[opt_key] is not None:
+                sn_kwargs[opt_key] = entry[opt_key]
+        if "projections" in entry and entry["projections"] is not None:
+            sn_kwargs["projections"] = list(entry["projections"])
+        if "stimuli" in entry and entry["stimuli"] is not None:
+            sn_kwargs["stimuli"] = list(entry["stimuli"])
+
+        sn = Subnetwork(**sn_kwargs)
+        sn.model.configure()
+        sn.scheme.configure()
+        for stim in sn.stimuli:
+            if getattr(stim, "target", None) is None:
+                stim.target = sn
+        if "monitors" in entry and entry["monitors"] is not None:
+            for mon in entry["monitors"]:
+                if isinstance(mon, Recorder):
+                    if isinstance(sn.monitors, tuple):
+                        sn.monitors = []
+                    sn.monitors.append(mon)
+                elif isinstance(mon, Monitor):
+                    sn.add_monitor(mon)
+                else:
+                    raise TypeError(
+                        f"Subnetwork '{name}' monitor entries must be Monitor or Recorder, "
+                        f"got {type(mon)}"
+                    )
+        return sn
+
+    @staticmethod
+    def _slice_connectivity_csr(
+        connectivity,
+        src_sn: Subnetwork,
+        tgt_sn: Subnetwork,
+        explicit_w=None,
+        explicit_l=None,
+    ):
+        """Slice ``connectivity`` into CSR ``(weights, lengths)`` in ``[tgt, src]`` order."""
+        subset = projection_utils.extract_connectivity_subset(
+            connectivity,
+            src_sn.node_indices,
+            tgt_sn.node_indices,
+            use_weights=(explicit_w is None),
+            use_lengths=(explicit_l is None),
+        )
+        w_csr = explicit_w if explicit_w is not None else subset["weights"]
+        l_csr = explicit_l if explicit_l is not None else subset["lengths"]
+        if not isinstance(w_csr, sp.csr_matrix):
+            w_csr = sp.csr_matrix(w_csr)
+        if not isinstance(l_csr, sp.csr_matrix):
+            l_csr = sp.csr_matrix(l_csr)
+        w_csr.eliminate_zeros()
+        return w_csr, l_csr
+
+    @staticmethod
+    def _append_intra_projection(sn: Subnetwork, proj: IntraProjection):
+        """Append an ``IntraProjection`` to ``sn.projections``, converting tuple defaults."""
+        if isinstance(sn.projections, tuple):
+            sn.projections = []
+        sn.projections.append(proj)
+
+    @classmethod
+    def _build_default_connectivity_projections(
+        cls,
+        connectivity,
+        subnets: list,
+        conduction_speed: float,
+        intra_coupling,
+        inter_coupling,
+    ) -> list:
+        """Create intra- and inter-subnetwork projections for all non-empty blocks."""
+        inter_projections = []
+        for sn in subnets:
+            w_csr, l_csr = cls._slice_connectivity_csr(connectivity, sn, sn)
+            if w_csr.nnz == 0:
+                continue
+            cfun = cls._resolve_coupling_spec(intra_coupling, sn.name)
+            src_cvar, tgt_cvar = cls._default_projection_cvars(sn.model, sn.model, cfun)
+            proj = projection_utils.create_intra_projection(
+                subnet=sn,
+                source_cvar=src_cvar,
+                target_cvar=tgt_cvar,
+                weights=w_csr,
+                lengths=l_csr,
+                cv=conduction_speed,
+                dt=sn.scheme.dt,
+                coupling=cfun,
+            )
+            cls._append_intra_projection(sn, proj)
+
+        for src_sn in subnets:
+            for tgt_sn in subnets:
+                if src_sn is tgt_sn:
+                    continue
+                w_csr, l_csr = cls._slice_connectivity_csr(connectivity, src_sn, tgt_sn)
+                if w_csr.nnz == 0:
+                    continue
+                cfun = cls._resolve_coupling_spec(
+                    inter_coupling, (src_sn.name, tgt_sn.name)
+                )
+                src_cvar, tgt_cvar = cls._default_projection_cvars(
+                    src_sn.model, tgt_sn.model, cfun
+                )
+                proj = projection_utils.create_inter_projection(
+                    source_subnet=src_sn,
+                    target_subnet=tgt_sn,
+                    source_cvar=src_cvar,
+                    target_cvar=tgt_cvar,
+                    weights=w_csr,
+                    lengths=l_csr,
+                    cv=conduction_speed,
+                    dt=src_sn.scheme.dt,
+                    coupling=cfun,
+                )
+                inter_projections.append(proj)
+        return inter_projections
+
+    @classmethod
+    def _build_explicit_connectivity_projections(
+        cls,
+        connectivity,
+        subnet_by_name: dict,
+        projections,
+        conduction_speed: float,
+        intra_coupling,
+        inter_coupling,
+    ) -> list:
+        """Create intra- and inter-subnetwork projections from explicit ``projections`` specs."""
+        def _resolve_sn(ref, role: str) -> Subnetwork:
+            if isinstance(ref, Subnetwork):
+                if ref.name not in subnet_by_name or subnet_by_name[ref.name] is not ref:
+                    raise ValueError(
+                        f"Projection {role} Subnetwork {ref.name!r} is not in subnetworks."
+                    )
+                return ref
+            key = str(ref)
+            if key not in subnet_by_name:
+                raise ValueError(
+                    f"Projection {role} {key!r} not found in subnetworks "
+                    f"{list(subnet_by_name.keys())}."
+                )
+            return subnet_by_name[key]
+
+        if isinstance(projections, dict):
+            normalized_specs = []
+            for pair_key, spec in projections.items():
+                if not isinstance(spec, dict):
+                    raise TypeError(
+                        f"Projections dict values must be spec dicts, got {type(spec)}"
+                    )
+                if isinstance(pair_key, tuple) and len(pair_key) == 2:
+                    src_ref, tgt_ref = pair_key
+                elif isinstance(pair_key, str) and "->" in pair_key:
+                    src_ref, tgt_ref = [p.strip() for p in pair_key.split("->", 1)]
+                elif isinstance(pair_key, str) and "_to_" in pair_key:
+                    src_ref, tgt_ref = pair_key.split("_to_", 1)
+                else:
+                    raise ValueError(
+                        f"Unsupported projections dict key {pair_key!r}; expected "
+                        f"(source, target) tuple or 'src->tgt'."
+                    )
+                merged = dict(spec)
+                merged.setdefault("source", src_ref)
+                merged.setdefault("target", tgt_ref)
+                normalized_specs.append(merged)
+        else:
+            normalized_specs = list(projections)
+
+        inter_projections = []
+        for spec in normalized_specs:
+            if isinstance(spec, InterProjection):
+                inter_projections.append(spec)
+                continue
+            if not isinstance(spec, dict):
+                raise TypeError(
+                    f"Projection specifications must be dicts or InterProjection, "
+                    f"got {type(spec)}"
+                )
+            if "source" not in spec or "target" not in spec:
+                raise ValueError(
+                    "Projection specification dict must include 'source' and 'target'."
+                )
+            src_sn = _resolve_sn(spec["source"], "source")
+            tgt_sn = _resolve_sn(spec["target"], "target")
+            is_intra = src_sn is tgt_sn
+
+            if "cfun" in spec:
+                cfun = from_classic_coupling(spec["cfun"])
+            elif "coupling" in spec:
+                cfun = from_classic_coupling(spec["coupling"])
+            elif is_intra:
+                cfun = cls._resolve_coupling_spec(intra_coupling, src_sn.name)
+            else:
+                cfun = cls._resolve_coupling_spec(
+                    inter_coupling, (src_sn.name, tgt_sn.name)
+                )
+
+            default_src_cvar, default_tgt_cvar = cls._default_projection_cvars(
+                src_sn.model, tgt_sn.model, cfun
+            )
+            src_cvar = spec.get("source_cvar", default_src_cvar)
+            tgt_cvar = spec.get("target_cvar", default_tgt_cvar)
+            w_csr, l_csr = cls._slice_connectivity_csr(
+                connectivity,
+                src_sn,
+                tgt_sn,
+                explicit_w=spec.get("weights"),
+                explicit_l=spec.get("lengths"),
+            )
+            cv_val = spec.get("cv", conduction_speed)
+            dt_val = spec.get("dt", src_sn.scheme.dt)
+            scale_val = spec.get("scale", 1.0)
+            target_scales_val = spec.get("target_scales", None)
+
+            if is_intra:
+                proj = projection_utils.create_intra_projection(
+                    subnet=src_sn,
+                    source_cvar=src_cvar,
+                    target_cvar=tgt_cvar,
+                    weights=w_csr,
+                    lengths=l_csr,
+                    cv=cv_val,
+                    dt=dt_val,
+                    scale=scale_val,
+                    target_scales=target_scales_val,
+                    coupling=cfun,
+                )
+                if spec.get("name") is not None:
+                    proj.name = str(spec["name"])
+                cls._append_intra_projection(src_sn, proj)
+            else:
+                proj = projection_utils.create_inter_projection(
+                    source_subnet=src_sn,
+                    target_subnet=tgt_sn,
+                    source_cvar=src_cvar,
+                    target_cvar=tgt_cvar,
+                    weights=w_csr,
+                    lengths=l_csr,
+                    cv=cv_val,
+                    dt=dt_val,
+                    scale=scale_val,
+                    target_scales=target_scales_val,
+                    mode_map=spec.get("mode_map", None),
+                    coupling=cfun,
+                )
+                if spec.get("name") is not None:
+                    proj.name = str(spec["name"])
+                inter_projections.append(proj)
+
+        return inter_projections
+
+    @classmethod
+    def from_connectivity(
+        cls,
+        connectivity,
+        subnetworks,
+        projections=None,
+        conduction_speed=None,
+        intra_coupling=None,
+        inter_coupling=None,
+    ) -> "NetworkSet":
+        """Build a configured ``NetworkSet`` by slicing a TVB ``Connectivity``.
+
+        Parameters
+        ----------
+        connectivity : tvb.datatypes.connectivity.Connectivity
+            Whole-brain connectivity supplying ``weights`` (in TVB
+            ``[target, source]`` convention), ``tract_lengths``, and default
+            ``speed``.
+        subnetworks : sequence of Subnetwork or dict
+            Partition/subset specifications.  Each element is either a
+            :class:`Subnetwork` with ``node_indices`` set or a ``dict`` with
+            keys ``name``, ``node_indices``, ``model``, ``scheme``, and
+            optional ``monitors``, ``stimuli``, ``nnodes``, ``projections``,
+            ``local_connectivity``, ``surface_region_mapping``, ``n_rois``,
+            and ``n_vertices``.
+        projections : sequence or dict, optional
+            Optional explicit projection specifications.  When *None*, an
+            :class:`IntraProjection` is created for every subnetwork with
+            non-empty internal weights, and an :class:`InterProjection` is
+            created for every ordered pair of distinct subnetworks with
+            non-empty cross weights.  When provided, only the specified
+            projections are created (each spec dict may supply ``source``,
+            ``target``, ``source_cvar``, ``target_cvar``, ``cfun``/``coupling``,
+            ``scale``, ``target_scales``, ``mode_map``, ``cv``, ``dt``,
+            ``weights``, ``lengths``, ``name``).
+        conduction_speed : float, optional
+            Conduction speed in mm/ms.  Defaults to ``float(connectivity.speed[0])``
+            (or ``3.0`` if unavailable).
+        intra_coupling : Coupling or classic Coupling or dict, optional
+            Coupling function for auto-created intra-subnetwork projections (or
+            default when omitted in explicit intra specs).  Classic TVB
+            couplings are auto-converted via :func:`from_classic_coupling`.
+        inter_coupling : Coupling or classic Coupling or dict, optional
+            Coupling function for auto-created inter-subnetwork projections (or
+            default when omitted in explicit inter specs).  Classic TVB
+            couplings are auto-converted via :func:`from_classic_coupling`.
+
+        Returns
+        -------
+        NetworkSet
+            Configured ``NetworkSet`` ready for simulation.
+        """
+        if connectivity is None or getattr(connectivity, "weights", None) is None:
+            raise ValueError("connectivity with non-None weights must be provided.")
+        if getattr(connectivity, "number_of_regions", None) in (None, 0):
+            if hasattr(connectivity, "configure"):
+                connectivity.configure()
+        n_regions = int(
+            getattr(connectivity, "number_of_regions", None)
+            or connectivity.weights.shape[0]
+        )
+        if conduction_speed is None:
+            spd = getattr(connectivity, "speed", None)
+            if spd is not None and np.asarray(spd).size > 0:
+                conduction_speed = float(np.asarray(spd).ravel()[0])
+            else:
+                conduction_speed = 3.0
+        conduction_speed = float(conduction_speed)
+        if not np.isfinite(conduction_speed) or conduction_speed <= 0.0:
+            raise ValueError(
+                f"conduction_speed must be positive and finite, got {conduction_speed!r}"
+            )
+
+        subnetwork_entries = list(subnetworks or ())
+        if not subnetwork_entries:
+            raise ValueError("subnetworks must be a non-empty sequence.")
+
+        built_subnets = []
+        subnet_by_name = {}
+        seen_indices = set()
+
+        for entry in subnetwork_entries:
+            sn = cls._build_subnet_from_entry(entry, n_regions)
+            if sn.name in subnet_by_name:
+                raise ValueError(f"Duplicate subnetwork name {sn.name!r}.")
+            overlap = seen_indices.intersection(int(i) for i in sn.node_indices)
+            if overlap:
+                raise ValueError(
+                    f"Subnetwork '{sn.name}' node_indices overlap with earlier subnetworks "
+                    f"at indices {sorted(overlap)}."
+                )
+            seen_indices.update(int(i) for i in sn.node_indices)
+            subnet_by_name[sn.name] = sn
+            built_subnets.append(sn)
+
+        if projections is None:
+            inter_projections = cls._build_default_connectivity_projections(
+                connectivity,
+                built_subnets,
+                conduction_speed,
+                intra_coupling,
+                inter_coupling,
+            )
+        else:
+            inter_projections = cls._build_explicit_connectivity_projections(
+                connectivity,
+                subnet_by_name,
+                projections,
+                conduction_speed,
+                intra_coupling,
+                inter_coupling,
+            )
+
+        for sn in built_subnets:
+            sn.configure()
+
+        net = cls(subnets=built_subnets, projections=inter_projections)
+        net.configure()
+        return net
+
+    def available_sweep_params(self, monitors=None, subnet_monitors=None) -> dict:
         """List valid swept-parameter keys for this network set.
 
         Pure-Python introspection with no compiled-backend imports.
+
+        Parameters
+        ----------
+        monitors : sequence, optional
+            Optional global monitors list; monitors with ``obsnoise`` expose
+            ``"<monitor>.obsnoise_scale"``.
+        subnet_monitors : mapping, optional
+            Optional per-subnetwork monitors mapping; monitors with
+            ``obsnoise`` expose ``"<subnet>.<monitor>.obsnoise_scale"`` (or
+            ``"<monitor>.obsnoise_scale"`` when uniquely named).
 
         Returns
         -------
@@ -619,6 +1165,12 @@ class NetworkSet(t.HasTraits):
             - ``"model"``: ``"<subnet>.<param>"`` model parameter names.
             - ``"stimulus"``: ``"<subnet>.stim.<idx>.scale"`` stimulus
               scale parameter names.
+            - ``"noise"`` (included when at least one subnetwork uses
+              :class:`~tvb.simulator.integrators.IntegratorStochastic` or
+              monitors carry observation noise):
+              ``"<subnet>.noise_scale"``, ``"<subnet>.nsig"``,
+              per-integrated-svar ``"<subnet>.nsig.<svar>"``, and
+              ``"noise_scale"`` shorthand when unambiguous.
         """
         acc = {
             "coupling": [],
@@ -626,6 +1178,8 @@ class NetworkSet(t.HasTraits):
             "model": [],
             "stimulus": [],
         }
+        noise_params = []
+        stoch_subnets = []
         seen_proj = set()
         available_cfun_attrs = set()
 
@@ -689,8 +1243,35 @@ class NetworkSet(t.HasTraits):
                     acc["model"].append(f"{sn.name}.{p}")
             for si, _stim in enumerate(getattr(sn, "stimuli", None) or ()):
                 acc["stimulus"].append(f"{sn.name}.stim.{si}.scale")
+            scheme = getattr(sn, "scheme", None)
+            if (
+                isinstance(scheme, IntegratorStochastic)
+                and getattr(scheme, "noise", None) is not None
+            ):
+                stoch_subnets.append(sn)
+                noise_params.append(f"{sn.name}.noise_scale")
+                noise_params.append(f"{sn.name}.nsig")
+                if model is not None:
+                    nonint = set(getattr(model, "non_integrated_variables", None) or ())
+                    for sv in (getattr(model, "state_variables", None) or ()):
+                        if sv not in nonint:
+                            noise_params.append(f"{sn.name}.nsig.{sv}")
 
-        from tvb.simulator.backend.mosaic_common import _build_projection_registry
+        if len(stoch_subnets) == 1:
+            noise_params.append("noise_scale")
+
+        from tvb.simulator.backend.mosaic_common import (
+            _build_monitor_registry,
+            _build_projection_registry,
+        )
+
+        if monitors is not None or subnet_monitors is not None:
+            mon_reg = _build_monitor_registry(
+                monitors=monitors, subnet_monitors=subnet_monitors, network_set=self
+            )
+            for me in mon_reg:
+                if getattr(me["monitor"], "obsnoise", None) is not None:
+                    noise_params.append(f"{me['canonical']}.obsnoise_scale")
 
         registry = _build_projection_registry(self)
         for entry in registry:
@@ -709,6 +1290,8 @@ class NetworkSet(t.HasTraits):
             for alias in _COUPLING_SWEEP_ALIASES
             if _COUPLING_SWEEP_ALIAS_ATTR[alias] in available_cfun_attrs
         ]
+        if noise_params:
+            acc["noise"] = noise_params
 
         return acc
 

@@ -3839,3 +3839,404 @@ def test_multidt_sweep_per_subnet_raw_times_metadata():
     assert r_shared.raw_times_by_subnet is not None
     np.testing.assert_allclose(r_shared.raw_times_by_subnet["fast"], r_shared.raw_times, atol=1e-6)
     np.testing.assert_allclose(r_shared.raw_times_by_subnet["slow"], r_shared.raw_times, atol=1e-6)
+
+
+# =====================================================================
+# Step 2 (§2.2, §2.3): Noise sweep overrides & extended SBI features
+# =====================================================================
+
+
+def test_step2_noise_sweep_overrides_nsig_noise_scale_and_wakeup():
+    """SubnetNsig and SubnetNoiseScale overrides wake zero-nsig stochastic integrators and validate inputs."""
+    sn = Subnetwork(
+        name="mpr",
+        nnodes=2,
+        model=MontbrioPazoRoxin(),
+        scheme=HeunStochastic(dt=0.1, noise=Additive(nsig=np.array([0.0]))),
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+    ic = [np.tile(np.array([[0.2], [-1.5]], dtype=np.float32), (1, 2, 1))]
+
+    # Wake up zero-base-nsig integrator via mpr.nsig
+    r_nsig = ir_adapters.run_ir_sweep_result(
+        ns,
+        30,
+        {"mpr.nsig": [0.0, 0.25]},
+        monitor="raw",
+        initial_states=ic,
+        seed=123,
+        width=1,
+    )
+    y0, y1 = r_nsig.merged_tavg[0], r_nsig.merged_tavg[1]
+    # Check baseline against a deterministic integrator run with identical model
+    sn_det = Subnetwork(
+        name="mpr",
+        nnodes=2,
+        model=MontbrioPazoRoxin(),
+        scheme=HeunDeterministic(dt=0.1),
+    ).configure()
+    ns_det = NetworkSet(subnets=[sn_det], projections=[]).configure()
+    r_det = ir_adapters.run_ir_sweep_result(
+        ns_det, 30, None, n_sweep=1, monitor="raw", initial_states=ic, width=1
+    )
+    np.testing.assert_allclose(y0, r_det.merged_tavg[0], atol=1e-6, rtol=1e-6)
+    assert np.max(np.abs(y1 - y0)) > 1e-2
+
+    # Svar-targeted override mpr.nsig.V + zero r noise leaves initial r deviation small vs V
+    r_svar = ir_adapters.run_ir_sweep_result(
+        ns,
+        10,
+        {"mpr.nsig.V": [0.0, 0.5]},
+        monitor="raw",
+        initial_states=ic,
+        seed=123,
+        width=1,
+    )
+    np.testing.assert_allclose(r_svar.merged_tavg[0], r_det.merged_tavg[0][:10], atol=1e-6)
+    assert np.max(np.abs(r_svar.merged_tavg[1, :, 1, :, :] - r_svar.merged_tavg[0, :, 1, :, :])) > 1e-2
+
+    # Combined nsig + noise_scale and unambiguous "noise_scale" shorthand
+    r_comb = ir_adapters.run_ir_sweep_result(
+        ns,
+        20,
+        {"mpr.nsig": [0.2, 0.2], "mpr.noise_scale": [0.0, 2.0]},
+        monitor="raw",
+        initial_states=ic,
+        seed=77,
+        width=4,
+    )
+    np.testing.assert_allclose(r_comb.merged_tavg[0], r_det.merged_tavg[0][:20], atol=1e-6)
+    r_eq = ir_adapters.run_ir_sweep_result(
+        ns,
+        20,
+        {"mpr.nsig": [0.8, 0.8]},
+        monitor="raw",
+        initial_states=ic,
+        seed=77,
+        width=4,
+    )
+    np.testing.assert_allclose(r_comb.merged_tavg[1], r_eq.merged_tavg[1], atol=1e-5, rtol=1e-5)
+
+    # Single-stochastic unambiguous "noise_scale" + CppBackend.sweep
+    sn_nonzero = Subnetwork(
+        name="mpr",
+        nnodes=2,
+        model=MontbrioPazoRoxin(),
+        scheme=HeunStochastic(dt=0.1, noise=Additive(nsig=np.array([0.2]))),
+    ).configure()
+    ns_nonzero = NetworkSet(subnets=[sn_nonzero], projections=[]).configure()
+    r_short = CppBackend().sweep(
+        ns_nonzero, {"noise_scale": [0.0, 2.0]}, nstep=20, monitor="raw",
+        initial_states=ic, seed=77, width=4,
+    )
+    np.testing.assert_allclose(r_short.merged_tavg[0], r_comb.merged_tavg[0], atol=1e-5)
+    np.testing.assert_allclose(r_short.merged_tavg[1], r_comb.merged_tavg[1], atol=1e-5)
+
+    # Legacy run_sweep descriptor support for noise_scale (row 0 with scale=0 matches deterministic)
+    out_legacy = CppBackend().run_sweep(
+        ns_nonzero,
+        np.array([[0.0], [2.0]], dtype=np.float32),
+        nstep=20,
+        initial_states=ic,
+        sweep_descriptor=[{"type": "noise_scale", "subnet": "mpr"}],
+        width=4,
+    )
+    (_lt0, ldata0, _lc0) = out_legacy[0][0]
+    (_lt1, ldata1, _lc1) = out_legacy[1][0]
+    np.testing.assert_allclose(ldata0, r_comb.merged_tavg[0], atol=1e-5)
+    assert np.max(np.abs(ldata1 - ldata0)) > 1e-2
+
+    # Node-targeted lin.nsig[1] keeps node 0 silent when uncoupled with zero initial state
+    sn_lin = Subnetwork(
+        name="lin",
+        nnodes=2,
+        model=models.Linear(gamma=np.array([-0.5])),
+        scheme=HeunStochastic(dt=0.1, noise=Additive(nsig=np.array([0.0]))),
+    ).configure()
+    ns_lin = NetworkSet(subnets=[sn_lin], projections=[]).configure()
+    r_node = ir_adapters.run_ir_sweep_result(
+        ns_lin,
+        20,
+        {"lin.nsig[1]": [0.5]},
+        monitor="raw",
+        initial_states=[np.zeros((1, 2, 1), dtype=np.float32)],
+        seed=99,
+        width=1,
+    )
+    np.testing.assert_allclose(r_node.merged_tavg[0, :, 0, 0, 0], 0.0, atol=1e-7)
+    assert np.std(r_node.merged_tavg[0, :, 0, 1, 0]) > 1e-2
+
+    # Validation: negative overrides & deterministic integrator rejection
+    for bad_pg in (
+        {"mpr.nsig": [-0.1]},
+        {"mpr.noise_scale": [-1.0]},
+    ):
+        with pytest.raises(ValueError):
+            ir_adapters.run_ir_sweep_result(ns, 5, bad_pg, monitor="raw", initial_states=ic)
+
+    for bad_det_pg in ({"mpr.nsig": [0.1]}, {"mpr.noise_scale": [1.0]}):
+        with pytest.raises(ValueError):
+            ir_adapters.run_ir_sweep_result(ns_det, 5, bad_det_pg, monitor="raw", initial_states=ic)
+
+
+def test_step2_monitor_obsnoise_scale_override():
+    """MonitorObsNoiseScale scales Projection obsnoise linearly and rejects negative scales."""
+    sn = Subnetwork(
+        name="det",
+        nnodes=2,
+        model=models.Linear(gamma=np.array([0.0])),
+        scheme=EulerDeterministic(dt=0.1),
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+    ic = [np.zeros((1, 2, 1), dtype=np.float32)]
+
+    def _mk_proj(scale_seed=321):
+        nz = Additive(nsig=np.array([0.2]), random_stream=np.random.RandomState(scale_seed))
+        p = monitors.Projection(period=0.2, obsnoise=nz)
+        p.gain = np.zeros((2, 2), dtype=np.float32)
+        return p
+
+    # Shared RNG across sweep rows checks exact linear obsnoise scaling
+    r_obs = ir_adapters.run_ir_sweep_result(
+        ns,
+        12,
+        {"Projection.obsnoise_scale": [0.0, 1.0, 2.5]},
+        monitors=[_mk_proj()],
+        initial_states=ic,
+        seed=55,
+        shared_noise=True,
+        width=4,
+    )
+    data = r_obs.merged_tavg
+    assert data.shape[0] == 3
+    np.testing.assert_allclose(data[0], 0.0, atol=1e-7)
+    assert np.max(np.abs(data[1])) > 1e-2
+    np.testing.assert_allclose(data[2], 2.5 * data[1], rtol=1e-5, atol=1e-5)
+
+    # Independent per-row RNG also respects obsnoise_scale (zero at row 0, distinct nonzero rows 1 & 2)
+    r_obs_ind = ir_adapters.run_ir_sweep_result(
+        ns,
+        12,
+        {"Projection.obsnoise_scale": [0.0, 1.0, 2.5]},
+        monitors=[_mk_proj()],
+        initial_states=ic,
+        seed=55,
+        shared_noise=False,
+        width=4,
+    )
+    np.testing.assert_allclose(r_obs_ind.merged_tavg[0], 0.0, atol=1e-7)
+    assert np.max(np.abs(r_obs_ind.merged_tavg[2] - 2.5 * r_obs_ind.merged_tavg[1])) > 1e-2
+
+    with pytest.raises(ValueError):
+        ir_adapters.run_ir_sweep_result(
+            ns,
+            6,
+            {"Projection.obsnoise_scale": [-0.5]},
+            monitors=[_mk_proj()],
+            initial_states=ic,
+            seed=55,
+        )
+
+
+def test_step2_extended_features_cpp_python_parity_and_window_spatial():
+    """Parity between C++ compute_features_v2 and pure Python across Tier-1 & Tier-2 SBI features."""
+    rng = np.random.default_rng(2026)
+    fs = 100.0  # dt = 10 ms -> 200 samples = 2000 ms
+    T = 160
+    N = 4
+    S = 2
+    t = np.arange(T, dtype=np.float64) / fs  # seconds
+    times_ms = np.arange(T, dtype=np.float64) * (1000.0 / fs)
+
+    # Construct multi-sweep structured oscillatory signals with clear peaks & block-varying FCD
+    ts_3d = np.zeros((T, S, N), dtype=np.float64)
+    for s in range(S):
+        base = np.sin(2.0 * np.pi * (8.0 + 3.0 * s) * t)
+        for i in range(N):
+            phase = 0.25 * i
+            # Halfway change coupling pattern so FCD captures nontrivial distribution
+            mod = np.where(t < 0.8, np.sin(2.0 * np.pi * 6.0 * t + phase), np.cos(2.0 * np.pi * 11.0 * t - phase))
+            ts_3d[:, s, i] = base + 0.6 * mod + 0.05 * rng.standard_normal(T)
+
+    sc_tril = np.array([0.8, 0.3, 0.1, 0.7, 0.2, 0.6], dtype=np.float64)
+    ext_names = [
+        "mean",
+        "std",
+        "n_peaks",
+        "first_peak_time",
+        "mean_ibi",
+        "fc_tril",
+        "fc_fisher_z",
+        "fc_summary",
+        "fc_sc_corr",
+        "fcd_summary",
+        "kuramoto_sync",
+        "stft_tokens",
+    ]
+    kw = dict(
+        fs=fs,
+        burn_in_ms=100.0,
+        peak_threshold=0.2,
+        peak_min_distance_ms=30.0,
+        sc_tril=sc_tril,
+        fcd_win_samples=20,
+        fcd_step_samples=5,
+        stft_win_samples=32,
+        stft_hop_samples=16,
+        stft_f_max_hz=45.0,
+        times_ms=times_ms,
+    )
+
+    # Both 2D (T, N) and 3D (T, S, N)
+    for arr in (ts_3d[:, 0, :], ts_3d):
+        res_cpp = dict(feat.compute_features(arr, ext_names, use_cpp=True, **kw))
+        res_py = dict(feat.compute_features(arr, ext_names, use_cpp=False, **kw))
+        for k in ext_names:
+            if k == "stft_tokens":
+                tok_c = res_cpp[k]
+                tok_p = res_py[k]
+                assert tok_c.shape == tok_p.shape
+                assert tok_c.shape[-2] > 0 and tok_c.shape[-1] >= N
+                np.testing.assert_allclose(tok_c, tok_p, rtol=1e-4, atol=1e-4)
+            else:
+                assert res_cpp[k].shape == res_py[k].shape, f"shape mismatch for {k}"
+                if k == "kuramoto_sync":
+                    np.testing.assert_allclose(res_cpp[k], res_py[k], rtol=1e-3, atol=1e-3)
+                else:
+                    np.testing.assert_allclose(res_cpp[k], res_py[k], rtol=1e-5, atol=1e-5)
+
+    # Empty sc_tril -> NaN fc_sc_corr; high threshold -> 0 peaks & NaN first_peak_time/mean_ibi
+    res_nan = dict(
+        feat.compute_features(
+            ts_3d[:, 0, :],
+            ["n_peaks", "first_peak_time", "mean_ibi", "fc_sc_corr"],
+            use_cpp=True,
+            fs=fs,
+            peak_threshold=100.0,
+            sc_tril=None,
+        )
+    )
+    np.testing.assert_array_equal(res_nan["n_peaks"], 0.0)
+    assert np.all(np.isnan(res_nan["first_peak_time"]))
+    assert np.all(np.isnan(res_nan["mean_ibi"]))
+    assert np.all(np.isnan(res_nan["fc_sc_corr"]))
+
+    # Multi-window windows_ms parity
+    kw_win = dict(
+        fs=fs,
+        windows_ms=[(100.0, 700.0), (800.0, 1500.0)],
+        peak_threshold=0.0,
+        sc_tril=sc_tril,
+        fcd_win_samples=16,
+        fcd_step_samples=4,
+        times_ms=times_ms,
+    )
+    win_names = ["mean", "n_peaks", "fc_tril", "fc_summary", "fc_sc_corr", "fcd_summary", "kuramoto_sync"]
+    w_cpp = dict(feat.compute_features(ts_3d, win_names, use_cpp=True, **kw_win))
+    w_py = dict(feat.compute_features(ts_3d, win_names, use_cpp=False, **kw_win))
+    for k in win_names:
+        assert w_cpp[k].shape == w_py[k].shape
+        assert w_cpp[k].shape[0] == 2  # 2 windows
+        np.testing.assert_allclose(w_cpp[k], w_py[k], rtol=1e-3, atol=1e-3)
+
+    # Spatial reductions: "mean", "mean_std", "roi_subset"
+    for sr_mode, sr_extra in (
+        ("mean", {}),
+        ("mean_std", {}),
+        ("roi_subset", {"roi_indices": [0, 2]}),
+    ):
+        sr_kw = {**kw, "spatial_reduction": sr_mode, **sr_extra}
+        sr_names = ["mean", "n_peaks", "fc_tril"] if sr_mode == "roi_subset" else ["mean", "n_peaks"]
+        s_c = dict(feat.compute_features(ts_3d, sr_names, use_cpp=True, **sr_kw))
+        s_p = dict(feat.compute_features(ts_3d, sr_names, use_cpp=False, **sr_kw))
+        for k in sr_names:
+            assert s_c[k].shape == s_p[k].shape
+            np.testing.assert_allclose(s_c[k], s_p[k], rtol=1e-5, atol=1e-5)
+
+
+def test_step2_sweep_retain_traces_false_extended_online_features_and_non_finite():
+    """retain_traces=False matches retain_traces=True on extended SBI features and flags had_non_finite."""
+    sn = Subnetwork(
+        name="lin",
+        nnodes=3,
+        model=models.Linear(gamma=np.array([-0.2])),
+        scheme=HeunStochastic(dt=0.5, noise=Additive(nsig=np.array([0.05]))),
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+    ic = [np.array([[[1.0], [-0.5], [0.25]]], dtype=np.float32)]
+
+    feat_list = [
+        "mean",
+        "std",
+        "n_peaks",
+        "first_peak_time",
+        "mean_ibi",
+        "fc_tril",
+        "fc_fisher_z",
+        "fc_summary",
+        "fc_sc_corr",
+        "fcd_summary",
+        "kuramoto_sync",
+        "stft_tokens",
+    ]
+    fparams = {
+        "burn_in_ms": 5.0,
+        "peak_threshold": -0.2,
+        "peak_min_distance_ms": 2.0,
+        "sc_tril": [0.5, 0.2, 0.7],
+        "fcd_win_samples": 12,
+        "fcd_step_samples": 3,
+        "stft_win_samples": 16,
+        "stft_hop_samples": 8,
+        "stft_f_max_hz": 500.0,
+    }
+    pg = {"lin.gamma": [-0.2, -0.4], "lin.noise_scale": [1.0, 2.0]}
+
+    r_keep = CppBackend().sweep(
+        ns, pg, nstep=60, monitor="tavg", monitor_period=1,
+        retain_traces=True, features=feat_list, feature_params=fparams,
+        initial_states=ic, seed=314, width=4,
+    )
+    r_drop = notebook.sweep(
+        ns, 60, monitor="tavg", monitor_period=1,
+        retain_traces=False, features=feat_list, feature_params=fparams,
+        initial_states=ic, seed=314, width=4, **pg,
+    )
+    assert r_drop.raw is None and r_drop.merged_tavg is None
+    assert not np.any(r_keep.had_non_finite)
+    assert not np.any(r_drop.had_non_finite)
+    assert r_keep.stft_token_shape == r_drop.stft_token_shape
+    assert r_keep.stft_token_shape[0] > 0 and r_keep.stft_token_shape[1] > 0
+
+    onl_keep = next(iter(r_keep.online_features.values()))
+    onl_drop = next(iter(r_drop.online_features.values()))
+    for k in feat_list:
+        a_keep = np.asarray(onl_keep[k], dtype=np.float64)
+        a_drop = np.asarray(onl_drop[k], dtype=np.float64)
+        assert a_keep.shape == a_drop.shape
+        np.testing.assert_allclose(a_drop, a_keep, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+    # r_drop.features(...) also exposes squeezed features even with retain_traces=False
+    f_drop = r_drop.features(feat_list)
+    assert set(f_drop.keys()) == set(feat_list)
+
+    # Divergent sweep triggers had_non_finite only on the unstable simulation row
+    sn_div = Subnetwork(
+        name="lin",
+        nnodes=2,
+        model=models.Linear(gamma=np.array([-0.1])),
+        scheme=EulerDeterministic(dt=1.0),
+    ).configure()
+    ns_div = NetworkSet(subnets=[sn_div], projections=[]).configure()
+    r_div = ir_adapters.run_ir_sweep_result(
+        ns_div,
+        250,
+        {"lin.gamma": [-0.1, 2.0]},
+        monitor="raw",
+        retain_traces=False,
+        features=["mean", "fc_summary"],
+        initial_states=[np.ones((1, 2, 1), dtype=np.float32)],
+        width=4,
+    )
+    assert r_div.had_non_finite.tolist() == [False, True]
+

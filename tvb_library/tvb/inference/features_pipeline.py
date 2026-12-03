@@ -1,0 +1,1346 @@
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Feature extraction pipeline and Monte Carlo simulator compilation helpers for
+TVB Simulation-Based Inference.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+__all__ = [
+    "FeaturePipeline",
+    "compile_simulator_for_mc",
+]
+
+_SCALAR_FEATURES = frozenset({
+    "abs_energy",
+    "average_power",
+    "auc",
+    "auc_trapz",
+    "var",
+    "std",
+    "mean",
+    "max",
+    "min",
+    "median",
+    "skewness",
+    "kurtosis",
+    "centroid",
+    "rms",
+    "mad",
+    "median_abs_dev",
+    "iqr",
+    "zero_crossing",
+    "burstiness",
+    "entropy",
+    "n_peaks",
+    "first_peak_time",
+    "mean_ibi",
+    "spectrum_auc",
+})
+
+
+def _get_cpp():
+    try:
+        from tvb.simulator.backend.cpp import _cpp
+
+        return _cpp
+    except Exception:
+        return None
+
+
+def _norm_sr_str(spatial_reduction) -> Optional[str]:
+    if spatial_reduction is None:
+        return None
+    s = str(spatial_reduction).strip().lower()
+    if s in ("none", "spatialreduction.none", "0"):
+        return None
+    if s in ("mean", "regionmean", "region_mean", "spatialreduction.mean", "1"):
+        return "mean"
+    if s in ("mean_std", "regionmeanstd", "region_mean_std", "spatialreduction.meanstd", "2"):
+        return "mean_std"
+    if s in ("roi_subset", "roisubset", "spatialreduction.roisubset", "3"):
+        return "roi_subset"
+    raise ValueError(
+        f"Invalid spatial_reduction {spatial_reduction!r}; expected None, 'mean', 'mean_std', or 'roi_subset'."
+    )
+
+
+def _eff_space(sr: Optional[str], n_space: int, roi_indices: Optional[Sequence[int]]) -> int:
+    if n_space <= 0:
+        return 0
+    if sr is None:
+        return n_space
+    if sr == "mean":
+        return 1
+    if sr == "mean_std":
+        return 2
+    if sr == "roi_subset":
+        return len(roi_indices or ())
+    return n_space
+
+
+def _normalize_feature_spec_entries(
+    features,
+    monitor_names,
+    voi_indices,
+) -> List[Dict[str, Any]]:
+    """Normalize ``features`` / ``monitor_names`` / ``voi_indices`` into spec entries."""
+    entries: List[Dict[str, Any]] = []
+    if isinstance(features, Mapping):
+        for mkey, flist in features.items():
+            fnames = [flist] if isinstance(flist, str) else list(flist)
+            if not fnames:
+                raise ValueError(f"Feature list for monitor {mkey!r} must not be empty.")
+            if isinstance(voi_indices, Mapping):
+                vois = voi_indices.get(mkey, None)
+            else:
+                vois = voi_indices
+            entries.append(
+                {
+                    "monitor": mkey,
+                    "features": [str(f) for f in fnames],
+                    "voi_indices": None if vois is None else [int(v) for v in vois],
+                }
+            )
+        if not entries:
+            raise ValueError("features mapping must not be empty.")
+        return entries
+
+    fnames = [features] if isinstance(features, str) else list(features)
+    if not fnames:
+        raise ValueError("features must not be empty.")
+
+    if monitor_names is None:
+        mon_list: List[Any] = [None]
+    elif isinstance(monitor_names, (str, int)):
+        mon_list = [monitor_names]
+    else:
+        mon_list = list(monitor_names) or [None]
+
+    for mkey in mon_list:
+        if isinstance(voi_indices, Mapping):
+            vois = voi_indices.get(mkey, None)
+        else:
+            vois = voi_indices
+        entries.append(
+            {
+                "monitor": mkey,
+                "features": list(fnames),
+                "voi_indices": None if vois is None else [int(v) for v in vois],
+            }
+        )
+    return entries
+
+
+def _is_time_trace_pair(obj: Any) -> bool:
+    """Return True if ``obj`` is a ``(t_ms, data)`` tuple with matching leading axis."""
+    if not isinstance(obj, tuple) or len(obj) != 2:
+        return False
+    try:
+        a0 = np.asarray(obj[0])
+        a1 = np.asarray(obj[1])
+    except (ValueError, TypeError):
+        return False
+    return (
+        a0.ndim == 1
+        and a0.size >= 1
+        and np.issubdtype(a0.dtype, np.number)
+        and a1.ndim >= 2
+        and np.issubdtype(a1.dtype, np.number)
+        and int(a0.shape[0]) == int(a1.shape[0])
+    )
+
+
+def _lookup_map_key(mapping: Mapping[Any, Any], keys: Sequence[Any], *, allow_sole: bool = False):
+    """Look up first matching monitor key in ``mapping`` handling int/str JSON keys."""
+    if not mapping:
+        return None
+    for k in keys:
+        if k in mapping:
+            return mapping[k]
+        if isinstance(k, (int, np.integer)):
+            sk = str(int(k))
+            if sk in mapping:
+                return mapping[sk]
+        elif isinstance(k, str):
+            try:
+                ik = int(k)
+            except ValueError:
+                ik = None
+            if ik is not None and ik in mapping:
+                return mapping[ik]
+    if allow_sole and len(mapping) == 1:
+        return next(iter(mapping.values()))
+    return None
+
+
+def _normalize_fs_spec(raw_fs: Any) -> Optional[Union[float, Dict[Any, float]]]:
+    if raw_fs is None:
+        return None
+    if isinstance(raw_fs, Mapping):
+        out: Dict[Any, float] = {}
+        for k, v in raw_fs.items():
+            if isinstance(k, (int, np.integer)):
+                out[int(k)] = float(v)
+            else:
+                out[str(k)] = float(v)
+        return out
+    return float(raw_fs)
+
+
+def _normalize_times_spec(raw_times: Any) -> Optional[Union[np.ndarray, Dict[Any, np.ndarray]]]:
+    if raw_times is None:
+        return None
+    if isinstance(raw_times, Mapping):
+        out: Dict[Any, np.ndarray] = {}
+        for k, v in raw_times.items():
+            key = int(k) if isinstance(k, (int, np.integer)) else str(k)
+            out[key] = np.asarray(v, dtype=np.float64).ravel()
+        return out
+    return np.asarray(raw_times, dtype=np.float64).ravel()
+
+
+class FeaturePipeline:
+    """Unified offline + online C++ Monte Carlo feature extraction pipeline.
+
+    Supports Tier-1 streaming stats, peak metrics, FC/FC-SC, Tier-2 FCD,
+    Kuramoto synchrony, STFT tokens, temporal windows, burn-in, and spatial
+    reductions, matching C++ ``MonteCarloSweepRunner`` flattening order.
+    """
+
+    def __init__(
+        self,
+        features,
+        feature_params: Optional[Mapping[str, Any]] = None,
+        monitor_names: Optional[Union[str, Sequence[Union[str, int]]]] = None,
+        voi_indices: Optional[Union[Sequence[int], Mapping[Any, Sequence[int]]]] = None,
+        burn_in_ms: float = 0.0,
+        windows_ms: Optional[Sequence[Tuple[float, float]]] = None,
+        peak_threshold: float = 0.0,
+        peak_min_distance_ms: float = 10.0,
+        sc_tril: Optional[Sequence[float]] = None,
+        fcd_win_samples: int = 10,
+        fcd_step_samples: int = 2,
+        stft_win_samples: int = 64,
+        stft_hop_samples: int = 32,
+        stft_f_max_hz: float = 60.0,
+        spatial_reduction: Optional[str] = None,
+        roi_indices: Optional[Sequence[int]] = None,
+        fs: Optional[Union[float, Mapping[Any, float]]] = None,
+        times_ms: Optional[Union[Sequence[float], np.ndarray, Mapping[Any, Any]]] = None,
+        nan_fill_value: Optional[float] = None,
+    ):
+        fp = dict(feature_params) if feature_params is not None else {}
+
+        def _pick(key: str, val, default):
+            if default is None:
+                if val is not None:
+                    return val
+                return fp.get(key, None)
+            if isinstance(val, np.ndarray) or val != default:
+                return val
+            return fp.get(key, val)
+
+        self.features = (
+            dict(features)
+            if isinstance(features, Mapping)
+            else ([features] if isinstance(features, str) else list(features))
+        )
+        self.monitor_names = (
+            None
+            if monitor_names is None
+            else ([monitor_names] if isinstance(monitor_names, (str, int)) else list(monitor_names))
+        )
+        self.voi_indices = (
+            dict(voi_indices)
+            if isinstance(voi_indices, Mapping)
+            else (None if voi_indices is None else [int(v) for v in voi_indices])
+        )
+        self._entries = _normalize_feature_spec_entries(
+            self.features, self.monitor_names, self.voi_indices
+        )
+
+        self.fs = _normalize_fs_spec(_pick("fs", fs, None))
+        raw_mon_fs = fp.get("monitor_fs")
+        self.monitor_fs: Dict[Any, float] = (
+            _normalize_fs_spec(raw_mon_fs) if isinstance(raw_mon_fs, Mapping) else {}
+        )
+        self._entry_monitor_aliases: Dict[int, List[Any]] = {}
+        self.times_ms = _normalize_times_spec(_pick("times_ms", times_ms, None))
+        raw_fill = _pick("nan_fill_value", nan_fill_value, None)
+        self.nan_fill_value: Optional[float] = None if raw_fill is None else float(raw_fill)
+        self.bins = int(fp.get("bins", 20))
+        self.order = int(fp.get("order", 4))
+        self.lo = float(fp["lo"]) if fp.get("lo") is not None else None
+        self.hi = float(fp["hi"]) if fp.get("hi") is not None else None
+        self.has_band = bool(fp.get("has_band", self.lo is not None and self.hi is not None))
+
+        self.burn_in_ms = float(_pick("burn_in_ms", burn_in_ms, 0.0))
+        raw_win = _pick("windows_ms", windows_ms, None)
+        self.windows_ms = (
+            [(float(a), float(b)) for a, b in raw_win] if raw_win is not None else None
+        )
+        self.peak_threshold = float(_pick("peak_threshold", peak_threshold, 0.0))
+        self.peak_min_distance_ms = float(
+            _pick("peak_min_distance_ms", peak_min_distance_ms, 10.0)
+        )
+        raw_sc = _pick("sc_tril", sc_tril, None)
+        self.sc_tril = np.asarray(raw_sc, dtype=np.float64).ravel() if raw_sc is not None else None
+        self.fcd_win_samples = int(_pick("fcd_win_samples", fcd_win_samples, 10))
+        self.fcd_step_samples = int(_pick("fcd_step_samples", fcd_step_samples, 2))
+        self.stft_win_samples = int(_pick("stft_win_samples", stft_win_samples, 64))
+        self.stft_hop_samples = int(_pick("stft_hop_samples", stft_hop_samples, 32))
+        self.stft_f_max_hz = float(_pick("stft_f_max_hz", stft_f_max_hz, 60.0))
+        self.spatial_reduction = _norm_sr_str(_pick("spatial_reduction", spatial_reduction, None))
+        raw_roi = _pick("roi_indices", roi_indices, None)
+        self.roi_indices = [int(i) for i in raw_roi] if raw_roi is not None else None
+
+        self.feature_params = dict(fp)
+        self.last_token_shape: Optional[Tuple[int, int]] = None
+        self.last_feature_names: Optional[List[str]] = None
+
+        self._validate()
+
+    def _validate(self):
+        if not np.isfinite(self.burn_in_ms) or self.burn_in_ms < 0.0:
+            raise ValueError("burn_in_ms must be finite and >= 0.")
+        if self.windows_ms is not None:
+            for w0, w1 in self.windows_ms:
+                if not np.isfinite(w0) or w0 < 0.0 or np.isnan(w1) or not (w0 < w1):
+                    raise ValueError(f"Invalid window [{w0}, {w1}); require 0 <= start < end.")
+        if self.spatial_reduction == "roi_subset" and not self.roi_indices:
+            raise ValueError("roi_indices must be non-empty when spatial_reduction='roi_subset'.")
+        if self.fcd_win_samples < 2 or self.fcd_step_samples < 1:
+            raise ValueError("fcd_win_samples >= 2 and fcd_step_samples >= 1 required.")
+        if self.stft_win_samples < 2 or self.stft_hop_samples < 1 or self.stft_f_max_hz <= 0.0:
+            raise ValueError("Invalid STFT parameters.")
+
+    def _build_params_dict(self, fs_val: float, times_ms=None) -> Dict[str, Any]:
+        d: Dict[str, Any] = {
+            "fs": float(fs_val),
+            "bins": self.bins,
+            "order": self.order,
+            "burn_in_ms": self.burn_in_ms,
+            "peak_threshold": self.peak_threshold,
+            "peak_min_distance_ms": self.peak_min_distance_ms,
+            "fcd_win_samples": self.fcd_win_samples,
+            "fcd_step_samples": self.fcd_step_samples,
+            "stft_win_samples": self.stft_win_samples,
+            "stft_hop_samples": self.stft_hop_samples,
+            "stft_f_max_hz": self.stft_f_max_hz,
+        }
+        if self.has_band and self.lo is not None and self.hi is not None:
+            d["lo"] = self.lo
+            d["hi"] = self.hi
+        if self.windows_ms is not None:
+            d["windows_ms"] = self.windows_ms
+        if self.sc_tril is not None:
+            d["sc_tril"] = self.sc_tril
+        if self.spatial_reduction is not None:
+            d["spatial_reduction"] = self.spatial_reduction
+        if self.roi_indices is not None:
+            d["roi_indices"] = self.roi_indices
+        if times_ms is not None:
+            d["times_ms"] = times_ms
+        return d
+
+    def has_only_callables(self) -> bool:
+        return any(callable(f) for ent in self._entries for f in ent["features"])
+
+    def is_stft_only(self) -> bool:
+        return (
+            len(self._entries) == 1
+            and self._entries[0]["features"] == ["stft_tokens"]
+            and not self.windows_ms
+        )
+
+    def _normalize_single_trace(self, trace: np.ndarray, batch_first: Optional[bool]) -> np.ndarray:
+        """Normalize ``traces`` input to 5D ``(N, n_time, n_voi, n_space, n_modes)``."""
+        if isinstance(trace, (list, tuple)):
+            arrs = [self._normalize_single_trace(np.asarray(x), batch_first=False) for x in trace]
+            return np.concatenate(arrs, axis=0)
+        arr = np.asarray(trace, dtype=np.float64)
+        if arr.ndim == 5:
+            return arr
+        if arr.ndim == 4:
+            # Standard TVB monitor output: (n_time, n_voi, n_space, n_modes)
+            return arr[None, ...]
+        if arr.ndim == 3:
+            bf = True if batch_first is None else bool(batch_first)
+            if bf:
+                # (N, n_time, n_space)
+                return arr[:, :, None, :, None]
+            # (n_time, n_voi, n_space)
+            return arr[None, :, :, :, None]
+        if arr.ndim == 2:
+            # (n_time, n_space)
+            return arr[None, :, None, :, None]
+        if arr.ndim == 1:
+            return arr[None, :, None, None, None]
+        raise ValueError(f"Unsupported trace shape {arr.shape}; expected 1D..5D.")
+
+    def _entry_lookup_keys(self, entry_idx: int, ent: Mapping[str, Any]) -> List[Any]:
+        keys: List[Any] = []
+        mkey = ent["monitor"]
+        if mkey is not None:
+            keys.append(mkey)
+        for ak in self._entry_monitor_aliases.get(entry_idx, ()):
+            if ak not in keys:
+                keys.append(ak)
+        if mkey is None:
+            if None not in keys:
+                keys.append(None)
+            if 0 not in keys:
+                keys.append(0)
+        elif entry_idx not in keys:
+            keys.append(entry_idx)
+        return keys
+
+    def _resolve_fs_for_entry(
+        self,
+        entry_idx: int,
+        ent: Mapping[str, Any],
+        explicit_fs: Optional[Union[float, Mapping[Any, float]]] = None,
+    ) -> float:
+        mkey = ent["monitor"]
+        keys = self._entry_lookup_keys(entry_idx, ent)
+        allow_sole = mkey is None and len(self._entries) == 1
+        if explicit_fs is not None:
+            if isinstance(explicit_fs, Mapping):
+                val = _lookup_map_key(explicit_fs, keys, allow_sole=allow_sole)
+                if val is not None:
+                    return float(val)
+            else:
+                return float(explicit_fs)
+        if self.fs is not None:
+            if isinstance(self.fs, Mapping):
+                val = _lookup_map_key(self.fs, keys, allow_sole=allow_sole)
+                if val is not None:
+                    return float(val)
+            else:
+                return float(self.fs)
+        if self.monitor_fs:
+            val = _lookup_map_key(self.monitor_fs, keys, allow_sole=allow_sole)
+            if val is not None:
+                return float(val)
+        return 1000.0
+
+    def _resolve_times_for_entry(
+        self,
+        entry_idx: int,
+        ent: Mapping[str, Any],
+        sim_idx: int,
+        tuple_times: Optional[Union[List[np.ndarray], Dict[Any, Any]]],
+        explicit_times: Optional[Any],
+    ) -> Optional[np.ndarray]:
+        mkey = ent["monitor"]
+        keys = self._entry_lookup_keys(entry_idx, ent)
+        allow_sole = mkey is None and len(self._entries) == 1
+        if isinstance(tuple_times, Mapping):
+            t_entry = _lookup_map_key(tuple_times, keys, allow_sole=allow_sole)
+            if t_entry is not None:
+                return t_entry[sim_idx] if isinstance(t_entry, list) else t_entry
+        elif isinstance(tuple_times, list) and tuple_times:
+            return tuple_times[sim_idx]
+        if explicit_times is not None:
+            if isinstance(explicit_times, Mapping):
+                t_entry = _lookup_map_key(explicit_times, keys, allow_sole=allow_sole)
+                if t_entry is not None:
+                    return np.asarray(t_entry, dtype=np.float64).ravel()
+            else:
+                return np.asarray(explicit_times, dtype=np.float64).ravel()
+        if self.times_ms is not None:
+            if isinstance(self.times_ms, Mapping):
+                t_entry = _lookup_map_key(self.times_ms, keys, allow_sole=allow_sole)
+                if t_entry is not None:
+                    return np.asarray(t_entry, dtype=np.float64).ravel()
+            else:
+                return self.times_ms
+        return None
+
+    def _normalize_trace_and_times(
+        self, obj: Any, batch_first: Optional[bool]
+    ) -> Tuple[np.ndarray, Optional[List[np.ndarray]]]:
+        if _is_time_trace_pair(obj):
+            t_arr = np.asarray(obj[0], dtype=np.float64).ravel()
+            d_arr = np.asarray(obj[1], dtype=np.float64)
+            eff_bf = False if (batch_first is None and d_arr.ndim == 3) else batch_first
+            return self._normalize_single_trace(d_arr, eff_bf), [t_arr]
+        if isinstance(obj, (list, tuple)) and len(obj) > 0 and all(_is_time_trace_pair(el) for el in obj):
+            arrs = []
+            t_list = []
+            for t_el, d_el in obj:
+                t_list.append(np.asarray(t_el, dtype=np.float64).ravel())
+                d_arr = np.asarray(d_el, dtype=np.float64)
+                eff_bf = False if (batch_first is None and d_arr.ndim == 3) else batch_first
+                arrs.append(self._normalize_single_trace(d_arr, eff_bf))
+            return np.concatenate(arrs, axis=0), t_list
+        return self._normalize_single_trace(obj, batch_first), None
+
+    def transform(
+        self,
+        traces,
+        fs: Optional[Union[float, Mapping[Any, float]]] = None,
+        times_ms=None,
+        *,
+        use_cpp: bool = True,
+        batch_first: Optional[bool] = None,
+        flatten: Union[str, bool] = "auto",
+        nan_fill_value: Optional[float] = None,
+    ) -> np.ndarray:
+        """Extract flattened ``[N, F]`` features or ``[N, T, d_tok]`` tokens offline.
+
+        Supports scalar or per-monitor mappings for ``fs`` and ``times_ms``,
+        direct ``(t_ms, data)`` tuples in ``traces`` or mapping values, and
+        optional ``nan_fill_value`` replacement on finite simulations.
+
+        Uses ``tvb.simulator.backend.cpp.features.compute_features`` and matches
+        the online C++ ``MonteCarloSweepRunner`` feature flattening order.
+        """
+        from tvb.simulator.backend.cpp import features as feat_mod
+
+        eff_fill = self.nan_fill_value if nan_fill_value is None else float(nan_fill_value)
+        has_windows = bool(self.windows_ms)
+
+        tuple_times: Optional[Union[List[np.ndarray], Dict[Any, List[np.ndarray]]]] = None
+        if isinstance(traces, Mapping):
+            norm_traces: Dict[Any, np.ndarray] = {}
+            t_map: Dict[Any, List[np.ndarray]] = {}
+            for k, v in traces.items():
+                arr_5d, t_list = self._normalize_trace_and_times(v, batch_first)
+                norm_traces[k] = arr_5d
+                if t_list is not None:
+                    t_map[k] = t_list
+            n_sims = int(next(iter(norm_traces.values())).shape[0])
+            tuple_times = t_map if t_map else None
+        else:
+            norm_single, t_list = self._normalize_trace_and_times(traces, batch_first)
+            n_sims = int(norm_single.shape[0])
+            norm_traces = None
+            tuple_times = t_list
+
+        rows_out = []
+        feat_names_out: Optional[List[str]] = None
+        token_shape_out: Optional[Tuple[int, int]] = None
+
+        for i in range(n_sims):
+            row_chunks = []
+            cur_names: List[str] = []
+            sim_traces_finite = True
+            for ei, ent in enumerate(self._entries):
+                if norm_traces is not None:
+                    mkey = ent["monitor"]
+                    ts_5d = _lookup_map_key(
+                        norm_traces,
+                        self._entry_lookup_keys(ei, ent),
+                        allow_sole=(mkey is None and len(norm_traces) == 1),
+                    )
+                    if ts_5d is None:
+                        raise KeyError(
+                            f"Monitor {mkey!r} not found in traces mapping keys {list(norm_traces.keys())}."
+                        )
+                else:
+                    ts_5d = norm_single
+
+                ts_4d = ts_5d[i]  # (n_time, n_voi, n_space, n_modes)
+                vois = ent["voi_indices"]
+                if vois is not None:
+                    ts_4d = np.take(ts_4d, vois, axis=1)
+                if not np.all(np.isfinite(ts_4d)):
+                    sim_traces_finite = False
+
+                fs_ei = self._resolve_fs_for_entry(ei, ent, explicit_fs=fs)
+                t_ei = self._resolve_times_for_entry(ei, ent, i, tuple_times, times_ms)
+                pdict_ei = self._build_params_dict(fs_ei, times_ms=t_ei)
+
+                res_pairs = feat_mod.compute_features(
+                    ts_4d, ent["features"], use_cpp=use_cpp, **pdict_ei
+                )
+                for fname, val in res_pairs:
+                    v_arr = np.asarray(val, dtype=np.float64)
+                    if fname == "psd_raw" and not has_windows:
+                        # compute_features prepends frequency header row when not windowed
+                        if v_arr.ndim >= 2 and v_arr.shape[0] > 1:
+                            v_arr = v_arr[1:]
+                    if fname == "stft_tokens" and not has_windows and v_arr.ndim == 2:
+                        token_shape_out = (int(v_arr.shape[0]), int(v_arr.shape[1]))
+                    flat = v_arr.ravel()
+                    row_chunks.append(flat)
+                    if feat_names_out is None:
+                        lbl = fname if isinstance(fname, str) else getattr(fname, "__name__", f"feat_{ei}")
+                        if flat.size == 1:
+                            cur_names.append(lbl)
+                        else:
+                            cur_names.extend([f"{lbl}_{k}" for k in range(flat.size)])
+            if feat_names_out is None:
+                feat_names_out = cur_names
+            row_vec = np.concatenate(row_chunks) if row_chunks else np.empty(0, dtype=np.float64)
+            if eff_fill is not None and sim_traces_finite:
+                row_vec = np.where(np.isfinite(row_vec), row_vec, eff_fill)
+            rows_out.append(row_vec)
+
+        self.last_feature_names = feat_names_out or []
+        self.last_token_shape = token_shape_out
+        out_2d = np.vstack(rows_out).astype(np.float32) if rows_out else np.empty((0, 0), dtype=np.float32)
+
+        want_3d = (
+            flatten is False
+            or (flatten == "auto" and self.is_stft_only())
+        )
+        if want_3d and token_shape_out is not None and token_shape_out[0] > 0 and token_shape_out[1] > 0:
+            t_seq, d_tok = token_shape_out
+            if out_2d.shape[1] == t_seq * d_tok:
+                return out_2d.reshape(n_sims, t_seq, d_tok)
+        return out_2d
+
+    def _to_cpp_feature_params(self, fs_val: float):
+        cpp = _get_cpp()
+        if cpp is None:
+            raise ImportError("C++ extension '_cpp.ir' is unavailable.")
+        ir = cpp.ir
+        sr_map = {
+            None: getattr(ir.SpatialReduction, "None"),
+            "mean": ir.SpatialReduction.Mean,
+            "mean_std": ir.SpatialReduction.MeanStd,
+            "roi_subset": ir.SpatialReduction.RoiSubset,
+        }
+        return ir.FeatureParams(
+            fs=float(fs_val),
+            bins=self.bins,
+            order=self.order,
+            has_band=bool(self.has_band and self.lo is not None and self.hi is not None),
+            lo=0.0 if self.lo is None else float(self.lo),
+            hi=0.0 if self.hi is None else float(self.hi),
+            burn_in_ms=self.burn_in_ms,
+            windows_ms=self.windows_ms,
+            peak_threshold=self.peak_threshold,
+            peak_min_distance_ms=self.peak_min_distance_ms,
+            sc_tril=self.sc_tril.tolist() if self.sc_tril is not None else None,
+            fcd_win_samples=self.fcd_win_samples,
+            fcd_step_samples=self.fcd_step_samples,
+            stft_win_samples=self.stft_win_samples,
+            stft_hop_samples=self.stft_hop_samples,
+            stft_f_max_hz=self.stft_f_max_hz,
+            spatial_reduction=sr_map[self.spatial_reduction],
+            roi_indices=self.roi_indices,
+        )
+
+    def _estimate_spec_dim(self, cm, fnames: Sequence[str], vois: Optional[Sequence[int]]) -> int:
+        """Compute static flattened feature width when independent of ``n_steps``; else ``-1``."""
+        if any(fn in ("psd_raw", "stft_tokens") for fn in fnames):
+            return -1
+        n_voi = len(vois) if vois else int(cm.n_voi)
+        n_sp = _eff_space(self.spatial_reduction, int(cm.n_space), self.roi_indices)
+        n_modes = int(cm.n_out_modes)
+        n_pairs = (n_sp * (n_sp - 1) // 2) if n_sp >= 2 else 0
+        n_win = max(1, len(self.windows_ms)) if self.windows_ms else 1
+        total = 0
+        for fn in fnames:
+            if fn in _SCALAR_FEATURES:
+                d_f = n_win * n_voi * n_sp * n_modes
+            elif fn in ("fc_tril", "fc_fisher_z"):
+                d_f = n_win * n_voi * n_pairs * n_modes
+            elif fn == "fc_sc_corr":
+                d_f = n_win * n_voi * n_modes
+            elif fn in ("fc_summary", "fcd_summary"):
+                d_f = n_win * 5 * n_voi * n_modes
+            elif fn == "kuramoto_sync":
+                d_f = n_win * 2 * n_voi * n_modes
+            elif fn in ("moments", "spectrum_moments"):
+                d_f = n_win * (self.order + 1) * n_voi * n_sp * n_modes
+            elif fn == "spectrum_stats":
+                d_f = n_win * 3 * n_voi * n_sp * n_modes
+            else:
+                return -1
+            total += d_f
+        return int(total)
+
+    def compile_mc_specs(
+        self,
+        *,
+        mon_plan=None,
+        monitor_registry: Optional[list] = None,
+    ) -> list:
+        """Build ``list[_cpp.infer.McFeatureSpec]`` with resolved monitor indices and dims."""
+        cpp = _get_cpp()
+        if cpp is None:
+            raise ImportError("C++ extension '_cpp.infer' is unavailable.")
+        if self.has_only_callables():
+            raise NotImplementedError(
+                "Custom Python callable features cannot run online in C++ MonteCarloSweepRunner."
+            )
+
+        from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
+
+        specs = []
+        offset = 0
+        offset_known = mon_plan is not None
+
+        resolved_mon_fs: Dict[Any, float] = {}
+        self._entry_monitor_aliases = {}
+
+        for ei, ent in enumerate(self._entries):
+            mkey = ent["monitor"]
+            canonical_name = None
+            raw_name = None
+            if mkey is None:
+                mi = 0
+                if monitor_registry and len(monitor_registry) > 0:
+                    canonical_name = monitor_registry[0].get("canonical")
+                    raw_name = monitor_registry[0].get("raw_name")
+            elif isinstance(mkey, (int, np.integer)):
+                mi = int(mkey)
+                if monitor_registry and 0 <= mi < len(monitor_registry):
+                    canonical_name = monitor_registry[mi].get("canonical")
+                    raw_name = monitor_registry[mi].get("raw_name")
+            elif monitor_registry is not None:
+                found = _lookup_monitor_entry(monitor_registry, str(mkey))
+                if found is None:
+                    raise ValueError(
+                        f"Unknown monitor {mkey!r} in FeaturePipeline; "
+                        f"available: {[e['canonical'] for e in monitor_registry]}."
+                    )
+                mi = int(found["index"])
+                canonical_name = found.get("canonical")
+                raw_name = found.get("raw_name")
+            else:
+                raise ValueError(
+                    f"Cannot resolve monitor name {mkey!r} without monitor_registry."
+                )
+
+            aliases: List[Any] = [mi]
+            for cand in (canonical_name, raw_name):
+                if cand is not None and cand not in aliases:
+                    aliases.append(cand)
+            self._entry_monitor_aliases[ei] = aliases
+
+            if mon_plan is not None and (mi < 0 or mi >= len(mon_plan.monitors)):
+                raise IndexError(
+                    f"Monitor index {mi} out of range for MonitorPlan (len={len(mon_plan.monitors)})."
+                )
+
+            explicit_fs_val = None
+            if isinstance(self.fs, Mapping):
+                lookup_keys = [mkey] if mkey is not None else []
+                lookup_keys.extend(aliases)
+                explicit_fs_val = _lookup_map_key(
+                    self.fs, lookup_keys, allow_sole=(mkey is None and len(self._entries) == 1)
+                )
+            elif self.fs is not None:
+                explicit_fs_val = float(self.fs)
+
+            if explicit_fs_val is not None:
+                eff_fs = float(explicit_fs_val)
+            elif mon_plan is not None:
+                cm = mon_plan.monitors[mi]
+                period_ms = float(cm.period) if float(cm.period) > 0.0 else float(cm.clock_dt)
+                eff_fs = (1000.0 / period_ms) if period_ms > 0.0 else 1.0
+            else:
+                eff_fs = 1000.0
+
+            resolved_mon_fs[mi] = float(eff_fs)
+            if mkey is not None and not isinstance(mkey, (int, np.integer)):
+                resolved_mon_fs[str(mkey)] = float(eff_fs)
+            if canonical_name is not None:
+                resolved_mon_fs[str(canonical_name)] = float(eff_fs)
+
+            fp = self._to_cpp_feature_params(eff_fs)
+            vois = ent["voi_indices"] or []
+
+            if mon_plan is not None:
+                cm = mon_plan.monitors[mi]
+                spec_dim = self._estimate_spec_dim(cm, ent["features"], vois)
+            else:
+                spec_dim = -1
+
+            if offset_known and spec_dim >= 0:
+                exp_off = offset
+                exp_dim = spec_dim
+                offset += spec_dim
+            else:
+                exp_off = offset if offset_known else -1
+                exp_dim = spec_dim
+                offset_known = False
+
+            specs.append(
+                cpp.infer.McFeatureSpec(
+                    monitor_idx=mi,
+                    voi_indices=vois,
+                    feature_names=ent["features"],
+                    feature_params=fp,
+                    expected_offset=exp_off,
+                    expected_dim=exp_dim,
+                )
+            )
+        if resolved_mon_fs:
+            self.monitor_fs.update(resolved_mon_fs)
+        return specs
+
+    def _record_monitor_fs(
+        self,
+        monitor_fs_by_idx: Mapping[int, float],
+        monitor_registry: Optional[list] = None,
+    ) -> None:
+        """Persist per-monitor sampling rates resolved during Python execution."""
+        for ei, ent in enumerate(self._entries):
+            mkey = ent["monitor"]
+            canonical_name = None
+            raw_name = None
+            if mkey is None:
+                mi = 0
+                if monitor_registry and len(monitor_registry) > 0:
+                    canonical_name = monitor_registry[0].get("canonical")
+                    raw_name = monitor_registry[0].get("raw_name")
+            elif isinstance(mkey, (int, np.integer)):
+                mi = int(mkey)
+                if monitor_registry and 0 <= mi < len(monitor_registry):
+                    canonical_name = monitor_registry[mi].get("canonical")
+                    raw_name = monitor_registry[mi].get("raw_name")
+            elif monitor_registry is not None:
+                from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
+
+                found = _lookup_monitor_entry(monitor_registry, str(mkey))
+                if found is None:
+                    continue
+                mi = int(found["index"])
+                canonical_name = found.get("canonical")
+                raw_name = found.get("raw_name")
+            else:
+                mi = ei
+
+            aliases: List[Any] = [mi]
+            for cand in (canonical_name, raw_name):
+                if cand is not None and cand not in aliases:
+                    aliases.append(cand)
+            self._entry_monitor_aliases[ei] = aliases
+            if mi in monitor_fs_by_idx:
+                fs_val = float(monitor_fs_by_idx[mi])
+                self.monitor_fs[mi] = fs_val
+                if mkey is not None and not isinstance(mkey, (int, np.integer)):
+                    self.monitor_fs[str(mkey)] = fs_val
+                if canonical_name is not None:
+                    self.monitor_fs[str(canonical_name)] = fs_val
+
+    def to_dict(self) -> dict:
+        """Serialize this feature pipeline to a JSON-compatible dictionary."""
+        fs_ser = (
+            {str(k): float(v) for k, v in self.fs.items()}
+            if isinstance(self.fs, Mapping)
+            else self.fs
+        )
+        mon_fs_ser = (
+            {str(k): float(v) for k, v in self.monitor_fs.items()}
+            if self.monitor_fs
+            else None
+        )
+        if isinstance(self.times_ms, Mapping):
+            times_ser = {str(k): np.asarray(v, dtype=np.float64).tolist() for k, v in self.times_ms.items()}
+        elif self.times_ms is not None:
+            times_ser = self.times_ms.tolist()
+        else:
+            times_ser = None
+        return {
+            "features": self.features,
+            "feature_params": dict(self.feature_params),
+            "monitor_names": self.monitor_names,
+            "voi_indices": self.voi_indices,
+            "fs": fs_ser,
+            "monitor_fs": mon_fs_ser,
+            "times_ms": times_ser,
+            "nan_fill_value": self.nan_fill_value,
+            "bins": self.bins,
+            "order": self.order,
+            "lo": self.lo,
+            "hi": self.hi,
+            "has_band": self.has_band,
+            "burn_in_ms": self.burn_in_ms,
+            "windows_ms": [list(w) for w in self.windows_ms] if self.windows_ms is not None else None,
+            "peak_threshold": self.peak_threshold,
+            "peak_min_distance_ms": self.peak_min_distance_ms,
+            "sc_tril": self.sc_tril.tolist() if self.sc_tril is not None else None,
+            "fcd_win_samples": self.fcd_win_samples,
+            "fcd_step_samples": self.fcd_step_samples,
+            "stft_win_samples": self.stft_win_samples,
+            "stft_hop_samples": self.stft_hop_samples,
+            "stft_f_max_hz": self.stft_f_max_hz,
+            "spatial_reduction": self.spatial_reduction,
+            "roi_indices": self.roi_indices,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "FeaturePipeline":
+        """Reconstruct a :class:`FeaturePipeline` from :meth:`to_dict` output."""
+        fp = dict(data.get("feature_params") or {})
+        for k in ("fs", "monitor_fs", "times_ms", "nan_fill_value", "bins", "order", "lo", "hi", "has_band"):
+            if data.get(k) is not None and k not in fp:
+                fp[k] = data[k]
+        return cls(
+            features=data["features"],
+            feature_params=fp or None,
+            monitor_names=data.get("monitor_names"),
+            voi_indices=data.get("voi_indices"),
+            burn_in_ms=data.get("burn_in_ms", 0.0),
+            windows_ms=data.get("windows_ms"),
+            peak_threshold=data.get("peak_threshold", 0.0),
+            peak_min_distance_ms=data.get("peak_min_distance_ms", 10.0),
+            sc_tril=data.get("sc_tril"),
+            fcd_win_samples=data.get("fcd_win_samples", 10),
+            fcd_step_samples=data.get("fcd_step_samples", 2),
+            stft_win_samples=data.get("stft_win_samples", 64),
+            stft_hop_samples=data.get("stft_hop_samples", 32),
+            stft_f_max_hz=data.get("stft_f_max_hz", 60.0),
+            spatial_reduction=data.get("spatial_reduction"),
+            roi_indices=data.get("roi_indices"),
+            fs=data.get("fs"),
+            times_ms=data.get("times_ms"),
+            nan_fill_value=data.get("nan_fill_value"),
+        )
+
+
+def _is_mosaic_simulator(obj) -> bool:
+    from tvb.simulator.mosaic.simulator import Simulator as MosaicSimulator
+
+    return isinstance(obj, MosaicSimulator)
+
+
+def _is_network_set(obj) -> bool:
+    from tvb.simulator.mosaic.network import NetworkSet
+
+    return isinstance(obj, NetworkSet)
+
+
+def _is_classic_simulator(obj) -> bool:
+    from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+    return isinstance(obj, ClassicSimulator)
+
+
+def _resolve_classic_mc_targets(sim, net_spec, compiled_net, mon_specs, param_names: Sequence[str]):
+    """Resolve parameter names on a classic ``Simulator`` into ``McOverrideTarget``s."""
+    cpp = _get_cpp()
+    ir = cpp.ir
+    McOverrideTarget = cpp.infer.McOverrideTarget
+    from tvb.simulator.backend.cpp import ir_adapters
+    from tvb.simulator.backend.mosaic_common import _NAMED_PARAM_ALIASES, _build_monitor_registry, _lookup_monitor_entry
+
+    model = sim.model
+    model_info = ir_adapters._lookup_model_info(model)
+    parm_names = [str(p) for p in model_info.parm_names]
+    parm_to_idx = {p: i for i, p in enumerate(parm_names)}
+    model_name = type(model).__name__
+    n_nodes = int(compiled_net.subnets[0].n_nodes)
+    cfun = sim.coupling
+    cfun_cls = type(cfun).__name__
+    mon_reg = _build_monitor_registry(monitors=list(sim.monitors or ()))
+
+    targets = []
+    for raw_key in param_names:
+        key = str(raw_key)
+        parts = key.split(".")
+
+        # Noise scale / nsig
+        if key in ("noise_scale", "classic.noise_scale"):
+            if net_spec.subnets[0].noise.kind == ir_adapters._noise_kind_disabled():
+                raise ValueError(f"Parameter {key!r} requires a stochastic integrator with noise.")
+            targets.append(
+                McOverrideTarget(ir.OverrideTarget.SubnetNoiseScale, 0, 0, -1, -1)
+            )
+            continue
+
+        base_k, node_idx = ir_adapters._parse_subnet_param_key(
+            parts[-1] if (len(parts) >= 2 and parts[0] in ("classic", "model")) else key
+        )
+        if key == "nsig" or (len(parts) == 2 and parts[0] == "classic" and base_k == "nsig"):
+            if net_spec.subnets[0].noise.kind == ir_adapters._noise_kind_disabled():
+                raise ValueError(f"Parameter {key!r} requires a stochastic integrator with noise.")
+            targets.append(
+                McOverrideTarget(ir.OverrideTarget.SubnetNsig, 0, -1, node_idx, -1)
+            )
+            continue
+
+        if (len(parts) == 2 and parts[0] == "nsig") or (
+            len(parts) == 3 and parts[0] == "classic" and parts[1] == "nsig"
+        ):
+            if net_spec.subnets[0].noise.kind == ir_adapters._noise_kind_disabled():
+                raise ValueError(f"Parameter {key!r} requires a stochastic integrator with noise.")
+            sv_name, nidx = ir_adapters._parse_subnet_param_key(parts[-1])
+            sv_names = list(getattr(model, "state_variables", ()) or ())
+            if sv_name not in sv_names:
+                raise ValueError(f"Unknown state variable {sv_name!r} in {key!r}.")
+            targets.append(
+                McOverrideTarget(ir.OverrideTarget.SubnetNsig, 0, sv_names.index(sv_name), nidx, -1)
+            )
+            continue
+
+        if len(parts) >= 2 and parts[-1] == "obsnoise_scale":
+            mon_key = key.rsplit(".", 1)[0]
+            mentry = _lookup_monitor_entry(mon_reg, mon_key)
+            if mentry is None:
+                raise ValueError(f"Unknown monitor {mon_key!r} in {key!r}.")
+            mi = int(mentry["index"])
+            if mon_specs[mi].obsnoise.kind == ir_adapters._noise_kind_disabled():
+                raise ValueError(f"Monitor {mon_key!r} has no obsnoise configured.")
+            targets.append(
+                McOverrideTarget(ir.OverrideTarget.MonitorObsNoiseScale, mi, 0, -1, -1)
+            )
+            continue
+
+        if key in ("stim.scale", "stimulus.scale", "classic.stim.scale", "classic.stim.0.scale"):
+            if not net_spec.subnets[0].stimuli:
+                raise ValueError(f"Simulator has no stimulus configured for {key!r}.")
+            targets.append(
+                McOverrideTarget(ir.OverrideTarget.StimScale, 0, 0, -1, 0)
+            )
+            continue
+
+        # Coupling aliases / dotted coupling params
+        if key in _NAMED_PARAM_ALIASES:
+            alias_attr = _NAMED_PARAM_ALIASES[key]["attr"]
+            if (cfun_cls, alias_attr) in ir_adapters._IR_CFUN_ATTR_TO_IDX:
+                pidx = ir_adapters._IR_CFUN_ATTR_TO_IDX[(cfun_cls, alias_attr)]
+                if (
+                    net_spec.projections[0].coupling_kind == ir.CouplingKind.SigmoidalJansenRitLegacy
+                    and pidx == 0
+                    and bool(np.asarray(getattr(cfun, "use_classic", 1)).ravel()[0])
+                ):
+                    raise NotImplementedError(
+                        "SigmoidalJansenRit(use_classic=True).a requires squared pre-scaling; use Python fallback or use_classic=False."
+                    )
+                targets.append(
+                    McOverrideTarget(ir.OverrideTarget.CouplingParam, 0, pidx, -1, -1)
+                )
+                continue
+
+        if len(parts) == 2 and parts[0] in ("coupling", "connectivity"):
+            attr = parts[1]
+            if attr == "scale":
+                targets.append(
+                    McOverrideTarget(ir.OverrideTarget.CouplingScale, 0, 0, -1, -1)
+                )
+                continue
+            if (cfun_cls, attr) in ir_adapters._IR_CFUN_ATTR_TO_IDX:
+                pidx = ir_adapters._IR_CFUN_ATTR_TO_IDX[(cfun_cls, attr)]
+                if (
+                    net_spec.projections[0].coupling_kind == ir.CouplingKind.SigmoidalJansenRitLegacy
+                    and pidx == 0
+                    and bool(np.asarray(getattr(cfun, "use_classic", 1)).ravel()[0])
+                ):
+                    raise NotImplementedError(
+                        "SigmoidalJansenRit(use_classic=True).a requires squared pre-scaling; use Python fallback or use_classic=False."
+                    )
+                targets.append(
+                    McOverrideTarget(ir.OverrideTarget.CouplingParam, 0, pidx, -1, -1)
+                )
+                continue
+
+        # Model parameter ("param", "model.param", "classic.param", with optional "[node]")
+        raw_param = parts[1] if (len(parts) == 2 and parts[0] in ("classic", "model")) else key
+        if "." not in raw_param:
+            pname, nidx = ir_adapters._parse_subnet_param_key(raw_param)
+            if pname in parm_to_idx:
+                pclass = ir.classify_sweep_param(model_name, pname)
+                if pclass == ir.SweepParamClass.Structural:
+                    raise ValueError(
+                        f"Parameter {model_name}.{pname!r} is structural and cannot be swept."
+                    )
+                if pclass == ir.SweepParamClass.DerivedRecompute:
+                    raise NotImplementedError(
+                        f"Parameter {model_name}.{pname!r} requires DerivedData recomputation outside C++ MonteCarloSweepRunner."
+                    )
+                if nidx != -1 and (nidx < 0 or nidx >= n_nodes):
+                    raise ValueError(f"Node index {nidx} out of [0, {n_nodes}) range.")
+                targets.append(
+                    McOverrideTarget(
+                        ir.OverrideTarget.SubnetParam, 0, parm_to_idx[pname], nidx, -1
+                    )
+                )
+                continue
+
+        raise ValueError(
+            f"Cannot resolve classic Simulator sweep parameter {key!r}; "
+            f"available model params: {parm_names}."
+        )
+    return targets
+
+
+def compile_simulator_for_mc(
+    simulator_or_net,
+    param_names: Sequence[str],
+    feature_pipeline: Optional[FeaturePipeline] = None,
+    *,
+    n_steps: Optional[int] = None,
+    simulation_length: Optional[float] = None,
+    monitors: Optional[Sequence] = None,
+    profile=None,
+) -> Tuple[Any, list, list, Dict[str, Any]]:
+    """Compile a Mosaic ``NetworkSet``/``Simulator`` or classic ``Simulator``
+    for C++ ``MonteCarloSweepRunner`` execution.
+
+    Returns
+    -------
+    compiled_net : _cpp.ir.CompiledNetwork
+    override_targets : list[_cpp.infer.McOverrideTarget]
+    mc_feature_specs : list[_cpp.infer.McFeatureSpec]
+    sim_config_dict : dict
+        Contains ``monitor_plan``, ``n_steps``, ``dt``, ``simulation_length``,
+        ``param_names``, ``monitor_names``, ``initial_states``, ``kind``,
+        and ``simulator_gid``.
+    """
+    cpp = _get_cpp()
+    if cpp is None:
+        raise ImportError(
+            "C++ extension '_cpp' is required by compile_simulator_for_mc."
+        )
+    ir = cpp.ir
+    McOverrideTarget = cpp.infer.McOverrideTarget
+    from tvb.simulator.backend.cpp import ir_adapters
+    from tvb.simulator.backend.mosaic_common import _build_monitor_registry, _validate_multi_dt
+
+    if feature_pipeline is None:
+        feature_pipeline = FeaturePipeline(["mean", "std"])
+    if feature_pipeline.has_only_callables():
+        raise NotImplementedError(
+            "FeaturePipeline contains Python callables unsupported by C++ MonteCarloSweepRunner."
+        )
+
+    pnames = [str(p) for p in param_names]
+    if not pnames:
+        raise ValueError("param_names must not be empty.")
+
+    if _is_mosaic_simulator(simulator_or_net):
+        sim = simulator_or_net
+        if sim.nets is None:
+            raise ValueError("mosaic.Simulator.nets must be set.")
+        net = sim.nets
+        net.configure()
+        dt0 = _validate_multi_dt(net)
+        eff_len = float(simulation_length) if simulation_length is not None else float(sim.simulation_length)
+        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
+        eff_monitors = list(monitors) if monitors is not None else (list(sim.monitors) if sim.monitors else None)
+        subnet_monitors = {
+            sn.name: [rec.monitor for rec in sn.monitors]
+            for sn in net.subnets
+            if getattr(sn, "monitors", None)
+        } or None
+        if eff_monitors is None and subnet_monitors is None:
+            eff_monitors = None
+        prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
+        net_spec, mon_specs = ir_adapters.lower_mosaic_network(
+            net,
+            monitors=eff_monitors,
+            subnet_monitors=subnet_monitors,
+            profile=prof,
+            nstep=eff_steps,
+            rng_mode="philox",
+        )
+        kind = "mosaic"
+        init_states = None
+        sim_gid = str(getattr(sim, "gid", "") or getattr(net, "gid", ""))
+    elif _is_network_set(simulator_or_net):
+        net = simulator_or_net
+        net.configure()
+        dt0 = _validate_multi_dt(net)
+        eff_len = float(simulation_length) if simulation_length is not None else 0.0
+        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
+        eff_monitors = list(monitors) if monitors is not None else None
+        subnet_monitors = {
+            sn.name: [rec.monitor for rec in sn.monitors]
+            for sn in net.subnets
+            if getattr(sn, "monitors", None)
+        } or None
+        if eff_monitors is not None and len(eff_monitors) == 0 and subnet_monitors is None:
+            eff_monitors = None
+        prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
+        net_spec, mon_specs = ir_adapters.lower_mosaic_network(
+            net,
+            monitors=eff_monitors,
+            subnet_monitors=subnet_monitors,
+            profile=prof,
+            nstep=eff_steps,
+            rng_mode="philox",
+        )
+        kind = "mosaic"
+        init_states = None
+        sim_gid = str(getattr(net, "gid", ""))
+    elif _is_classic_simulator(simulator_or_net):
+        sim = simulator_or_net
+        if getattr(sim, "history", None) is None or getattr(sim, "current_state", None) is None:
+            sim.configure()
+        dt0 = float(sim.integrator.dt)
+        eff_len = float(simulation_length) if simulation_length is not None else float(sim.simulation_length)
+        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
+        prof = (
+            ir_adapters.resolve_classic_profile(profile)[0]
+            if profile is not None
+            else ir.ScientificProfile.UnifiedV2
+        )
+        ok, reasons = ir_adapters.check_classic_cpp_support(
+            sim, profile=prof, rng_mode="philox"
+        )
+        if not ok:
+            raise NotImplementedError(
+                f"Classic Simulator is not supported by C++ IR: {'; '.join(reasons)}"
+            )
+        net_spec, mon_specs, eff_steps = ir_adapters.lower_classic_simulator(
+            sim,
+            simulation_length=eff_len if eff_len > 0.0 else None,
+            n_steps=n_steps,
+            profile=prof,
+            rng_mode="philox",
+        )
+        # Clear captured MT state & init_eta so Philox MC noise is deterministic per row.
+        sns = list(net_spec.subnets)
+        sns[0].noise.has_mt_state = False
+        sns[0].noise.init_eta = np.empty(0, dtype=np.float64)
+        net_spec.subnets = sns
+        for ms in mon_specs:
+            if ms.obsnoise.kind != ir_adapters._noise_kind_disabled():
+                ms.obsnoise.has_mt_state = False
+                ms.obsnoise.init_eta = np.empty(0, dtype=np.float64)
+        compiled_net = ir.compile_network(net_spec)
+        mon_plan = ir.plan_monitors(compiled_net, mon_specs)
+        override_targets = _resolve_classic_mc_targets(sim, net_spec, compiled_net, mon_specs, pnames)
+        mon_reg = _build_monitor_registry(monitors=list(sim.monitors or ()))
+        mc_feature_specs = feature_pipeline.compile_mc_specs(
+            mon_plan=mon_plan,
+            monitor_registry=mon_reg,
+        )
+        init_states = None
+        if getattr(sim, "current_state", None) is not None and np.all(np.isfinite(sim.current_state)):
+            init_states = [np.ascontiguousarray(sim.current_state, dtype=np.float32)]
+        sim_cfg = {
+            "kind": "classic",
+            "dt": dt0,
+            "n_steps": int(eff_steps),
+            "simulation_length": float(eff_steps * dt0) if eff_steps > 0 else float(eff_len),
+            "param_names": pnames,
+            "monitor_names": [e["canonical"] for e in mon_reg],
+            "monitor_plan": mon_plan,
+            "initial_states": init_states,
+            "simulator_gid": str(getattr(sim, "gid", "")),
+            "monitor_periods": [float(cm.period) for cm in mon_plan.monitors],
+        }
+        return compiled_net, override_targets, mc_feature_specs, sim_cfg
+    else:
+        raise TypeError(
+            "simulator_or_net must be a mosaic.NetworkSet, mosaic.Simulator, or classic tvb.simulator.Simulator; "
+            f"got {type(simulator_or_net).__name__}."
+        )
+
+    # Clear MT state & init_eta for deterministic per-row Philox execution.
+    subnets_s = list(net_spec.subnets)
+    for sn_s in subnets_s:
+        sn_s.noise.has_mt_state = False
+        sn_s.noise.init_eta = np.empty(0, dtype=np.float64)
+    net_spec.subnets = subnets_s
+    for ms in mon_specs:
+        if ms.obsnoise.kind != ir_adapters._noise_kind_disabled():
+            ms.obsnoise.has_mt_state = False
+            ms.obsnoise.init_eta = np.empty(0, dtype=np.float64)
+
+    compiled_net = ir.compile_network(net_spec)
+    mon_plan = ir.plan_monitors(compiled_net, mon_specs)
+
+    # Resolve each parameter individually so override_targets strictly preserves
+    # pnames order (lower_sweep_overrides groups SubnetParam after noise/coupling).
+    sweep_ovs = []
+    for k in pnames:
+        ovs_k = ir_adapters.lower_sweep_overrides(
+            net,
+            net_spec,
+            compiled_net,
+            {k: [1.0]},
+            monitors=eff_monitors,
+            mon_specs=mon_specs,
+            subnet_monitors=subnet_monitors,
+        )
+        if len(ovs_k) != 1 or ovs_k[0].target == ir.OverrideTarget.DerivedData:
+            raise NotImplementedError(
+                "Parameter list contains DerivedRecompute overrides unsupported by C++ MonteCarloSweepRunner."
+            )
+        sweep_ovs.append(ovs_k[0])
+    # Reject SigmoidalJansenRitLegacy with use_classic=True on param 0 because
+    # lower_sweep_overrides transforms values via vals * vals before C++.
+    for ov in sweep_ovs:
+        if ov.target == ir.OverrideTarget.CouplingParam and ov.param_idx == 0:
+            pspec = net_spec.projections[ov.index]
+            if pspec.coupling_kind == ir.CouplingKind.SigmoidalJansenRitLegacy:
+                proj_obj = next(
+                    (e["proj"] for e in _build_projection_registry_safe(net) if e["index"] == ov.index),
+                    None,
+                )
+                if proj_obj is not None and bool(np.asarray(getattr(proj_obj.cfun, "use_classic", 1)).ravel()[0]):
+                    raise NotImplementedError(
+                        "SigmoidalJansenRit(use_classic=True).a requires squared pre-scaling; use Python fallback or use_classic=False."
+                    )
+
+    override_targets = [
+        McOverrideTarget(
+            target=ov.target,
+            target_idx=ov.index,
+            param_idx=ov.param_idx,
+            node_idx=ov.node_idx,
+            stim_idx=ov.stim_idx,
+        )
+        for ov in sweep_ovs
+    ]
+
+    mon_reg = _build_monitor_registry(
+        monitors=(eff_monitors if eff_monitors is not None else mon_specs),
+        subnet_monitors=(subnet_monitors if eff_monitors is not None else None),
+        network_set=net,
+    )
+    mc_feature_specs = feature_pipeline.compile_mc_specs(
+        mon_plan=mon_plan,
+        monitor_registry=mon_reg,
+    )
+
+    sim_cfg = {
+        "kind": kind,
+        "dt": dt0,
+        "n_steps": int(eff_steps),
+        "simulation_length": float(eff_steps * dt0) if eff_steps > 0 else float(eff_len),
+        "param_names": pnames,
+        "monitor_names": [e["canonical"] for e in mon_reg],
+        "monitor_plan": mon_plan,
+        "initial_states": init_states,
+        "simulator_gid": sim_gid,
+        "monitor_periods": [float(cm.period) for cm in mon_plan.monitors],
+    }
+    return compiled_net, override_targets, mc_feature_specs, sim_cfg
+
+
+def _build_projection_registry_safe(net):
+    from tvb.simulator.backend.mosaic_common import _build_projection_registry
+
+    return _build_projection_registry(net)

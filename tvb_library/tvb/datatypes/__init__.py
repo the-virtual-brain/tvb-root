@@ -28,7 +28,7 @@
 TVB DataTypes, as a dictionary between multiple algorithms.
 """
 
-__all__ = ["connectivity", "equations", "fcd", "graph", "local_connectivity",
-           "mode_decompositions", "patterns", "projections",
+__all__ = ["connectivity", "equations", "fcd", "graph", "inference",
+           "local_connectivity", "mode_decompositions", "patterns", "projections",
            "region_mapping", "sensors", "structural", "spectral", "surfaces",
            "temporal_correlations", "time_series", "tracts", "volumes"]

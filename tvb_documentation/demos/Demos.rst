@@ -157,6 +157,9 @@ examples.
 .. _Forward-Mode Model Jacobians and Optional JAX Bridge: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_model_jacobians_and_jax_bridge.ipynb
 .. _Multi-Start Global Basin Search from SIMD Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
 .. _Classic Simulator Evoked Stimulus and Excitability Gradient Fit: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_classic_evoked_and_heterogeneity.ipynb
+.. _SBI Evoked Montbrio Ridge Breaking: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_montbrio_evoked.ipynb
+.. _SBI Jansen-Rit CDE Comparison: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_jansen_rit_cde_comparison.ipynb
+.. _SBI Mosaic Whole-Brain BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_mosaic_whole_brain_bold.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -544,6 +547,33 @@ Parameter Fitting and Autodiff
       :target: `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
 
       `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
+
+
+Simulation-Based Inference
+--------------------------
+
+.. figure:: figures/stimuli.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `SBI Evoked Montbrio Ridge Breaking`_
+
+      `SBI Evoked Montbrio Ridge Breaking`_
+
+
+.. figure:: figures/simulate_region_jansen_rit.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `SBI Jansen-Rit CDE Comparison`_
+
+      `SBI Jansen-Rit CDE Comparison`_
+
+
+.. figure:: figures/exploring_the_bold_monitor.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `SBI Mosaic Whole-Brain BOLD`_
+
+      `SBI Mosaic Whole-Brain BOLD`_
 
 
 
