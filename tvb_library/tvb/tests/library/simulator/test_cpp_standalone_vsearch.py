@@ -20,6 +20,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def _available_backends() -> list[str]:
+    if not train_backend.is_available():
+        return ["cpu-openmp"]
     devs = train_backend.list_devices()
     if not any(d["backend"] == "vulkan" for d in devs):
         lvp_icd = "/usr/share/vulkan/icd.d/lvp_icd.json"

@@ -781,6 +781,7 @@ if(TVB_CPP_TRAIN AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscript
       endif()
     endif()
   else()
+    target_compile_definitions(_cpp_train PRIVATE NOMINMAX)
     target_compile_options(_cpp_train PRIVATE /O2 /fp:precise /wd4068)
     if(_tvb_is_x86_64 AND (TVB_CPP_MULTI_ISA OR TVB_CPP_NATIVE_ARCH) AND NOT CMAKE_CROSSCOMPILING)
       target_compile_options(_cpp_train PRIVATE /arch:AVX2)

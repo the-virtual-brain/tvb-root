@@ -53,8 +53,10 @@ struct AlignedAllocator {
   struct rebind {
     using other = AlignedAllocator<U, Align>;
   };
-  bool operator==(const AlignedAllocator &) const noexcept { return true; }
-  bool operator!=(const AlignedAllocator &) const noexcept { return false; }
+  template <typename U>
+  bool operator==(const AlignedAllocator<U, Align> &) const noexcept { return true; }
+  template <typename U>
+  bool operator!=(const AlignedAllocator<U, Align> &) const noexcept { return false; }
 };
 
 template <typename T>

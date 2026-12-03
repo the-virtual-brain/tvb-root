@@ -22,6 +22,15 @@
 #include <string>
 #include <vector>
 
+#if defined(_MSC_VER)
+#define TVB_OMP_SIMD
+#define TVB_OMP_SIMD_RED(...)
+#else
+#define TVB_OMP_STR_IMPL(...) #__VA_ARGS__
+#define TVB_OMP_SIMD _Pragma("omp simd")
+#define TVB_OMP_SIMD_RED(...) _Pragma(TVB_OMP_STR_IMPL(omp simd reduction(+:__VA_ARGS__)))
+#endif
+
 namespace tvb::trn {
 
 namespace cpu_kernels {
@@ -47,16 +56,16 @@ inline void vec_mat_simd(const float * __restrict x,
                          float * __restrict out,
                          int K_in, int N_out) {
   if (bias) {
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int n = 0; n < N_out; ++n) out[n] = bias[n];
   } else {
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int n = 0; n < N_out; ++n) out[n] = 0.0f;
   }
   for (int k = 0; k < K_in; ++k) {
     const float xk = x[k];
     const float *wr = W + static_cast<size_t>(k) * N_out;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int n = 0; n < N_out; ++n) {
       out[n] += xk * wr[n];
     }
@@ -71,7 +80,7 @@ inline void vec_mat_acc_simd(const float * __restrict x,
   for (int k = 0; k < K_in; ++k) {
     const float xk = x[k];
     const float *wr = W + static_cast<size_t>(k) * N_out;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int n = 0; n < N_out; ++n) {
       out[n] += xk * wr[n];
     }
@@ -86,7 +95,7 @@ inline void outer_acc_simd(const float * __restrict x,
   for (int k = 0; k < K_in; ++k) {
     const float xk = x[k];
     float *gr = dW + static_cast<size_t>(k) * N_out;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int n = 0; n < N_out; ++n) {
       gr[n] += xk * dy[n];
     }
@@ -118,11 +127,11 @@ inline void layer_norm_fwd(const float * __restrict x,
                            float *inv_std_out,
                            int D, float eps = 1e-5f) {
   float sum = 0.0f;
-  #pragma omp simd reduction(+:sum)
+  TVB_OMP_SIMD_RED(sum)
   for (int d = 0; d < D; ++d) sum += x[d];
   const float mean = sum / static_cast<float>(D);
   float var_s = 0.0f;
-  #pragma omp simd reduction(+:var_s)
+  TVB_OMP_SIMD_RED(var_s)
   for (int d = 0; d < D; ++d) {
     const float diff = x[d] - mean;
     var_s += diff * diff;
@@ -162,13 +171,13 @@ inline void layer_norm_bwd_acc(const float * __restrict dy,
       dx_out[d] += inv_std * (g - inv_d * (sum_g + xn[d] * sum_gxn));
     }
   } else {
-    #pragma omp simd reduction(+:sum_g, sum_gxn)
+    TVB_OMP_SIMD_RED(sum_g, sum_gxn)
     for (int d = 0; d < D; ++d) {
       sum_g += dy[d];
       sum_gxn += dy[d] * xn[d];
     }
     const float inv_d = 1.0f / static_cast<float>(D);
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) {
       dx_out[d] += inv_std * (dy[d] - inv_d * (sum_g + xn[d] * sum_gxn));
     }
@@ -183,7 +192,7 @@ inline void conv2d_same_3x3_relu_fwd(
   for (int oy = 0; oy < H; ++oy) {
     for (int ox = 0; ox < W; ++ox) {
       float *yp = y + (static_cast<size_t>(oy) * W + ox) * Cout;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int c = 0; c < Cout; ++c) yp[c] = bias ? bias[c] : 0.0f;
       for (int ky = 0; ky < 3; ++ky) {
         const int iy = oy + ky - 1;
@@ -196,7 +205,7 @@ inline void conv2d_same_3x3_relu_fwd(
           for (int ci = 0; ci < Cin; ++ci) {
             const float xv = xp[ci];
             const float *wr = w + static_cast<size_t>(k_base + ci) * Cout;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int co = 0; co < Cout; ++co) {
               yp[co] += xv * wr[co];
             }
@@ -204,13 +213,13 @@ inline void conv2d_same_3x3_relu_fwd(
         }
       }
       if (gain) {
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int co = 0; co < Cout; ++co) {
           const float v = yp[co] > 0.0f ? yp[co] : 0.0f;
           yp[co] = v * gain[co];
         }
       } else {
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int co = 0; co < Cout; ++co) {
           yp[co] = yp[co] > 0.0f ? yp[co] : 0.0f;
         }
@@ -245,7 +254,7 @@ inline void conv2d_same_3x3_relu_bwd(
       }
     }
   } else {
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (size_t i = 0; i < n_y; ++i) {
       dy_scratch[i] = (y[i] > 0.0f) ? dy_in[i] : 0.0f;
     }
@@ -256,7 +265,7 @@ inline void conv2d_same_3x3_relu_bwd(
     for (int ox = 0; ox < W; ++ox) {
       const float *dsp = dy_scratch + (static_cast<size_t>(oy) * W + ox) * Cout;
       if (db) {
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int co = 0; co < Cout; ++co) db[co] += dsp[co];
       }
       for (int ky = 0; ky < 3; ++ky) {
@@ -274,14 +283,14 @@ inline void conv2d_same_3x3_relu_bwd(
             const float *wr = w + static_cast<size_t>(k_base + ci) * Cout;
             if (dxp) {
               float dacc = 0.0f;
-              #pragma omp simd reduction(+:dacc)
+              TVB_OMP_SIMD_RED(dacc)
               for (int co = 0; co < Cout; ++co) {
                 dwr[co] += xv * dsp[co];
                 dacc += wr[co] * dsp[co];
               }
               dxp[ci] += dacc;
             } else {
-              #pragma omp simd
+              TVB_OMP_SIMD
               for (int co = 0; co < Cout; ++co) {
                 dwr[co] += xv * dsp[co];
               }
@@ -458,7 +467,7 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
 
       for (int st = 0; st < n_steps; ++st) {
         for (int i = 0; i < N; ++i) {
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int d = 0; d < D; ++d) x_in[d] = drv_b ? drv_b[i * D + d] : 0.0f;
 
           const int nz0 = csr_indptr_[i];
@@ -470,7 +479,7 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
             const int lag = csr_idelays_[nz] + 1;
             const int slot = ((rp - lag) % L + L) % L;
             const float *y_del = hb + (static_cast<size_t>(slot) * N + src) * D;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int d = 0; d < D; ++d) x_in[d] += wij * y_del[d];
           }
           if (cfg_.input_sat > 0.0f) {
@@ -478,7 +487,7 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
             for (int d = 0; d < D; ++d) x_in[d] = cfg_.input_sat * std::tanh(x_in[d] * invs);
           }
 
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int d = 0; d < D; ++d) y_acc[d] = cfg_.use_block_residual ? x_in[d] : 0.0f;
 
           const float u = cfg_.lam[i];
@@ -502,14 +511,14 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
             }
             if (cfg_.norm_kq) {
               float ksq = 0.0f, qsq = 0.0f;
-              #pragma omp simd reduction(+:ksq, qsq)
+              TVB_OMP_SIMD_RED(ksq, qsq)
               for (int ki = 0; ki < dk; ++ki) {
                 ksq += k_v[ki] * k_v[ki];
                 qsq += q_v[ki] * q_v[ki];
               }
               const float ik = 1.0f / (std::sqrt(ksq + 1e-12f) + 1e-3f);
               const float iq = 1.0f / (std::sqrt(qsq + 1e-12f) + 1e-3f);
-              #pragma omp simd
+              TVB_OMP_SIMD
               for (int ki = 0; ki < dk; ++ki) {
                 k_v[ki] *= ik;
                 q_v[ki] *= iq;
@@ -518,26 +527,26 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
             cpu_kernels::vec_mat_simd(q_v.data(), Ah, nullptr, Aq.data(), dk, dk);
 
             if (cfg_.delta_rule) {
-              #pragma omp simd
+              TVB_OMP_SIMD
               for (int vi = 0; vi < dv; ++vi) pred[vi] = 0.0f;
               for (int ki = 0; ki < dk; ++ki) {
                 const float kv = k_v[ki];
                 const float *mr = M + static_cast<size_t>(ki) * dv;
-                #pragma omp simd
+                TVB_OMP_SIMD
                 for (int vi = 0; vi < dv; ++vi) pred[vi] += kv * mr[vi];
               }
-              #pragma omp simd
+              TVB_OMP_SIMD
               for (int vi = 0; vi < dv; ++vi) v_v[vi] -= pred[vi];
             }
 
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) o_v[vi] = 0.0f;
             float dmsq = 0.0f;
             for (int ki = 0; ki < dk; ++ki) {
               const float uk = u * k_v[ki];
               const float aqk = Aq[ki];
               float *mr = M + static_cast<size_t>(ki) * dv;
-              #pragma omp simd reduction(+:dmsq)
+              TVB_OMP_SIMD_RED(dmsq)
               for (int vi = 0; vi < dv; ++vi) {
                 const float m_old = mr[vi];
                 const float dm = uk * v_v[vi] - u * leak * m_old;
@@ -556,7 +565,7 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
             cpu_kernels::layer_norm_fwd(y_acc.data(), ln_gamma_.data(), ln_beta_.data(),
                                         yn, nullptr, nullptr, D, 1e-5f);
           } else {
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int d = 0; d < D; ++d) yn[d] = y_acc[d];
           }
         }
@@ -1162,7 +1171,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
     // 1. Task embed & pos embed
     const float *te = params_.data() + off_te_ + static_cast<size_t>(task_id) * D;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) ws.tf_b[d] = te[d] * cue_scale;
 
     const float pos2[2] = {px, py};
@@ -1205,7 +1214,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     }
     for (int p = 0; p < HW2; ++p) {
       const float *c2p = ws.c2_y.data() + static_cast<size_t>(p) * c2;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int c = 0; c < c2; ++c) {
         if (c2p[c] > mx_c[c]) mx_c[c] = c2p[c];
         mean_c[c] += c2p[c];
@@ -1224,7 +1233,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     for (int p = 0; p < HW2; ++p) {
       float *pr = ws.fov_probs.data() + static_cast<size_t>(p) * c2;
       const float gx = fxg_[p], gy = fyg_[p];
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int c = 0; c < c2; ++c) {
         pr[c] *= sum_e[c];
         ex_c[c] += pr[c] * gx;
@@ -1309,7 +1318,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       float *lpc = ws.tmp_core_in.data() + static_cast<size_t>(kRoiLOffset + kRoiRPcip) * D;
       float *rpf = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPfc) * D;
       float *lpf = ws.tmp_core_in.data() + static_cast<size_t>(kRoiLOffset + kRoiRPfc) * D;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int d = 0; d < D; ++d) {
         rv1[d] = ws.wfr * ws.fov_out[d] + ws.per_out[0][d];
         lv1[d] = ws.wfl * ws.fov_out[d] + ws.per_out[1][d];
@@ -1322,7 +1331,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       float *rv1 = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRV1) * D;
       float *rpc = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPcip) * D;
       float *rpf = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPfc) * D;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int d = 0; d < D; ++d) {
         rv1[d] = ws.fov_out[d] + ws.per_out[0][d];
         rpc[d] = ws.pos_feat[d];
@@ -1343,7 +1352,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
     // 1. Recompute minimal forward sensory intermediates into ws (100% deterministic, zero per-fixation DRAM checkpointing!)
     const float *te = params_.data() + off_te_ + static_cast<size_t>(task_id) * D;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) ws.tf_b[d] = te[d] * cue_scale;
 
     const float pos2[2] = {px, py};
@@ -1361,7 +1370,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       const float *dlv1 = d_core_in + static_cast<size_t>(kRoiLOffset + kRoiRV1) * D;
       const float *dlpc = d_core_in + static_cast<size_t>(kRoiLOffset + kRoiRPcip) * D;
       const float *dlpf = d_core_in + static_cast<size_t>(kRoiLOffset + kRoiRPfc) * D;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int d = 0; d < D; ++d) {
         d_fov[d] = ws.wfr * drv1[d] + ws.wfl * dlv1[d];
         d_per[0][d] = drv1[d];
@@ -1370,7 +1379,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         d_tf[d] = drpf[d] + dlpf[d];
       }
     } else {
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int d = 0; d < D; ++d) {
         d_fov[d] = drv1[d];
         d_per[0][d] = drv1[d];
@@ -1387,7 +1396,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     }
     cpu_kernels::outer_acc_simd(pos2, d_pos_raw, ws.grads.data() + goff_pew_, 2, D);
     float *g_peb = ws.grads.data() + goff_peb_;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) g_peb[d] += d_pos_raw[d];
 
     // 2. Foveal stem forward & backward
@@ -1435,7 +1444,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     for (int p = 0; p < HW2; ++p) {
       float *pr = ws.fov_probs.data() + static_cast<size_t>(p) * c2;
       const float gx = fxg_[p], gy = fyg_[p];
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int c = 0; c < c2; ++c) {
         pr[c] *= sum_e[c];
         ex_c[c] += pr[c] * gx;
@@ -1465,7 +1474,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
                                     d_fov_lin, ws.grads.data() + goff_flng_, ws.grads.data() + goff_flnb_, D);
     cpu_kernels::outer_acc_simd(ws.fov_feat.data(), d_fov_lin, ws.grads.data() + goff_fow_, 4 * c2, D);
     float *g_fob = ws.grads.data() + goff_fob_;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) g_fob[d] += d_fov_lin[d];
 
     float d_ff[256] = {};
@@ -1485,7 +1494,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       const float *pr = ws.fov_probs.data() + static_cast<size_t>(p) * c2;
       float *dc2 = ws.dc2_buf.data() + static_cast<size_t>(p) * c2;
       const float gx = fxg_[p], gy = fyg_[p];
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int c = 0; c < c2; ++c) {
         const float d_pr = d_ff[0 * c2 + c] * gx + d_ff[1 * c2 + c] * gy;
         dc2[c] = pr[c] * (d_pr - sum_dp_pr[c]) + d_ff[3 * c2 + c] * inv_hw2;
@@ -1510,7 +1519,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       }
       cpu_kernels::outer_acc_simd(ws.tf_b.data(), d_fg_pre, ws.grads.data() + goff_cfw_, D, c2);
       float *g_cfb = ws.grads.data() + goff_cfb_;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int c = 0; c < c2; ++c) g_cfb[c] += d_fg_pre[c];
       cpu_kernels::vec_mat_acc_simd(d_fg_pre, cf_w_T_.data(), d_tf, c2, D);
     }
@@ -1580,7 +1589,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
                                       d_per_lin, ws.grads.data() + goff_plng_, ws.grads.data() + goff_plnb_, D);
       cpu_kernels::outer_acc_simd(ws.per_pooled[bi].data(), d_per_lin, ws.grads.data() + goff_pow_, 2 * pc, D);
       float *g_pob = ws.grads.data() + goff_pob_;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int d = 0; d < D; ++d) g_pob[d] += d_per_lin[d];
 
       float d_pool[128] = {};
@@ -1612,7 +1621,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
         if (any_active) {
           cpu_kernels::outer_acc_simd(xin, dh, g_pcw, cp_in, pc);
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int c = 0; c < pc; ++c) g_pcb[c] += dh[c];
         }
       }
@@ -1625,7 +1634,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
         cpu_kernels::outer_acc_simd(ws.tf_b.data(), d_pg_pre, ws.grads.data() + goff_cpw_, D, pc);
         float *g_cpb = ws.grads.data() + goff_cpb_;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int c = 0; c < pc; ++c) g_cpb[c] += d_pg_pre[c];
         cpu_kernels::vec_mat_acc_simd(d_pg_pre, cp_w_T_.data(), d_tf, pc, D);
       }
@@ -1633,7 +1642,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
     // 4. Task embedding gradient
     float *g_te = ws.grads.data() + goff_te_ + static_cast<size_t>(task_id) * D;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) g_te[d] += d_tf[d] * cue_scale;
   }
 
@@ -1649,7 +1658,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     for (int i = 0; i < N; ++i) {
       float x_raw[128], x_in[128], y_acc[128];
       const float *ci = ws.tmp_core_in.data() + static_cast<size_t>(i) * D;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int d = 0; d < D; ++d) x_raw[d] = ci[d];
 
       const int e0 = graph_.in_offsets[i], e1 = graph_.in_offsets[i + 1];
@@ -1661,7 +1670,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
                                ? (slot_or_ms + 1 - lag)  // slot_or_ms starts at max_lag-1 -> read max_lag-lag..
                                : ((slot_or_ms - lag + max_lag) % max_lag);
         const float *y_del = y_src + (static_cast<size_t>(r_slot) * N + src) * D;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) x_raw[d] += c_ij * y_del[d];
       }
       for (int d = 0; d < D; ++d) {
@@ -1699,7 +1708,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         const float ik = cfg_.norm_kq ? (1.0f / (nk + 1e-3f)) : 1.0f;
         const float iq = cfg_.norm_kq ? (1.0f / (nq + 1e-3f)) : 1.0f;
         float kn[64], qn[64];
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int ki = 0; ki < dk; ++ki) {
           kn[ki] = ka[ki] * ik;
           qn[ki] = qa[ki] * iq;
@@ -1707,25 +1716,25 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         cpu_kernels::vec_mat_simd(qn, AhT, nullptr, Aq, dk, dk);
 
         if (cfg_.delta_rule) {
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) pred[vi] = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
             const float kval = kn[ki];
             const float *mr = M + static_cast<size_t>(ki) * dv;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) pred[vi] += kval * mr[vi];
           }
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) vv[vi] -= pred[vi];
         }
 
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int vi = 0; vi < dv; ++vi) ov[vi] = 0.0f;
         float dmsq = 0.0f;
         for (int ki = 0; ki < dk; ++ki) {
           const float uk = u * kn[ki], aqk = Aq[ki];
           float *mr = M + static_cast<size_t>(ki) * dv;
-          #pragma omp simd reduction(+:dmsq)
+          TVB_OMP_SIMD_RED(dmsq)
           for (int vi = 0; vi < dv; ++vi) {
             const float m_old = mr[vi];
             const float dm = uk * vv[vi] - u * leak * m_old;
@@ -1750,7 +1759,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         cpu_kernels::layer_norm_fwd(y_acc, params_.data() + off_lng_, params_.data() + off_lnb_,
                                     y_dst, nullptr, nullptr, D, 1e-5f);
       } else {
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) y_dst[d] = y_acc[d];
       }
     }
@@ -1778,7 +1787,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       for (int i = 0; i < N; ++i) {
         float x_raw[128], x_in[128];
         const float *ci = ws.tmp_core_in.data() + static_cast<size_t>(i) * D;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) x_raw[d] = ci[d];
         const int e0 = graph_.in_offsets[i], e1 = graph_.in_offsets[i + 1];
         for (int ei = e0; ei < e1; ++ei) {
@@ -1786,7 +1795,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           const int lag = graph_.in_lags[ei];
           const float c_ij = ws.c_ep[static_cast<size_t>(i) * N + src];
           const float *y_del = ws.y_timeline.data() + (static_cast<size_t>(ms + 1 - lag) * N + src) * D;
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int d = 0; d < D; ++d) x_raw[d] += c_ij * y_del[d];
         }
         for (int d = 0; d < D; ++d) x_in[d] = 3.0f * std::tanh(x_raw[d] * (1.0f / 3.0f));
@@ -1797,7 +1806,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     // Add d_y_fin into dy_timeline[t0_ms + K]
     if (d_y_fin) {
       float *dy_end = ws.dy_timeline.data() + static_cast<size_t>(t0_ms + K) * N * D;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (size_t i = 0; i < static_cast<size_t>(N) * D; ++i) dy_end[i] += d_y_fin[i];
     }
 
@@ -1812,7 +1821,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         const float *x_in = ws.x_in_fix.data() + (static_cast<size_t>(ks) * N + i) * D;
         const float u = lam_[i], leak = leak_[i];
         float y_acc[128];
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) y_acc[d] = cfg_.use_block_residual ? x_in[d] : 0.0f;
 
         for (int h = 0; h < H; ++h) {
@@ -1854,7 +1863,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           ws.invq_fix[nh_step] = nq;
           const float ik = cfg_.norm_kq ? (1.0f / (nk + 1e-3f)) : 1.0f;
           const float iq = cfg_.norm_kq ? (1.0f / (nq + 1e-3f)) : 1.0f;
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int ki = 0; ki < dk; ++ki) {
             kn[ki] = ka[ki] * ik;
             qn[ki] = qa[ki] * iq;
@@ -1863,27 +1872,27 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
           float pred[64];
           if (cfg_.delta_rule) {
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) pred[vi] = 0.0f;
             for (int ki = 0; ki < dk; ++ki) {
               const float kval = kn[ki];
               const float *mr = M + static_cast<size_t>(ki) * dv;
-              #pragma omp simd
+              TVB_OMP_SIMD
               for (int vi = 0; vi < dv; ++vi) pred[vi] += kval * mr[vi];
             }
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) er[vi] = vv[vi] - pred[vi];
           } else {
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) er[vi] = vv[vi];
           }
 
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) ov[vi] = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
             const float uk = u * kn[ki], aqk = Aq[ki];
             float *mr = M + static_cast<size_t>(ki) * dv;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) {
               const float m_new = mr[vi] + uk * er[vi] - u * leak * mr[vi];
               mr[vi] = m_new;
@@ -1911,20 +1920,20 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         const float *dy_top = dy_out_tl + (static_cast<size_t>(ms + 1) * N + i) * D;
         float dy_acc[128];
         if (cfg_.use_ln) {
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int d = 0; d < D; ++d) dy_acc[d] = 0.0f;
           cpu_kernels::layer_norm_bwd_acc(
               dy_top, ws.y_ln_xn_fix.data() + (static_cast<size_t>(ks) * N + i) * D,
               ws.y_ln_is_fix[static_cast<size_t>(ks) * N + i],
               params_.data() + off_lng_, dy_acc, nullptr, nullptr, D);
         } else {
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int d = 0; d < D; ++d) dy_acc[d] = dy_top[d];
         }
 
         const float *x_in = ws.x_in_fix.data() + (static_cast<size_t>(ks) * N + i) * D;
         float dx_in[128];
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) dx_in[d] = cfg_.use_block_residual ? dy_acc[d] : 0.0f;
 
         const float u = lam_[i], leak = leak_[i];
@@ -1968,7 +1977,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
             const float *mr = M + static_cast<size_t>(ki) * dv;
             float *dr = dM + static_cast<size_t>(ki) * dv;
             float acc = 0.0f;
-            #pragma omp simd reduction(+:acc)
+            TVB_OMP_SIMD_RED(acc)
             for (int vi = 0; vi < dv; ++vi) {
               acc += mr[vi] * d_ov[vi];
               dr[vi] += aqk * d_ov[vi];
@@ -1980,14 +1989,14 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
           // Recover M_old in M, compute derr[vi] = sum_ki u * dM[ki,vi] * kn[ki]
           float derr[64];
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) derr[vi] = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
             const float kv = kn[ki];
             const float uk = u * kv;
             float *mr = M + static_cast<size_t>(ki) * dv;
             const float *dr = dM + static_cast<size_t>(ki) * dv;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) {
               mr[vi] = (mr[vi] - uk * er[vi]) * inv_decay;
               derr[vi] += uk * dr[vi];
@@ -2001,7 +2010,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
             const float *mr = M + static_cast<size_t>(ki) * dv;
             float *dr = dM + static_cast<size_t>(ki) * dv;
             float acc_k = 0.0f;
-            #pragma omp simd reduction(+:acc_k)
+            TVB_OMP_SIMD_RED(acc_k)
             for (int vi = 0; vi < dv; ++vi) {
               const float dm_v = dr[vi];
               acc_k += u * dm_v * er[vi];
@@ -2015,7 +2024,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           float d_kr[64], d_qr[64];
           if (cfg_.norm_kq) {
             float dot_k = 0.0f, dot_q = 0.0f;
-            #pragma omp simd reduction(+:dot_k, dot_q)
+            TVB_OMP_SIMD_RED(dot_k, dot_q)
             for (int ki = 0; ki < dk; ++ki) {
               dot_k += dkn[ki] * ka[ki];
               dot_q += dqn[ki] * qa[ki];
@@ -2048,13 +2057,13 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
         // Backprop x_in = 3 * tanh(x_raw / 3)
         float dx_raw[128];
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) {
           const float th = x_in[d] * (1.0f / 3.0f);
           dx_raw[d] = dx_in[d] * (1.0f - th * th);
         }
         float *dc_i = d_core_in + static_cast<size_t>(i) * D;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) dc_i[d] += dx_raw[d];
 
         // Distribute dx_raw across incoming delayed edges (c_ep, y_timeline)
@@ -2067,7 +2076,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           const float *y_del = ws.y_timeline.data() + (static_cast<size_t>(r_slot) * N + src) * D;
           float *dy_del = dy_tl_mut + (static_cast<size_t>(r_slot) * N + src) * D;
           float dot_c = 0.0f;
-          #pragma omp simd reduction(+:dot_c)
+          TVB_OMP_SIMD_RED(dot_c)
           for (int d = 0; d < D; ++d) {
             dot_c += dx_raw[d] * y_del[d];
             dy_del[d] += c_ij * dx_raw[d];
@@ -2182,13 +2191,13 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         std::copy_n(pcip, hm * D, pri_in + hm * D);
         cpu_kernels::outer_acc_simd(pri_in, d_so, ws.grads.data() + goff_hpw_, 2 * hm * D, GG);
         float *g_hpb = ws.grads.data() + goff_hpb_;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int g = 0; g < GG; ++g) g_hpb[g] += d_so[g];
         float d_pri[512] = {};
         const float *hpw = params_.data() + off_hpw_;
         for (int i = 0; i < 2 * hm * D; ++i) {
           float s = 0.0f;
-          #pragma omp simd reduction(+:s)
+          TVB_OMP_SIMD_RED(s)
           for (int g = 0; g < GG; ++g) s += hpw[static_cast<size_t>(i) * GG + g] * d_so[g];
           d_pri[i] = s;
         }
@@ -2220,12 +2229,12 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       norm_roi_bwd(kRoiRCca, kRoiLOffset + kRoiRCca, xr[4], isr[4], xl[4], isl[4], cca);
       const float dv = d_vo[0];
       float *g_hvw = ws.grads.data() + goff_hvw_;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int i = 0; i < hm * D; ++i) g_hvw[i] += cca[i] * dv;
       ws.grads[goff_hvb_] += dv;
       float d_cca[256] = {};
       const float *hvw = params_.data() + off_hvw_;
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (int i = 0; i < hm * D; ++i) d_cca[i] = hvw[i] * dv;
       bwd_roi(kRoiRCca, kRoiLOffset + kRoiRCca, d_cca, xr[4], isr[4], xl[4], isl[4]);
     }
@@ -2273,7 +2282,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     for (int t = 0; t < nt; ++t) {
       if (thread_ws_[t].grads.size() < G) continue;
       const float *tg = thread_ws_[t].grads.data();
-      #pragma omp simd
+      TVB_OMP_SIMD
       for (size_t i = 0; i < G; ++i) grad_total_[i] += tg[i];
     }
 
@@ -2295,7 +2304,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         const auto &s = layout_.slots[sidx];
         const float *gp = grad_total_.data() + s.grad_offset;
         double lsq = 0.0;
-        #pragma omp simd reduction(+:lsq)
+        TVB_OMP_SIMD_RED(lsq)
         for (size_t i = 0; i < s.nelem; ++i) lsq += static_cast<double>(gp[i]) * gp[i];
         sq += lsq;
       }
@@ -2312,7 +2321,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         float *m = m_adam_.data() + s.grad_offset;
         float *v = v_adam_.data() + s.grad_offset;
         const float *g = grad_total_.data() + s.grad_offset;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (size_t i = 0; i < s.nelem; ++i) {
           const float gi = g[i] * gscale;
           const float mi = b1 * m[i] + (1.0f - b1) * gi;
@@ -3067,7 +3076,7 @@ inline void benchmark_scan_cpu_omp(
         nk_sv[sb] = nk; nq_sv[sb] = nq;
         const float ik = norm_kq ? (1.0f / (nk + 1e-3f)) : 1.0f;
         const float iq = norm_kq ? (1.0f / (nq + 1e-3f)) : 1.0f;
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int ki = 0; ki < dk; ++ki) { kn[ki] = ka[ki] * ik; qn[ki] = qa[ki] * iq; }
         std::copy_n(kn.data(), dk, k_norm_sv.data() + sb * dk);
         std::copy_n(ka.data(), dk, k_act_sv.data() + sb * dk);
@@ -3075,28 +3084,28 @@ inline void benchmark_scan_cpu_omp(
         cpu_kernels::vec_mat_simd(qn.data(), AhT, nullptr, Aq.data(), dk, dk);
 
         if (delta_rule) {
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) pred[vi] = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
             const float kv = kn[ki];
             const float *mr = M.data() + static_cast<size_t>(ki) * dv;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) pred[vi] += kv * mr[vi];
           }
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) err[vi] = vt[vi] - pred[vi];
         } else {
           std::copy_n(vt, dv, err.data());
         }
         std::copy_n(err.data(), dv, err_sv.data() + sb * dv);
 
-        #pragma omp simd
+        TVB_OMP_SIMD
         for (int vi = 0; vi < dv; ++vi) ov[vi] = 0.0f;
         float dmsq = 0.0f;
         for (int ki = 0; ki < dk; ++ki) {
           const float uk = u * kn[ki], aqk = Aq[ki];
           float *mr = M.data() + static_cast<size_t>(ki) * dv;
-          #pragma omp simd reduction(+:dmsq)
+          TVB_OMP_SIMD_RED(dmsq)
           for (int vi = 0; vi < dv; ++vi) {
             const float m_old = mr[vi];
             const float dm = uk * err[vi] - u * leak * m_old;
@@ -3132,7 +3141,7 @@ inline void benchmark_scan_cpu_omp(
           const float *kn = k_norm_sv.data() + sb * dk, *ka = k_act_sv.data() + sb * dk;
           const float *qa = q_act_sv.data() + sb * dk, *er = err_sv.data() + sb * dv;
           const float *dov = do_all + sb * dv;
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int ki = 0; ki < dk; ++ki) qn[ki] = qa[ki] * iq;
           cpu_kernels::vec_mat_simd(qn.data(), AhT, nullptr, Aq.data(), dk, dk);
 
@@ -3141,20 +3150,20 @@ inline void benchmark_scan_cpu_omp(
             const float *mr = M.data() + static_cast<size_t>(ki) * dv;
             float *dr = dM.data() + static_cast<size_t>(ki) * dv;
             float acc = 0.0f;
-            #pragma omp simd reduction(+:acc)
+            TVB_OMP_SIMD_RED(acc)
             for (int vi = 0; vi < dv; ++vi) { acc += mr[vi] * dov[vi]; dr[vi] += aqk * dov[vi]; }
             dAq[ki] = acc;
           }
           cpu_kernels::vec_mat_simd(dAq.data(), Ah, nullptr, dqn.data(), dk, dk);
 
           const float dss = ds_all ? (ds_all[sb] / (s_out[sb] + 1e-12f)) : 0.0f;
-          #pragma omp simd
+          TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) derr[vi] = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
             const float uk = u * kn[ki];
             float *mr = M.data() + static_cast<size_t>(ki) * dv;
             const float *dr = dM.data() + static_cast<size_t>(ki) * dv;
-            #pragma omp simd
+            TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) {
               const float mn = mr[vi], mo = (mn - uk * er[vi]) * inv_decay, dms = mn - mo;
               mr[vi] = mo; derr[vi] += uk * (dr[vi] + dss * dms);
@@ -3166,7 +3175,7 @@ inline void benchmark_scan_cpu_omp(
             const float *mr = M.data() + static_cast<size_t>(ki) * dv;
             float *dr = dM.data() + static_cast<size_t>(ki) * dv;
             float acck = 0.0f;
-            #pragma omp simd reduction(+:acck)
+            TVB_OMP_SIMD_RED(acck)
             for (int vi = 0; vi < dv; ++vi) {
               const float dm_step = u * (er[vi] * kv - leak * mr[vi]);
               const float gdm = dr[vi] + dss * dm_step;
@@ -3177,7 +3186,7 @@ inline void benchmark_scan_cpu_omp(
             dkn[ki] = acck;
           }
           float dotk = 0.0f, dotq = 0.0f;
-          #pragma omp simd reduction(+:dotk, dotq)
+          TVB_OMP_SIMD_RED(dotk, dotq)
           for (int ki = 0; ki < dk; ++ki) { dotk += dkn[ki] * ka[ki]; dotq += dqn[ki] * qa[ki]; }
           const float ck = norm_kq ? (-dotk * ik * ik / nk_sv[sb]) : 0.0f;
           const float cq = norm_kq ? (-dotq * iq * iq / nq_sv[sb]) : 0.0f;
@@ -3230,7 +3239,7 @@ inline IrOpsVerifyResult verify_ir_ops_cpu_omp(int n_threads = 0) {
     float *mo = mul_out.data() + static_cast<size_t>(r) * D;
     float *to = tanh_out.data() + static_cast<size_t>(r) * D;
     float *so = silu_out.data() + static_cast<size_t>(r) * D;
-    #pragma omp simd
+    TVB_OMP_SIMD
     for (int d = 0; d < D; ++d) {
       ao[d] = ar[d] + br[d];
       mo[d] = ar[d] * br[d];
