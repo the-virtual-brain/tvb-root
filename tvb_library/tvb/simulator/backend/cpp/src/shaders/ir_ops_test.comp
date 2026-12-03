@@ -1,0 +1,79 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { float a_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { float b_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut { float y_out[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BufG { float gamma_in[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BufBeta { float beta_in[]; };
+
+layout(push_constant) uniform PC {
+  uint mode;  // 0:add, 1:mul, 2:tanh, 3:silu, 4:layernorm, 5:matmul
+  uint M;
+  uint K;
+  uint N;
+  float eps;
+} pc;
+
+shared float sh[64];
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint lid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+
+  if (pc.mode <= 3u) {
+    uint total = pc.M * pc.K;
+    if (gid >= total) return;
+    float av = a_in[gid];
+    if (pc.mode == 0u) y_out[gid] = av + b_in[gid];
+    else if (pc.mode == 1u) y_out[gid] = av * b_in[gid];
+    else if (pc.mode == 2u) y_out[gid] = tanh(av);
+    else y_out[gid] = av / (1.0 + exp(-av));
+    return;
+  }
+
+  if (pc.mode == 4u) {
+    if (wg >= pc.M) return;
+    uint row = wg * pc.K;
+    float s = 0.0;
+    for (uint k = lid; k < pc.K; k += 64u) s += a_in[row + k];
+    sh[lid] = s;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) sh[lid] += sh[lid + st];
+      barrier();
+    }
+    float mean = sh[0] / float(pc.K);
+    barrier();
+
+    float vs = 0.0;
+    for (uint k = lid; k < pc.K; k += 64u) {
+      float d = a_in[row + k] - mean;
+      vs += d * d;
+    }
+    sh[lid] = vs;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) sh[lid] += sh[lid + st];
+      barrier();
+    }
+    float inv_s = inversesqrt(sh[0] / float(pc.K) + pc.eps);
+    for (uint k = lid; k < pc.K; k += 64u) {
+      float xn = (a_in[row + k] - mean) * inv_s;
+      y_out[row + k] = xn * gamma_in[k] + beta_in[k];
+    }
+    return;
+  }
+
+  // mode == 5u: C[M, N] = A[M, K] @ B[K, N]
+  uint total = pc.M * pc.N;
+  if (gid >= total) return;
+  uint m = gid / pc.N;
+  uint n = gid - m * pc.N;
+  float acc = 0.0;
+  for (uint k = 0u; k < pc.K; ++k) {
+    acc += a_in[m * pc.K + k] * b_in[k * pc.N + n];
+  }
+  y_out[gid] = acc;
+}

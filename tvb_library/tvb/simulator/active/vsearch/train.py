@@ -657,8 +657,53 @@ def train_visual_search(
     out_dir: Optional[str] = None,
     save_artifacts: bool = True,
     verbose: bool = False,
+    engine: str = "jax",
+    cpp_backend_name: str = "auto",
+    n_threads: int = 0,
 ) -> Tuple[VisualSearchParams, VisualSearchHyperparameters, Any, Dict[str, List[Dict[str, float]]]]:
-    """Run two-stage zero-oracle passive + active RL training using lag-bucketed JAX."""
+    """Run two-stage zero-oracle passive + active RL training using JAX or standalone C++ (cpu-openmp/vulkan/metal)."""
+    if engine in ("cpp", "cpu-openmp", "vulkan", "metal"):
+        from tvb.simulator.backend.cpp.train_backend import train_visual_search_cpp
+
+        bk = str(cpp_backend_name) if engine == "cpp" else str(engine)
+        return train_visual_search_cpp(
+            train_steps=train_steps,
+            passive_warmup_steps=passive_warmup_steps,
+            batch_size=batch_size,
+            n_saccades=n_saccades,
+            n_objects=n_objects,
+            curriculum=curriculum,
+            search_mode=search_mode,
+            lr=lr,
+            kl_beta=kl_beta,
+            info_reward=info_reward,
+            foveate_reward=foveate_reward,
+            term_reward=term_reward,
+            step_cost=step_cost,
+            ent_coef=ent_coef,
+            coupling_g=coupling_g,
+            allow_new_pos_edges=allow_new_pos_edges,
+            steps_per_token=steps_per_token,
+            action_mode=action_mode,
+            use_topdown_gain=use_topdown_gain,
+            freeze_kv=freeze_kv,
+            use_periph_radial=use_periph_radial,
+            timescale_mode=timescale_mode,
+            cue_mode=cue_mode,
+            seed=seed,
+            checkpoint=checkpoint,
+            log_every=log_every,
+            out_dir=out_dir,
+            save_artifacts=save_artifacts,
+            verbose=verbose,
+            cpp_backend_name=bk,
+            n_threads=int(n_threads),
+        )
+    if engine != "jax":
+        raise ValueError(
+            f"Unknown engine: {engine!r} (expected 'jax', 'cpp', 'cpu-openmp', 'vulkan', or 'metal')"
+        )
+
     import jax
     import jax.numpy as jnp
     import optax
@@ -906,6 +951,14 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--log-every", type=int, default=200)
     parser.add_argument("--out", type=str, default="runs/vsearch")
+    parser.add_argument(
+        "--engine",
+        type=str,
+        default="jax",
+        choices=["jax", "cpp", "cpu-openmp", "vulkan", "metal"],
+    )
+    parser.add_argument("--cpp-backend", type=str, default="auto")
+    parser.add_argument("--n-threads", type=int, default=0)
     args = parser.parse_args()
     train_visual_search(
         train_steps=args.train_steps,
@@ -936,6 +989,9 @@ def main() -> None:
         log_every=args.log_every,
         out_dir=args.out,
         verbose=True,
+        engine=args.engine,
+        cpp_backend_name=args.cpp_backend,
+        n_threads=args.n_threads,
     )
 
 

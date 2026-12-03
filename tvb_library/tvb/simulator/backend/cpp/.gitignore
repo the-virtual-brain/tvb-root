@@ -16,6 +16,8 @@ libnanobind-stat.a
 
 # Built extension (rebuilt from src/nb_ir.cpp by scikit-build-core editable install)
 _cpp*.so
+_cpp_train*.pyd
+_cpp_train*.dylib
 
 # scikit-build-core wheel output
 build/

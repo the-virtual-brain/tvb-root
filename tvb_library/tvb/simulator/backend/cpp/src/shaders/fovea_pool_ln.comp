@@ -1,0 +1,324 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+// ep_f[b * 12 + ...]: 0:task_id_f, 1:px, 2:py, 3:cue_scale, 4:fpres,
+//                     5:per_pres0, 6:per_pres1, 7:per_inv_sum0, 8:per_inv_sum1
+layout(std430, set = 0, binding = 1) readonly buffer BufEpF { float ep_f[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufC2Y { float c2_y[]; };
+// fov_work[b * fov_stride + ...]:
+//   [0 .. C2): td_gain
+//   [C2 .. 2*C2): cmax_idx (as float)
+//   [2*C2 .. 6*C2): fov_feat [4 * C2]
+//   [6*C2 .. 6*C2 + HW2*C2): fov_probs [HW2, C2]
+//   [+0 .. +D): fov_ln_xn [D]
+//   [+D .. +D+1): fov_ln_is [1]
+//   [+D+1 .. +2*D+1): fov_pre [D]
+layout(std430, set = 0, binding = 3) buffer BufFovWork { float fov_work[]; };
+// mode 0: writes fov_out[B, D]; mode 1: writes dfov_out -> wait mode 1 reads dfov_d_in!
+layout(std430, set = 0, binding = 4) buffer BufFovOut { float fov_out[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer BufDC2Y { float dc2_y[]; };
+// mode 1: reads d_fov_out[B, D]; mode 3: reads dgain_b[B, C2]
+layout(std430, set = 0, binding = 6) readonly buffer BufDIn { float d_in[]; };
+layout(std430, set = 0, binding = 7) buffer BufSensGrads { float sens_b_grads[]; };
+
+layout(push_constant) uniform PC {
+  uint mode;       // 0: fwd (c2_y -> fov_out), 1: bwd (dfov_out -> dc2_y + sens_b_grads),
+                   // 2: compute td_gain (params -> fov_work[0..C2]), 3: bwd td_gain (dgain_b -> cue_fovea + te)
+  uint B;
+  uint HW2;
+  uint P2;
+  uint C2;
+  uint D;
+  uint use_td;
+  uint fov_stride;
+  uint sens_stride;
+  uint n_tasks;
+  uint off_te;
+  uint off_cfw;
+  uint off_cfb;
+  uint off_fow;
+  uint off_fob;
+  uint off_flng;
+  uint off_flnb;
+  uint sgoff_fow;
+  uint sgoff_fob;
+  uint sgoff_flng;
+  uint sgoff_flnb;
+  uint sgoff_cfw;
+  uint sgoff_cfb;
+  uint sgoff_te;
+} pc;
+
+shared float sh_r[64];
+shared float sh_r2[64];
+shared float sh_ff[256];   // 4 * C2 (C2 <= 64)
+shared float sh_d[128];    // D <= 128
+
+void main() {
+  uint b = gl_WorkGroupID.x;
+  uint lid = gl_LocalInvocationID.x;
+  if (b >= pc.B) return;
+
+  uint tid_b = uint(ep_f[b * 12u + 0u] + 0.5);
+  float cue_scale = ep_f[b * 12u + 3u];
+  float fpres = ep_f[b * 12u + 4u];
+  uint fbase = b * pc.fov_stride;
+  uint sbase = b * pc.sens_stride;
+
+  // Mode 2: compute topdown foveal gain = 1 + tanh(cue_scale * task_embed @ cf_w + cf_b)
+  if (pc.mode == 2u) {
+    if (pc.use_td == 0u) return;
+    if (lid < pc.D) {
+      sh_d[lid] = cue_scale * params[pc.off_te + tid_b * pc.D + lid];
+    }
+    barrier();
+    if (lid < pc.C2) {
+      float acc = params[pc.off_cfb + lid];
+      for (uint d = 0u; d < pc.D; ++d) {
+        acc += sh_d[d] * params[pc.off_cfw + d * pc.C2 + lid];
+      }
+      fov_work[fbase + lid] = 1.0 + tanh(acc);
+    }
+    return;
+  }
+
+  // Mode 3: backward of topdown foveal gain from dgain_b[b, C2]
+  if (pc.mode == 3u) {
+    if (pc.use_td == 0u) return;
+    float d_fg_pre = 0.0;
+    if (lid < pc.C2) {
+      float tdg = fov_work[fbase + lid];
+      float th = tdg - 1.0;
+      d_fg_pre = d_in[b * pc.C2 + lid] * (1.0 - th * th);
+      sh_ff[lid] = d_fg_pre;
+      sens_b_grads[sbase + pc.sgoff_cfb + lid] += d_fg_pre;
+    }
+    barrier();
+    if (lid < pc.D) {
+      float tf_d = cue_scale * params[pc.off_te + tid_b * pc.D + lid];
+      float d_tf = 0.0;
+      for (uint c = 0u; c < pc.C2; ++c) {
+        float g = sh_ff[c];
+        sens_b_grads[sbase + pc.sgoff_cfw + lid * pc.C2 + c] += tf_d * g;
+        d_tf += g * params[pc.off_cfw + lid * pc.C2 + c];
+      }
+      sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + lid] += d_tf * cue_scale;
+    }
+    return;
+  }
+
+  uint off_feat = fbase + 2u * pc.C2;
+  uint off_probs = fbase + 6u * pc.C2;
+  uint off_xn = off_probs + pc.HW2 * pc.C2;
+  uint off_is = off_xn + pc.D;
+  uint off_pre = off_is + 1u;
+
+  float inv_hw2 = 1.0 / float(pc.HW2);
+  float denom_g = float(pc.P2 - 1u) + 1e-6;
+
+  // Mode 0: forward (c2_y -> fov_probs, fov_feat, fov_out + saved LN/pre state)
+  if (pc.mode == 0u) {
+    if (lid < pc.C2) {
+      float mx = -1e30;
+      float mean_c = 0.0;
+      uint cmax = 0u;
+      for (uint p = 0u; p < pc.HW2; ++p) {
+        float v = c2_y[(b * pc.HW2 + p) * pc.C2 + lid];
+        if (v > mx) { mx = v; cmax = p; }
+        mean_c += v;
+      }
+      float se = 0.0;
+      for (uint p = 0u; p < pc.HW2; ++p) {
+        float ev = exp(c2_y[(b * pc.HW2 + p) * pc.C2 + lid] - mx);
+        fov_work[off_probs + p * pc.C2 + lid] = ev;
+        se += ev;
+      }
+      float inv_se = 1.0 / (se + 1e-12);
+      float ex = 0.0, ey = 0.0;
+      for (uint p = 0u; p < pc.HW2; ++p) {
+        uint py = p / pc.P2;
+        uint px = p - py * pc.P2;
+        float gx = (float(px) / denom_g) * 2.0 - 1.0;
+        float gy = (float(py) / denom_g) * 2.0 - 1.0;
+        float pr = fov_work[off_probs + p * pc.C2 + lid] * inv_se;
+        fov_work[off_probs + p * pc.C2 + lid] = pr;
+        ex += pr * gx;
+        ey += pr * gy;
+      }
+      fov_work[fbase + pc.C2 + lid] = float(cmax);
+      sh_ff[0u * pc.C2 + lid] = ex;
+      sh_ff[1u * pc.C2 + lid] = ey;
+      sh_ff[2u * pc.C2 + lid] = mx;
+      sh_ff[3u * pc.C2 + lid] = mean_c * inv_hw2;
+      fov_work[off_feat + 0u * pc.C2 + lid] = ex;
+      fov_work[off_feat + 1u * pc.C2 + lid] = ey;
+      fov_work[off_feat + 2u * pc.C2 + lid] = mx;
+      fov_work[off_feat + 3u * pc.C2 + lid] = mean_c * inv_hw2;
+    }
+    barrier();
+
+    float tmp_d = 0.0;
+    if (lid < pc.D) {
+      float acc = params[pc.off_fob + lid];
+      uint n_ff = 4u * pc.C2;
+      for (uint k = 0u; k < n_ff; ++k) {
+        acc += sh_ff[k] * params[pc.off_fow + k * pc.D + lid];
+      }
+      tmp_d = acc;
+      sh_r[lid] = acc;
+    } else {
+      sh_r[lid] = 0.0;
+    }
+    // Wait: D may be up to 128 while lid is 0..63! Handle D <= 128 with d_pass (0..1)!
+    // Even simpler: compute for d0 = lid and d1 = lid + 64 if pc.D > 64!
+    float tmp_d1 = 0.0;
+    if (lid + 64u < pc.D) {
+      float acc1 = params[pc.off_fob + lid + 64u];
+      uint n_ff = 4u * pc.C2;
+      for (uint k = 0u; k < n_ff; ++k) {
+        acc1 += sh_ff[k] * params[pc.off_fow + k * pc.D + lid + 64u];
+      }
+      tmp_d1 = acc1;
+      sh_r[lid] += acc1;
+    }
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) sh_r[lid] += sh_r[lid + st];
+      barrier();
+    }
+    float mean = sh_r[0] / float(pc.D);
+    barrier();
+
+    float vs = 0.0;
+    if (lid < pc.D) {
+      float d0 = tmp_d - mean;
+      vs += d0 * d0;
+    }
+    if (lid + 64u < pc.D) {
+      float d1 = tmp_d1 - mean;
+      vs += d1 * d1;
+    }
+    sh_r[lid] = vs;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) sh_r[lid] += sh_r[lid + st];
+      barrier();
+    }
+    float inv_s = inversesqrt(sh_r[0] / float(pc.D) + 1e-5);
+    if (lid == 0u) fov_work[off_is] = inv_s;
+
+    if (lid < pc.D) {
+      float xn = (tmp_d - mean) * inv_s;
+      float pre = xn * params[pc.off_flng + lid] + params[pc.off_flnb + lid];
+      fov_work[off_xn + lid] = xn;
+      fov_work[off_pre + lid] = pre;
+      fov_out[b * pc.D + lid] = tanh(pre) * fpres;
+    }
+    if (lid + 64u < pc.D) {
+      uint d = lid + 64u;
+      float xn = (tmp_d1 - mean) * inv_s;
+      float pre = xn * params[pc.off_flng + d] + params[pc.off_flnb + d];
+      fov_work[off_xn + d] = xn;
+      fov_work[off_pre + d] = pre;
+      fov_out[b * pc.D + d] = tanh(pre) * fpres;
+    }
+    return;
+  }
+
+  // Mode 1: backward (d_in = dfov_out[B, D] -> dc2_y[B, HW2, C2] + sens_b_grads)
+  float inv_s = fov_work[off_is];
+  float sg = 0.0, sgxn = 0.0;
+  float dp0 = 0.0, dp1 = 0.0, xn0 = 0.0, xn1 = 0.0;
+  if (lid < pc.D) {
+    float th = tanh(fov_work[off_pre + lid]);
+    dp0 = d_in[b * pc.D + lid] * fpres * (1.0 - th * th);
+    xn0 = fov_work[off_xn + lid];
+    sens_b_grads[sbase + pc.sgoff_flng + lid] += dp0 * xn0;
+    sens_b_grads[sbase + pc.sgoff_flnb + lid] += dp0;
+    float g = dp0 * params[pc.off_flng + lid];
+    sg += g;
+    sgxn += g * xn0;
+  }
+  if (lid + 64u < pc.D) {
+    uint d = lid + 64u;
+    float th = tanh(fov_work[off_pre + d]);
+    dp1 = d_in[b * pc.D + d] * fpres * (1.0 - th * th);
+    xn1 = fov_work[off_xn + d];
+    sens_b_grads[sbase + pc.sgoff_flng + d] += dp1 * xn1;
+    sens_b_grads[sbase + pc.sgoff_flnb + d] += dp1;
+    float g = dp1 * params[pc.off_flng + d];
+    sg += g;
+    sgxn += g * xn1;
+  }
+  sh_r[lid] = sg;
+  sh_r2[lid] = sgxn;
+  barrier();
+  for (uint st = 32u; st > 0u; st >>= 1u) {
+    if (lid < st) {
+      sh_r[lid] += sh_r[lid + st];
+      sh_r2[lid] += sh_r2[lid + st];
+    }
+    barrier();
+  }
+  float sum_g = sh_r[0];
+  float sum_gxn = sh_r2[0];
+  float inv_d = 1.0 / float(pc.D);
+
+  if (lid < pc.D) {
+    float g = dp0 * params[pc.off_flng + lid];
+    float dlin = inv_s * (g - inv_d * (sum_g + xn0 * sum_gxn));
+    sh_d[lid] = dlin;
+    sens_b_grads[sbase + pc.sgoff_fob + lid] += dlin;
+  }
+  if (lid + 64u < pc.D) {
+    uint d = lid + 64u;
+    float g = dp1 * params[pc.off_flng + d];
+    float dlin = inv_s * (g - inv_d * (sum_g + xn1 * sum_gxn));
+    sh_d[d] = dlin;
+    sens_b_grads[sbase + pc.sgoff_fob + d] += dlin;
+  }
+  barrier();
+
+  uint n_ff = 4u * pc.C2;
+  // Accumulate d_fow[k, d] into sens_b_grads and compute d_ff[k] in sh_ff[k]
+  for (uint k = lid; k < n_ff; k += 64u) {
+    float fk = fov_work[off_feat + k];
+    float dff_k = 0.0;
+    for (uint d = 0u; d < pc.D; ++d) {
+      float dl = sh_d[d];
+      sens_b_grads[sbase + pc.sgoff_fow + k * pc.D + d] += fk * dl;
+      dff_k += params[pc.off_fow + k * pc.D + d] * dl;
+    }
+    sh_ff[k] = dff_k;
+  }
+  barrier();
+
+  if (lid < pc.C2) {
+    float dex = sh_ff[0u * pc.C2 + lid];
+    float dey = sh_ff[1u * pc.C2 + lid];
+    float dmx = sh_ff[2u * pc.C2 + lid];
+    float dmn = sh_ff[3u * pc.C2 + lid];
+    uint cmax = uint(fov_work[fbase + pc.C2 + lid] + 0.5);
+
+    float sum_dp = 0.0;
+    for (uint p = 0u; p < pc.HW2; ++p) {
+      uint py = p / pc.P2;
+      uint px = p - py * pc.P2;
+      float gx = (float(px) / denom_g) * 2.0 - 1.0;
+      float gy = (float(py) / denom_g) * 2.0 - 1.0;
+      float pr = fov_work[off_probs + p * pc.C2 + lid];
+      sum_dp += (dex * gx + dey * gy) * pr;
+    }
+    for (uint p = 0u; p < pc.HW2; ++p) {
+      uint py = p / pc.P2;
+      uint px = p - py * pc.P2;
+      float gx = (float(px) / denom_g) * 2.0 - 1.0;
+      float gy = (float(py) / denom_g) * 2.0 - 1.0;
+      float pr = fov_work[off_probs + p * pc.C2 + lid];
+      float dv = pr * ((dex * gx + dey * gy) - sum_dp) + dmn * inv_hw2;
+      if (p == cmax) dv += dmx;
+      dc2_y[(b * pc.HW2 + p) * pc.C2 + lid] = dv;
+    }
+  }
+}

@@ -20,6 +20,9 @@ editable_rebuild.lock
 libnanobind-static-abi3.a
 libnanobind-stat.a
 _cpp*.so
+_cpp_train*.pyd
+_cpp_train*.dylib
+Release/
 build/
 
 # Live CMake dfungen output directory (CMakeLists.txt writes live codegen to

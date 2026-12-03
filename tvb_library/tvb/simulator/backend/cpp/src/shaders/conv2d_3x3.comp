@@ -1,0 +1,180 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufX { float x_in[]; };          // [..., B, H, W, Ci]
+layout(std430, set = 0, binding = 2) buffer BufY { float y_out[]; };                 // [..., B, H, W, Co]
+layout(std430, set = 0, binding = 3) readonly buffer BufGain { float td_gain[]; };   // [B, Co]
+layout(std430, set = 0, binding = 4) readonly buffer BufDY { float dy_in[]; };       // [B, H, W, Co]
+layout(std430, set = 0, binding = 5) buffer BufDYS { float dy_scr[]; };              // [B, H, W, Co]
+layout(std430, set = 0, binding = 6) writeonly buffer BufDX { float dx_out[]; };     // [B, H, W, Ci]
+layout(std430, set = 0, binding = 7) writeonly buffer BufDGain { float dgain_b[]; }; // [B, Co]
+layout(std430, set = 0, binding = 8) buffer BufGrads { float grads[]; };
+
+layout(push_constant) uniform PC {
+  uint mode;      // 0: fwd, 1: pre-relu+dgain -> dy_scr, 2: dx (input bwd), 3: dw+db -> grads
+  uint B;
+  uint H;
+  uint W;
+  uint Ci;
+  uint Co;
+  uint has_gain;
+  uint off_w;
+  uint off_b;
+  uint goff_w;
+  uint goff_b;
+  uint x_base;
+  uint y_base;
+  uint gain_base;
+} pc;
+
+shared float sh[64];
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint lid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+  uint HW = pc.H * pc.W;
+
+  if (pc.mode == 0u) {
+    uint total = pc.B * HW * pc.Co;
+    if (gid >= total) return;
+    uint co = gid % pc.Co;
+    uint tmp = gid / pc.Co;
+    uint ox = tmp % pc.W;
+    tmp /= pc.W;
+    uint oy = tmp % pc.H;
+    uint b = tmp / pc.H;
+
+    float acc = params[pc.off_b + co];
+    uint xb_off = pc.x_base + b * HW * pc.Ci;
+    for (uint ky = 0u; ky < 3u; ++ky) {
+      int iy = int(oy) + int(ky) - 1;
+      if (iy < 0 || iy >= int(pc.H)) continue;
+      for (uint kx = 0u; kx < 3u; ++kx) {
+        int ix = int(ox) + int(kx) - 1;
+        if (ix < 0 || ix >= int(pc.W)) continue;
+        uint xp = xb_off + (uint(iy) * pc.W + uint(ix)) * pc.Ci;
+        uint k_base = (ky * 3u + kx) * pc.Ci;
+        for (uint ci = 0u; ci < pc.Ci; ++ci) {
+          acc += x_in[xp + ci] * params[pc.off_w + (k_base + ci) * pc.Co + co];
+        }
+      }
+    }
+    float v = max(acc, 0.0);
+    if (pc.has_gain != 0u) v *= td_gain[b * pc.gain_base + co];
+    y_out[pc.y_base + gid] = v;
+    return;
+  }
+
+  if (pc.mode == 1u) {
+    // 1 workgroup per (b, co), stride over p = 0..HW-1
+    uint total_wg = pc.B * pc.Co;
+    if (wg >= total_wg) return;
+    uint b = wg / pc.Co;
+    uint co = wg - b * pc.Co;
+    float gval = (pc.has_gain != 0u) ? td_gain[b * pc.gain_base + co] : 1.0;
+
+    float dg = 0.0;
+    for (uint p = lid; p < HW; p += 64u) {
+      uint idx = (b * HW + p) * pc.Co + co;
+      float yv = y_out[pc.y_base + idx];
+      float dyv = dy_in[idx];
+      if (yv > 0.0) {
+        if (pc.has_gain != 0u) {
+          dg += dyv * (yv / gval);
+          dy_scr[idx] = dyv * gval;
+        } else {
+          dy_scr[idx] = dyv;
+        }
+      } else {
+        dy_scr[idx] = 0.0;
+      }
+    }
+    if (pc.has_gain != 0u) {
+      sh[lid] = dg;
+      barrier();
+      for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (lid < st) sh[lid] += sh[lid + st];
+        barrier();
+      }
+      if (lid == 0u) dgain_b[b * pc.Co + co] = sh[0];
+    }
+    return;
+  }
+
+  if (pc.mode == 2u) {
+    uint total = pc.B * HW * pc.Ci;
+    if (gid >= total) return;
+    uint ci = gid % pc.Ci;
+    uint tmp = gid / pc.Ci;
+    uint ix = tmp % pc.W;
+    tmp /= pc.W;
+    uint iy = tmp % pc.H;
+    uint b = tmp / pc.H;
+
+    uint dyb_off = b * HW * pc.Co;
+    float acc = 0.0;
+    for (uint ky = 0u; ky < 3u; ++ky) {
+      int oy = int(iy) + 1 - int(ky);
+      if (oy < 0 || oy >= int(pc.H)) continue;
+      for (uint kx = 0u; kx < 3u; ++kx) {
+        int ox = int(ix) + 1 - int(kx);
+        if (ox < 0 || ox >= int(pc.W)) continue;
+        uint dyp = dyb_off + (uint(oy) * pc.W + uint(ox)) * pc.Co;
+        uint k_base = ((ky * 3u + kx) * pc.Ci + ci) * pc.Co;
+        for (uint co = 0u; co < pc.Co; ++co) {
+          acc += dy_scr[dyp + co] * params[pc.off_w + k_base + co];
+        }
+      }
+    }
+    dx_out[gid] = acc;
+    return;
+  }
+
+  // mode == 3u: 1 workgroup per weight element (0..9*Ci*Co-1) or bias element (9*Ci*Co .. +Co-1)
+  uint n_w = 9u * pc.Ci * pc.Co;
+  uint n_tot = n_w + pc.Co;
+  if (wg >= n_tot) return;
+  uint BHW = pc.B * HW;
+  float acc = 0.0;
+  if (wg < n_w) {
+    uint co = wg % pc.Co;
+    uint rem = wg / pc.Co;
+    uint ci = rem % pc.Ci;
+    rem /= pc.Ci;
+    uint kx = rem % 3u;
+    uint ky = rem / 3u;
+    for (uint m = lid; m < BHW; m += 64u) {
+      uint b = m / HW;
+      uint p = m - b * HW;
+      uint oy = p / pc.W;
+      uint ox = p - oy * pc.W;
+      int iy = int(oy) + int(ky) - 1;
+      int ix = int(ox) + int(kx) - 1;
+      if (iy >= 0 && iy < int(pc.H) && ix >= 0 && ix < int(pc.W)) {
+        float xv = x_in[pc.x_base + (b * HW + uint(iy) * pc.W + uint(ix)) * pc.Ci + ci];
+        float dyv = dy_scr[(b * HW + p) * pc.Co + co];
+        acc += xv * dyv;
+      }
+    }
+  } else {
+    uint co = wg - n_w;
+    for (uint m = lid; m < BHW; m += 64u) {
+      acc += dy_scr[m * pc.Co + co];
+    }
+  }
+  sh[lid] = acc;
+  barrier();
+  for (uint st = 32u; st > 0u; st >>= 1u) {
+    if (lid < st) sh[lid] += sh[lid + st];
+    barrier();
+  }
+  if (lid == 0u) {
+    if (wg < n_w) {
+      if (pc.goff_w != 0xFFFFFFFFu) grads[pc.goff_w + wg] += sh[0];
+    } else {
+      if (pc.goff_b != 0xFFFFFFFFu) grads[pc.goff_b + (wg - n_w)] += sh[0];
+    }
+  }
+}
