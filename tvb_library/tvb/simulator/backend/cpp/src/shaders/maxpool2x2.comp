@@ -1,0 +1,63 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x_in[]; };       // [B, H, W, C]
+layout(std430, set = 0, binding = 1) writeonly buffer BufY { float y_out[]; };     // [B, H2, W2, C]
+layout(std430, set = 0, binding = 2) buffer BufWin { uint win_out[]; };            // [B, H2, W2, C]
+layout(std430, set = 0, binding = 3) readonly buffer BufDY { float dy_in[]; };     // [B, H2, W2, C]
+layout(std430, set = 0, binding = 4) writeonly buffer BufDX { float dx_out[]; };   // [B, H, W, C]
+
+layout(push_constant) uniform PC {
+  uint mode;  // 0: fwd, 1: bwd
+  uint B;
+  uint H;
+  uint W;
+  uint C;
+  uint x_base;
+  uint y_base;
+  uint win_base;
+} pc;
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint H2 = pc.H >> 1u;
+  uint W2 = pc.W >> 1u;
+  uint total = pc.B * H2 * W2 * pc.C;
+  if (gid >= total) return;
+
+  uint c = gid % pc.C;
+  uint tmp = gid / pc.C;
+  uint ox = tmp % W2;
+  tmp /= W2;
+  uint oy = tmp % H2;
+  uint b = tmp / H2;
+
+  uint ix0 = 2u * ox;
+  uint iy0 = 2u * oy;
+  uint b_off = b * pc.H * pc.W * pc.C;
+  uint i00 = pc.x_base + b_off + (iy0 * pc.W + ix0) * pc.C + c;
+  uint i01 = pc.x_base + b_off + (iy0 * pc.W + (ix0 + 1u)) * pc.C + c;
+  uint i10 = pc.x_base + b_off + ((iy0 + 1u) * pc.W + ix0) * pc.C + c;
+  uint i11 = pc.x_base + b_off + ((iy0 + 1u) * pc.W + (ix0 + 1u)) * pc.C + c;
+
+  if (pc.mode == 0u) {
+    float v00 = x_in[i00];
+    float v01 = x_in[i01];
+    float v10 = x_in[i10];
+    float v11 = x_in[i11];
+    float best = v00;
+    uint bw = 0u;
+    if (v01 > best) { best = v01; bw = 1u; }
+    if (v10 > best) { best = v10; bw = 2u; }
+    if (v11 > best) { best = v11; bw = 3u; }
+    y_out[pc.y_base + gid] = best;
+    win_out[pc.win_base + gid] = bw;
+  } else {
+    float dy = dy_in[gid];
+    uint bw = win_out[pc.win_base + gid];
+    dx_out[i00] = (bw == 0u) ? dy : 0.0;
+    dx_out[i01] = (bw == 1u) ? dy : 0.0;
+    dx_out[i10] = (bw == 2u) ? dy : 0.0;
+    dx_out[i11] = (bw == 3u) ? dy : 0.0;
+  }
+}

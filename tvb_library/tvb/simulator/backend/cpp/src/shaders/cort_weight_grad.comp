@@ -1,0 +1,75 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufCortU { uint cort_u[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufCortWork { float cort_work[]; };
+layout(std430, set = 0, binding = 2) buffer BufGrads { float grads[]; };
+
+layout(push_constant) uniform PC {
+  uint which;     // 0: W_Q [nw, D, dk], 1: W_K [nw, D, dk], 2: W_V [nw, D, dv], 3: W_Y [nw, dv, D]
+  uint K;
+  uint B;
+  uint N;
+  uint H;
+  uint dk;
+  uint dv;
+  uint D;
+  uint per_reg_w;
+} pc;
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint goff = cort_u[6u + pc.which];
+  if (goff == 0xFFFFFFFFu) return;
+
+  uint nw = (pc.per_reg_w != 0u) ? (pc.N * pc.H) : pc.H;
+  uint rows = (pc.which == 3u) ? pc.dv : pc.D;
+  uint cols = (pc.which == 3u) ? pc.D : ((pc.which == 2u) ? pc.dv : pc.dk);
+  uint total = nw * rows * cols;
+  if (gid >= total) return;
+
+  uint c = gid % cols;
+  uint tmp = gid / cols;
+  uint r = tmp % rows;
+  uint w_slot = tmp / rows;
+
+  uint off_a = (pc.which == 3u) ? cort_u[20] : cort_u[10]; // o_fix or x_in_fix
+  uint off_b = (pc.which == 0u) ? cort_u[29] :
+               (pc.which == 1u) ? cort_u[30] :
+               (pc.which == 2u) ? cort_u[31] : cort_u[25]; // dqr, dkr, dvr, dyp
+
+  float acc = 0.0;
+  if (pc.per_reg_w != 0u) {
+    uint i = w_slot / pc.H;
+    uint h = w_slot - i * pc.H;
+    for (uint ks = 0u; ks < pc.K; ++ks) {
+      for (uint b = 0u; b < pc.B; ++b) {
+        uint base_bi = (ks * pc.B + b) * pc.N + i;
+        float av = (pc.which == 3u)
+                     ? cort_work[off_a + (base_bi * pc.H + h) * pc.dv + r]
+                     : cort_work[off_a + base_bi * pc.D + r];
+        float bv = (pc.which == 3u)
+                     ? cort_work[off_b + base_bi * pc.D + c]
+                     : cort_work[off_b + (base_bi * pc.H + h) * cols + c];
+        acc += av * bv;
+      }
+    }
+  } else {
+    uint h = w_slot;
+    for (uint ks = 0u; ks < pc.K; ++ks) {
+      for (uint b = 0u; b < pc.B; ++b) {
+        for (uint i = 0u; i < pc.N; ++i) {
+          uint base_bi = (ks * pc.B + b) * pc.N + i;
+          float av = (pc.which == 3u)
+                       ? cort_work[off_a + (base_bi * pc.H + h) * pc.dv + r]
+                       : cort_work[off_a + base_bi * pc.D + r];
+          float bv = (pc.which == 3u)
+                       ? cort_work[off_b + base_bi * pc.D + c]
+                       : cort_work[off_b + (base_bi * pc.H + h) * cols + c];
+          acc += av * bv;
+        }
+      }
+    }
+  }
+  grads[goff + gid] += acc;
+}

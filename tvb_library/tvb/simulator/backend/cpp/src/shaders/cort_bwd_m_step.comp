@@ -1,0 +1,139 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufCortU { uint cort_u[]; };
+layout(std430, set = 0, binding = 1) buffer BufCortWork { float cort_work[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufMFix { float M_fix[]; };       // [K+1, B, N, H, dk, dv]
+layout(std430, set = 0, binding = 3) buffer BufDMCur { float dM_cur[]; };             // [B, N, H, dk, dv]
+layout(std430, set = 0, binding = 4) readonly buffer BufLamLeak { float lam_leak[]; }; // [2*N]
+layout(std430, set = 0, binding = 5) readonly buffer BufDsS { float ds_s[]; };        // [K*B*N*H * 2]: ds_all followed by s_out
+
+layout(push_constant) uniform PC {
+  uint mode;       // 0: single_step(ks), 1: scan_k_steps_bwd(K-1..0)
+  uint B;
+  uint N;
+  uint H;
+  uint dk;
+  uint dv;
+  uint ks_or_K;    // mode 0: ks; mode 1: K
+  uint flags;      // bit0: delta_rule, bit1: has_ds
+} pc;
+
+shared float sh_mat[8][64];
+
+void main() {
+  uint bnh = gl_WorkGroupID.x;
+  uint iv = gl_LocalInvocationID.x;
+  uint total_bnh = pc.B * pc.N * pc.H;
+  if (bnh >= total_bnh) return;
+
+  uint n = (bnh / pc.H) % pc.N;
+  float u = lam_leak[n];
+  float leak = lam_leak[pc.N + n];
+  bool delta_rule = (pc.flags & 1u) != 0u;
+  bool has_ds = (pc.flags & 2u) != 0u;
+
+  uint mat_sz = pc.dk * pc.dv;
+  uint m_stride = total_bnh * mat_sz;
+  uint m_base = bnh * mat_sz + iv;
+
+  uint off_kn   = cort_u[16];
+  uint off_Aq   = cort_u[17];
+  uint off_err  = cort_u[19];
+  uint off_do   = cort_u[24];
+  uint off_dAq  = cort_u[27];
+  uint off_dkn  = cort_u[28];
+  uint off_dvr  = cort_u[31];
+
+  float dM_col[64];
+  if (pc.mode == 0u) {
+    if (iv < pc.dv) {
+      for (uint ki = 0u; ki < pc.dk; ++ki) dM_col[ki] = dM_cur[m_base + ki * pc.dv];
+    }
+  } else {
+    for (uint ki = 0u; ki < pc.dk; ++ki) dM_col[ki] = 0.0;
+  }
+
+  uint ks_start = (pc.mode == 0u) ? pc.ks_or_K : (pc.ks_or_K - 1u);
+  uint ks_count = (pc.mode == 0u) ? 1u : pc.ks_or_K;
+  uint s_off_base = pc.ks_or_K * total_bnh;
+
+  for (uint iter = 0u; iter < ks_count; ++iter) {
+    uint ks = ks_start - iter;
+    uint nh_step = ks * total_bnh + bnh;
+    uint q_off = nh_step * pc.dk;
+    uint v_off = nh_step * pc.dv + iv;
+    uint mf_old = ks * m_stride + m_base;
+    uint mf_new = (ks + 1u) * m_stride + m_base;
+
+    float dov = (iv < pc.dv) ? cort_work[off_do + v_off] : 0.0;
+    float erv = (iv < pc.dv) ? cort_work[off_err + v_off] : 0.0;
+
+    // 1. dAq[ki] = sum_iv M_new[ki, iv] * dov; dM_col[ki] += Aq[ki] * dov
+    for (uint k0 = 0u; k0 < pc.dk; k0 += 8u) {
+      for (uint r = 0u; r < 8u; ++r) {
+        uint ki = k0 + r;
+        float val = 0.0;
+        if (ki < pc.dk && iv < pc.dv) {
+          float mn = M_fix[mf_new + ki * pc.dv];
+          val = mn * dov;
+          dM_col[ki] += cort_work[off_Aq + q_off + ki] * dov;
+        }
+        sh_mat[r][iv] = val;
+      }
+      barrier();
+      if (iv < 8u && (k0 + iv) < pc.dk) {
+        float acc = 0.0;
+        for (uint v = 0u; v < pc.dv; ++v) acc += sh_mat[iv][v];
+        cort_work[off_dAq + q_off + k0 + iv] = acc;
+      }
+      barrier();
+    }
+
+    float dss = 0.0;
+    if (has_ds) {
+      dss = ds_s[nh_step] / (ds_s[s_off_base + nh_step] + 1e-12);
+    }
+
+    // 2. derr[iv] = sum_ki u * kn[ki] * (dM_col[ki] + dss * dm_step[ki])
+    float derr_v = 0.0;
+    if (iv < pc.dv) {
+      for (uint ki = 0u; ki < pc.dk; ++ki) {
+        float kv = cort_work[off_kn + q_off + ki];
+        float mn = M_fix[mf_new + ki * pc.dv];
+        float mo = M_fix[mf_old + ki * pc.dv];
+        float gdm = dM_col[ki] + dss * (mn - mo);
+        derr_v += u * kv * gdm;
+      }
+      cort_work[off_dvr + v_off] = derr_v;
+    }
+
+    // 3. dkn[ki] and update dM_col[ki] -> dM_old[ki]
+    for (uint k0 = 0u; k0 < pc.dk; k0 += 8u) {
+      for (uint r = 0u; r < 8u; ++r) {
+        uint ki = k0 + r;
+        float val = 0.0;
+        if (ki < pc.dk && iv < pc.dv) {
+          float kv = cort_work[off_kn + q_off + ki];
+          float mo = M_fix[mf_old + ki * pc.dv];
+          float mn = M_fix[mf_new + ki * pc.dv];
+          float gdm = dM_col[ki] + dss * (mn - mo);
+          val = u * gdm * erv - (delta_rule ? (mo * derr_v) : 0.0);
+          dM_col[ki] = dM_col[ki] - u * leak * gdm - (delta_rule ? (kv * derr_v) : 0.0);
+        }
+        sh_mat[r][iv] = val;
+      }
+      barrier();
+      if (iv < 8u && (k0 + iv) < pc.dk) {
+        float acc = 0.0;
+        for (uint v = 0u; v < pc.dv; ++v) acc += sh_mat[iv][v];
+        cort_work[off_dkn + q_off + k0 + iv] = acc;
+      }
+      barrier();
+    }
+  }
+
+  if (iv < pc.dv) {
+    for (uint ki = 0u; ki < pc.dk; ++ki) dM_cur[m_base + ki * pc.dv] = dM_col[ki];
+  }
+}

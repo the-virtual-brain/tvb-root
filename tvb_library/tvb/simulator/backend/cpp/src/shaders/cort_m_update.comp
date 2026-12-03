@@ -1,0 +1,159 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufCortU { uint cort_u[]; };
+layout(std430, set = 0, binding = 1) buffer BufCortWork { float cort_work[]; };
+layout(std430, set = 0, binding = 2) buffer BufMCur { float M_cur[]; };      // [B, N, H, dk, dv]
+layout(std430, set = 0, binding = 3) buffer BufMCkpts { float M_ckpts[]; };  // [max(1, F-1), B, N, H, dk, dv]
+layout(std430, set = 0, binding = 4) buffer BufMFix { float M_fix[]; };      // [K+1, B, N, H, dk, dv]
+layout(std430, set = 0, binding = 5) readonly buffer BufLamLeak { float lam_leak[]; }; // [2*N]
+layout(std430, set = 0, binding = 6) writeonly buffer BufSOut { float s_out[]; };
+
+layout(push_constant) uniform PC {
+  uint mode;       // 0: single_step on M_cur, 1: load ckpt (or zero) -> M_cur, 2: scan_k_steps (M_cur/M_fix0 -> M_fix[0..K])
+  uint B;
+  uint N;
+  uint H;
+  uint dk;
+  uint dv;
+  uint ks_or_K;    // mode 0: ks; mode 2: K
+  uint ckpt_idx;   // mode 0/1: fixation checkpoint index
+  uint flags;      // bit0: delta_rule, bit1: save_ckpt (mode 0) / load_zero (mode 1) / init_from_mfix0 (mode 2), bit2: write_sout
+  uint s_base;     // offset in s_out for mode 0 (or 0 in scan)
+} pc;
+
+shared float sh_s[64];
+
+void main() {
+  uint bnh = gl_WorkGroupID.x;
+  uint iv = gl_LocalInvocationID.x;
+  uint total_bnh = pc.B * pc.N * pc.H;
+  if (bnh >= total_bnh) return;
+
+  uint mat_sz = pc.dk * pc.dv;
+  uint m_stride = total_bnh * mat_sz;
+
+  // Mode 1: load M_ckpts[ckpt_idx] (or zero) into M_cur
+  if (pc.mode == 1u) {
+    if (iv < pc.dv) {
+      bool load_zero = (pc.flags & 2u) != 0u;
+      uint dst0 = bnh * mat_sz + iv;
+      uint src0 = pc.ckpt_idx * m_stride + bnh * mat_sz + iv;
+      for (uint ki = 0u; ki < pc.dk; ++ki) {
+        M_cur[dst0 + ki * pc.dv] = load_zero ? 0.0 : M_ckpts[src0 + ki * pc.dv];
+      }
+    }
+    return;
+  }
+
+  uint n = (bnh / pc.H) % pc.N;
+  float u = lam_leak[n];
+  float leak = lam_leak[pc.N + n];
+  bool delta_rule = (pc.flags & 1u) != 0u;
+  bool write_sout = (pc.flags & 4u) != 0u;
+
+  uint off_kn  = cort_u[16];
+  uint off_Aq  = cort_u[17];
+  uint off_v   = cort_u[18];
+  uint off_err = cort_u[19];
+  uint off_o   = cort_u[20];
+
+  // Mode 0: single micro-step on M_cur
+  if (pc.mode == 0u) {
+    bool save_ckpt = (pc.flags & 2u) != 0u;
+    float dmsq_col = 0.0;
+    if (iv < pc.dv) {
+      uint nh_step = pc.ks_or_K * total_bnh + bnh;
+      uint q_off = nh_step * pc.dk;
+      uint v_off = nh_step * pc.dv + iv;
+      uint m_base = bnh * mat_sz + iv;
+      uint ck_base = pc.ckpt_idx * m_stride + m_base;
+
+      float M_col[64];
+      float pred = 0.0;
+      for (uint ki = 0u; ki < pc.dk; ++ki) {
+        float m = M_cur[m_base + ki * pc.dv];
+        M_col[ki] = m;
+        if (save_ckpt) M_ckpts[ck_base + ki * pc.dv] = m;
+        if (delta_rule) pred += cort_work[off_kn + q_off + ki] * m;
+      }
+      float er = cort_work[off_v + v_off] - (delta_rule ? pred : 0.0);
+      float ov = 0.0;
+      for (uint ki = 0u; ki < pc.dk; ++ki) {
+        float m_old = M_col[ki];
+        float dm = u * cort_work[off_kn + q_off + ki] * er - u * leak * m_old;
+        float m_new = m_old + dm;
+        M_cur[m_base + ki * pc.dv] = m_new;
+        ov += cort_work[off_Aq + q_off + ki] * m_new;
+        dmsq_col += dm * dm;
+      }
+      cort_work[off_o + v_off] = ov;
+    }
+    if (write_sout) {
+      sh_s[iv] = (iv < pc.dv) ? dmsq_col : 0.0;
+      barrier();
+      for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (iv < st) sh_s[iv] += sh_s[iv + st];
+        barrier();
+      }
+      if (iv == 0u) s_out[pc.s_base + bnh] = sqrt(sh_s[0] + 1e-12);
+    }
+    return;
+  }
+
+  // Mode 2: K-step resident scan in VGPR registers, saving M_fix[0..K] + err_fix + o_fix + s_out
+  bool init_from_mfix0 = (pc.flags & 2u) != 0u;
+  float M_col[64];
+  uint m_base = bnh * mat_sz + iv;
+  if (iv < pc.dv) {
+    for (uint ki = 0u; ki < pc.dk; ++ki) {
+      M_col[ki] = init_from_mfix0 ? M_fix[m_base + ki * pc.dv] : M_cur[m_base + ki * pc.dv];
+    }
+  }
+
+  for (uint ks = 0u; ks < pc.ks_or_K; ++ks) {
+    float dmsq_col = 0.0;
+    if (iv < pc.dv) {
+      uint nh_step = ks * total_bnh + bnh;
+      uint q_off = nh_step * pc.dk;
+      uint v_off = nh_step * pc.dv + iv;
+      uint mf_base = ks * m_stride + m_base;
+
+      float pred = 0.0;
+      for (uint ki = 0u; ki < pc.dk; ++ki) {
+        float m_old = M_col[ki];
+        M_fix[mf_base + ki * pc.dv] = m_old;
+        if (delta_rule) pred += cort_work[off_kn + q_off + ki] * m_old;
+      }
+      float er = cort_work[off_v + v_off] - (delta_rule ? pred : 0.0);
+      cort_work[off_err + v_off] = er;
+
+      float ov = 0.0;
+      for (uint ki = 0u; ki < pc.dk; ++ki) {
+        float m_old = M_col[ki];
+        float dm = u * cort_work[off_kn + q_off + ki] * er - u * leak * m_old;
+        float m_new = m_old + dm;
+        M_col[ki] = m_new;
+        ov += cort_work[off_Aq + q_off + ki] * m_new;
+        dmsq_col += dm * dm;
+      }
+      cort_work[off_o + v_off] = ov;
+    }
+    if (write_sout) {
+      sh_s[iv] = (iv < pc.dv) ? dmsq_col : 0.0;
+      barrier();
+      for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (iv < st) sh_s[iv] += sh_s[iv + st];
+        barrier();
+      }
+      if (iv == 0u) s_out[pc.s_base + ks * total_bnh + bnh] = sqrt(sh_s[0] + 1e-12);
+    }
+  }
+  if (iv < pc.dv) {
+    uint mf_end = pc.ks_or_K * m_stride + m_base;
+    for (uint ki = 0u; ki < pc.dk; ++ki) {
+      M_fix[mf_end + ki * pc.dv] = M_col[ki];
+      M_cur[m_base + ki * pc.dv] = M_col[ki];
+    }
+  }
+}

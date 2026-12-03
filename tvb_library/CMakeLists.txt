@@ -9,6 +9,7 @@ project(tvb_library LANGUAGES NONE)
 option(TVB_CPP_BUILD_EXTENSION "Build the _cpp C++ extension" ON)
 option(TVB_CPP_BUILD_TESTS "Build standalone pure-C++ unit tests via CTest" OFF)
 option(TVB_CPP_SANITIZERS "Enable ASan/UBSan on tvb_unit_tests" OFF)
+option(TVB_CPP_TRAIN "Build the standalone _cpp_train differentiable Brain-IR extension" ON)
 
 # Gate -march=native behind SKBUILD_STATE: local editable builds optimize for
 # the build host CPU by default; wheel/CI/non-editable builds stay portable.
@@ -698,6 +699,99 @@ install(TARGETS _cpp
   LIBRARY DESTINATION tvb/simulator/backend/cpp
   NAMELINK_SKIP
 )
+
+# ---------------------------------------------------------------------------
+# Standalone sibling extension: _cpp_train (cpu-openmp / vulkan / metal stub)
+# ---------------------------------------------------------------------------
+if(TVB_CPP_TRAIN AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND NOT Python_VERSION VERSION_LESS 3.12)
+  find_package(OpenMP QUIET)
+  nanobind_add_module(
+    _cpp_train
+    STABLE_ABI NB_STATIC NOMINSIZE
+    tvb/simulator/backend/cpp/src/nb_train.cpp
+  )
+  set_target_properties(_cpp_train PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    LIBRARY_OUTPUT_DIRECTORY tvb/simulator/backend/cpp
+  )
+  target_link_libraries(_cpp_train PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(_cpp_train PRIVATE OpenMP::OpenMP_CXX)
+  elseif(APPLE)
+    find_path(_tvb_libomp_include omp.h
+      PATHS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include
+      NO_DEFAULT_PATH
+    )
+    find_library(_tvb_libomp_lib NAMES omp
+      PATHS /opt/homebrew/opt/libomp/lib /usr/local/opt/libomp/lib
+      NO_DEFAULT_PATH
+    )
+    if(_tvb_libomp_include AND _tvb_libomp_lib)
+      target_compile_options(_cpp_train PRIVATE -Xpreprocessor -fopenmp)
+      target_include_directories(_cpp_train PRIVATE "${_tvb_libomp_include}")
+      target_link_libraries(_cpp_train PRIVATE "${_tvb_libomp_lib}")
+    endif()
+  endif()
+  if(NOT MSVC)
+    include(CheckCXXCompilerFlag)
+    target_compile_options(_cpp_train PRIVATE
+      -O3 -funroll-loops -ffp-contract=off -Wno-unknown-pragmas
+    )
+    check_cxx_compiler_flag("-fopenmp-simd" _tvb_trn_has_omp_simd)
+    if(_tvb_trn_has_omp_simd)
+      target_compile_options(_cpp_train PRIVATE -fopenmp-simd)
+    endif()
+    if(_tvb_is_x86_64 AND (TVB_CPP_MULTI_ISA OR TVB_CPP_NATIVE_ARCH) AND NOT CMAKE_CROSSCOMPILING)
+      check_cxx_compiler_flag("-mavx2" _tvb_trn_has_avx2)
+      check_cxx_compiler_flag("-mfma" _tvb_trn_has_fma)
+      check_cxx_compiler_flag("-mbmi2" _tvb_trn_has_bmi2)
+      check_cxx_compiler_flag("-mf16c" _tvb_trn_has_f16c)
+      if(_tvb_trn_has_avx2)
+        target_compile_options(_cpp_train PRIVATE -mavx2)
+      endif()
+      if(_tvb_trn_has_fma)
+        target_compile_options(_cpp_train PRIVATE -mfma)
+      endif()
+      if(_tvb_trn_has_bmi2)
+        target_compile_options(_cpp_train PRIVATE -mbmi -mbmi2)
+      endif()
+      if(_tvb_trn_has_f16c)
+        target_compile_options(_cpp_train PRIVATE -mf16c)
+      endif()
+    endif()
+  else()
+    target_compile_options(_cpp_train PRIVATE /O2 /fp:precise /wd4068)
+    if(_tvb_is_x86_64 AND (TVB_CPP_MULTI_ISA OR TVB_CPP_NATIVE_ARCH) AND NOT CMAKE_CROSSCOMPILING)
+      target_compile_options(_cpp_train PRIVATE /arch:AVX2)
+    endif()
+  endif()
+
+  set(_tvb_trn_headers)
+  foreach(_t_hdr
+    tvb/simulator/backend/cpp/src/tvb_trn_vk_api.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_vk_shaders.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_ir.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_cpu_omp.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_vulkan.hpp
+  )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_t_hdr}")
+      list(APPEND _tvb_trn_headers "${CMAKE_CURRENT_SOURCE_DIR}/${_t_hdr}")
+    endif()
+  endforeach()
+  if(_tvb_trn_headers)
+    target_sources(_cpp_train PRIVATE ${_tvb_trn_headers})
+    set_source_files_properties(
+      tvb/simulator/backend/cpp/src/nb_train.cpp
+      PROPERTIES OBJECT_DEPENDS "${_tvb_trn_headers}"
+    )
+  endif()
+
+  install(TARGETS _cpp_train
+    LIBRARY DESTINATION tvb/simulator/backend/cpp
+    NAMELINK_SKIP
+  )
+endif()
 endif()  # NOT _tvb_skip_extension
 
 # ---------------------------------------------------------------------------

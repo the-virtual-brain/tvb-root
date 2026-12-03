@@ -1,0 +1,121 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer BufParams { float params[]; };
+layout(std430, set = 0, binding = 1) buffer BufGrads { float grads[]; };
+layout(std430, set = 0, binding = 2) buffer BufMAdam { float m_adam[]; };
+layout(std430, set = 0, binding = 3) buffer BufVAdam { float v_adam[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BufSensGrads { float sens_b_grads[]; };
+// norm_partials[0..255]: wg sum-of-sq; norm_partials[256]: computed gscale; norm_partials[257]: total_norm
+layout(std430, set = 0, binding = 5) buffer BufNormPartials { float norm_partials[]; };
+// slot_meta[s * 4 + ...]: [0]=p_off, [1]=g_off, [2]=nelem, [3]=sb_off (0xFFFFFFFFu if not in sens_b_grads)
+layout(std430, set = 0, binding = 6) readonly buffer BufSlotMeta { uint slot_meta[]; };
+
+layout(push_constant) uniform PC {
+  uint mode;          // 0: reduce sens_b_grads -> grads, 1: partial norm sq, 2: compute gscale, 3: adam step
+  uint B;
+  uint n_tr_slots;
+  uint sens_stride;
+  uint total_grad_floats;
+  uint num_norm_wg;
+  float lr;
+  float grad_clip;
+  float inv_bc1;
+  float inv_bc2;
+} pc;
+
+shared float sh_sq[256];
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint lid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+
+  // Mode 0: deterministic batch reduction of sens_b_grads into grads
+  if (pc.mode == 0u) {
+    if (gid >= pc.sens_stride) return;
+    // Map gid in sens_b_grads -> target g_off in grads using slot_meta
+    uint dst_off = 0xFFFFFFFFu;
+    for (uint s = 0u; s < pc.n_tr_slots; ++s) {
+      uint sb_off = slot_meta[s * 4u + 3u];
+      if (sb_off == 0xFFFFFFFFu) continue;
+      uint nelem = slot_meta[s * 4u + 2u];
+      if (gid >= sb_off && gid < sb_off + nelem) {
+        dst_off = slot_meta[s * 4u + 1u] + (gid - sb_off);
+        break;
+      }
+    }
+    if (dst_off == 0xFFFFFFFFu) return;
+    float acc = 0.0;
+    for (uint b = 0u; b < pc.B; ++b) {
+      acc += sens_b_grads[b * pc.sens_stride + gid];
+    }
+    grads[dst_off] += acc;
+    return;
+  }
+
+  // Mode 1: partial sum of squares over grads[0..total_grad_floats-1]
+  if (pc.mode == 1u) {
+    if (wg >= pc.num_norm_wg) return;
+    float lsq = 0.0;
+    uint stride = pc.num_norm_wg * 256u;
+    for (uint i = gid; i < pc.total_grad_floats; i += stride) {
+      float g = grads[i];
+      lsq += g * g;
+    }
+    sh_sq[lid] = lsq;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+      if (lid < st) sh_sq[lid] += sh_sq[lid + st];
+      barrier();
+    }
+    if (lid == 0u) norm_partials[wg] = sh_sq[0];
+    return;
+  }
+
+  // Mode 2: single workgroup reduces norm_partials[0..num_norm_wg-1] -> gscale
+  if (pc.mode == 2u) {
+    if (wg > 0u) return;
+    sh_sq[lid] = (lid < pc.num_norm_wg) ? norm_partials[lid] : 0.0;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+      if (lid < st) sh_sq[lid] += sh_sq[lid + st];
+      barrier();
+    }
+    if (lid == 0u) {
+      float nrm = sqrt(sh_sq[0]);
+      float gs = (nrm > pc.grad_clip) ? (pc.grad_clip / (nrm + 1e-6)) : 1.0;
+      norm_partials[256] = gs;
+      norm_partials[257] = nrm;
+    }
+    return;
+  }
+
+  // Mode 3: clipped Adam update over all trainable parameters
+  if (gid >= pc.total_grad_floats) return;
+  uint p_off = 0xFFFFFFFFu;
+  uint g_off = 0u;
+  uint nelem = 0u;
+  for (uint s = 0u; s < pc.n_tr_slots; ++s) {
+    uint go = slot_meta[s * 4u + 1u];
+    uint ne = slot_meta[s * 4u + 2u];
+    if (gid >= go && gid < go + ne) {
+      p_off = slot_meta[s * 4u + 0u];
+      g_off = go;
+      nelem = ne;
+      break;
+    }
+  }
+  if (p_off == 0xFFFFFFFFu) return;
+
+  float gs = norm_partials[256];
+  float gi = grads[gid] * gs;
+  float mi = 0.9 * m_adam[gid] + 0.1 * gi;
+  float vi = 0.999 * v_adam[gid] + 0.001 * gi * gi;
+  m_adam[gid] = mi;
+  v_adam[gid] = vi;
+  float mh = mi * pc.inv_bc1;
+  float vh = vi * pc.inv_bc2;
+  uint local_i = gid - g_off;
+  params[p_off + local_i] -= pc.lr * mh / (sqrt(vh) + 1e-8);
+}
