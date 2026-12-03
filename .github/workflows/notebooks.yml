@@ -22,7 +22,7 @@ jobs:
       - name: install tools and dependencies
         run: |
           python3 -m pip install --upgrade setuptools pip wheel
-          python3 -m pip install scikit-build
+          python3 -m pip install "scikit-build-core>=0.10" "nanobind>=2.0" "cmake>=3.24" ninja
           python3 -m pip install cryptography
           python3 -m pip install lockfile
           python3 -m pip install --no-build-isolation syncrypto
@@ -38,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           cd tvb_build
-          cmd /k "install_full_tvb.bat"
+          cmd /c "install_full_tvb.bat"
 
       - name: cache data
         id: cache-data

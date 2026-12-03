@@ -458,7 +458,7 @@ class LarterBreakspear(Model):
             ("QZ", "0.5 * QZ_max * (1.0 + math.tanh((Z - ZT) / d_Z))"),
             # lc_0 = local_coupling * QV
             # NOTE: local_coupling is omitted from state_variable_dfuns because
-            # the hybrid backend does not current pass it to the dfun.  When
+            # the mosaic/C++ backend does not currently pass it to the dfun.  When
             # support is added, QV in the V expression should become (QV + lc_0)
             # in both the Ca-current and Na-current terms.  See np dfun for ref.
         ],
@@ -468,7 +468,7 @@ class LarterBreakspear(Model):
         label="Drift functions for numba codegen",
         default={
             # NOTE: local_coupling (lc_0 = local_coupling * QV) is omitted from
-            # the V expression.  When the hybrid backend supports local_coupling,
+            # the V expression.  When the mosaic/C++ backend supports local_coupling,
             # replace QV with (QV + lc_0) in the two (1 - C) terms below.
             "V": (
                 "t_scale * (-(gCa + (1.0 - C) * rNMDA * aee * QV + C * rNMDA * aee * Coupling_Term) * m_Ca * (V - VCa)"

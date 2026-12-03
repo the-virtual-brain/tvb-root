@@ -305,7 +305,7 @@ class EpileptorRestingState(ModelNumbaDfun):
         label=":math:`modification`",
         default=numpy.array([False]),
         doc="When modification is True, then use nonlinear influence on z. "
-             "The default value is False. Not supported by the hybrid codegen path.",
+             "The default value is False. Not supported by the C++ codegen path.",
     )
 
     coupling_terms = Final(
@@ -324,7 +324,7 @@ class EpileptorRestingState(ModelNumbaDfun):
         default={
             # NOTE: local_coupling terms present in the numpy/numba dfuns (Iext += local_coupling * y[0],
             # lc_1 = local_coupling * y[6]) are omitted from x1 and x_rs here. This is intentional:
-            # local_coupling is deprecated for the hybrid codegen path. The hybrid backend handles
+            # local_coupling is deprecated for the C++ codegen path. The mosaic/C++ backend handles
             # local coupling separately via projection weights.
             "x1": "tt * (y1 - z + Iext + Kvf * Coupling_Term_x1 + ((-a * x1**2 + b * x1) if x1 < 0.0 else (slope - x2 + 0.6 * (z - 4.0)**2)) * x1)",
             "y1": "tt * (c - d * x1**2 - y1)",

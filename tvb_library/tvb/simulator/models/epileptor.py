@@ -323,7 +323,7 @@ class Epileptor(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default="a b c d r x0 Iext slope Iext2 tau aa bb Kvf Kf Ks tt".split(),
+        default="a b c d r x0 Iext slope Iext2 tau aa bb Kvf Kf Ks tt modification".split(),
     )
 
     dfun_intermediates = Final(
@@ -337,7 +337,11 @@ class Epileptor(ModelNumbaDfun):
                 "zterm",
                 "(nb.float32(-0.1) * z**7) if z < nb.float32(0.0) else nb.float32(0.0)",
             ),
-            ("h", "nb.float32(4.0) * (x1 - x0) + zterm"),
+            (
+                "h",
+                "(x0 + nb.float32(3.0) / (nb.float32(1.0) + exp(-(x1 + nb.float32(0.5)) / nb.float32(0.1)))) "
+                "if modification > nb.float32(0.5) else (nb.float32(4.0) * (x1 - x0) + zterm)",
+            ),
             (
                 "f2",
                 "nb.float32(0.0) if x2 < nb.float32(-0.25) else aa * (x2 + nb.float32(0.25))",
@@ -609,7 +613,7 @@ class Epileptor2D(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default="a b c d r x0 Iext slope Kvf Ks tt".split(),
+        default="a b c d r x0 Iext slope Kvf Ks tt modification".split(),
     )
 
     dfun_intermediates = Final(
@@ -623,9 +627,11 @@ class Epileptor2D(ModelNumbaDfun):
                 "zterm",
                 "(nb.float32(-0.1) * z**7) if z < nb.float32(0.0) else nb.float32(0.0)",
             ),
-            # NOTE: h encodes only the non-modification case; modification=True is
-            # not supported by the hybrid codegen path (see nb_hybrid.py guard).
-            ("h", "nb.float32(4.0) * (x1 - x0) + zterm"),
+            (
+                "h",
+                "(x0 + nb.float32(3.0) / (nb.float32(1.0) + exp(-(x1 + nb.float32(0.5)) / nb.float32(0.1)))) "
+                "if modification > nb.float32(0.5) else (nb.float32(4.0) * (x1 - x0) + zterm)",
+            ),
         ],
     )
 

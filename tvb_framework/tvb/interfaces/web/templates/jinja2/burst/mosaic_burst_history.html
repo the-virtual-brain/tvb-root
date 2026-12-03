@@ -1,0 +1,14 @@
+<div>
+    <h4>History</h4>
+    <a href="#" title="Prepare a new mosaic simulation " class="column-control action action-big-new"
+       onclick="resetToNewMosaicSimulator();">New</a>
+
+    <ul class="burst-list" id="mosaic-burst-history">
+        {% for burst in burst_list %}
+            <li class="burst {{ 'burst-started' if burst.status == 'running' else 'burst-canceled' if burst.status == 'canceled' else 'burst-error' if burst.status == 'error' else 'burst-finished' }}"
+                id='mosaic_burst_id_{{ burst.id }}'>
+                <a href="#" title="Load this mosaic simulation">{{ burst.name }}</a>
+            </li>
+        {% endfor %}
+    </ul>
+</div>

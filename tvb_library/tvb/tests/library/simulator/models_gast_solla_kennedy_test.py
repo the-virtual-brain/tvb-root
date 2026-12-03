@@ -146,7 +146,7 @@ class TestGastSollaKennedy(BaseTestCase):
         ic = numpy.repeat(x0.reshape(8, 1, 1), n_nodes, axis=1)
         initial_conditions = ic.reshape((1, 8, n_nodes, 1))
 
-        sim = simulator.Simulator()
+        sim = simulator.Simulator(backend="python")
         sim.model = model
         sim.connectivity = conn
         sim.coupling = coupling.Linear(a=numpy.array([0.0]))

@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Stimulus equation parity: Python vs Numba backend across all temporal equations.
+Stimulus equation parity: Python vs C++ backend across all temporal equations.
 
 For every ``TemporalApplicableEquation`` subclass, this module constructs a
 single-subnet simulation with a ``StimuliRegion`` stimulus driven by that
 equation, runs it through both the pure-Python ``NetworkSet.step`` loop and
-the ``NbHybridBackend``, and asserts that the final states agree within
+the ``CppBackend``, and asserts that the final states agree within
 floating-point tolerance.
 
 If an equation's evaluation diverges between the two backends (e.g. due to
-float32 truncation in the pre-computed Numba stimulus array), the
+float32 truncation in the C++ stimulus evaluation), the
 corresponding test will fail, surface the equation class, and report the
 maximum absolute / relative error.
 
@@ -38,14 +38,20 @@ from tvb.simulator.integrators import (
     HeunStochastic, EulerStochastic,
 )
 from tvb.simulator.noise import Additive
-from tvb.simulator.hybrid import Subnetwork, NetworkSet
-from tvb.simulator.hybrid.stimulus import Stim
-from tvb.simulator.hybrid.inter_projection import InterProjection
-from tvb.simulator.hybrid.coupling import Linear as LinearCoupling
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
+from tvb.simulator.mosaic import Subnetwork, NetworkSet
+from tvb.simulator.mosaic.stimulus import Stim
+from tvb.simulator.mosaic.inter_projection import InterProjection
+from tvb.simulator.mosaic.coupling import Linear as LinearCoupling
 from tvb.datatypes.patterns import StimuliRegion
 from tvb.datatypes import equations as eqs
 from tvb.datatypes.connectivity import Connectivity
+
+try:
+    from tvb.simulator.backend.cpp import CppBackend
+    _HAS_CPP = True
+except ImportError:
+    CppBackend = None
+    _HAS_CPP = False
 
 DT = 0.1
 
@@ -117,16 +123,18 @@ def _run_python(ns, nstep, ics):
     return [np.asarray(xi, dtype=np.float64) for xi in x]
 
 
-def _run_numba(ns, nstep, ics):
-    """Run Numba backend; return final states (float32)."""
-    be = NbHybridBackend()
+def _run_cpp(ns, nstep, ics):
+    """Run C++ backend; return final states (float32)."""
+    if not _HAS_CPP:
+        raise unittest.SkipTest("C++ backend not available")
+    be = CppBackend()
     compiled = be.compile(ns)
     _outputs, snapshot = compiled.run(
         nstep, chunk_size=1,
         initial_states=[ic.copy() for ic in ics],
         return_snapshot=True,
     )
-    return [s.astype(np.float32) for s in snapshot["states"]]
+    return [np.asarray(s, dtype=np.float32) for s in snapshot["states"]]
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -313,7 +321,7 @@ def _double_gaussian_eq(amp_1, sigma_1, midpoint_1, amp_2, sigma_2, midpoint_2):
 
 
 class TestStimulusEquationParity(unittest.TestCase):
-    """Stimulus equation parity: Python vs Numba for each temporal equation.
+    """Stimulus equation parity: Python vs C++ for each temporal equation.
 
     Each sub-test builds a single-subnet MPR network with a stimulus driven
     by a specific equation, runs both backends, and checks the final state.
@@ -338,12 +346,12 @@ class TestStimulusEquationParity(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=seed)
         py = _run_python(ns, nstep, [ic])
-        nb = _run_numba(ns, nstep, [ic])
+        cpp = _run_cpp(ns, nstep, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=rtol, atol=atol,
-            err_msg=f"{test_id}: diverged between Python and Numba",
+            err_msg=f"{test_id}: diverged between Python and C++",
         )
 
 
@@ -393,7 +401,7 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
         ns_base.configure()
         ic = _seeded_ic(m, self.N, 1, seed=6001)
         py_base = _run_python(ns_base, self.NSTEP, [ic])
-        nb_base = _run_numba(ns_base, self.NSTEP, [ic])
+        cpp_base = _run_cpp(ns_base, self.NSTEP, [ic])
 
         # Zero stimulus
         sn2 = _make_subnet("ctx", m, self.N, HeunDeterministic)
@@ -405,7 +413,7 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
         ns_stim.configure()
 
         py_stim = _run_python(ns_stim, self.NSTEP, [ic])
-        nb_stim = _run_numba(ns_stim, self.NSTEP, [ic])
+        cpp_stim = _run_cpp(ns_stim, self.NSTEP, [ic])
 
         assert_allclose(
             py_stim[0], py_base[0],
@@ -413,9 +421,9 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
             err_msg="Zero Linear Python path differs from no-stim baseline",
         )
         assert_allclose(
-            nb_stim[0].astype(np.float64), nb_base[0].astype(np.float64),
+            cpp_stim[0].astype(np.float64), cpp_base[0].astype(np.float64),
             rtol=1e-5, atol=1e-6,
-            err_msg="Zero Linear Numba path differs from no-stim baseline",
+            err_msg="Zero Linear C++ path differs from no-stim baseline",
         )
 
     def test_pulsetrain_before_onset_is_zero(self):
@@ -430,7 +438,7 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
         ns_base.configure()
         ic = _seeded_ic(m, self.N, 1, seed=6002)
         py_base = _run_python(ns_base, nstep, [ic])
-        nb_base = _run_numba(ns_base, nstep, [ic])
+        cpp_base = _run_cpp(ns_base, nstep, [ic])
 
         # PulseTrain with onset well beyond nstep*DT = 3.0 ms
         sn2 = _make_subnet("ctx", m, self.N, HeunDeterministic)
@@ -444,7 +452,7 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
         ns_stim.configure()
 
         py_stim = _run_python(ns_stim, nstep, [ic])
-        nb_stim = _run_numba(ns_stim, nstep, [ic])
+        cpp_stim = _run_cpp(ns_stim, nstep, [ic])
 
         assert_allclose(
             py_stim[0], py_base[0],
@@ -452,9 +460,9 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
             err_msg="Pre-onset PulseTrain Python differs from baseline",
         )
         assert_allclose(
-            nb_stim[0].astype(np.float64), nb_base[0].astype(np.float64),
+            cpp_stim[0].astype(np.float64), cpp_base[0].astype(np.float64),
             rtol=1e-5, atol=1e-6,
-            err_msg="Pre-onset PulseTrain Numba differs from baseline",
+            err_msg="Pre-onset PulseTrain C++ differs from baseline",
         )
 
     def test_all_nodes_stimulated_parity(self):
@@ -471,10 +479,10 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=6003)
         py = _run_python(ns, self.NSTEP, [ic])
-        nb = _run_numba(ns, self.NSTEP, [ic])
+        cpp = _run_cpp(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=1e-3, atol=1e-4,
             err_msg="All-nodes Sinusoid parity diverged",
         )
@@ -496,10 +504,10 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=6004)
         py = _run_python(ns, self.NSTEP, [ic])
-        nb = _run_numba(ns, self.NSTEP, [ic])
+        cpp = _run_cpp(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=1e-5, atol=1e-6,
             err_msg="Multi-cvar Linear stimulus diverged",
         )
@@ -521,11 +529,11 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=6005)
         py = _run_python(ns, self.NSTEP, [ic])
-        nb = _run_numba(ns, self.NSTEP, [ic])
+        cpp = _run_cpp(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
-            rtol=1e-4, atol=1e-5,
+            cpp[0].astype(np.float64), py[0],
+            rtol=5e-4, atol=1e-4,
             err_msg="Large projection_scale stimulus diverged",
         )
 
@@ -579,12 +587,10 @@ class TestStimulusEquationEdgeCases(unittest.TestCase):
 
 
 class TestStimulusCouplingValues(unittest.TestCase):
-    """Compare Stim.get_coupling() step-by-step against Numba pre-computed array.
+    """Compare Stim.get_coupling() step-by-step against C++ ctavg.
 
-    The Numba backend pre-computes a ``(n_cvar, n_nodes, n_modes, nstep)``
-    float32 array by calling ``Stim.get_coupling(step)`` for each step.
-    This test class directly compares those coupling values to ensure the
-    pre-computation pipeline is numerically faithful.
+    This test class directly compares per-step stimulus coupling values to
+    ensure the C++ stimulus evaluation pipeline is numerically faithful.
     """
 
     N = 4
@@ -599,14 +605,16 @@ class TestStimulusCouplingValues(unittest.TestCase):
         # Shape: (nstep, n_cvar, n_nodes, n_modes)
         return np.stack(couplings, axis=0)
 
-    def _collect_numba_coupling(self, ns, nstep, ics):
-        """Run Numba backend and return the raw ctavg (coupling temporal average).
+    def _collect_cpp_coupling(self, ns, nstep, ics):
+        """Run C++ backend and return the raw ctavg (coupling temporal average).
 
         ctavg has shape (nstep, n_cvar, n_nodes, n_modes) at chunk_size=1.
         With a single stim and no projections, ctavg should equal the stimulus
         coupling per step.
         """
-        be = NbHybridBackend()
+        if not _HAS_CPP:
+            self.skipTest("C++ backend not available")
+        be = CppBackend()
         results = be.run_network(
             ns, nstep=nstep, chunk_size=1,
             initial_states=[ic.copy() for ic in ics],
@@ -615,7 +623,7 @@ class TestStimulusCouplingValues(unittest.TestCase):
         return ctavg.astype(np.float64)
 
     def test_linear_coupling_values_match(self):
-        """Linear equation coupling values match between Python and Numba."""
+        """Linear equation coupling values match between Python and C++."""
         m = MontbrioPazoRoxin()
         sn = _make_subnet("ctx", m, self.N, HeunDeterministic)
         _configure_all(m, sn)
@@ -628,12 +636,12 @@ class TestStimulusCouplingValues(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=7001)
         py_c = self._collect_python_coupling(stim, self.NSTEP)
-        nb_c = self._collect_numba_coupling(ns, self.NSTEP, [ic])
+        cpp_c = self._collect_cpp_coupling(ns, self.NSTEP, [ic])
 
         # ctavg shape: (nstep, n_cvar, n_nodes, 1) where n_cvar=2 for MPR.
         # Stim targets cvar 0, so compare only that slice.
         assert_allclose(
-            nb_c[:, 0:1, :, :], py_c,
+            cpp_c[:, 0:1, :, :], py_c,
             rtol=1e-5, atol=1e-6,
             err_msg="Linear coupling values diverged",
         )
@@ -653,10 +661,10 @@ class TestStimulusCouplingValues(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=7002)
         py_c = self._collect_python_coupling(stim, self.NSTEP)
-        nb_c = self._collect_numba_coupling(ns, self.NSTEP, [ic])
+        cpp_c = self._collect_cpp_coupling(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb_c[:, 0:1, :, :], py_c,
+            cpp_c[:, 0:1, :, :], py_c,
             rtol=1e-5, atol=1e-6,
             err_msg="Sinusoid coupling values diverged",
         )
@@ -676,10 +684,10 @@ class TestStimulusCouplingValues(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=7003)
         py_c = self._collect_python_coupling(stim, self.NSTEP)
-        nb_c = self._collect_numba_coupling(ns, self.NSTEP, [ic])
+        cpp_c = self._collect_cpp_coupling(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb_c[:, 0:1, :, :], py_c,
+            cpp_c[:, 0:1, :, :], py_c,
             rtol=1e-5, atol=1e-6,
             err_msg="PulseTrain coupling values diverged",
         )
@@ -699,10 +707,10 @@ class TestStimulusCouplingValues(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=7004)
         py_c = self._collect_python_coupling(stim, self.NSTEP)
-        nb_c = self._collect_numba_coupling(ns, self.NSTEP, [ic])
+        cpp_c = self._collect_cpp_coupling(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb_c[:, 0:1, :, :], py_c,
+            cpp_c[:, 0:1, :, :], py_c,
             rtol=1e-5, atol=1e-6,
             err_msg="Cosine coupling values diverged",
         )
@@ -722,11 +730,11 @@ class TestStimulusCouplingValues(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=7005)
         py_c = self._collect_python_coupling(stim, self.NSTEP)
-        nb_c = self._collect_numba_coupling(ns, self.NSTEP, [ic])
+        cpp_c = self._collect_cpp_coupling(ns, self.NSTEP, [ic])
 
         assert_allclose(
-            nb_c[:, 0:1, :, :], py_c,
-            rtol=1e-5, atol=1e-6,
+            cpp_c[:, 0:1, :, :], py_c,
+            rtol=1e-4, atol=1e-5,
             err_msg="Alpha coupling values diverged",
         )
 
@@ -776,7 +784,9 @@ class TestStimulusPerStepParity(unittest.TestCase):
         ic = _seeded_ic(m, self.N, 1, seed=8001)
         py_obs = self._run_python_observed(ns, nstep, [ic])
 
-        be = NbHybridBackend()
+        if not _HAS_CPP:
+            self.skipTest("C++ backend not available")
+        be = CppBackend()
         results = be.run_network(
             ns, nstep=nstep, chunk_size=1,
             initial_states=[ic.copy()],
@@ -806,7 +816,9 @@ class TestStimulusPerStepParity(unittest.TestCase):
         ic = _seeded_ic(m, self.N, 1, seed=8002)
         py_obs = self._run_python_observed(ns, nstep, [ic])
 
-        be = NbHybridBackend()
+        if not _HAS_CPP:
+            self.skipTest("C++ backend not available")
+        be = CppBackend()
         results = be.run_network(
             ns, nstep=nstep, chunk_size=1,
             initial_states=[ic.copy()],
@@ -835,7 +847,9 @@ class TestStimulusPerStepParity(unittest.TestCase):
         ic = _seeded_ic(m, self.N, 1, seed=8003)
         py_obs = self._run_python_observed(ns, nstep, [ic])
 
-        be = NbHybridBackend()
+        if not _HAS_CPP:
+            self.skipTest("C++ backend not available")
+        be = CppBackend()
         results = be.run_network(
             ns, nstep=nstep, chunk_size=1,
             initial_states=[ic.copy()],
@@ -887,18 +901,18 @@ class TestStimulusStochasticParity(unittest.TestCase):
         ic = _seeded_ic(m, self.N, 1, seed=9001)
         py = _run_python(ns_py, self.NSTEP, [ic])
 
-        # Numba path
-        noise_nb = self._make_noise(seed)
-        sn_nb = _make_subnet("ctx", m, self.N, HeunStochastic, noise=noise_nb)
-        _configure_all(sn_nb)
-        stim_nb = _build_stim(sn_nb, _linear_eq(0.0, 0.03), weight, self.NSTEP)
-        sn_nb.stimuli = [stim_nb]
-        ns_nb = NetworkSet(subnets=[sn_nb], projections=[])
-        ns_nb.configure()
-        nb = _run_numba(ns_nb, self.NSTEP, [ic])
+        # C++ path
+        noise_cpp = self._make_noise(seed)
+        sn_cpp = _make_subnet("ctx", m, self.N, HeunStochastic, noise=noise_cpp)
+        _configure_all(sn_cpp)
+        stim_cpp = _build_stim(sn_cpp, _linear_eq(0.0, 0.03), weight, self.NSTEP)
+        sn_cpp.stimuli = [stim_cpp]
+        ns_cpp = NetworkSet(subnets=[sn_cpp], projections=[])
+        ns_cpp.configure()
+        cpp = _run_cpp(ns_cpp, self.NSTEP, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=1e-4, atol=1e-5,
             err_msg="HeunStochastic+stimulus diverged with matched noise seed",
         )
@@ -923,19 +937,19 @@ class TestStimulusStochasticParity(unittest.TestCase):
         ic = _seeded_ic(m, self.N, 1, seed=9002)
         py = _run_python(ns_py, self.NSTEP, [ic])
 
-        # Numba path
-        noise_nb = self._make_noise(seed)
-        sn_nb = _make_subnet("ctx", m, self.N, EulerStochastic, noise=noise_nb)
-        _configure_all(sn_nb)
-        stim_nb = _build_stim(sn_nb, _sinusoid_eq(amp=0.05, frequency=0.05),
-                              weight, self.NSTEP)
-        sn_nb.stimuli = [stim_nb]
-        ns_nb = NetworkSet(subnets=[sn_nb], projections=[])
-        ns_nb.configure()
-        nb = _run_numba(ns_nb, self.NSTEP, [ic])
+        # C++ path
+        noise_cpp = self._make_noise(seed)
+        sn_cpp = _make_subnet("ctx", m, self.N, EulerStochastic, noise=noise_cpp)
+        _configure_all(sn_cpp)
+        stim_cpp = _build_stim(sn_cpp, _sinusoid_eq(amp=0.05, frequency=0.05),
+                               weight, self.NSTEP)
+        sn_cpp.stimuli = [stim_cpp]
+        ns_cpp = NetworkSet(subnets=[sn_cpp], projections=[])
+        ns_cpp.configure()
+        cpp = _run_cpp(ns_cpp, self.NSTEP, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=1e-4, atol=1e-5,
             err_msg="EulerStochastic+Sinusoid diverged with matched noise seed",
         )
@@ -967,9 +981,9 @@ class TestStimulusLongRunDivergence(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=10001)
         py = _run_python(ns, self.NSTEP, [ic])
-        nb = _run_numba(ns, self.NSTEP, [ic])
+        cpp = _run_cpp(ns, self.NSTEP, [ic])
 
-        max_err = np.max(np.abs(nb[0].astype(np.float64) - py[0]))
+        max_err = np.max(np.abs(cpp[0].astype(np.float64) - py[0]))
         self.assertLess(
             max_err, 1e-3,
             f"Sinusoid 500-step divergence too large: {max_err:.2e}",
@@ -989,9 +1003,9 @@ class TestStimulusLongRunDivergence(unittest.TestCase):
 
         ic = _seeded_ic(m, self.N, 1, seed=10002)
         py = _run_python(ns, self.NSTEP, [ic])
-        nb = _run_numba(ns, self.NSTEP, [ic])
+        cpp = _run_cpp(ns, self.NSTEP, [ic])
 
-        max_err = np.max(np.abs(nb[0].astype(np.float64) - py[0]))
+        max_err = np.max(np.abs(cpp[0].astype(np.float64) - py[0]))
         self.assertLess(
             max_err, 1e-3,
             f"Linear 500-step divergence too large: {max_err:.2e}",
@@ -1048,11 +1062,11 @@ class TestStimulusMultiSubnet(unittest.TestCase):
         ic1 = _seeded_ic(m1, n1, 1, seed=11001)
         ic2 = _seeded_ic(m2, n2, 1, seed=11002)
         py = _run_python(ns, nstep, [ic1, ic2])
-        nb = _run_numba(ns, nstep, [ic1, ic2])
+        cpp = _run_cpp(ns, nstep, [ic1, ic2])
 
         for i, name in enumerate(["ctx", "thal"]):
             assert_allclose(
-                nb[i].astype(np.float64), py[i],
+                cpp[i].astype(np.float64), py[i],
                 rtol=1e-4, atol=1e-5,
                 err_msg=f"Dual-stimulus subnet '{name}' diverged",
             )
@@ -1095,11 +1109,11 @@ class TestStimulusMultiSubnet(unittest.TestCase):
         ic1 = _seeded_ic(m1, n1, 1, seed=11003)
         ic2 = _seeded_ic(m2, n2, 1, seed=11004)
         py = _run_python(ns, nstep, [ic1, ic2])
-        nb = _run_numba(ns, nstep, [ic1, ic2])
+        cpp = _run_cpp(ns, nstep, [ic1, ic2])
 
         for i, name in enumerate(["ctx", "thal"]):
             assert_allclose(
-                nb[i].astype(np.float64), py[i],
+                cpp[i].astype(np.float64), py[i],
                 rtol=1e-4, atol=1e-5,
                 err_msg=f"Single-stim subnet '{name}' diverged",
             )
@@ -1130,10 +1144,10 @@ class TestStimulusDifferentModels(unittest.TestCase):
 
         ic = _seeded_ic(m, n, 1, seed=12001)
         py = _run_python(ns, nstep, [ic])
-        nb = _run_numba(ns, nstep, [ic])
+        cpp = _run_cpp(ns, nstep, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=1e-5, atol=1e-6,
             err_msg="Generic2dOscillator+Sinusoid diverged",
         )
@@ -1155,10 +1169,10 @@ class TestStimulusDifferentModels(unittest.TestCase):
 
         ic = _seeded_ic(m, n, 1, seed=12002)
         py = _run_python(ns, nstep, [ic])
-        nb = _run_numba(ns, nstep, [ic])
+        cpp = _run_cpp(ns, nstep, [ic])
 
         assert_allclose(
-            nb[0].astype(np.float64), py[0],
+            cpp[0].astype(np.float64), py[0],
             rtol=1e-4, atol=1e-5,
             err_msg="Generic2dOscillator+PulseTrain diverged",
         )

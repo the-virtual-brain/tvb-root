@@ -28,10 +28,12 @@ jobs:
           sudo apt install libbz2-dev libhdf5-serial-dev liblzo2-dev
           python3 -m pip install --upgrade setuptools pip wheel
           pip3 install --user --upgrade numpy
-          python3 -m pip install scikit-build pytest
+          python3 -m pip install "scikit-build-core>=0.10" "nanobind>=2.0" "cmake>=3.24" ninja pytest
           pip3 install --user --no-build-isolation tvb-gdist
           cd tvb_library
-          pip install -e . --user
+          # non-editable: ships the compiled extension; the editable
+          # rebuild hook needs nanobind/cmake at runtime
+          pip install . --user
 
       - name: cache data
         id: cache-data

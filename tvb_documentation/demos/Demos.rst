@@ -141,6 +141,15 @@ examples.
 .. _Interacting with TVBClient API importers: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/interacting_with_rest_api_launch_operations.ipynb
 .. _Launch BIDS derivatives importer: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/launching_bids_adapter.ipynb
 .. _Integrating with SIIBRA: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/siibra_tvb_api.ipynb
+.. _Simulate Mosaic Getting Started: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_getting_started.ipynb
+.. _Simulate Mosaic Stimuli and Advanced: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_stimuli_and_advanced.ipynb
+.. _Simulate Mosaic Stochastic and BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_stochastic_and_bold.ipynb
+.. _Simulate Mosaic Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_parameter_sweeps.ipynb
+.. _C++ SIMD Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_sweep.ipynb
+.. _Simulate Mosaic Multi-dt: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_multi_dt.ipynb
+.. _C++ Balloon-Windkessel BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_balloon_windkessel.ipynb
+.. _C++ Multi-Rate Balloon-Windkessel Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_multirate_bw_sweep.ipynb
+.. _Simulate Gast-Solla-Kennedy Resting State: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_gast_solla_kennedy_resting_state.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -394,6 +403,81 @@ Mouse
       :target: `Simulate for Mouse`_
 
       `Simulate for Mouse`_
+
+
+Mosaic Simulation
+-----------------
+
+.. figure:: figures/simulate_region_jansen_rit.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Simulate Mosaic Getting Started`_
+
+      `Simulate Mosaic Getting Started`_
+
+
+.. figure:: figures/stimuli.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Simulate Mosaic Stimuli and Advanced`_
+
+      `Simulate Mosaic Stimuli and Advanced`_
+
+
+.. figure:: figures/exploring_the_bold_monitor.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Simulate Mosaic Stochastic and BOLD`_
+
+      `Simulate Mosaic Stochastic and BOLD`_
+
+
+.. figure:: figures/integrators.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Simulate Mosaic Parameter Sweeps`_
+
+      `Simulate Mosaic Parameter Sweeps`_
+
+
+.. figure:: figures/integrators.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `C++ SIMD Parameter Sweeps`_
+
+      `C++ SIMD Parameter Sweeps`_
+
+
+.. figure:: figures/integrators.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Simulate Mosaic Multi-dt`_
+
+      `Simulate Mosaic Multi-dt`_
+
+
+.. figure:: figures/exploring_the_bold_monitor.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `C++ Balloon-Windkessel BOLD`_
+
+      `C++ Balloon-Windkessel BOLD`_
+
+
+.. figure:: figures/integrators.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `C++ Multi-Rate Balloon-Windkessel Sweeps`_
+
+      `C++ Multi-Rate Balloon-Windkessel Sweeps`_
+
+
+.. figure:: figures/Gast_2024_pnas_fig2.jpg
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Simulate Gast-Solla-Kennedy Resting State`_
+
+      `Simulate Gast-Solla-Kennedy Resting State`_
 
 
 

@@ -1,0 +1,116 @@
+#pragma once
+// Coupling functions (`cfun_post<W>`, `cfun_pre<W>`) and sparse delayed
+// projection (`proj<W>`) for TVB C++ backend.
+//
+// Pure C++17 header (no nanobind headers). Compiled into the single nb_ir.cpp
+// LTO translation unit.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "tvb_dfuns.hpp"
+
+namespace tvb {
+
+// ---- coupling functions ----------------------------------------------------
+// cfun params are (n_parm, W) float32: p[k*W + i] = parameter k of lane i.
+// ids: -1 passthrough, 0 Linear(post), 1 Scaling(post), 2 Sigmoidal(post),
+// 3 Difference(pre v0-xi, post a*gx), 4 Kuramoto(pre sin(v0-xi), post a*gx),
+// 5 HyperbolicTangent(pre, post id), 6 SigmoidalJansenRit(pre v0-v1, post a*gx)
+// 7 PreSigmoidal static (pre H*(Q+tanh(G*(P*v0-theta))), post id)
+
+template <int W> TVB_NOINLINE static void cfun_post(int id,
+                                              float *cx, const float *p) {
+  switch (id) {
+  case 0:  // Linear: a*gx + b
+#pragma omp simd
+    for (int i = 0; i < W; i++) cx[i] = p[0 * W + i] * cx[i] + p[1 * W + i];
+    break;
+  case 1:  // Scaling: a*gx
+#pragma omp simd
+    for (int i = 0; i < W; i++) cx[i] = p[0 * W + i] * cx[i];
+    break;
+  case 2:  // Sigmoidal: cmin + (cmax-cmin)/(1+exp(-a*(gx-midpoint)/sigma))
+#pragma omp simd
+    for (int i = 0; i < W; i++)
+      cx[i] = (float)((double)p[3 * W + i] +
+              ((double)p[4 * W + i] - (double)p[3 * W + i]) /
+                  (1.0 + exp(-(double)p[0 * W + i] *
+                             ((double)cx[i] - (double)p[2 * W + i]) /
+                             (double)p[1 * W + i])));
+    break;
+  case 3: case 6:  // Difference / SJR: a*gx
+#pragma omp simd
+    for (int i = 0; i < W; i++) cx[i] = p[0 * W + i] * cx[i];
+    break;
+  case 4:  // Kuramoto: a * inv_N * gx
+#pragma omp simd
+    for (int i = 0; i < W; i++) cx[i] = p[0 * W + i] * p[1 * W + i] * cx[i];
+    break;
+  case 5: case 7: case -1: default:  // identity post
+    break;
+  }
+}
+
+// per-edge pre transform of the source value(s) (v = src cvar values)
+template <int W>
+TVB_NOINLINE static void cfun_pre(int id, float *v,
+                                               const float *p,
+                                               const float *xi) {
+  switch (id) {
+  case 3:  // Difference: v0 - xi
+#pragma omp simd
+    for (int i = 0; i < W; i++) v[0 * W + i] = v[0 * W + i] - xi[i];
+    break;
+  case 4:  // Kuramoto: sin(v0 - xi)
+#pragma omp simd
+    for (int i = 0; i < W; i++)
+      v[0 * W + i] = (float)sin((double)v[0 * W + i] - (double)xi[i]);
+    break;
+  case 5:  // HyperbolicTangent: a*(1+tanh((b*v0-midpoint)/sigma))
+    for (int i = 0; i < W; i++)
+      // param order (MosaicLegacy attr map): a=0, midpoint=1, sigma=2, b=3
+      v[0 * W + i] = (float)((double)p[0 * W + i] *
+                     (1.0 + tanh(((double)p[3 * W + i] * (double)v[0 * W + i] -
+                                  (double)p[1 * W + i]) /
+                                 (double)p[2 * W + i])));
+    break;
+  case 6:  // SJR: cmin + (cmax-cmin)/(1+exp(r*(midpoint-(v0-v1))))
+    for (int i = 0; i < W; i++)
+      v[0 * W + i] = (float)((double)p[4 * W + i] +
+          ((double)p[5 * W + i] - (double)p[4 * W + i]) /
+              (1.0 + exp((double)p[2 * W + i] *
+                         ((double)p[6 * W + i] -
+                          ((double)v[0 * W + i] - (double)v[1 * W + i])))));
+    break;
+  case 7:  // PreSigmoidal static: H*(Q+tanh(G*(P*v0-theta)))
+    for (int i = 0; i < W; i++)
+      v[0 * W + i] = (float)((double)p[0 * W + i] *
+                     ((double)p[1 * W + i] +
+                      tanh((double)p[2 * W + i] *
+                           ((double)p[3 * W + i] * (double)v[0 * W + i] -
+                            (double)p[4 * W + i]))));
+    break;
+  case 8:  // SigmoidalJansenRit legacy: a*2e0/(1+exp(r*(v0 - x)))
+    for (int i = 0; i < W; i++)
+      v[0 * W + i] = (float)((double)p[0 * W + i] * 2.0 * (double)p[1 * W + i] /
+          (1.0 + exp((double)p[2 * W + i] *
+                     ((double)p[3 * W + i] - (double)v[0 * W + i]))));
+    break;
+  case 9:  // PreSigmoidal dynamic: H*(Q+tanh(G*(P*v0 - v1)))
+           // (v1 already replaced by the globalT per-mode mean when globalT)
+    for (int i = 0; i < W; i++)
+      v[0 * W + i] = (float)((double)p[0 * W + i] *
+                     ((double)p[1 * W + i] +
+                      tanh((double)p[2 * W + i] *
+                           ((double)p[3 * W + i] * (double)v[0 * W + i] -
+                            (double)v[1 * W + i]))));
+    break;
+  default: break;
+  }
+}
+
+}  // namespace tvb

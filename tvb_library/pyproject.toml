@@ -26,8 +26,25 @@
 
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+# scikit-build-core drives the whole tvb-library build: it collects the pure
+# Python `tvb` package tree AND compiles the nanobind C++ simulator
+# extension (tvb/simulator/backend/cpp/src/nb_ir.cpp) so a
+# single `pip install tvb-library` — editable, from a wheel, or from an sdist —
+# delivers the compiled backend.
+#
+# Published sdists bundle pre-generated dfungen C++ sources under `generated/`
+# (see `[tool.scikit-build.sdist] include` and CMakeLists.txt), and live
+# `dfungen.py --strict --only-supported` codegen runs with pure Python +
+# `numpy` only (zero `scipy`, `numba`, or `six` required at build time).
+# Both sdist installs and clean git-checkout `pip install ./tvb_library`
+# builds therefore succeed in isolated PEP 517 environments with only
+# `scikit-build-core`, `nanobind`, `numpy`, and a C++17 compiler.
+requires = [
+  "scikit-build-core>=0.10",
+  "nanobind>=2.0",
+  "numpy>=1.24",
+]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "tvb-library"
@@ -35,6 +52,9 @@ version = "3.0.0a1"
 description = "A package for performing whole brain simulations"
 readme = "README.rst"
 license = { file = "LICENSE" }
+# Pure-Python parts of tvb-library keep this Python floor; the compiled
+# C++ backend needs >= 3.12 (cp312 stable-ABI wheels) - see the
+# support matrix in tvb/simulator/backend/cpp/README.md.
 requires-python = ">=3.8"
 authors = [
     { name = "Marmaduke Woodman" },
@@ -67,6 +87,10 @@ classifiers = [
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    # The compiled C++ backend ships cp312-abi3 stable-ABI wheels, so
+    # 3.12 (and 3.13+, via the stable ABI) are the versions its wheels serve.
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
     "autopep8",
@@ -97,13 +121,105 @@ test = [
 Download = "https://github.com/the-virtual-brain/tvb-root"
 Homepage = "https://www.thevirtualbrain.org"
 
-[tool.hatch.version]
-path = "tvb/__init__.py"
+[tool.scikit-build]
+# Protect the configuration against future changes in scikit-build-core
+minimum-version = "build-system.requires"
+# Setuptools-style build caching in a local directory
+build-dir = "build/{wheel_tag}"
 
-[tool.hatch.build.targets.sdist]
+[tool.scikit-build.sdist]
+# Bundle pre-generated dfungen C++ sources into sdists when present (overrides
+# .gitignore's `generated/` entry) so isolated sdist installs do not need
+# scipy/numba/six at build time.
 include = [
-    "/tvb",
+    "generated/models_gen.cpp",
+    "generated/models_gen.json",
+    "generated/models_kernels_gen.hpp",
+    "generated/models_meta_gen.cpp",
+    "generated/models_manifest.json",
+]
+# Exclude pre-existing editable/inplace binaries, build caches, local
+# live-codegen outputs, backups, and internal milestone/review working
+# documents from sdists (matching at any package-tree depth via `**/backend/cpp/`
+# so dirty source checkouts cannot leak `.so`/`.pyd`/`.dylib`/`.bak` or internal
+# `.md` notes into sdists or pure-Python source copies during wheel builds),
+# while keeping `generated/models_*` included via `include` above when present
+# in release sdist builds.
+exclude = [
+    "_tvb_gen",
+    "_tvb_gen/**",
+    "build",
+    "build/**",
+    "CMakeCache.txt",
+    "CMakeFiles",
+    "CMakeFiles/**",
+    "cmake_install.cmake",
+    "compile_commands.json",
+    "build.ninja",
+    ".ninja*",
+    "editable_rebuild.lock",
+    "libnanobind*",
+    ".cmake",
+    ".cmake/**",
+    ".skbuild-info.json",
+    "**/backend/cpp/*.so",
+    "**/backend/cpp/*.pyd",
+    "**/backend/cpp/*.dylib",
+    "**/backend/cpp/*.bak",
+    "**/backend/cpp/ARCHITECTURE_SPEC.md",
+    "**/backend/cpp/arch-review.md",
+    "**/backend/cpp/M0_BASELINES.md",
+    "**/backend/cpp/M1_MODEL_INVENTORY.md",
+    "**/backend/cpp/M6_CHARACTERIZATION.md",
+    "**/backend/cpp/parity_audit.md",
 ]
 
-[tool.hatch.build.targets.wheel]
+[tool.scikit-build.wheel]
+# Pure-Python package tree collected into the wheel (hatchling's
+# `packages = ["tvb"]` equivalent); the compiled extension is added by the
+# CMake `install(TARGETS _cpp ...)` rule.
 packages = ["tvb"]
+# Exclude build artifacts and internal design/review/milestone working docs from wheels.
+# Note: `[tool.scikit-build.wheel] exclude` also filters files staged by CMake
+# `install(TARGETS _cpp ...)`, so compiled extension patterns (`*.so`/
+# `*.pyd`/`*.dylib`/`*.bak`) MUST live only in `[tool.scikit-build.sdist] exclude`
+# (which filters source-side package collection without deleting CMake outputs).
+exclude = [
+    "_tvb_gen",
+    "_tvb_gen/**",
+    "build",
+    "build/**",
+    "CMakeCache.txt",
+    "CMakeFiles",
+    "CMakeFiles/**",
+    "cmake_install.cmake",
+    "compile_commands.json",
+    "build.ninja",
+    ".ninja*",
+    "editable_rebuild.lock",
+    "libnanobind*",
+    ".cmake",
+    ".cmake/**",
+    ".skbuild-info.json",
+    "tvb/simulator/backend/cpp/ARCHITECTURE_SPEC.md",
+    "tvb/simulator/backend/cpp/arch-review.md",
+    "tvb/simulator/backend/cpp/M0_BASELINES.md",
+    "tvb/simulator/backend/cpp/M1_MODEL_INVENTORY.md",
+    "tvb/simulator/backend/cpp/M6_CHARACTERIZATION.md",
+    "tvb/simulator/backend/cpp/parity_audit.md",
+]
+# The compiled C++ extension targets the CPython 3.12 stable ABI
+# (nanobind stable ABI): one cp312-abi3 wheel serves CPython >= 3.12
+# (3.12/3.13/3.14+; it cannot load on <3.12). Decision not to widen to
+# cp310/cp311 is recorded in the C++ backend README ("Support matrix & wheel
+# policy") and the CI workflow comments (handoff item 7).
+py-api = "cp312"
+
+# In-place editable install: the extension is compiled straight into the
+# source tree (`tvb/simulator/backend/cpp/_cpp.abi3.so`).
+# `rebuild = false` by default so isolated `pip install -e .` does not fail on
+# subsequent imports after pip removes the ephemeral build env; opt in with
+# `-Ceditable.rebuild=true` when iterating on C++ with `--no-build-isolation`.
+[tool.scikit-build.editable]
+mode = "inplace"
+rebuild = false

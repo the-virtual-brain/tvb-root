@@ -1,0 +1,1227 @@
+name: cpp-backend
+
+# Branch-specific CI for the tvbkh development branch: build and test the
+# nanobind C++ simulator extension. Every workflow is enabled on tvbkh:
+# the full-tree "Test Py" run (build.yml) and the demo-notebook sweep
+# (notebooks.yml) also run here, and this job is the dedicated, attributable
+# C++ gate.
+
+on:
+  push:
+    branches:
+      - tvbkh
+      - master
+      - main
+  pull_request:
+    branches:
+      - tvbkh
+      - master
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: Build & test cpp backend (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build toolchain and test fixtures
+        # matplotlib runs the demo-notebook smoke step below; h5py runs H5 round-trip tests
+        run: pip install nanobind scikit-build-core numpy scipy numba six pytest cmake ninja tvb-data matplotlib h5py
+
+      - name: Build and run pure-C++ unit tests (CTest + ASan/UBSan)
+        run: |
+          cmake -S tvb_library -B build_ctest \
+            -DTVB_CPP_BUILD_EXTENSION=OFF \
+            -DTVB_CPP_BUILD_TESTS=ON \
+            -DTVB_CPP_SANITIZERS=ON
+          cmake --build build_ctest
+          ctest --test-dir build_ctest --output-on-failure
+
+      - name: Build and run pure-C++ IR unit tests (CTest + ThreadSanitizer)
+        run: |
+          cmake -S tvb_library -B build_ctest_tsan \
+            -DTVB_CPP_BUILD_EXTENSION=OFF \
+            -DTVB_CPP_BUILD_TESTS=ON \
+            -DTVB_CPP_SANITIZERS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build_ctest_tsan --target tvb_ir_unit_tests
+          ./build_ctest_tsan/tvb_ir_unit_tests
+
+      - name: Editable install of tvb-library (builds the extension)
+        working-directory: tvb_library
+        run: pip install -e . --no-build-isolation -Ceditable.rebuild=true
+
+      - name: Verify the extension imports and binds
+        run: |
+          python -c "import tvb.simulator.backend.cpp as tvb_cpp; import tvb.simulator.backend.cpp._cpp as m; print(m.__file__); assert m.__file__.endswith(('.so', '.pyd'))"
+
+      - name: Run core IR, models, coupling, stimuli/RNG, multi-dt, and simulator/mosaic suites
+        working-directory: tvb_library
+        run: |
+          python -m pytest tvb/tests/library/simulator/backend/test_cpp_ir_and_runner.py \
+                            tvb/tests/library/simulator/backend/test_cpp_models.py \
+                            tvb/tests/library/simulator/backend/test_cpp_coupling.py \
+                            tvb/tests/library/simulator/backend/test_cpp_stimuli_and_rng.py \
+                            tvb/tests/library/simulator/backend/test_cpp_multi_dt.py \
+                            tvb/tests/library/simulator/backend/test_mosaic_common.py \
+                            tvb/tests/library/simulator/mosaic/ \
+                            tvb/tests/library/simulator/backend/test_ux_improvements.py \
+                            tvb/tests/test_cerebellar_mf.py \
+                            -q -p no:cacheprovider
+
+      - name: Run codegen, packaging, and isolation tests
+        working-directory: tvb_library
+        run: |
+          python -m pytest tvb/tests/library/simulator/backend/test_cpp_codegen_and_packaging.py \
+                            -q -p no:cacheprovider
+
+      - name: Run surfaces, sweeps/features, and classic Simulator suites
+        working-directory: tvb_library
+        run: |
+          python -m pytest tvb/tests/library/simulator/backend/test_cpp_surfaces.py \
+                            tvb/tests/library/simulator/backend/test_cpp_sweeps_and_features.py \
+                            tvb/tests/library/simulator/backend/test_cpp_classic_simulator.py \
+                            -q -p no:cacheprovider
+
+      - name: Run framework H5 persistence & surface stimulus parity tests
+        run: |
+          python -m venv --system-site-packages "${{ runner.temp }}/h5-fw-venv"
+          "${{ runner.temp }}/h5-fw-venv/bin/pip" install \
+            cryptography kubernetes pyAesCrypt requests psutil simplejson docutils deprecated pydantic
+          PYTHONPATH="$GITHUB_WORKSPACE/tvb_library:$GITHUB_WORKSPACE/tvb_storage:$GITHUB_WORKSPACE/tvb_framework" \
+            "${{ runner.temp }}/h5-fw-venv/bin/python" -m pytest \
+            tvb_library/tvb/tests/library/simulator/backend/test_cpp_framework_h5_persistence.py \
+            -q -p no:cacheprovider
+
+      - name: Verify portable x86_64 multi-ISA object symbol hygiene (nm)
+        run: |
+          cmake -S tvb_library -B build_isa_hygiene \
+            -DTVB_CPP_BUILD_EXTENSION=OFF \
+            -DTVB_CPP_BUILD_TESTS=ON \
+            -DTVB_CPP_NATIVE_ARCH=OFF \
+            -DTVB_CPP_MULTI_ISA=ON
+          cmake --build build_isa_hygiene --target tvb_ir_unit_tests
+          python - <<'PY'
+          import glob
+          import subprocess
+
+          for isa in ("sse42", "avx2"):
+              objs = glob.glob(f"build_isa_hygiene/**/tvb_isa_{isa}.cpp.o", recursive=True)
+              assert objs, f"Missing object file for tvb_isa_{isa}.cpp"
+              out = subprocess.check_output(
+                  ["nm", "--defined-only", "--extern-only", objs[0]],
+                  text=True,
+              )
+              syms = [line.split()[-1] for line in out.splitlines() if line.strip()]
+              bad = [s for s in syms if not s.endswith(f"_{isa}")]
+              assert not bad, f"Unexpected external/weak symbols in tvb_isa_{isa}.cpp.o: {bad}"
+              print(f"Symbol hygiene OK for tvb_isa_{isa}.cpp.o ({len(syms)} symbols)")
+          PY
+
+      # The dedicated complete-window and Balloon-Windkessel suites. The broad
+      # "Test Py" workflow (build.yml) also runs them: it collects the whole
+      # tvb_library tree on 3.11/3.12/3.13, and the cpp modules are
+      # collection-ignored below 3.12. That coverage is
+      # incidental to a full-tree sweep, so name the modules explicitly here
+      # where the C++ monitor surfaces are gated.
+      - name: Run the complete-window and Balloon-Windkessel suites
+        working-directory: tvb_library
+        run: |
+          python -m pytest tvb/tests/library/simulator/backend/test_balloon_windkessel_reference.py \
+                            tvb/tests/library/simulator/backend/test_cpp_monitors_and_windows.py \
+                            tvb/tests/library/simulator/backend/test_cpp_balloon_windkessel.py \
+                            -q -p no:cacheprovider
+
+      # Bounded smoke check of the public regional BW demo. The script is the
+      # jupytext source of the paired notebook and carries its own assertions
+      # (midpoint grids, complete windows, no incomplete tail, zero-drive rest,
+      # finite regional response), so running it is the check.
+      - name: Run the public regional Balloon-Windkessel demo
+        run: python tvb_documentation/demos/cpp_balloon_windkessel.py
+
+      - name: Auto-rebuild smoke test (touch src/nb_ir.cpp, fresh import)
+        working-directory: tvb_library
+        run: |
+          touch tvb/simulator/backend/cpp/src/nb_ir.cpp
+          python -c "import tvb.simulator.backend.cpp; print('rebuilt + import OK')"
+
+      - name: Isolated editable install smoke test (default editable.rebuild=false)
+        run: |
+          mkdir -p "${{ runner.temp }}/ed-smoke-src"
+          git archive HEAD tvb_library | tar -x -C "${{ runner.temp }}/ed-smoke-src"
+          python -m venv "${{ runner.temp }}/ed-smoke-venv"
+          "${{ runner.temp }}/ed-smoke-venv/bin/pip" install -e "${{ runner.temp }}/ed-smoke-src/tvb_library"
+          "${{ runner.temp }}/ed-smoke-venv/bin/python" -c "import tvb.simulator.lab as lab; import tvb.simulator.backend.cpp._cpp as m; assert m.cpp_executor_supported(); print('isolated editable import OK:', lab.simulator.Simulator, m.__file__)"
+
+      - name: Build wheel (contains the compiled extension)
+        working-directory: tvb_library
+        run: |
+          pip wheel . --no-deps --no-build-isolation -w dist
+          python -c "import zipfile,glob; z=zipfile.ZipFile(glob.glob('dist/tvb_library*.whl')[0]); ext=[n for n in z.namelist() if n.endswith('.so')]; assert ext, 'extension missing from wheel'; print('wheel contains:', ext)"
+
+      # The permanent guarantee that a shipped wheel carries the build-time
+      # generated dfuns: install the wheel built above into a throwaway venv
+      # (nothing from the checkout on sys.path) and check the extension's
+      # built-in generic model table, then run a generic-route model with the
+      # runtime generator made unable to run.  If the wheel's extension had no
+      # generated kernels, that model would need g++ and this step would fail.
+      - name: Wheel carries the built-in generic kernels (throwaway venv)
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv wheel-venv
+          ./wheel-venv/bin/pip install "$GITHUB_WORKSPACE/tvb_library/dist/"tvb_library-*.whl pytest
+          ./wheel-venv/bin/python - <<'PY'
+          import numpy as np
+          import tvb
+          from tvb.simulator.backend.cpp import _cpp, dfungen
+          from tvb.simulator.backend.cpp.backend import CppBackend
+
+          # must be the wheel in the throwaway venv, not the checkout
+          print("tvb package:", tvb.__file__)
+          print("extension:", _cpp.__file__)
+          assert "wheel-venv" in tvb.__file__, tvb.__file__
+          assert _cpp.__file__.endswith((".so", ".pyd")), _cpp.__file__
+
+          table = _cpp.generic_model_table()
+          assert table, "wheel extension carries no built-in generic model table"
+          ids = sorted(int(m["mid"]) for m in table.values())
+          print(f"built-in generic models: {len(table)}, ids {ids[0]}..{ids[-1]}")
+          assert ids == list(range(100, 100 + len(ids))), ids
+          # The build emits 27 SUPPORTED expression-driven kernels
+          # (--only-supported), with contiguous ids 100..126.
+          assert len(table) == 27, f"expected 27 built-in models, got {len(table)}"
+          # every SUPPORTED expression-driven model dfungen discovers in
+          # the installed package has a kernel (models outside the
+          # supported set intentionally stay on the runtime g++ fallback)
+          discovered = dfungen.collect_models(only_supported=True)
+          missing = sorted(set(discovered) - set(table))
+          assert not missing, f"models with no built-in kernel: {missing}"
+
+          def no_runtime_generation(*args, **kwargs):
+              raise AssertionError(
+                  "wheel backend fell back to runtime dfun generation "
+                  "(needs a compiler); the built-in kernels are missing")
+
+          dfungen.generate_lib = no_runtime_generation
+
+          from tvb.simulator.integrators import HeunDeterministic
+          from tvb.simulator.mosaic.network import NetworkSet
+          from tvb.simulator.mosaic.subnetwork import Subnetwork
+          from tvb.simulator.models.infinite_theta import CoombesByrne
+
+          model = CoombesByrne()
+          model.configure()
+          subnet = Subnetwork(name="S", model=model,
+                              scheme=HeunDeterministic(dt=0.01), nnodes=3)
+          subnet.configure()
+          net = NetworkSet(subnets=[subnet], projections=[])
+          net.configure()
+          data = np.asarray(CppBackend().run_network(net, 20)[0][1])
+          assert data.shape == (20, 2, 3, 1), data.shape
+          assert np.all(np.isfinite(data)) and np.any(data != 0.0)
+          print("wheel generic model run OK:", data.shape)
+          PY
+          ./wheel-venv/bin/python -m pytest -q --pyargs \
+            tvb.tests.library.simulator.backend.test_cpp_codegen_and_packaging \
+            -k "without_legacy_backends"
+
+      - name: Verify portable wheel multi-ISA dispatch (sse42/avx2 at W=1 & W=8 + sse2 fallback)
+        working-directory: ${{ runner.temp }}
+        run: |
+          ./wheel-venv/bin/python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import textwrap
+          import numpy as np
+
+          py = sys.executable
+          cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+          cpu_has_avx2 = any(
+              line.startswith("flags") and " avx2 " in f" {line.split(':', 1)[1]} "
+              for line in cpuinfo.splitlines()
+          )
+          print(f"/proc/cpuinfo advertises avx2: {cpu_has_avx2}")
+
+          probe_code = textwrap.dedent("""
+          import json
+          import numpy as np
+          from tvb.datatypes.connectivity import Connectivity
+          from tvb.simulator import coupling, integrators, models, monitors
+          from tvb.simulator.backend.cpp import _cpp as m
+          from tvb.simulator.simulator import Simulator
+
+          assert m.cpp_executor_supported() is True
+          reg_models = m.ir.list_models()
+          assert len(reg_models) == 30, len(reg_models)
+
+          a = np.linspace(-1.0, 1.0, 257, dtype=np.float32)
+          b = np.linspace(0.5, -0.75, 257, dtype=np.float32)
+          dot_val = float(m.isa_dot_probe(a, b))
+
+          info_mpr = m.ir.find_model_by_name("MontbrioPazoRoxin")
+          assert info_mpr is not None and int(info_mpr.id) >= 100, info_mpr
+          info_zer = m.ir.find_model_by_name("ZerlautAdaptationFirstOrder")
+          assert info_zer is not None and int(info_zer.id) == 10, info_zer
+
+          # 1) W=1 classic Simulator(backend="cpp") on generated MontbrioPazoRoxin
+          w = np.array([[0.0, 0.4, 0.2], [0.5, 0.0, 0.3], [0.2, 0.45, 0.0]], dtype=np.float64)
+          tracts = np.array([[0.0, 0.02, 0.04], [0.03, 0.0, 0.01], [0.02, 0.03, 0.0]], dtype=np.float64)
+          conn = Connectivity(
+              weights=w,
+              tract_lengths=tracts,
+              speed=np.array([1.0]),
+              centres=np.zeros((3, 3), dtype=np.float64),
+              region_labels=np.array(["r0", "r1", "r2"]),
+          )
+          conn.configure()
+          conn.set_idelays(0.01)
+          h = int(conn.horizon)
+          ic = np.zeros((h, 2, 3, 1), dtype=np.float64)
+          for t in range(h):
+              ic[t, 0, :, 0] = np.array([0.2, 0.35, 0.45]) + 0.01 * t
+              ic[t, 1, :, 0] = np.array([-0.8, -0.5, -0.3]) + 0.02 * t
+
+          sim = Simulator(
+              connectivity=conn,
+              model=models.MontbrioPazoRoxin(variables_of_interest=("r", "V")),
+              coupling=coupling.Linear(a=np.array([0.05])),
+              integrator=integrators.HeunDeterministic(dt=0.01),
+              monitors=[monitors.Raw()],
+              initial_conditions=ic,
+              simulation_length=0.2,
+              backend="cpp",
+          ).configure()
+          (t_arr, y_arr), = sim.run(n_steps=20)
+          diag = sim.last_run_diagnostics
+          assert diag["executor"] == "cpp", diag
+          assert diag["isa"] == m.active_isa(), (diag, m.active_isa())
+          assert np.all(np.isfinite(y_arr)) and np.any(y_arr != 0.0)
+
+          # 2) W=8 SweepRunner (n_sweep=16, width=8, n_threads=2) on generated MontbrioPazoRoxin
+          sn_mpr = m.ir.SubnetSpec()
+          sn_mpr.name = "mpr"
+          sn_mpr.model_name = "MontbrioPazoRoxin"
+          sn_mpr.n_nodes = 3
+          sn_mpr.n_modes = 1
+          sn_mpr.dt = 0.01
+          sn_mpr.integrator = m.ir.IntegratorKind.Heun
+          sn_mpr.params = np.tile(
+              np.array([1.0, 1.0, -5.0, 15.0, 0.0, 0.5, 0.5], dtype=np.float32), 3
+          )
+          net_mpr = m.ir.NetworkSpec()
+          net_mpr.subnets = [sn_mpr]
+          net_mpr.projections = []
+          net_mpr.coupling_schedule = m.ir.CouplingStageMode.OncePerStep
+          net_mpr.profile = m.ir.ScientificProfile.ClassicCompat
+          comp_mpr = m.ir.compile_network(net_mpr)
+          ms_mpr = m.ir.MonitorSpec()
+          ms_mpr.kind = m.ir.MonitorKind.Raw
+          ms_mpr.scope = m.ir.MonitorScope.Local
+          ms_mpr.subnet_idx = 0
+          ms_mpr.sample_mode = m.ir.SampleMode.Point
+          ms_mpr.mode_reduction = m.ir.ModeReduction.Preserve
+          plan_mpr = m.ir.plan_monitors(comp_mpr, [ms_mpr])
+          x0_mpr = np.array([[[0.2], [0.35], [0.45]], [[-0.8], [-0.5], [-0.3]]], dtype=np.float32)
+          ov_mpr = m.ir.SweepOverrideSpec()
+          ov_mpr.target = m.ir.OverrideTarget.SubnetParam
+          ov_mpr.index = 0
+          ov_mpr.param_idx = 2
+          ov_mpr.values = np.linspace(-5.5, -3.5, 16, dtype=np.float32)
+          cfg_mpr = m.ir.SweepConfig()
+          cfg_mpr.n_sweep = 16
+          cfg_mpr.width = 8
+          cfg_mpr.n_threads = 2
+          cfg_mpr.n_steps = 20
+          cfg_mpr.retain_traces = True
+          cfg_mpr.overrides = [ov_mpr]
+          cfg_mpr.initial_states = [x0_mpr.ravel()]
+          sres_mpr = m.ir.SweepRunner(comp_mpr, plan_mpr, cfg_mpr).run()
+          _, y_sw_mpr = sres_mpr.monitor_outputs[0]
+          assert y_sw_mpr.shape == (16, 20, 2, 3, 1), y_sw_mpr.shape
+          assert np.all(np.isfinite(y_sw_mpr)) and np.any(y_sw_mpr != 0.0)
+
+          # 3) W=8 SweepRunner (n_sweep=16, width=8, n_threads=2) on custom ZerlautAdaptationFirstOrder
+          zm = models.ZerlautAdaptationFirstOrder()
+          zm.configure()
+          z_vals = []
+          for pname in info_zer.parm_names:
+              if ":" in pname:
+                  base, idx = pname.split(":", 1)
+                  z_vals.append(float(np.asarray(getattr(zm, base)).ravel()[int(idx)]))
+              else:
+                  z_vals.append(float(np.asarray(getattr(zm, pname)).ravel()[0]))
+          z_params = np.tile(np.asarray(z_vals, dtype=np.float32), 2)
+          sn_zer = m.ir.SubnetSpec()
+          sn_zer.name = "zer1"
+          sn_zer.model_name = "ZerlautAdaptationFirstOrder"
+          sn_zer.n_nodes = 2
+          sn_zer.n_modes = 1
+          sn_zer.dt = 0.05
+          sn_zer.integrator = m.ir.IntegratorKind.Heun
+          sn_zer.params = z_params
+          net_zer = m.ir.NetworkSpec()
+          net_zer.subnets = [sn_zer]
+          net_zer.projections = []
+          net_zer.coupling_schedule = m.ir.CouplingStageMode.OncePerStep
+          net_zer.profile = m.ir.ScientificProfile.ClassicCompat
+          comp_zer = m.ir.compile_network(net_zer)
+          ms_zer = m.ir.MonitorSpec()
+          ms_zer.kind = m.ir.MonitorKind.Raw
+          ms_zer.scope = m.ir.MonitorScope.Local
+          ms_zer.subnet_idx = 0
+          ms_zer.sample_mode = m.ir.SampleMode.Point
+          ms_zer.mode_reduction = m.ir.ModeReduction.Preserve
+          plan_zer = m.ir.plan_monitors(comp_zer, [ms_zer])
+          x0_zer = np.array(
+              [[[0.025], [0.03]], [[0.035], [0.04]], [[25.0], [20.0]], [[5.0], [4.0]], [[0.02], [0.01]]],
+              dtype=np.float32,
+          )
+          ov_zer = m.ir.SweepOverrideSpec()
+          ov_zer.target = m.ir.OverrideTarget.SubnetParam
+          ov_zer.index = 0
+          ov_zer.param_idx = info_zer.parm_names.index("external_input_ex_ex")
+          ov_zer.values = np.linspace(0.0, 0.05, 16, dtype=np.float32)
+          cfg_zer = m.ir.SweepConfig()
+          cfg_zer.n_sweep = 16
+          cfg_zer.width = 8
+          cfg_zer.n_threads = 2
+          cfg_zer.n_steps = 20
+          cfg_zer.retain_traces = True
+          cfg_zer.overrides = [ov_zer]
+          cfg_zer.initial_states = [x0_zer.ravel()]
+          sres_zer = m.ir.SweepRunner(comp_zer, plan_zer, cfg_zer).run()
+          _, y_sw_zer = sres_zer.monitor_outputs[0]
+          assert y_sw_zer.shape == (16, 20, 5, 2, 1), y_sw_zer.shape
+          assert np.all(np.isfinite(y_sw_zer)) and np.any(y_sw_zer != 0.0)
+
+          print(json.dumps({
+              "isa": m.active_isa(),
+              "dot": dot_val,
+              "traj": y_arr.ravel().astype(float).tolist(),
+              "sw_mpr": y_sw_mpr[:, -1].ravel().astype(float).tolist(),
+              "sw_zer": y_sw_zer[:, -1].ravel().astype(float).tolist(),
+          }))
+          """)
+
+          def run_isa(force=None):
+              env = os.environ.copy()
+              if force is None:
+                  env.pop("TVB_CPP_FORCE_ISA", None)
+              else:
+                  env["TVB_CPP_FORCE_ISA"] = force
+              out = subprocess.check_output([py, "-c", probe_code], env=env, text=True).strip()
+              res = json.loads(out.splitlines()[-1])
+              return (
+                  res["isa"],
+                  float(res["dot"]),
+                  np.asarray(res["traj"], dtype=np.float64),
+                  np.asarray(res["sw_mpr"], dtype=np.float64),
+                  np.asarray(res["sw_zer"], dtype=np.float64),
+              )
+
+          default_isa, default_val, default_traj, default_mpr, default_zer = run_isa(None)
+          sse_isa, sse_val, sse_traj, sse_mpr, sse_zer = run_isa("sse42")
+          print(f"default: {default_isa} -> dot={default_val!r}, traj_norm={np.linalg.norm(default_traj):.6f}")
+          print(f"forced sse42: {sse_isa} -> dot={sse_val!r}, traj_norm={np.linalg.norm(sse_traj):.6f}")
+          assert default_isa in ("avx2", "sse42"), default_isa
+          assert sse_isa == "sse42", sse_isa
+          if cpu_has_avx2:
+              assert default_isa == "avx2", f"/proc/cpuinfo has avx2 but default_isa={default_isa!r}"
+          assert default_val == sse_val, f"{default_val!r} != {sse_val!r}"
+          np.testing.assert_allclose(default_traj, sse_traj, rtol=1e-6, atol=1e-6)
+          np.testing.assert_allclose(default_mpr, sse_mpr, rtol=1e-5, atol=1e-5)
+          np.testing.assert_allclose(default_zer, sse_zer, rtol=1e-5, atol=1e-5)
+
+          if cpu_has_avx2 or default_isa == "avx2":
+              avx_isa, avx_val, avx_traj, avx_mpr, avx_zer = run_isa("avx2")
+              print(f"forced avx2: {avx_isa} -> dot={avx_val!r}, traj_norm={np.linalg.norm(avx_traj):.6f}")
+              assert avx_isa == "avx2", avx_isa
+              assert avx_val == sse_val, f"{avx_val!r} != {sse_val!r}"
+              np.testing.assert_allclose(avx_traj, sse_traj, rtol=1e-6, atol=1e-6)
+              np.testing.assert_allclose(avx_mpr, sse_mpr, rtol=1e-5, atol=1e-5)
+              np.testing.assert_allclose(avx_zer, sse_zer, rtol=1e-5, atol=1e-5)
+
+          # 4) TVB_CPP_FORCE_ISA=sse2 must report cpp_executor_supported() == False
+          #    and Simulator(backend="auto") must fall back cleanly to Python.
+          sse2_probe = textwrap.dedent("""
+          import numpy as np
+          from tvb.datatypes.connectivity import Connectivity
+          from tvb.simulator import coupling, integrators, models, monitors
+          from tvb.simulator.backend.cpp import _cpp as m
+          from tvb.simulator.simulator import Simulator
+
+          assert m.cpp_executor_supported() is False, "sse2 override must report unsupported"
+
+          w = np.array([[0.0, 0.3], [0.4, 0.0]], dtype=np.float64)
+          tracts = np.array([[0.0, 0.02], [0.02, 0.0]], dtype=np.float64)
+          conn = Connectivity(
+              weights=w,
+              tract_lengths=tracts,
+              speed=np.array([1.0]),
+              centres=np.zeros((2, 3), dtype=np.float64),
+              region_labels=np.array(["r0", "r1"]),
+          )
+          conn.configure()
+          conn.set_idelays(0.01)
+          h = int(conn.horizon)
+          ic = np.full((h, 2, 2, 1), 0.25, dtype=np.float64)
+          ic[:, 1, :, :] = -0.5
+
+          def run_sim(backend):
+              sim = Simulator(
+                  connectivity=conn,
+                  model=models.MontbrioPazoRoxin(variables_of_interest=("r", "V")),
+                  coupling=coupling.Linear(a=np.array([0.05])),
+                  integrator=integrators.HeunDeterministic(dt=0.01),
+                  monitors=[monitors.Raw()],
+                  initial_conditions=ic.copy(),
+                  simulation_length=0.1,
+                  backend=backend,
+              ).configure()
+              (t_a, y_a), = sim.run(n_steps=10)
+              return t_a, y_a, sim.last_run_diagnostics
+
+          t_auto, y_auto, diag_auto = run_sim("auto")
+          t_py, y_py, _ = run_sim("python")
+          assert diag_auto["executor"] == "python", diag_auto
+          assert diag_auto["fallback_reason"], diag_auto
+          np.testing.assert_allclose(t_auto, t_py)
+          np.testing.assert_allclose(y_auto, y_py)
+          print("TVB_CPP_FORCE_ISA=sse2 clean Python fallback OK:", diag_auto["fallback_reason"])
+          """)
+          env_sse2 = os.environ.copy()
+          env_sse2["TVB_CPP_FORCE_ISA"] = "sse2"
+          subprocess.check_call([py, "-c", sse2_probe], env=env_sse2)
+          PY
+
+  wasm32-smoke:
+    name: WASM32 pure-C++ unit tests & side-module smoke (Emscripten, non-Pyodide)
+    needs: [build_sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-sdist
+          path: ${{ runner.temp }}/sdist
+
+      - name: Extract pre-generated dfun sources from sdist (no numba/scipy/six)
+        run: |
+          python - <<'PY'
+          import glob
+          import os
+          import tarfile
+
+          sdist = glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "sdist", "tvb_library-*.tar.gz"))[0]
+          out_dir = os.path.join("tvb_library", "generated")
+          os.makedirs(out_dir, exist_ok=True)
+          expected = {
+              "models_gen.cpp",
+              "models_kernels_gen.hpp",
+              "models_meta_gen.cpp",
+              "models_gen.json",
+              "models_manifest.json",
+          }
+          extracted = set()
+          with tarfile.open(sdist, "r:gz") as tf:
+              for member in tf.getmembers():
+                  parts = member.name.split("/")
+                  if len(parts) >= 3 and parts[-2] == "generated" and parts[-1] in expected:
+                      data = tf.extractfile(member).read()
+                      assert data, f"Empty generated file in sdist: {member.name}"
+                      with open(os.path.join(out_dir, parts[-1]), "wb") as fh:
+                          fh.write(data)
+                      extracted.add(parts[-1])
+          assert extracted == expected, f"Missing generated files in sdist: {expected - extracted}"
+          print("Extracted bundled generated/ from sdist:", sorted(extracted))
+          PY
+
+      - name: Verify _cpp WASM CMake flags use -sSIDE_MODULE=2 / -fPIC / -msimd128
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          cmake_text = Path("tvb_library/CMakeLists.txt").read_text(encoding="utf-8")
+          assert "-sMODULARIZE=1" not in cmake_text, "CMakeLists.txt must not pass -sMODULARIZE=1 with -sSIDE_MODULE=2"
+          assert "-sALLOW_MEMORY_GROWTH=1" not in cmake_text, "CMakeLists.txt must not pass dead -sALLOW_MEMORY_GROWTH=1 on a side module"
+          assert "-sSIDE_MODULE=2" in cmake_text, "CMakeLists.txt missing -sSIDE_MODULE=2 for Emscripten _cpp"
+          assert "-msimd128" in cmake_text, "CMakeLists.txt missing -msimd128 for Emscripten builds"
+          print("Verified Emscripten _cpp CMake flags (-sSIDE_MODULE=2, -fPIC, -msimd128)")
+          PY
+
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.9
+
+      - name: Configure and build pure-C++ unit tests for wasm32 (-msimd128)
+        run: |
+          emcmake cmake -S tvb_library -B build_wasm_ctest \
+            -DTVB_CPP_BUILD_EXTENSION=OFF \
+            -DTVB_CPP_BUILD_TESTS=ON \
+            -DTVB_CPP_USE_PREGENERATED=ON \
+            -DPython_EXECUTABLE="$(which python)" 2>&1 | tee "${{ runner.temp }}/wasm_cfg.log"
+          grep -q "Using bundled pre-generated dfuns" "${{ runner.temp }}/wasm_cfg.log"
+          cmake --build build_wasm_ctest
+
+      - name: Run wasm32 unit tests under Node.js
+        run: |
+          node build_wasm_ctest/tvb_unit_tests.js
+          node build_wasm_ctest/tvb_ir_unit_tests.js
+
+      - name: Compile & validate WASM32 Emscripten side-module (-sSIDE_MODULE=2 -msimd128)
+        run: |
+          cat > "${{ runner.temp }}/wasm_side_module_probe.cpp" <<'CPP'
+          #include <emscripten.h>
+          #include <vector>
+          #include "src/tvb_compiled_network.hpp"
+          #include "src/tvb_model_registry.hpp"
+          #include "src/tvb_monitor_plan.hpp"
+          #include "src/tvb_runner.hpp"
+          #include "src/tvb_sweep.hpp"
+
+          extern "C" EMSCRIPTEN_KEEPALIVE int tvb_wasm_side_smoke(void) {
+            using namespace tvb::ir;
+            const auto models = ModelRegistry::instance().list_models();
+            if (models.size() < 30u) return -1;
+
+            SubnetSpec sn;
+            sn.name = "mpr";
+            sn.model_name = "MontbrioPazoRoxin";
+            sn.n_nodes = 2;
+            sn.n_modes = 1;
+            sn.dt = 0.01;
+            sn.integrator = IntegratorKind::Heun;
+            sn.params = {1.0f, 1.0f, -5.0f, 15.0f, 0.0f, 0.5f, 0.5f,
+                         1.0f, 1.0f, -5.0f, 15.0f, 0.0f, 0.5f, 0.5f};
+
+            NetworkSpec ns;
+            ns.subnets.push_back(sn);
+            ns.coupling_schedule = CouplingStageMode::OncePerStep;
+            ns.profile = ScientificProfile::ClassicCompat;
+            auto compiled = compile_network(ns);
+
+            MonitorSpec ms;
+            ms.kind = MonitorKind::Raw;
+            ms.scope = MonitorScope::Local;
+            ms.subnet_idx = 0;
+            auto plan = plan_monitors(compiled, {ms});
+
+            std::vector<float> x0 = {0.25f, 0.4f, -0.8f, -0.4f};
+            IrRunner runner(compiled, plan);
+            runner.set_initial_state(0, x0.data(), x0.size());
+            auto outs = runner.run(4);
+            if (outs.size() != 1u || outs[0].n_emit != 4) return -2;
+
+            SweepConfig cfg;
+            cfg.n_sweep = 4;
+            cfg.width = 4;
+            cfg.n_threads = 1;
+            cfg.n_steps = 4;
+            cfg.retain_traces = true;
+            cfg.initial_states = {x0};
+            SweepRunner sw(compiled, plan, cfg);
+            const SweepResult &sres = sw.run();
+            if (sres.n_completed != 4 || sres.monitor_outputs.empty()) return -3;
+            return static_cast<int>(models.size());
+          }
+          CPP
+          em++ -std=c++17 -O3 -funroll-loops -ffp-contract=off -msimd128 -fexceptions -Wno-unknown-pragmas \
+            -fPIC \
+            -DTVB_HAVE_BUILTIN_GEN=1 -DTVB_HAVE_GEN_KERNELS_HPP=1 \
+            -Itvb_library/tvb/simulator/backend/cpp \
+            -Itvb_library/generated \
+            "${{ runner.temp }}/wasm_side_module_probe.cpp" \
+            tvb_library/generated/models_gen.cpp \
+            tvb_library/generated/models_meta_gen.cpp \
+            -fexceptions -sWASM=1 -sSIDE_MODULE=2 -sWASM_BIGINT \
+            -o "${{ runner.temp }}/tvb_side_module.wasm"
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync(process.argv[1]);
+            if (!WebAssembly.validate(bytes)) {
+              throw new Error("Invalid WebAssembly side-module binary");
+            }
+            const mod = new WebAssembly.Module(bytes);
+            const dylink = WebAssembly.Module.customSections(mod, "dylink.0");
+            if (dylink.length !== 1) {
+              throw new Error("Expected dylink.0 side-module custom section, got " + dylink.length);
+            }
+            const exps = WebAssembly.Module.exports(mod).map(e => e.name);
+            if (!exps.includes("tvb_wasm_side_smoke")) {
+              throw new Error("Missing exported tvb_wasm_side_smoke symbol: " + exps.join(", "));
+            }
+            console.log("WASM32 side-module (-sSIDE_MODULE=2 -msimd128) validated OK, bytes=" + bytes.length + ", exports=" + exps.length);
+          ' "${{ runner.temp }}/tvb_side_module.wasm"
+
+  sdist-pregen-wheel:
+    name: Pre-generated sdist wheel build (no numba/scipy/six at build time)
+    needs: [build_sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-sdist
+          path: ${{ runner.temp }}/sdist
+
+      - name: Build wheel directly from sdist in clean venv WITHOUT numba, scipy, or six
+        run: |
+          python -m venv "${{ runner.temp }}/build-venv"
+          "${{ runner.temp }}/build-venv/bin/pip" install scikit-build-core nanobind numpy cmake ninja
+          "${{ runner.temp }}/build-venv/bin/python" - <<'PY'
+          import importlib
+          for forbidden in ("numba", "scipy", "six"):
+              try:
+                  importlib.import_module(forbidden)
+              except ModuleNotFoundError:
+                  pass
+              else:
+                  raise AssertionError(f"{forbidden} must NOT be installed in clean build-venv")
+          print("Verified numba, scipy, six are absent from build-venv")
+          PY
+          SDIST=$(ls "${{ runner.temp }}/sdist/"tvb_library-*.tar.gz)
+          WHEEL_DIR="${{ runner.temp }}/pregen-wheels"
+          mkdir -p "$WHEEL_DIR"
+          # Build directly from the real .tar.gz sdist with NO manual
+          # TVB_CPP_PREGENERATED_DIR: CMake must auto-detect bundled generated/.
+          "${{ runner.temp }}/build-venv/bin/pip" wheel "$SDIST" \
+            --no-build-isolation --no-deps -v -w "$WHEEL_DIR" 2>&1 | tee "${{ runner.temp }}/pregen_build.log"
+          grep -q "Using bundled pre-generated dfuns" "${{ runner.temp }}/pregen_build.log"
+          if grep -q "dfungen: emitting" "${{ runner.temp }}/pregen_build.log"; then
+            echo "ERROR: dfungen was unexpectedly invoked during sdist pre-generated build"
+            exit 1
+          fi
+
+      - name: Verify pre-generated _cpp loads and runs MontbrioPazoRoxin
+        working-directory: ${{ runner.temp }}
+        run: |
+          # Verify the compiled .so directly inside build-venv (still no numba/scipy/six).
+          "${{ runner.temp }}/build-venv/bin/python" - <<'PY'
+          import glob
+          import importlib.util
+          import os
+          import zipfile
+          import numpy as np
+
+          whl = glob.glob("pregen-wheels/tvb_library-*.whl")[0]
+          os.makedirs("unpacked", exist_ok=True)
+          with zipfile.ZipFile(whl) as zf:
+              so_members = [n for n in zf.namelist() if n.endswith(".so")]
+              assert so_members, "No .so found in pregen wheel"
+              so_path = zf.extract(so_members[0], "unpacked")
+
+          spec = importlib.util.spec_from_file_location("_cpp", so_path)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          table = mod.generic_model_table()
+          assert len(table) == 27, f"Expected 27 built-in generated models, got {len(table)}"
+          info = mod.ir.find_model_by_name("MontbrioPazoRoxin")
+          assert info is not None and int(info.id) >= 100, info
+
+          sn = mod.ir.SubnetSpec()
+          sn.name = "mpr"
+          sn.model_name = "MontbrioPazoRoxin"
+          sn.n_nodes = 2
+          sn.n_modes = 1
+          sn.dt = 0.01
+          sn.integrator = mod.ir.IntegratorKind.Heun
+          sn.params = np.tile(np.array([1.0, 1.0, -5.0, 15.0, 0.0, 0.5, 0.5], dtype=np.float32), 2)
+
+          net = mod.ir.NetworkSpec()
+          net.subnets = [sn]
+          net.projections = []
+          net.coupling_schedule = mod.ir.CouplingStageMode.OncePerStep
+          net.profile = mod.ir.ScientificProfile.ClassicCompat
+          compiled = mod.ir.compile_network(net)
+
+          ms = mod.ir.MonitorSpec()
+          ms.kind = mod.ir.MonitorKind.Raw
+          ms.scope = mod.ir.MonitorScope.Local
+          ms.subnet_idx = 0
+          ms.sample_mode = mod.ir.SampleMode.Point
+          ms.mode_reduction = mod.ir.ModeReduction.Preserve
+          plan = mod.ir.plan_monitors(compiled, [ms])
+
+          runner = mod.ir.IrRunner(compiled, plan)
+          x0 = np.array([[[0.25], [0.4]], [[-0.8], [-0.4]]], dtype=np.float32)
+          runner.set_initial_state(0, x0)
+          (t_arr, y_arr), = runner.run(20)
+          assert y_arr.shape == (20, 2, 2, 1), y_arr.shape
+          assert np.all(np.isfinite(y_arr)) and np.any(y_arr != 0.0)
+          print("Standalone sdist pregen _cpp IrRunner OK (no numba/scipy/six):", y_arr.shape)
+          PY
+
+  pure-python-no-ext:
+    name: Pure-Python install without C++ extension (-DTVB_CPP_BUILD_EXTENSION=OFF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install tvb_library without C++ extension
+        run: |
+          python -m venv "${{ runner.temp }}/noext-venv"
+          "${{ runner.temp }}/noext-venv/bin/pip" install scikit-build-core cmake ninja
+          CMAKE_ARGS="-DTVB_CPP_BUILD_EXTENSION=OFF" \
+            "${{ runner.temp }}/noext-venv/bin/pip" install "$GITHUB_WORKSPACE/tvb_library" --no-build-isolation
+
+      - name: Verify pure-Python MosaicSimulator / NetworkSet executes with zero compiled-backend imports
+        working-directory: ${{ runner.temp }}
+        run: |
+          "${{ runner.temp }}/noext-venv/bin/python" - <<'PY'
+          import sys
+          import numpy as np
+          from tvb.simulator.mosaic import NetworkSet, Simulator as MosaicSimulator, Subnetwork
+          from tvb.simulator.integrators import HeunDeterministic
+          from tvb.simulator.models import Linear
+          from tvb.simulator.monitors import Raw
+
+          model = Linear(gamma=np.array([-0.5]))
+          model.configure()
+          sn = Subnetwork(name="S", model=model, scheme=HeunDeterministic(dt=0.05), nnodes=2)
+          sn.configure()
+          nets = NetworkSet(subnets=[sn], projections=[])
+          nets.configure()
+          hsim = MosaicSimulator(nets=nets, simulation_length=0.5, monitors=[Raw()], backend="python")
+          hsim.configure()
+          (ht, hy), = hsim.run()
+          assert hy.shape[1:] == (1, 2, 1) and hy.shape[0] > 0, hy.shape
+          assert np.all(np.isfinite(ht)) and np.all(np.isfinite(hy))
+
+          bad_imports = sorted(
+              name for name in sys.modules
+              if "backend.cpp" in name or "._cpp" in name or name == "_cpp"
+          )
+          assert not bad_imports, f"Unexpected compiled-backend imports in sys.modules: {bad_imports}"
+          print("Pure-Python MosaicSimulator / NetworkSet OK with zero backend.cpp imports:", hy.shape)
+          PY
+
+      - name: Verify pure-Python Simulator(python/auto), mosaic, and features work without extension
+        working-directory: ${{ runner.temp }}
+        run: |
+          "${{ runner.temp }}/noext-venv/bin/python" - <<'PY'
+          import importlib
+          from pathlib import Path
+          import numpy as np
+          import tvb
+          import tvb.simulator.mosaic
+          from tvb.datatypes.connectivity import Connectivity
+          from tvb.simulator import coupling, integrators, models, monitors
+          from tvb.simulator.backend.cpp import features
+          from tvb.simulator.simulator import Simulator
+
+          assert "noext-venv" in tvb.__file__, tvb.__file__
+          ext_dir = Path(tvb.__file__).resolve().parent / "simulator" / "backend" / "cpp"
+          binaries = list(ext_dir.glob("*.so")) + list(ext_dir.glob("*.pyd"))
+          assert not binaries, f"Unexpected compiled extension(s) present: {binaries}"
+
+          try:
+              importlib.import_module("tvb.simulator.backend.cpp._cpp")
+          except ImportError:
+              pass
+          else:
+              raise AssertionError("_cpp should not be importable when TVB_CPP_BUILD_EXTENSION=OFF")
+
+          def build_sim(backend):
+              w = np.array([[0.0, 0.3], [0.4, 0.0]], dtype=np.float64)
+              tracts = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
+              conn = Connectivity(
+                  weights=w,
+                  tract_lengths=tracts,
+                  speed=np.array([1.0]),
+                  centres=np.zeros((2, 3), dtype=np.float64),
+                  region_labels=np.array(["r0", "r1"]),
+              )
+              conn.configure()
+              conn.set_idelays(0.05)
+              h = int(conn.horizon)
+              ic = np.full((h, 1, 2, 1), 0.25, dtype=np.float64)
+              return Simulator(
+                  connectivity=conn,
+                  model=models.Linear(gamma=np.array([-0.5])),
+                  coupling=coupling.Linear(a=np.array([0.2])),
+                  integrator=integrators.HeunDeterministic(dt=0.05),
+                  monitors=[monitors.Raw()],
+                  initial_conditions=ic,
+                  simulation_length=0.5,
+                  backend=backend,
+              ).configure()
+
+          sim_py = build_sim("python")
+          (t_py, y_py), = sim_py.run(n_steps=10)
+          assert np.all(np.isfinite(y_py))
+          assert sim_py.last_run_diagnostics["executor"] == "python", sim_py.last_run_diagnostics
+
+          # Pure-Python VBI feature fallback must work with zero _cpp extension (B26).
+          feat_res = dict(features.compute_features(y_py, ["mean", "std", "rms"]))
+          assert set(feat_res) == {"mean", "std", "rms"}, feat_res
+          for name, arr in feat_res.items():
+              assert arr.shape == (1, 2, 1), (name, arr.shape)
+              assert np.all(np.isfinite(arr)), (name, arr)
+
+          sim_auto = build_sim("auto")
+          (t_auto, y_auto), = sim_auto.run(n_steps=10)
+          np.testing.assert_allclose(t_auto, t_py)
+          np.testing.assert_allclose(y_auto, y_py)
+          diag_auto = sim_auto.last_run_diagnostics
+          assert diag_auto["executor"] == "python", diag_auto
+          assert diag_auto["state_precision"] == "float64", diag_auto
+          assert diag_auto["fallback_reason"], diag_auto
+          assert diag_auto["unsupported_reasons"], diag_auto
+
+          sim_cpp = build_sim("cpp")
+          try:
+              sim_cpp.run(n_steps=10)
+          except NotImplementedError as exc:
+              print("Simulator(backend='cpp') cleanly raised NotImplementedError:", exc)
+          else:
+              raise AssertionError("Simulator(backend='cpp') must raise NotImplementedError without extension")
+
+          print("Pure-Python no-extension verification OK (incl. features fallback)")
+          PY
+
+  pure-python-py310:
+    name: Pure-Python Python 3.10 auto-skip & import smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install tvb_library on Python 3.10 (auto-skips cp312 extension)
+        run: |
+          python -m venv "${{ runner.temp }}/py310-venv"
+          "${{ runner.temp }}/py310-venv/bin/pip" install scikit-build-core cmake ninja
+          "${{ runner.temp }}/py310-venv/bin/pip" install "$GITHUB_WORKSPACE/tvb_library" --no-build-isolation
+
+      - name: Verify Python 3.10 imports (mosaic, simulator, features) and Simulator(backend="auto")
+        working-directory: ${{ runner.temp }}
+        run: |
+          "${{ runner.temp }}/py310-venv/bin/python" - <<'PY'
+          import sys
+          from pathlib import Path
+          import numpy as np
+          import tvb
+          import tvb.simulator.mosaic
+          import tvb.simulator.simulator
+          from tvb.datatypes.connectivity import Connectivity
+          from tvb.simulator import coupling, integrators, models, monitors
+          from tvb.simulator.backend.cpp import features
+          from tvb.simulator.simulator import Simulator
+
+          assert sys.version_info[:2] == (3, 10), sys.version_info
+          ext_dir = Path(tvb.__file__).resolve().parent / "simulator" / "backend" / "cpp"
+          binaries = list(ext_dir.glob("*.so")) + list(ext_dir.glob("*.pyd"))
+          assert not binaries, f"Unexpected compiled extension(s) on Python 3.10: {binaries}"
+
+          w = np.array([[0.0, 0.3], [0.4, 0.0]], dtype=np.float64)
+          tracts = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
+          conn = Connectivity(
+              weights=w,
+              tract_lengths=tracts,
+              speed=np.array([1.0]),
+              centres=np.zeros((2, 3), dtype=np.float64),
+              region_labels=np.array(["r0", "r1"]),
+          )
+          conn.configure()
+          conn.set_idelays(0.05)
+          h = int(conn.horizon)
+          ic = np.full((h, 1, 2, 1), 0.25, dtype=np.float64)
+          sim = Simulator(
+              connectivity=conn,
+              model=models.Linear(gamma=np.array([-0.5])),
+              coupling=coupling.Linear(a=np.array([0.2])),
+              integrator=integrators.HeunDeterministic(dt=0.05),
+              monitors=[monitors.Raw()],
+              initial_conditions=ic,
+              simulation_length=0.5,
+              backend="auto",
+          ).configure()
+          (t_auto, y_auto), = sim.run(n_steps=10)
+          assert np.all(np.isfinite(y_auto))
+          assert sim.last_run_diagnostics["executor"] == "python", sim.last_run_diagnostics
+
+          feat_res = dict(features.compute_features(y_auto, ["mean", "std"]))
+          assert set(feat_res) == {"mean", "std"}, feat_res
+          for name, arr in feat_res.items():
+              assert np.all(np.isfinite(arr)), (name, arr)
+
+          print("Python 3.10 pure-Python import & Simulator(backend='auto') smoke OK")
+          PY
+
+  # Wheel building mirroring the original tvbk extension repo's wheels.yml:
+  # an sdist (bundling pre-generated dfungen C++ sources under generated/) plus
+  # a cibuildwheel matrix for tvb_library.
+  build_sdist:
+    name: SDist (tvb_library + pre-generated dfuns)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Pre-generate models into tvb_library/generated (numpy-only, hermetic)
+        run: |
+          pip install numpy
+          mkdir -p tvb_library/generated
+          PYTHONPATH="$GITHUB_WORKSPACE/tvb_library" \
+            python tvb_library/tvb/simulator/backend/cpp/dfungen.py \
+            --strict \
+            --only-supported \
+            --hermetic \
+            --entry-name tvb_builtin_dfun \
+            --out-dir tvb_library/generated
+
+      - name: Build SDist
+        run: pipx run build --sdist tvb_library
+
+      - name: Verify all 5 generated/models_* files are bundled and internal docs excluded from sdist
+        run: |
+          python - <<'PY'
+          import glob
+          import json
+          import tarfile
+
+          sdists = glob.glob("tvb_library/dist/*.tar.gz")
+          assert len(sdists) == 1, sdists
+          expected = {
+              "generated/models_gen.cpp",
+              "generated/models_kernels_gen.hpp",
+              "generated/models_meta_gen.cpp",
+              "generated/models_gen.json",
+              "generated/models_manifest.json",
+          }
+          # Defense-in-depth against dirty local checkouts leaking internal working docs.
+          forbidden = {
+              "tvb/simulator/backend/cpp/ARCHITECTURE_SPEC.md",
+              "tvb/simulator/backend/cpp/arch-review.md",
+              "tvb/simulator/backend/cpp/M0_BASELINES.md",
+              "tvb/simulator/backend/cpp/M1_MODEL_INVENTORY.md",
+              "tvb/simulator/backend/cpp/M6_CHARACTERIZATION.md",
+              "tvb/simulator/backend/cpp/parity_audit.md",
+          }
+          found = {}
+          leaked = []
+          meta_bytes = None
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              for m in tf.getmembers():
+                  for rel in expected:
+                      if m.name.endswith("/" + rel):
+                          found[rel] = m.size
+                          if rel == "generated/models_gen.json":
+                              meta_bytes = tf.extractfile(m).read()
+                  for bad in forbidden:
+                      if m.name.endswith("/" + bad):
+                          leaked.append(m.name)
+          missing = sorted(expected - set(found))
+          assert not missing, f"SDist missing generated files: {missing}"
+          assert not leaked, f"SDist leaked excluded internal docs: {leaked}"
+          for rel, sz in sorted(found.items()):
+              assert sz > 0, f"SDist generated file is empty: {rel}"
+          meta = json.loads(meta_bytes.decode("utf-8"))
+          assert len(meta) == 27 and "MontbrioPazoRoxin" in meta, len(meta)
+          print("SDist bundles all 5 generated files (27 models) and excludes internal docs:", found)
+          PY
+
+      - name: Check metadata
+        run: pipx run twine check tvb_library/dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: tvb_library/dist/*.tar.gz
+
+  build_wheels:
+    name: Wheels on ${{ matrix.os }}
+    needs: [build_sdist]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-sdist
+          path: ${{ runner.temp }}/sdist
+
+      - name: Unpack verified sdist (with pre-generated dfuns) for wheel build
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob
+          import os
+          import shutil
+          import tarfile
+
+          sdist = glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "sdist", "tvb_library-*.tar.gz"))[0]
+          stage = os.path.join(os.environ["RUNNER_TEMP"], "sdist_extract")
+          pkg_dir = os.path.abspath("_sdist_pkg")
+          shutil.rmtree(stage, ignore_errors=True)
+          shutil.rmtree(pkg_dir, ignore_errors=True)
+          os.makedirs(stage, exist_ok=True)
+          with tarfile.open(sdist, "r:gz") as tf:
+              tf.extractall(stage)
+          entries = [
+              os.path.join(stage, d)
+              for d in os.listdir(stage)
+              if os.path.isdir(os.path.join(stage, d))
+          ]
+          assert len(entries) == 1, entries
+          shutil.move(entries[0], pkg_dir)
+
+          expected = [
+              "models_gen.cpp",
+              "models_kernels_gen.hpp",
+              "models_meta_gen.cpp",
+              "models_gen.json",
+              "models_manifest.json",
+          ]
+          gen_dir = os.path.join(pkg_dir, "generated")
+          for fname in expected:
+              fpath = os.path.join(gen_dir, fname)
+              assert os.path.isfile(fpath) and os.path.getsize(fpath) > 0, f"Missing/empty {fpath}"
+          print("Unpacked verified sdist into", pkg_dir, "with generated/:", expected)
+          PY
+
+      - uses: pypa/cibuildwheel@v4.2.1
+        with:
+          package-dir: _sdist_pkg
+        env:
+          # Wheel support matrix & decision (recorded 2026-09, handoff item 7):
+          # keep the cp312 stable-ABI pin; intentionally do NOT widen to
+          # cp310/cp311. Rationale is recorded in
+          # tvb_library/tvb/simulator/backend/cpp/README.md
+          # ("Support matrix & wheel policy"):
+          #   - the extension is built against the CPython 3.12 stable ABI
+          #     (pyproject.toml [tool.scikit-build.wheel] py-api = cp312), so
+          #     one cp312-abi3 wheel serves CPython >= 3.12 (3.12/3.13/3.14+);
+          #     it cannot load on <3.12 by construction;
+          #   - mosaic Python code needs >= 3.10 (PEP 604), but CPython 3.10
+          #     reaches EOL Oct 2026 and 3.11 Oct 2027. With the static cp312
+          #     py-api, cibuildwheel cp310/cp311 builds would still emit
+          #     cp312-abi3 wheels (the tag follows the ABI compile target, not
+          #     the build interpreter), so widening needs per-version py-api
+          #     config plus two extra C++ compiles x 3 OSes - not warranted
+          #     on this dev branch (wheels go to artifacts, not PyPI).
+          #   - OS/arch matrix: ubuntu x86_64 / macos-15 arm64 / windows
+          #     x86_64 (below).
+          # Portability: wheel builds default TVB_CPP_NATIVE_ARCH=OFF (gated on
+          # SKBUILD_STATE=editable), compiling baseline TUs at universal x86-64
+          # SSE2 with runtime-dispatched SSE4.2 + AVX2 kernel TUs on x86_64 and
+          # baseline NEON on arm64.
+          CIBW_BUILD: 'cp312-*'
+          CIBW_SKIP: '*i686 *win32 *musl* *universal2 cp39-* cp310-* cp311-*'
+          # Force consuming bundled pre-generated sources inside _sdist_pkg
+          CIBW_CONFIG_SETTINGS: 'cmake.define.TVB_CPP_USE_PREGENERATED=ON'
+          CIBW_TEST_REQUIRES: numpy
+          CIBW_TEST_COMMAND: >-
+            python -c "import numpy as np; import tvb.simulator.backend.cpp._cpp as m; from tvb.datatypes.connectivity import Connectivity; from tvb.simulator import coupling, integrators, models, monitors; from tvb.simulator.simulator import Simulator; isa = m.active_isa(); print(m.__file__, isa); assert m.__file__.endswith(('.so', '.pyd')); assert isa in ('avx2', 'sse42', 'neon'), isa; assert m.cpp_executor_supported() is True; assert len(m.generic_model_table()) == 27; reg_names = {mi.name for mi in m.ir.list_models()}; assert len(reg_names) == 30, len(reg_names); assert {'MontbrioPazoRoxin', 'ZerlautAdaptationFirstOrder', 'ZerlautAdaptationSecondOrder', 'CerebellarMF'}.issubset(reg_names); info = m.ir.find_model_by_name('MontbrioPazoRoxin'); assert info is not None and int(info.id) >= 100; sn = m.ir.SubnetSpec(); sn.name = 'mpr'; sn.model_name = 'MontbrioPazoRoxin'; sn.n_nodes = 2; sn.n_modes = 1; sn.dt = 0.01; sn.integrator = m.ir.IntegratorKind.Heun; sn.params = np.tile(np.array([1.0, 1.0, -5.0, 15.0, 0.0, 0.5, 0.5], dtype=np.float32), 2); net = m.ir.NetworkSpec(); net.subnets = [sn]; net.projections = []; net.coupling_schedule = m.ir.CouplingStageMode.OncePerStep; net.profile = m.ir.ScientificProfile.ClassicCompat; compiled = m.ir.compile_network(net); ms = m.ir.MonitorSpec(); ms.kind = m.ir.MonitorKind.Raw; ms.scope = m.ir.MonitorScope.Local; ms.subnet_idx = 0; ms.sample_mode = m.ir.SampleMode.Point; ms.mode_reduction = m.ir.ModeReduction.Preserve; plan = m.ir.plan_monitors(compiled, [ms]); x0 = np.array([[[0.25], [0.4]], [[-0.8], [-0.4]]], dtype=np.float32); runner = m.ir.IrRunner(compiled, plan); runner.set_initial_state(0, x0); (t_arr, y_arr), = runner.run(20); assert y_arr.shape == (20, 2, 2, 1) and np.all(np.isfinite(y_arr)) and np.any(y_arr != 0.0); ov = m.ir.SweepOverrideSpec(); ov.target = m.ir.OverrideTarget.SubnetParam; ov.index = 0; ov.param_idx = 2; ov.values = np.linspace(-5.0, -3.25, 8, dtype=np.float32); cfg = m.ir.SweepConfig(); cfg.n_sweep = 8; cfg.width = 4; cfg.n_threads = 2; cfg.n_steps = 20; cfg.retain_traces = True; cfg.overrides = [ov]; cfg.initial_states = [x0.ravel()]; sres = m.ir.SweepRunner(compiled, plan, cfg).run(); t_sw, y_sw = sres.monitor_outputs[0]; assert y_sw.shape == (8, 20, 2, 2, 1) and np.all(np.isfinite(y_sw)); np.testing.assert_allclose(y_sw[0], y_arr, rtol=1e-5, atol=1e-5); assert not np.allclose(y_sw[0], y_sw[-1]); w = np.array([[0.0, 0.4, 0.2], [0.5, 0.0, 0.3], [0.2, 0.45, 0.0]], dtype=np.float64); tr = np.array([[0.0, 0.02, 0.04], [0.03, 0.0, 0.01], [0.02, 0.03, 0.0]], dtype=np.float64); conn = Connectivity(weights=w, tract_lengths=tr, speed=np.array([1.0]), centres=np.zeros((3, 3), dtype=np.float64), region_labels=np.array(['r0', 'r1', 'r2'])); conn.configure(); conn.set_idelays(0.01); h = int(conn.horizon); ic = np.zeros((h, 2, 3, 1), dtype=np.float64); ic[:, 0, :, 0] = np.array([0.2, 0.35, 0.45]); ic[:, 1, :, 0] = np.array([-0.8, -0.5, -0.3]); sim_a = Simulator(connectivity=conn, model=models.MontbrioPazoRoxin(variables_of_interest=('r', 'V')), coupling=coupling.Linear(a=np.array([0.05])), integrator=integrators.HeunDeterministic(dt=0.01), monitors=[monitors.Raw()], initial_conditions=ic.copy(), simulation_length=0.2, backend='auto').configure(); (ta, ya), = sim_a.run(n_steps=20); assert sim_a.last_run_diagnostics['executor'] == 'cpp', sim_a.last_run_diagnostics; sim_p = Simulator(connectivity=conn, model=models.MontbrioPazoRoxin(variables_of_interest=('r', 'V')), coupling=coupling.Linear(a=np.array([0.05])), integrator=integrators.HeunDeterministic(dt=0.01), monitors=[monitors.Raw()], initial_conditions=ic.copy(), simulation_length=0.2, backend='python').configure(); (tp, yp), = sim_p.run(n_steps=20); np.testing.assert_allclose(ta, tp, rtol=1e-6, atol=1e-6); np.testing.assert_allclose(ya, yp, rtol=1e-4, atol=1e-4); print('wheel smoke OK (30 models, IrRunner, SweepRunner W=4 x 2 threads, Simulator auto parity):', isa, y_sw.shape)"
+
+      - name: Clean unpacked sdist and verify clean directory
+        run: |
+          rm -rf _sdist_pkg
+          git diff --exit-code
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          path: wheelhouse/*.whl
+          name: dist-${{ matrix.os }}
+
+  wheel-py313-smoke:
+    name: Verify cp312-abi3 wheel loads & runs on Python 3.13
+    needs: [build_wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-ubuntu-latest
+          path: ${{ runner.temp }}/wheels
+
+      - name: Install cp312-abi3 wheel on Python 3.13 and run smoke test
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv py313-abi3-venv
+          ./py313-abi3-venv/bin/pip install "${{ runner.temp }}/wheels/"tvb_library-*-cp312-abi3-*.whl numpy
+          ./py313-abi3-venv/bin/python - <<'PY'
+          import sys
+          import numpy as np
+          import tvb.simulator.backend.cpp._cpp as m
+          from tvb.datatypes.connectivity import Connectivity
+          from tvb.simulator import coupling, integrators, models, monitors
+          from tvb.simulator.simulator import Simulator
+
+          assert sys.version_info[:2] == (3, 13), sys.version_info
+          assert m.cpp_executor_supported() is True
+          assert len(m.ir.list_models()) == 30
+          w = np.array([[0.0, 0.3], [0.4, 0.0]], dtype=np.float64)
+          tr = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
+          conn = Connectivity(
+              weights=w, tract_lengths=tr, speed=np.array([1.0]),
+              centres=np.zeros((2, 3), dtype=np.float64),
+              region_labels=np.array(["r0", "r1"]),
+          )
+          conn.configure()
+          conn.set_idelays(0.05)
+          h = int(conn.horizon)
+          ic = np.full((h, 1, 2, 1), 0.25, dtype=np.float64)
+          sim = Simulator(
+              connectivity=conn, model=models.Linear(gamma=np.array([-0.5])),
+              coupling=coupling.Linear(a=np.array([0.2])),
+              integrator=integrators.HeunDeterministic(dt=0.05),
+              monitors=[monitors.Raw()], initial_conditions=ic,
+              simulation_length=0.5, backend="auto",
+          ).configure()
+          (t_a, y_a), = sim.run(n_steps=10)
+          assert sim.last_run_diagnostics["executor"] == "cpp", sim.last_run_diagnostics
+          assert np.all(np.isfinite(y_a))
+          print("cp312-abi3 wheel smoke on Python 3.13 OK:", m.active_isa())
+          PY
+
+  collect:
+    name: Collect wheel artifacts
+    needs: [build-test, wasm32-smoke, sdist-pregen-wheel, pure-python-no-ext, pure-python-py310, build_sdist, build_wheels, wheel-py313-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - run: find dist -type f | sort

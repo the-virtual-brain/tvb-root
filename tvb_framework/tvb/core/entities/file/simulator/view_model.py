@@ -408,17 +408,17 @@ class SimulatorAdapterModel(ViewModel, Simulator):
         return variables_of_interest_indexes
 
 
-class HybridSubnetworkViewModel(ViewModel):
+class MosaicSubnetworkViewModel(ViewModel):
     """
-    Configuration of a single Hybrid Simulator Subnetwork, as gathered from the web UI.
+    Configuration of a single Mosaic Simulator Subnetwork, as gathered from the web UI.
     It only keeps the name and the Connectivity nodes assigned to it. The corresponding
-    tvb.simulator.hybrid.Subnetwork instances are built from this configuration at a later step.
+    tvb.simulator.mosaic.Subnetwork instances are built from this configuration at a later step.
     """
 
     name = Attr(
         field_type=str,
         label='Name',
-        doc='Name used to identify this Subnetwork inside the Hybrid Simulator configuration'
+        doc='Name used to identify this Subnetwork inside the Mosaic Simulator configuration'
     )
 
     node_indices = List(
@@ -428,7 +428,7 @@ class HybridSubnetworkViewModel(ViewModel):
     )
 
 
-class HybridSimulatorAdapterModel(ViewModel):
+class MosaicSimulatorAdapterModel(ViewModel):
     connectivity = DataTypeGidAttr(
         linked_datatype=Connectivity,
         required=True,
@@ -437,7 +437,7 @@ class HybridSimulatorAdapterModel(ViewModel):
     )
 
     subnetworks = List(
-        of=HybridSubnetworkViewModel,
+        of=MosaicSubnetworkViewModel,
         label='Subnetworks',
         doc='Partition of the Connectivity nodes into Subnetworks'
     )
