@@ -29,6 +29,8 @@ def _available_backends() -> list[str]:
     out = ["cpu-openmp"]
     if any(d["backend"] == "vulkan" for d in devs):
         out.append("vulkan")
+    if any(d["backend"] == "metal" for d in devs):
+        out.append("metal")
     return out
 
 
@@ -65,6 +67,7 @@ def _make_vsearch_case(
     use_ln: bool = False,
     per_region_weights: bool = True,
     steps_per_token: int = 3,
+    d_model: int = 64,
 ):
     from tvb.simulator.active.vsearch.agent import (
         default_visual_search_hp,
@@ -78,7 +81,7 @@ def _make_vsearch_case(
         n_heads=2,
         d_k=32,
         d_v=32,
-        d_model=64,
+        d_model=d_model,
         act=act,
         use_ln=use_ln,
         per_region_weights=per_region_weights,
@@ -354,9 +357,13 @@ def test_stage2_active_loss_and_grad_parity(backend: str) -> None:
     assert rel_norm_diff < 5e-4
 
 
-def test_cpu_openmp_vs_vulkan_exact_parity_all_modes() -> None:
-    if "vulkan" not in TEST_BACKENDS:
-        pytest.skip("No Vulkan device available")
+_GPU_BACKENDS = [b for b in TEST_BACKENDS if b != "cpu-openmp"] or [
+    pytest.param("", marks=pytest.mark.skip(reason="No GPU backend (vulkan/metal) available"))
+]
+
+
+@pytest.mark.parametrize("gpu_backend", _GPU_BACKENDS)
+def test_cpu_openmp_vs_gpu_exact_parity_all_modes(gpu_backend: str) -> None:
     from tvb.simulator.active.vsearch.data import generate_batch_np
 
     cases = [
@@ -381,7 +388,7 @@ def test_cpu_openmp_vs_vulkan_exact_parity_all_modes() -> None:
     for idx, kw in enumerate(cases):
         params_np, hp, _, lags = _make_vsearch_case(**kw)
         tr_c = train_backend.CppVisualSearchTrainer(params_np, hp, lags, backend="cpu-openmp", n_threads=2)
-        tr_v = train_backend.CppVisualSearchTrainer(params_np, hp, lags, backend="vulkan")
+        tr_g = train_backend.CppVisualSearchTrainer(params_np, hp, lags, backend=gpu_backend)
 
         B, n_sacc, n_fix = 3, 2, 3
         rng = np.random.RandomState(500 + idx)
@@ -396,16 +403,16 @@ def test_cpu_openmp_vs_vulkan_exact_parity_all_modes() -> None:
         )
 
         lc, _, gc = tr_c.passive_loss_and_grads(batch.images, batch.task_ids, batch.labels, scans, eps_conn=eps_c)
-        lv, _, gv = tr_v.passive_loss_and_grads(batch.images, batch.task_ids, batch.labels, scans, eps_conn=eps_c)
-        assert abs(lc - lv) < 2e-4
-        for kc, kv in zip(train_backend._params_to_flat_dict(gc).values(), train_backend._params_to_flat_dict(gv).values()):
-            np.testing.assert_allclose(kc, kv, rtol=2e-4, atol=2e-4)
+        lg, _, gg = tr_g.passive_loss_and_grads(batch.images, batch.task_ids, batch.labels, scans, eps_conn=eps_c)
+        assert abs(lc - lg) < 2e-4
+        for kc, kg in zip(train_backend._params_to_flat_dict(gc).values(), train_backend._params_to_flat_dict(gg).values()):
+            np.testing.assert_allclose(kc, kg, rtol=2e-4, atol=2e-4)
 
         la_c, _, ga_c = tr_c.active_loss_and_grads(batch.images, batch.task_ids, batch.labels, n_sacc, eps_a, eps_conn=eps_c)
-        la_v, _, ga_v = tr_v.active_loss_and_grads(batch.images, batch.task_ids, batch.labels, n_sacc, eps_a, eps_conn=eps_c)
-        assert abs(la_c - la_v) / max(1.0, abs(la_c)) < 1e-4
-        for kc, kv in zip(train_backend._params_to_flat_dict(ga_c).values(), train_backend._params_to_flat_dict(ga_v).values()):
-            np.testing.assert_allclose(kc, kv, rtol=2e-4, atol=2e-4)
+        la_g, _, ga_g = tr_g.active_loss_and_grads(batch.images, batch.task_ids, batch.labels, n_sacc, eps_a, eps_conn=eps_c)
+        assert abs(la_c - la_g) / max(1.0, abs(la_c)) < 1e-4
+        for kc, kg in zip(train_backend._params_to_flat_dict(ga_c).values(), train_backend._params_to_flat_dict(ga_g).values()):
+            np.testing.assert_allclose(kc, kg, rtol=2e-4, atol=2e-4)
 
 
 @pytest.mark.parametrize("backend", TEST_BACKENDS)
@@ -467,3 +474,68 @@ print("END2END_OK")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "END2END_OK" in proc.stdout
+
+
+@pytest.mark.parametrize("gpu_backend", _GPU_BACKENDS)
+def test_gpu_trainer_workspace_transitions_partial_set_params_and_d128(gpu_backend: str) -> None:
+    from tvb.simulator.active.vsearch.data import generate_batch_np
+
+    # 1) Workspace transitions: forward_passive (need_bwd=False) -> bwd -> shrink B -> grow B & n_fix
+    #    AND partial set_params after GPU training must preserve other trained weights (H2).
+    params_np, hp, _, lags = _make_vsearch_case(action_mode="delta", freeze_kv=False, use_topdown_gain=True)
+    tr_g = train_backend.CppVisualSearchTrainer(params_np, hp, lags, backend=gpu_backend)
+    tr_c = train_backend.CppVisualSearchTrainer(params_np, hp, lags, backend="cpu-openmp", n_threads=2)
+
+    rng = np.random.RandomState(901)
+    for B, n_fix in ((4, 3), (2, 3), (5, 4)):
+        batch = generate_batch_np(rng, batch_size=B, n_objects=2, search_mode="feature")
+        scans = np.zeros((B, n_fix, 2), dtype=np.float32)
+        scans[:, 1:, :] = rng.uniform(-0.5, 0.5, size=(B, n_fix - 1, 2)).astype(np.float32)
+        eps_c = rng.randn(B, hp.mhsa.n_regions, hp.mhsa.n_regions).astype(np.float32)
+
+        lo_c, kl_c = tr_c.forward_passive(batch.images, batch.task_ids, scans, eps_conn=eps_c)
+        lo_g, kl_g = tr_g.forward_passive(batch.images, batch.task_ids, scans, eps_conn=eps_c)
+        np.testing.assert_allclose(lo_g, lo_c, rtol=2e-4, atol=2e-4)
+        np.testing.assert_allclose(kl_g, kl_c, rtol=1e-5, atol=1e-4)
+
+        lc, _, gc = tr_c.passive_loss_and_grads(batch.images, batch.task_ids, batch.labels, scans, eps_conn=eps_c)
+        lg, _, gg = tr_g.passive_loss_and_grads(batch.images, batch.task_ids, batch.labels, scans, eps_conn=eps_c)
+        assert abs(lc - lg) < 2e-4
+        for kc, kg in zip(
+            train_backend._params_to_flat_dict(gc).values(),
+            train_backend._params_to_flat_dict(gg).values(),
+        ):
+            np.testing.assert_allclose(kc, kg, rtol=2e-4, atol=2e-4)
+
+    # Train GPU briefly so weights differ from init, then test partial set_params
+    tr_g._trainer.run_passive_stage(2, 2, 2, "feature", 5e-3, 1e-3, 1, 2, 1, 11)
+    trained_flat = train_backend._params_to_flat_dict(tr_g.get_params())
+    sentinel_bias = np.full_like(trained_flat["head_answer_b"], 0.12345)
+    tr_g._trainer.set_params({"head_answer_b": sentinel_bias})
+    after_flat = train_backend._params_to_flat_dict(tr_g.get_params())
+    np.testing.assert_allclose(after_flat["head_answer_b"], sentinel_bias, atol=1e-6)
+    for slot_name in ("core.W_Q", "fovea_conv1_w", "head_answer_w"):
+        np.testing.assert_allclose(after_flat[slot_name], trained_flat[slot_name], atol=1e-6)
+
+    # 2) d_model=128 + use_topdown_gain=True regression (H4: Metal fovea_pool_ln strided loop >64)
+    params_128, hp_128, _, lags_128 = _make_vsearch_case(
+        d_model=128,
+        action_mode="delta",
+        freeze_kv=True,
+        use_topdown_gain=True,
+    )
+    tr_c128 = train_backend.CppVisualSearchTrainer(params_128, hp_128, lags_128, backend="cpu-openmp", n_threads=2)
+    tr_g128 = train_backend.CppVisualSearchTrainer(params_128, hp_128, lags_128, backend=gpu_backend)
+    B, n_fix = 2, 3
+    batch128 = generate_batch_np(rng, batch_size=B, n_objects=2, search_mode="feature")
+    scans128 = np.zeros((B, n_fix, 2), dtype=np.float32)
+    scans128[:, 1:, :] = rng.uniform(-0.5, 0.5, size=(B, n_fix - 1, 2)).astype(np.float32)
+    eps128 = rng.randn(B, hp_128.mhsa.n_regions, hp_128.mhsa.n_regions).astype(np.float32)
+    lc128, _, gc128 = tr_c128.passive_loss_and_grads(batch128.images, batch128.task_ids, batch128.labels, scans128, eps_conn=eps128)
+    lg128, _, gg128 = tr_g128.passive_loss_and_grads(batch128.images, batch128.task_ids, batch128.labels, scans128, eps_conn=eps128)
+    assert abs(lc128 - lg128) < 5e-4
+    for kc, kg in zip(
+        train_backend._params_to_flat_dict(gc128).values(),
+        train_backend._params_to_flat_dict(gg128).values(),
+    ):
+        np.testing.assert_allclose(kc, kg, rtol=5e-4, atol=5e-4)
