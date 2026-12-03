@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Standalone ``_cpp_train`` Brain-IR compute & autodiff bridge (cpu-openmp / vulkan / metal stub)."""
+"""Standalone ``_cpp_train`` Brain-IR compute & autodiff bridge (cpu-openmp / vulkan / metal)."""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ class CtMhsaIrSession:
     """Persistent execution session for TVB ``CorticoThalamicMHSA`` + causal lags.
 
     Consumes compiled TVB C++ IR (``_cpp.ir.CompiledNetwork``) and runs on
-    standalone ``cpu-openmp`` or ``vulkan``. Classic continuous/stiff ODEs, surface
+    standalone ``cpu-openmp``, ``vulkan``, or ``metal``. Classic continuous/stiff ODEs, surface
     simulations, and biophysical monitors remain on ``_cpp``'s ``IrRunner``.
     """
 
@@ -630,7 +630,7 @@ def _flat_dict_to_params(
 
 
 class CppVisualSearchTrainer:
-    """High-level wrapper around standalone C++ ``VisualSearchTrainer`` (cpu-openmp / vulkan)."""
+    """High-level wrapper around standalone C++ ``VisualSearchTrainer`` (cpu-openmp / vulkan / metal)."""
 
     def __init__(
         self,

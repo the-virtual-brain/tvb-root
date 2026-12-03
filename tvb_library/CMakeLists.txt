@@ -701,20 +701,40 @@ install(TARGETS _cpp
 )
 
 # ---------------------------------------------------------------------------
-# Standalone sibling extension: _cpp_train (cpu-openmp / vulkan / metal stub)
+# Standalone sibling extension: _cpp_train (cpu-openmp / vulkan / metal)
 # ---------------------------------------------------------------------------
 if(TVB_CPP_TRAIN AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND NOT Python_VERSION VERSION_LESS 3.12)
   find_package(OpenMP QUIET)
+  set(_tvb_trn_sources
+    tvb/simulator/backend/cpp/src/nb_train.cpp
+  )
+  if(APPLE)
+    enable_language(OBJCXX)
+    list(APPEND _tvb_trn_sources
+      tvb/simulator/backend/cpp/src/tvb_trn_metal.mm
+    )
+  endif()
   nanobind_add_module(
     _cpp_train
     STABLE_ABI NB_STATIC NOMINSIZE
-    tvb/simulator/backend/cpp/src/nb_train.cpp
+    ${_tvb_trn_sources}
   )
   set_target_properties(_cpp_train PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     LIBRARY_OUTPUT_DIRECTORY tvb/simulator/backend/cpp
   )
+  if(APPLE)
+    set_target_properties(_cpp_train PROPERTIES
+      OBJCXX_STANDARD 17
+      OBJCXX_STANDARD_REQUIRED ON
+    )
+    set_source_files_properties(
+      tvb/simulator/backend/cpp/src/tvb_trn_metal.mm
+      PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(_cpp_train PRIVATE "-framework Metal" "-framework Foundation")
+  endif()
   target_link_libraries(_cpp_train PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   if(OpenMP_CXX_FOUND)
     target_link_libraries(_cpp_train PRIVATE OpenMP::OpenMP_CXX)
@@ -728,7 +748,7 @@ if(TVB_CPP_TRAIN AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscript
       NO_DEFAULT_PATH
     )
     if(_tvb_libomp_include AND _tvb_libomp_lib)
-      target_compile_options(_cpp_train PRIVATE -Xpreprocessor -fopenmp)
+      target_compile_options(_cpp_train PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Xpreprocessor;-fopenmp>)
       target_include_directories(_cpp_train PRIVATE "${_tvb_libomp_include}")
       target_link_libraries(_cpp_train PRIVATE "${_tvb_libomp_lib}")
     endif()
@@ -771,8 +791,11 @@ if(TVB_CPP_TRAIN AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscript
   foreach(_t_hdr
     tvb/simulator/backend/cpp/src/tvb_trn_vk_api.hpp
     tvb/simulator/backend/cpp/src/tvb_trn_vk_shaders.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_mtl_shaders.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_metal.hpp
     tvb/simulator/backend/cpp/src/tvb_trn_ir.hpp
     tvb/simulator/backend/cpp/src/tvb_trn_cpu_omp.hpp
+    tvb/simulator/backend/cpp/src/tvb_trn_vsearch_host.hpp
     tvb/simulator/backend/cpp/src/tvb_trn_vulkan.hpp
   )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_t_hdr}")
@@ -785,6 +808,12 @@ if(TVB_CPP_TRAIN AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscript
       tvb/simulator/backend/cpp/src/nb_train.cpp
       PROPERTIES OBJECT_DEPENDS "${_tvb_trn_headers}"
     )
+    if(APPLE)
+      set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_trn_metal.mm
+        PROPERTIES OBJECT_DEPENDS "${_tvb_trn_headers}"
+      )
+    endif()
   endif()
 
   install(TARGETS _cpp_train

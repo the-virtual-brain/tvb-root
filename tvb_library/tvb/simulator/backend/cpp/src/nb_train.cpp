@@ -1,6 +1,6 @@
 // Standalone Nanobind extension `_cpp_train` for TVB Differentiable Brain-IR.
-// Targets `cpu-openmp` (OpenMP SIMD + L3-cache-resident) and `vulkan` (dlopen + SPIR-V),
-// with a clean `metal` stub for upcoming macOS hardware verification.
+// Targets `cpu-openmp` (OpenMP SIMD + L3-cache-resident), `vulkan` (dlopen + SPIR-V),
+// and `metal` (macOS Apple Metal compute shaders).
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -27,6 +27,7 @@
 
 #include "tvb_trn_ir.hpp"
 #include "tvb_trn_cpu_omp.hpp"
+#include "tvb_trn_metal.hpp"
 #include "tvb_trn_vulkan.hpp"
 
 namespace nb = nanobind;
@@ -95,12 +96,6 @@ std::vector<DstT> copy_ndarray_c(
   return out;
 }
 
-[[noreturn]] void throw_metal_unavailable() {
-  throw std::runtime_error(
-      "Standalone Metal backend is not implemented on this platform; "
-      "Metal compute shaders will be validated on macOS. Available backends: cpu-openmp, vulkan.");
-}
-
 nb::list py_list_devices() {
   auto devs = enumerate_devices();
   nb::list out;
@@ -121,7 +116,6 @@ nb::list py_list_devices() {
 
 nb::dict py_verify_ir_ops(const std::string &backend = "auto", int n_threads = 0) {
   auto [fam, ord] = parse_backend_spec(backend);
-  if (fam == "metal") throw_metal_unavailable();
 
   IrOpsVerifyResult res;
   std::string dev_name = "CPU";
@@ -132,6 +126,9 @@ nb::dict py_verify_ir_ops(const std::string &backend = "auto", int n_threads = 0
       vk::VkCtx ctx;
       ctx.init(ord);
       dev_name = ctx.dev_name;
+    } else if (fam == "metal") {
+      res = verify_ir_ops_metal(ord);
+      dev_name = metal_device_description(ord);
     } else {
       res = verify_ir_ops_cpu_omp(n_threads);
       dev_name = detect_cpu_brand();
@@ -168,7 +165,6 @@ nb::dict py_benchmark_ct_mhsa_scan(
     int n_threads = 0,
     bool check_parity = true) {
   auto [fam, ord] = parse_backend_spec(backend);
-  if (fam == "metal") throw_metal_unavailable();
 
   const int K = n_steps, B = batch_size, N = n_regions, H = n_heads, dk = d_k, dv = d_v;
   const size_t qk_sz = static_cast<size_t>(K) * B * N * H * dk;
@@ -218,6 +214,15 @@ nb::dict py_benchmark_ct_mhsa_scan(
           o_out.data(), s_out.data(), M_last.data(),
           dk_in.data(), dq_in.data(), dv_in.data(), dM0.data(),
           &fwd_ms, &bwd_ms, warmup, iters, ord);
+    } else if (fam == "metal") {
+      benchmark_scan_metal(
+          K, B, N, H, dk, dv, act_kind, delta_rule, norm_kq,
+          k_in.data(), q_in.data(), v_in.data(), A_hdk.data(), lam.data(), leak.data(), M0.data(),
+          do_all.data(), nullptr,
+          o_out.data(), s_out.data(), M_last.data(),
+          dk_in.data(), dq_in.data(), dv_in.data(), dM0.data(),
+          &fwd_ms, &bwd_ms, warmup, iters, ord, &dev_name, &dev_desc);
+      is_sw = false;
     } else {
       dev_name = "CPU";
       benchmark_scan_cpu_omp(
@@ -338,11 +343,12 @@ class PyCtMhsaIrSession {
     auto cd = copy_ndarray_c<int32_t>(csr_idelays);
 
     auto [fam, ord] = parse_backend_spec(backend);
-    if (fam == "metal") throw_metal_unavailable();
 
     nb::gil_scoped_release nogil;
     if (fam == "vulkan") {
       sess_ = std::make_unique<VulkanCtMhsaSession>(cfg, der, cw, ci, cp, cd, ord);
+    } else if (fam == "metal") {
+      sess_ = create_metal_ct_mhsa_session(cfg, der, cw, ci, cp, cd, ord);
     } else {
       sess_ = std::make_unique<CpuOmpCtMhsaSession>(cfg, der, cw, ci, cp, cd, n_threads);
     }
@@ -435,7 +441,6 @@ class PyVisualSearchTrainer {
     }
 
     auto [fam, ord] = parse_backend_spec(backend);
-    if (fam == "metal") throw_metal_unavailable();
 
     nb::gil_scoped_release nogil;
     if (fam == "vulkan") {
@@ -444,6 +449,10 @@ class PyVisualSearchTrainer {
       dev_desc_ = vk_tr->raw_device_description();
       is_sw_ = vk_tr->is_software_device();
       tr_ = std::move(vk_tr);
+    } else if (fam == "metal") {
+      is_sw_ = false;
+      tr_ = create_metal_visual_search_trainer(
+          cfg_, ca_v.data(), lg_v.data(), ah_v.data(), lm_v.data(), lk_v.data(), ord, &dev_desc_);
     } else {
       dev_desc_ = detect_cpu_brand();
       is_sw_ = false;
@@ -650,7 +659,7 @@ class PyVisualSearchTrainer {
 }  // namespace tvb::trn
 
 NB_MODULE(_cpp_train, m) {
-  m.doc() = "Standalone Differentiable Brain-IR compute extension (`cpu-openmp`, `vulkan`, `metal` stub)";
+  m.doc() = "Standalone Differentiable Brain-IR compute extension (`cpu-openmp`, `vulkan`, `metal`)";
 
   m.def("list_devices", &tvb::trn::py_list_devices,
         "Enumerate available cpu-openmp, vulkan, and metal compute devices.");

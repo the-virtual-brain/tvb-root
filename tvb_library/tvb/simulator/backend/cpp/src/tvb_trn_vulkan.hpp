@@ -7,6 +7,7 @@
 #include "tvb_trn_ir.hpp"
 #include "tvb_trn_vk_api.hpp"
 #include "tvb_trn_vk_shaders.hpp"
+#include "tvb_trn_vsearch_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -86,42 +87,6 @@ inline void download_via_staging(vk::VkCtx &ctx, vk::VkBuf &dev, vk::VkBuf &stag
   std::memcpy(dst, stage.mapped, nbytes);
 }
 
-inline float sigmoid_f(float x) {
-  return (x >= 0.0f) ? (1.0f / (1.0f + std::exp(-x))) : (std::exp(x) / (1.0f + std::exp(x)));
-}
-
-inline void host_ln_fwd(const float *x, const float *gamma, const float *beta,
-                        float *y, float *xn_out, float *is_out, int D, float eps = 1e-5f) {
-  double sum = 0.0;
-  for (int d = 0; d < D; ++d) sum += x[d];
-  const float mean = static_cast<float>(sum / static_cast<double>(D));
-  double vs = 0.0;
-  for (int d = 0; d < D; ++d) {
-    const double df = static_cast<double>(x[d]) - mean;
-    vs += df * df;
-  }
-  const float is = 1.0f / std::sqrt(static_cast<float>(vs / static_cast<double>(D)) + eps);
-  if (is_out) *is_out = is;
-  for (int d = 0; d < D; ++d) {
-    const float xn = (x[d] - mean) * is;
-    if (xn_out) xn_out[d] = xn;
-    y[d] = (gamma && beta) ? (xn * gamma[d] + beta[d]) : xn;
-  }
-}
-
-inline void host_ln_bwd_acc(const float *dy, const float *xn, float is,
-                            float *dx_out, int D) {
-  double sg = 0.0, sgxn = 0.0;
-  for (int d = 0; d < D; ++d) {
-    sg += dy[d];
-    sgxn += static_cast<double>(dy[d]) * xn[d];
-  }
-  const float inv_d = 1.0f / static_cast<float>(D);
-  for (int d = 0; d < D; ++d) {
-    dx_out[d] += is * (dy[d] - inv_d * (static_cast<float>(sg) + xn[d] * static_cast<float>(sgxn)));
-  }
-}
-
 }  // namespace vk_detail
 
 // ---------------------------------------------------------------------------
@@ -196,7 +161,7 @@ inline IrOpsVerifyResult verify_ir_ops_vulkan(int ordinal = -1) {
   run_mode(4u, M, ds_elem);
   std::vector<float> ref_ln(K);
   for (uint32_t r = 0; r < M; ++r) {
-    vk_detail::host_ln_fwd(h_a.data() + r * K, h_g.data(), h_bt.data(), ref_ln.data(), nullptr, nullptr, static_cast<int>(K), 1e-5f);
+    vsearch_host::ln_fwd(h_a.data() + r * K, h_g.data(), h_bt.data(), ref_ln.data(), nullptr, nullptr, static_cast<int>(K), 1e-5f);
     for (uint32_t k = 0; k < K; ++k) res.max_ln_err = std::max(res.max_ln_err, std::abs(outp[r * K + k] - ref_ln[k]));
   }
 
@@ -754,6 +719,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   }
 
   void set_params(const std::map<std::string, std::vector<float>> &pdict) override {
+    std::vector<const ParamSlotSpec *> updated;
+    updated.reserve(layout_.slots.size());
     for (const auto &s : layout_.slots) {
       auto it = pdict.find(s.name);
       if (it == pdict.end()) continue;
@@ -761,9 +728,19 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
         throw std::invalid_argument("VulkanVisualSearchTrainer::set_params mismatch for " + s.name);
       }
       std::copy_n(it->second.data(), s.nelem, h_params_.data() + s.offset);
+      updated.push_back(&s);
     }
-    vk_detail::upload_via_staging(ctx_, b_stage_, b_params_, h_params_.data(),
-                                  h_params_.size() * sizeof(float));
+    if (updated.size() == layout_.slots.size()) {
+      vk_detail::upload_via_staging(ctx_, b_stage_, b_params_, h_params_.data(),
+                                    h_params_.size() * sizeof(float));
+    } else {
+      for (const ParamSlotSpec *sp : updated) {
+        vk_detail::upload_via_staging(ctx_, b_stage_, b_params_,
+                                      h_params_.data() + sp->offset,
+                                      sp->nelem * sizeof(float),
+                                      sp->offset * sizeof(float));
+      }
+    }
   }
 
   std::map<std::string, std::vector<float>> get_params() const override {
@@ -871,40 +848,16 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       int steps, int batch_size, int n_objects, const std::string &search_mode,
       float peak_lr, float end_lr, int warmup_steps, int decay_steps,
       int log_every, uint64_t seed) override {
-    std::mt19937_64 rng(seed);
-    std::uniform_real_distribution<float> u_pos(-0.68f, 0.68f);
-    std::normal_distribution<float> n01(0.0f, 1.0f);
-    const int n_sacc = 8, n_fix = n_sacc + 1, NN = cfg_.n_regions * cfg_.n_regions;
-
     zero_moments();
-    std::vector<float> scanpaths(static_cast<size_t>(batch_size) * n_fix * 2, 0.0f);
-    std::vector<float> eps_conn(static_cast<size_t>(batch_size) * NN, 0.0f);
-    std::vector<std::array<float, 5>> history;
-
-    for (int step = 0; step < steps; ++step) {
-      detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_objects, search_mode);
-      for (int b = 0; b < batch_size; ++b) {
-        scanpaths[static_cast<size_t>(b) * n_fix * 2 + 0] = 0.0f;
-        scanpaths[static_cast<size_t>(b) * n_fix * 2 + 1] = 0.0f;
-        for (int t = 1; t < n_fix; ++t) {
-          scanpaths[(static_cast<size_t>(b) * n_fix + t) * 2 + 0] = u_pos(rng);
-          scanpaths[(static_cast<size_t>(b) * n_fix + t) * 2 + 1] = u_pos(rng);
-        }
-      }
-      if (!cfg_.freeze_conn) {
-        for (float &e : eps_conn) e = n01(rng);
-      }
-      const float kl_scale = std::min(1.0f, static_cast<float>(step + 1) / 300.0f);
-      const float lr = detail::optax_warmup_cosine_lr(step, peak_lr, warmup_steps, decay_steps, end_lr);
-      float aux[5] = {};
-      run_passive_step_impl(batch.images.data(), batch_size, batch.task_ids.data(), batch.labels.data(),
-                            scanpaths.data(), n_fix, eps_conn.data(), kl_scale,
-                            true, lr, step + 1, aux, nullptr);
-      if (log_every > 0 && (step % log_every == 0 || step == steps - 1)) {
-        history.push_back({static_cast<float>(step), aux[1], aux[2], aux[3], aux[4]});
-      }
-    }
-    return history;
+    return vsearch_host::run_passive_stage_loop(
+        cfg_, steps, batch_size, n_objects, search_mode,
+        peak_lr, end_lr, warmup_steps, decay_steps, log_every, seed,
+        [&](const float *imgs, const int32_t *tids, const int32_t *lbls,
+            const float *scans, int n_fix, const float *eps_c,
+            float kl_scale, float lr, int adam_step, float *aux5) {
+          run_passive_step_impl(imgs, batch_size, tids, lbls, scans, n_fix, eps_c,
+                                kl_scale, true, lr, adam_step, aux5, nullptr);
+        });
   }
 
   std::vector<std::array<float, 11>> run_active_stage(
@@ -912,49 +865,16 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       const std::vector<int> &curriculum, const std::string &search_mode,
       float peak_lr, float end_lr, int warmup_steps, int decay_steps,
       int log_every, uint64_t seed) override {
-    std::mt19937_64 rng(seed);
-    std::normal_distribution<float> n01(0.0f, 1.0f);
-    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
-
-    const int NN = cfg_.n_regions * cfg_.n_regions;
-    const int steps_per_stage = std::max(1, steps / static_cast<int>(curriculum.size()));
-    const int act_per_step = (cfg_.action_mode == "grid64") ? 1 : 2;
-
     zero_moments();
-    std::vector<float> eps_conn(static_cast<size_t>(batch_size) * NN, 0.0f);
-    std::vector<float> eps_act(static_cast<size_t>(batch_size) * n_saccades * act_per_step, 0.0f);
-    std::vector<std::array<float, 11>> history;
-
-    for (int step = 0; step < steps; ++step) {
-      const int stage_idx = std::min(step / steps_per_stage, static_cast<int>(curriculum.size()) - 1);
-      const int n_obj = curriculum[stage_idx];
-      detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_obj, search_mode);
-      if (!cfg_.freeze_conn) {
-        for (float &e : eps_conn) e = n01(rng);
-      }
-      if (cfg_.action_mode == "grid64") {
-        for (float &e : eps_act) e = u01(rng);
-      } else {
-        for (float &e : eps_act) e = n01(rng);
-      }
-
-      const float kl_scale = std::min(1.0f, static_cast<float>(step + 1) / 300.0f);
-      const float progress = static_cast<float>(step) / static_cast<float>(std::max(1, steps - 1));
-      const float min_std_val = std::max(0.14f, 0.40f * (1.0f - 0.65f * progress));
-      const float min_lstd = std::log(min_std_val);
-      const float lr = detail::optax_warmup_cosine_lr(step, peak_lr, warmup_steps, decay_steps, end_lr);
-      float aux[9] = {};
-      run_active_step_impl(batch.images.data(), batch_size, batch.task_ids.data(), batch.labels.data(),
-                           n_saccades, eps_conn.data(), eps_act.data(), kl_scale, min_lstd, false,
-                           true, lr, step + 1, aux, nullptr);
-      if (log_every > 0 && (step % log_every == 0 || step == steps - 1)) {
-        history.push_back({
-            static_cast<float>(step), static_cast<float>(n_obj),
-            aux[0], aux[1], aux[2], aux[3], aux[5], aux[6], aux[7], aux[8], aux[4],
+    return vsearch_host::run_active_stage_loop(
+        cfg_, steps, batch_size, n_saccades, curriculum, search_mode,
+        peak_lr, end_lr, warmup_steps, decay_steps, log_every, seed,
+        [&](const float *imgs, const int32_t *tids, const int32_t *lbls,
+            const float *eps_c, const float *eps_a,
+            float kl_scale, float min_lstd, float lr, int adam_step, float *aux9) {
+          run_active_step_impl(imgs, batch_size, tids, lbls, n_saccades, eps_c, eps_a,
+                               kl_scale, min_lstd, false, true, lr, adam_step, aux9, nullptr);
         });
-      }
-    }
-    return history;
   }
 
  private:
@@ -1012,6 +932,15 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     goff_lstd_ = goff_if("saccade_log_std");
     goff_hvw_ = goff_if("head_value_w");   goff_hvb_ = goff_if("head_value_b");
     goff_hpw_ = goff_if("head_priority_w"); goff_hpb_ = goff_if("head_priority_b");
+
+    ro_off_.off_haw = off_haw_; ro_off_.off_hab = off_hab_;
+    ro_off_.off_hsw = off_hsw_; ro_off_.off_hsb = off_hsb_; ro_off_.off_lstd = off_lstd_;
+    ro_off_.off_hvw = off_hvw_; ro_off_.off_hvb = off_hvb_;
+    ro_off_.off_hpw = off_hpw_; ro_off_.off_hpb = off_hpb_;
+    ro_off_.goff_haw = goff_haw_; ro_off_.goff_hab = goff_hab_;
+    ro_off_.goff_hsw = goff_hsw_; ro_off_.goff_hsb = goff_hsb_; ro_off_.goff_lstd = goff_lstd_;
+    ro_off_.goff_hvw = goff_hvw_; ro_off_.goff_hvb = goff_hvb_;
+    ro_off_.goff_hpw = goff_hpw_; ro_off_.goff_hpb = goff_hpb_;
 
     // Tightly pack per-episode sensory/task grad layout (matched with fovea_pool_ln + periph_scatter + grad_reduce_adamw)
     uint32_t sb_cur = 0;
@@ -1296,69 +1225,14 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       const float *pos_seq, int pos_stride_t, int pos_stride_N,
       float cue_scale, bool blank_img,
       std::vector<float> &vis_prev, std::vector<float> &vis_now) {
-    const int P = cfg_.patch_size, G = cfg_.periph_grid, GG = G * G;
-    const int cp_in = cfg_.use_periph_radial ? 17 : 15;
-    const int nb = cfg_.bilateral_mode ? 2 : 1;
+    const int P = cfg_.patch_size;
     const size_t patch_elems = static_cast<size_t>(P) * P * 3;
-    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3;
-
-    float *ep_dst = h_ep_f_buf_.data() + static_cast<size_t>(f) * B * 12u;
-    float *pat_dst = h_patch_buf_.data() + static_cast<size_t>(f) * B * patch_elems;
-    float *per_dst = h_perin_buf_.data() + static_cast<size_t>(f) * B * per_in_stride_;
-
-    for (int b = 0; b < B; ++b) {
-      float px = 0.0f, py = 0.0f;
-      if (!blank_img && pos_seq) {
-        const size_t pidx = (static_cast<size_t>(b) * pos_stride_N + pos_stride_t) * 2u;
-        px = pos_seq[pidx + 0u];
-        py = pos_seq[pidx + 1u];
-      }
-      float fpres = 0.0f;
-      float *pd = pat_dst + static_cast<size_t>(b) * patch_elems;
-      if (blank_img) {
-        std::fill_n(pd, patch_elems, 0.0f);
-      } else {
-        detail::extract_patch_one(images + static_cast<size_t>(b) * img_elems,
-                                  cfg_.image_size, cfg_.image_size, 3, px, py, P, pd, fpres);
-      }
-
-      float *vp = vis_prev.data() + static_cast<size_t>(b) * GG;
-      float *vn = vis_now.data() + static_cast<size_t>(b) * GG;
-      if (blank_img) {
-        std::fill_n(vn, GG, 0.0f);
-      } else {
-        detail::update_visited_foot_one(G, cfg_.image_size, px, py,
-                                        (pos_stride_t == 0) ? nullptr : vp, vn);
-        std::copy_n(vn, GG, vp);
-      }
-
-      float per_pres[2] = {0.0f, 0.0f}, per_isum[2] = {1.0f / 1e-5f, 1.0f / 1e-5f};
-      for (int bi = 0; bi < nb; ++bi) {
-        const int hemi = cfg_.bilateral_mode ? (bi == 0 ? -1 : +1) : 0;
-        float *pin = per_dst + (static_cast<size_t>(b) * per_in_stride_) + static_cast<size_t>(bi) * GG * (cp_in + 1);
-        float *pmsk = pin + static_cast<size_t>(GG) * cp_in;
-        if (blank_img) {
-          std::fill_n(pin, static_cast<size_t>(GG) * cp_in, 0.0f);
-          std::fill_n(pmsk, GG, 0.0f);
-        } else {
-          detail::compute_periph_features_one(
-              images + static_cast<size_t>(b) * img_elems, cfg_.image_size, cfg_.image_size,
-              3, G, px, py, vn, cfg_.use_periph_radial, hemi, pin, pmsk, per_isum[bi], per_pres[bi]);
-        }
-      }
-
-      float *ef = ep_dst + static_cast<size_t>(b) * 12u;
-      ef[0] = static_cast<float>(task_ids[b]);
-      ef[1] = px;
-      ef[2] = py;
-      ef[3] = cue_scale;
-      ef[4] = fpres;
-      ef[5] = per_pres[0];
-      ef[6] = per_pres[1];
-      ef[7] = per_isum[0];
-      ef[8] = per_isum[1];
-      ef[9] = 0.0f; ef[10] = 0.0f; ef[11] = 0.0f;
-    }
+    vsearch_host::prepare_fixation_inputs(
+        cfg_, per_in_stride_, images, B, task_ids, pos_seq, pos_stride_t, pos_stride_N,
+        cue_scale, blank_img, vis_prev, vis_now,
+        h_ep_f_buf_.data() + static_cast<size_t>(f) * B * 12u,
+        h_patch_buf_.data() + static_cast<size_t>(f) * B * patch_elems,
+        h_perin_buf_.data() + static_cast<size_t>(f) * B * per_in_stride_);
   }
 
   void upload_sensory_fixations(int F, int B) {
@@ -1746,202 +1620,19 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     return static_cast<float>(sum);
   }
 
-  struct ReadoutCache {
-    std::array<std::vector<float>, 10> xn;
-    std::array<float, 10> is{};
-  };
-
   void host_readouts_fwd(const float *y_fin, float *logits_out, float *sacc_out, float *val_out,
                          bool need_lo, bool need_act, bool need_val,
-                         ReadoutCache *cache_opt, float * /*unused*/) const {
-    const int D = cfg_.d_model, hm = cfg_.bilateral_mode ? 2 : 1;
-    // Order: [0]=Tci, [1]=Pfc, [2]=Fef, [3]=Pcip, [4]=Cca (matches CpuOmpVisualSearchTrainer)
-    const int rois[5] = {kRoiRTci, kRoiRPfc, kRoiRFef, kRoiRPcip, kRoiRCca};
-    float feat[10 * 128];
-    for (int k = 0; k < 5; ++k) {
-      float *xn0 = cache_opt ? cache_opt->xn[k].data() : nullptr;
-      float *is0 = cache_opt ? &cache_opt->is[k] : nullptr;
-      vk_detail::host_ln_fwd(y_fin + static_cast<size_t>(rois[k]) * D, nullptr, nullptr,
-                             feat + static_cast<size_t>(k) * D, xn0, is0, D, 1e-5f);
-      if (cfg_.bilateral_mode) {
-        float *xn1 = cache_opt ? cache_opt->xn[5 + k].data() : nullptr;
-        float *is1 = cache_opt ? &cache_opt->is[5 + k] : nullptr;
-        vk_detail::host_ln_fwd(y_fin + static_cast<size_t>(kRoiLOffset + rois[k]) * D, nullptr, nullptr,
-                               feat + static_cast<size_t>(5 + k) * D, xn1, is1, D, 1e-5f);
-      }
-    }
-    auto get_pair = [&](int slot, float *dst) {
-      std::copy_n(feat + static_cast<size_t>(slot) * D, D, dst);
-      if (cfg_.bilateral_mode) std::copy_n(feat + static_cast<size_t>(5 + slot) * D, D, dst + D);
-    };
-    if (need_lo) {
-      float ans_in[512];
-      get_pair(0, ans_in);          // Tci
-      get_pair(1, ans_in + hm * D); // Pfc
-      const float *w = h_params_.data() + off_haw_;
-      const float *b = h_params_.data() + off_hab_;
-      for (int c = 0; c < cfg_.n_classes; ++c) {
-        float acc = b[c];
-        for (int i = 0; i < 2 * hm * D; ++i) acc += ans_in[i] * w[static_cast<size_t>(i) * cfg_.n_classes + c];
-        logits_out[c] = acc;
-      }
-    }
-    if (need_act) {
-      if (cfg_.action_mode == "grid64") {
-        const int GG = cfg_.periph_grid * cfg_.periph_grid;
-        float pri_in[512];
-        get_pair(2, pri_in);          // Fef
-        get_pair(3, pri_in + hm * D); // Pcip
-        const float *w = h_params_.data() + off_hpw_;
-        const float *b = h_params_.data() + off_hpb_;
-        for (int g = 0; g < GG; ++g) {
-          float acc = b[g];
-          for (int i = 0; i < 2 * hm * D; ++i) acc += pri_in[i] * w[static_cast<size_t>(i) * GG + g];
-          sacc_out[g] = acc;
-        }
-      } else {
-        float fef[256];
-        get_pair(2, fef);             // Fef
-        const float *w = h_params_.data() + off_hsw_;
-        const float *b = h_params_.data() + off_hsb_;
-        for (int a = 0; a < 2; ++a) {
-          float acc = b[a];
-          for (int i = 0; i < hm * D; ++i) acc += fef[i] * w[static_cast<size_t>(i) * 2 + a];
-          if (cfg_.action_mode == "delta") {
-            sacc_out[a] = cfg_.saccade_max_step * std::tanh(acc);
-          } else {
-            sacc_out[a] = std::max(-3.0f, std::min(3.0f, acc));
-          }
-        }
-      }
-    }
-    if (need_val) {
-      float cca[256];
-      get_pair(4, cca);               // Cca
-      const float *w = h_params_.data() + off_hvw_;
-      float acc = h_params_[off_hvb_];
-      for (int i = 0; i < hm * D; ++i) acc += cca[i] * w[i];
-      *val_out = acc;
-    }
+                         void * /*unused1*/, float * /*unused2*/) const {
+    vsearch_host::readouts_fwd(cfg_, h_params_.data(), ro_off_, y_fin, logits_out, sacc_out, val_out,
+                               need_lo, need_act, need_val);
   }
 
   void host_readouts_bwd_acc(
       const float *y_fin, const float *d_logits, const float *d_sacc, const float *d_val,
       bool need_lo, bool need_act, bool need_val,
       std::vector<float> &ro_grads, float *dy_fin_out) const {
-    const int D = cfg_.d_model, hm = cfg_.bilateral_mode ? 2 : 1;
-    const int rois[5] = {kRoiRTci, kRoiRPfc, kRoiRFef, kRoiRPcip, kRoiRCca};
-    std::array<std::vector<float>, 10> xn;
-    std::array<float, 10> is{};
-    float feat[10 * 128];
-    for (int k = 0; k < 5; ++k) {
-      xn[k].resize(D);
-      vk_detail::host_ln_fwd(y_fin + static_cast<size_t>(rois[k]) * D, nullptr, nullptr,
-                             feat + static_cast<size_t>(k) * D, xn[k].data(), &is[k], D, 1e-5f);
-      if (cfg_.bilateral_mode) {
-        xn[5 + k].resize(D);
-        vk_detail::host_ln_fwd(y_fin + static_cast<size_t>(kRoiLOffset + rois[k]) * D, nullptr, nullptr,
-                               feat + static_cast<size_t>(5 + k) * D, xn[5 + k].data(), &is[5 + k], D, 1e-5f);
-      }
-    }
-    std::fill_n(dy_fin_out, static_cast<size_t>(cfg_.n_regions) * D, 0.0f);
-    auto bwd_slot = [&](int slot, const float *d_pair) {
-      vk_detail::host_ln_bwd_acc(d_pair, xn[slot].data(), is[slot],
-                                 dy_fin_out + static_cast<size_t>(rois[slot]) * D, D);
-      if (cfg_.bilateral_mode) {
-        vk_detail::host_ln_bwd_acc(d_pair + D, xn[5 + slot].data(), is[5 + slot],
-                                   dy_fin_out + static_cast<size_t>(kRoiLOffset + rois[slot]) * D, D);
-      }
-    };
-    auto get_pair = [&](int slot, float *dst) {
-      std::copy_n(feat + static_cast<size_t>(slot) * D, D, dst);
-      if (cfg_.bilateral_mode) std::copy_n(feat + static_cast<size_t>(5 + slot) * D, D, dst + D);
-    };
-
-    if (need_lo && d_logits) {
-      float ans_in[512], d_ans[512] = {};
-      get_pair(0, ans_in);          // Tci
-      get_pair(1, ans_in + hm * D); // Pfc
-      float *g_haw = ro_grads.data() + (goff_haw_ - goff_haw_);
-      float *g_hab = ro_grads.data() + (goff_hab_ - goff_haw_);
-      const float *w = h_params_.data() + off_haw_;
-      for (int c = 0; c < cfg_.n_classes; ++c) g_hab[c] += d_logits[c];
-      for (int i = 0; i < 2 * hm * D; ++i) {
-        float acc = 0.0f;
-        for (int c = 0; c < cfg_.n_classes; ++c) {
-          g_haw[static_cast<size_t>(i) * cfg_.n_classes + c] += ans_in[i] * d_logits[c];
-          acc += w[static_cast<size_t>(i) * cfg_.n_classes + c] * d_logits[c];
-        }
-        d_ans[i] = acc;
-      }
-      bwd_slot(0, d_ans);
-      bwd_slot(1, d_ans + hm * D);
-    }
-
-    if (need_act && d_sacc) {
-      if (cfg_.action_mode == "grid64") {
-        const int GG = cfg_.periph_grid * cfg_.periph_grid;
-        float pri_in[512], d_pri[512] = {};
-        get_pair(2, pri_in);          // Fef
-        get_pair(3, pri_in + hm * D); // Pcip
-        float *g_hpw = ro_grads.data() + (goff_hpw_ - goff_haw_);
-        float *g_hpb = ro_grads.data() + (goff_hpb_ - goff_haw_);
-        const float *w = h_params_.data() + off_hpw_;
-        for (int g = 0; g < GG; ++g) g_hpb[g] += d_sacc[g];
-        for (int i = 0; i < 2 * hm * D; ++i) {
-          float acc = 0.0f;
-          for (int g = 0; g < GG; ++g) {
-            g_hpw[static_cast<size_t>(i) * GG + g] += pri_in[i] * d_sacc[g];
-            acc += w[static_cast<size_t>(i) * GG + g] * d_sacc[g];
-          }
-          d_pri[i] = acc;
-        }
-        bwd_slot(2, d_pri);
-        bwd_slot(3, d_pri + hm * D);
-      } else {
-        float fef[256], d_fef[256] = {};
-        get_pair(2, fef);             // Fef
-        float *g_hsw = ro_grads.data() + (goff_hsw_ - goff_haw_);
-        float *g_hsb = ro_grads.data() + (goff_hsb_ - goff_haw_);
-        const float *w = h_params_.data() + off_hsw_;
-        float raw[2] = {h_params_[off_hsb_ + 0], h_params_[off_hsb_ + 1]};
-        for (int i = 0; i < hm * D; ++i) {
-          raw[0] += fef[i] * w[static_cast<size_t>(i) * 2 + 0];
-          raw[1] += fef[i] * w[static_cast<size_t>(i) * 2 + 1];
-        }
-        float d_raw[2];
-        if (cfg_.action_mode == "delta") {
-          for (int a = 0; a < 2; ++a) {
-            const float th = std::tanh(raw[a]);
-            d_raw[a] = d_sacc[a] * cfg_.saccade_max_step * (1.0f - th * th);
-          }
-        } else {
-          for (int a = 0; a < 2; ++a) d_raw[a] = (raw[a] >= -3.0f && raw[a] <= 3.0f) ? d_sacc[a] : 0.0f;
-        }
-        g_hsb[0] += d_raw[0]; g_hsb[1] += d_raw[1];
-        for (int i = 0; i < hm * D; ++i) {
-          g_hsw[static_cast<size_t>(i) * 2 + 0] += fef[i] * d_raw[0];
-          g_hsw[static_cast<size_t>(i) * 2 + 1] += fef[i] * d_raw[1];
-          d_fef[i] = w[static_cast<size_t>(i) * 2 + 0] * d_raw[0] + w[static_cast<size_t>(i) * 2 + 1] * d_raw[1];
-        }
-        bwd_slot(2, d_fef);
-      }
-    }
-
-    if (need_val && d_val) {
-      const float dv_g = *d_val;
-      float cca[256], d_cca[256] = {};
-      get_pair(4, cca);               // Cca
-      float *g_hvw = ro_grads.data() + (goff_hvw_ - goff_haw_);
-      float *g_hvb = ro_grads.data() + (goff_hvb_ - goff_haw_);
-      const float *w = h_params_.data() + off_hvw_;
-      *g_hvb += dv_g;
-      for (int i = 0; i < hm * D; ++i) {
-        g_hvw[i] += cca[i] * dv_g;
-        d_cca[i] = w[i] * dv_g;
-      }
-      bwd_slot(4, d_cca);
-    }
+    vsearch_host::readouts_bwd_acc(cfg_, h_params_.data(), ro_off_, y_fin, d_logits, d_sacc, d_val,
+                                   need_lo, need_act, need_val, ro_grads.data(), dy_fin_out);
   }
 
   void finish_backward_and_opt(
@@ -2040,39 +1731,9 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     const int n_sacc = n_fix - 1;
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
-    const int P = cfg_.patch_size, G = cfg_.periph_grid, GG = G * G;
+    const int G = cfg_.periph_grid, GG = G * G;
     const int N = cfg_.n_regions, D = cfg_.d_model, K = cfg_.steps_per_token;
     const int max_lag = graph_.max_lag, NN = N * N, T_tot = F * K;
-    const size_t patch_elems = static_cast<size_t>(P) * P * 3;
-    const float inv_p = 1.0f / static_cast<float>(patch_elems);
-    const float end_boost = (cfg_.n_classes > 2) ? 2.35f : 1.85f;
-    const float mid_boost = (cfg_.n_classes > 2) ? 0.15f : 0.45f;
-
-    std::vector<float> post_w(static_cast<size_t>(B) * n_sacc, 0.0f);
-    std::vector<float> blind_m(static_cast<size_t>(B) * n_sacc, 0.0f);
-    double pw_sum = 0.0, seen_sum = 0.0;
-    std::vector<float> tmp_pat(patch_elems);
-    for (int b = 0; b < B; ++b) {
-      const float *img_b = images + static_cast<size_t>(b) * cfg_.image_size * cfg_.image_size * 3;
-      float acc = 0.0f;
-      for (int s = 0; s < n_sacc; ++s) {
-        const float px = scanpaths[(static_cast<size_t>(b) * n_fix + s + 1) * 2 + 0];
-        const float py = scanpaths[(static_cast<size_t>(b) * n_fix + s + 1) * 2 + 1];
-        float fpres_tmp = 0.0f;
-        detail::extract_patch_one(img_b, cfg_.image_size, cfg_.image_size, 3, px, py, P, tmp_pat.data(), fpres_tmp);
-        double e = 0.0;
-        for (size_t k = 0; k < patch_elems; ++k) e += tmp_pat[k];
-        if (static_cast<float>(e) * inv_p > 0.01f) acc = 1.0f;
-        const float w = (s == n_sacc - 1) ? (0.15f + end_boost * acc) : (0.05f + mid_boost * acc);
-        post_w[static_cast<size_t>(b) * n_sacc + s] = w;
-        blind_m[static_cast<size_t>(b) * n_sacc + s] = 1.0f - acc;
-        pw_sum += w;
-        if (s == n_sacc - 1) seen_sum += acc;
-      }
-    }
-    const float inv_pw_sum = 1.0f / (static_cast<float>(pw_sum) + 1e-6f);
-    const float breg0_coeff = 0.02f / static_cast<float>(B * cfg_.n_classes);
-    const float bregp_coeff = 0.02f / static_cast<float>(B * n_sacc * cfg_.n_classes);
 
     ensure_workspace(B, F, /*need_bwd=*/true);
     upload_eps_conn(B, NN, eps_conn);
@@ -2122,8 +1783,6 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
 
     std::vector<float> logits(static_cast<size_t>(B) * n_fix * cfg_.n_classes, 0.0f);
     std::vector<float> d_logits(static_cast<size_t>(B) * n_fix * cfg_.n_classes, 0.0f);
-    double cls_tot = 0.0, reg_tot = 0.0;
-    int c0 = 0, cT = 0;
 
     for (int f = pc_off; f < F; ++f) {
       const int t = f - pc_off;
@@ -2135,43 +1794,9 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       }
     }
 
-    for (int b = 0; b < B; ++b) {
-      const int lbl_b = labels[b];
-      for (int t = 0; t < n_fix; ++t) {
-        const float *lp = logits.data() + (static_cast<size_t>(b) * n_fix + t) * cfg_.n_classes;
-        float *dlp = d_logits.data() + (static_cast<size_t>(b) * n_fix + t) * cfg_.n_classes;
-        float mx = lp[0];
-        int argmax_l = 0;
-        for (int c = 1; c < cfg_.n_classes; ++c) {
-          if (lp[c] > mx) { mx = lp[c]; argmax_l = c; }
-        }
-        if (t == 0 && argmax_l == lbl_b) ++c0;
-        if (t == n_fix - 1 && argmax_l == lbl_b) ++cT;
-
-        float probs[32];
-        double se = 0.0;
-        for (int c = 0; c < cfg_.n_classes; ++c) { probs[c] = std::exp(lp[c] - mx); se += probs[c]; }
-        const float inv_se = 1.0f / static_cast<float>(se + 1e-12);
-        for (int c = 0; c < cfg_.n_classes; ++c) probs[c] *= inv_se;
-
-        if (t == 0) {
-          for (int c = 0; c < cfg_.n_classes; ++c) {
-            reg_tot += breg0_coeff * lp[c] * lp[c];
-            dlp[c] += 2.0f * breg0_coeff * lp[c];
-          }
-        } else {
-          const int s = t - 1;
-          const float w = post_w[static_cast<size_t>(b) * n_sacc + s];
-          const float bm = blind_m[static_cast<size_t>(b) * n_sacc + s];
-          const float ce = std::log(static_cast<float>(se) + 1e-12f) + mx - lp[lbl_b];
-          cls_tot += static_cast<double>(w) * inv_pw_sum * ce;
-          for (int c = 0; c < cfg_.n_classes; ++c) {
-            reg_tot += bregp_coeff * bm * lp[c] * lp[c];
-            dlp[c] += w * inv_pw_sum * (probs[c] - (c == lbl_b ? 1.0f : 0.0f)) + 2.0f * bregp_coeff * bm * lp[c];
-          }
-        }
-      }
-    }
+    const vsearch_host::PassiveLossSummary psum = vsearch_host::compute_passive_loss_and_dlogits(
+        cfg_, images, B, labels, scanpaths, n_fix, logits.data(), d_logits);
+    (void)n_sacc;
 
     // Precompute dy_seed[F, B, N, D] and ro_grads on host
     std::vector<float> dy_seeds(static_cast<size_t>(F) * y_bnd, 0.0f);
@@ -2214,12 +1839,11 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     }
     finish_backward_and_opt(B, kl_scale, apply_opt, lr, adam_step, ro_grads, out_grads);
 
-    const float cls_loss = static_cast<float>(cls_tot + reg_tot);
-    out_aux5[0] = cls_loss + kl_scale * cfg_.kl_beta * kl_val;
-    out_aux5[1] = cls_loss;
-    out_aux5[2] = static_cast<float>(c0) / std::max(1, B);
-    out_aux5[3] = static_cast<float>(cT) / std::max(1, B);
-    out_aux5[4] = static_cast<float>(seen_sum) / std::max(1, B);
+    out_aux5[0] = psum.cls_loss + kl_scale * cfg_.kl_beta * kl_val;
+    out_aux5[1] = psum.cls_loss;
+    out_aux5[2] = psum.acc0;
+    out_aux5[3] = psum.accT;
+    out_aux5[4] = psum.seen_rate;
   }
 
   void run_active_step_impl(
@@ -2382,184 +2006,23 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       }
     }
 
-    // Photoreceptor gates, rewards, GAE & surrogate loss gradients (exact match to CpuOmp)
-    const int BT = B * n_saccades;
-    const float end_boost = (cfg_.n_classes > 2) ? 2.35f : 1.85f;
-    const float mid_boost = (cfg_.n_classes > 2) ? 0.15f : 0.45f;
-    std::vector<float> post_w(BT, 0.0f), blind_m(BT, 0.0f), ever_seen_last(B, 0.0f);
-    std::vector<float> center_fov(BT, 0.0f), novel_vis(BT, 0.0f);
-    std::vector<float> tmp_pat(patch_elems);
-    for (int b = 0; b < B; ++b) {
-      const float *img_b = images + static_cast<size_t>(b) * cfg_.image_size * cfg_.image_size * 3;
-      float acc = 0.0f;
-      for (int s = 0; s < n_saccades; ++s) {
-        const float px = pos_all[(static_cast<size_t>(b) * n_fix + s + 1) * 2 + 0];
-        const float py = pos_all[(static_cast<size_t>(b) * n_fix + s + 1) * 2 + 1];
-        float fp_t = 0.0f;
-        detail::extract_patch_one(img_b, cfg_.image_size, cfg_.image_size, 3, px, py, P, tmp_pat.data(), fp_t);
-        double e = 0.0;
-        for (size_t k = 0; k < patch_elems; ++k) e += tmp_pat[k];
-        if (static_cast<float>(e) * inv_p > 0.01f) acc = 1.0f;
-        post_w[static_cast<size_t>(b) * n_saccades + s] = (s == n_saccades - 1) ? (0.15f + end_boost * acc) : (0.05f + mid_boost * acc);
-        blind_m[static_cast<size_t>(b) * n_saccades + s] = 1.0f - acc;
-        if (s == n_saccades - 1) ever_seen_last[b] = acc;
-
-        const int y0 = std::min(6, P), y1 = std::min(18, P), x0 = std::min(6, P), x1 = std::min(18, P);
-        double ce = 0.0; int cn = 0;
-        for (int yy = y0; yy < y1; ++yy)
-          for (int xx = x0; xx < x1; ++xx)
-            for (int ch = 0; ch < 3; ++ch) { ce += tmp_pat[(yy * P + xx) * 3 + ch]; ++cn; }
-        center_fov[static_cast<size_t>(b) * n_saccades + s] =
-            std::max(0.0f, std::min(1.0f, static_cast<float>(ce / std::max(1, cn)) * 8.0f));
-        float min_d = 10.0f;
-        for (int prev = 0; prev <= s; ++prev) {
-          const float dx = std::abs(px - pos_all[(static_cast<size_t>(b) * n_fix + prev) * 2 + 0]);
-          const float dy = std::abs(py - pos_all[(static_cast<size_t>(b) * n_fix + prev) * 2 + 1]);
-          min_d = std::min(min_d, std::max(dx, dy));
-        }
-        novel_vis[static_cast<size_t>(b) * n_saccades + s] = (min_d > 0.16f) ? 1.0f : 0.0f;
-      }
-    }
-
-    std::vector<float> probs_true(static_cast<size_t>(B) * n_fix, 0.0f), final_correct(B, 0.0f);
-    double acc0 = 0.0, accT = 0.0, seen_sum = 0.0, rew_tot = 0.0;
-    for (int b = 0; b < B; ++b) {
-      const int lbl_b = labels[b];
-      seen_sum += ever_seen_last[b];
-      for (int t = 0; t < n_fix; ++t) {
-        const float *lp = all_logits.data() + (static_cast<size_t>(b) * n_fix + t) * cfg_.n_classes;
-        float mx = lp[0]; int am = 0;
-        for (int c = 1; c < cfg_.n_classes; ++c) if (lp[c] > mx) { mx = lp[c]; am = c; }
-        double se = 0.0;
-        for (int c = 0; c < cfg_.n_classes; ++c) se += std::exp(lp[c] - mx);
-        probs_true[static_cast<size_t>(b) * n_fix + t] = std::exp(lp[lbl_b] - mx) / static_cast<float>(se + 1e-12);
-        if (t == 0 && am == lbl_b) acc0 += 1.0;
-        if (t == n_fix - 1 && am == lbl_b) { final_correct[b] = 1.0f; accT += 1.0; }
-      }
-    }
-
-    std::vector<float> rewards(BT, 0.0f), vals_pre(BT, 0.0f), vals_boot(B, 0.0f);
-    for (int b = 0; b < B; ++b) {
-      vals_boot[b] = all_vals[static_cast<size_t>(b) * n_fix + n_saccades];
-      for (int s = 0; s < n_saccades; ++s) {
-        const size_t bt = static_cast<size_t>(b) * n_saccades + s;
-        const size_t bf = static_cast<size_t>(b) * n_fix + s;
-        vals_pre[bt] = all_vals[bf];
-        const float ig = probs_true[bf + 1] - probs_true[bf];
-        float r = cfg_.info_reward * ig + cfg_.foveate_reward * (center_fov[bt] * novel_vis[bt]) - cfg_.step_cost * step_cost_seq[bt];
-        if (s == n_saccades - 1) {
-          const float ts = (2.0f * probs_true[static_cast<size_t>(b) * n_fix + n_saccades] - 1.0f) +
-                           0.35f * (2.0f * final_correct[b] - 1.0f) * ever_seen_last[b];
-          r += cfg_.term_reward * ts;
-        }
-        rewards[bt] = r; rew_tot += r;
-      }
-    }
-
-    std::vector<float> norm_adv_bt(BT, 0.0f), v_targets_bt(BT, 0.0f);
-    detail::calculate_gae_cpp(rewards.data(), vals_pre.data(), vals_boot.data(), B, n_saccades,
-                              cfg_.gamma, cfg_.gae_lam, norm_adv_bt.data(), v_targets_bt.data());
-
-    double pw_sum = 0.0; for (float v : post_w) pw_sum += v;
-    const float inv_pw_sum = 1.0f / (static_cast<float>(pw_sum) + 1e-6f);
-    const float breg0_coeff = 0.02f / static_cast<float>(B * cfg_.n_classes);
-    const float bregp_coeff = 0.02f / static_cast<float>(BT * cfg_.n_classes);
-    const float inv_bt = 1.0f / static_cast<float>(BT);
-
     std::vector<float> d_logits_all(all_logits.size(), 0.0f);
     std::vector<float> d_sacc_all(all_sacc.size(), 0.0f);
     std::vector<float> d_vals_all(all_vals.size(), 0.0f);
-    double cls_tot = 0.0, pol_tot = 0.0, val_tot = 0.0, ent_tot = 0.0;
-    float g_lstd_total[2] = {0.0f, 0.0f};
-    const float pi2_log = std::log(2.0f * 3.14159265358979323846f);
-    const float lstd_cl0 = std::max(-2.2f, std::min(-0.5f, std::max(lstd_raw[0], min_log_std_val)));
-    const float lstd_cl1 = std::max(-2.2f, std::min(-0.5f, std::max(lstd_raw[1], min_log_std_val)));
-    const bool active_l0 = (lstd_raw[0] >= min_log_std_val) && (lstd_raw[0] >= -2.2f && lstd_raw[0] <= -0.5f);
-    const bool active_l1 = (lstd_raw[1] >= min_log_std_val) && (lstd_raw[1] >= -2.2f && lstd_raw[1] <= -0.5f);
-    const float st0 = std::exp(lstd_cl0), st1 = std::exp(lstd_cl1);
-
-    for (int b = 0; b < B; ++b) {
-      const int lbl_b = labels[b];
-      for (int t = 0; t < n_fix; ++t) {
-        const size_t bf = static_cast<size_t>(b) * n_fix + t;
-        const float *lp = all_logits.data() + bf * cfg_.n_classes;
-        float *dlp = d_logits_all.data() + bf * cfg_.n_classes;
-        float mx = lp[0]; for (int c = 1; c < cfg_.n_classes; ++c) mx = std::max(mx, lp[c]);
-        float probs[32]; double se = 0.0;
-        for (int c = 0; c < cfg_.n_classes; ++c) { probs[c] = std::exp(lp[c] - mx); se += probs[c]; }
-        const float inv_se = 1.0f / static_cast<float>(se + 1e-12);
-        for (int c = 0; c < cfg_.n_classes; ++c) probs[c] *= inv_se;
-
-        if (t == 0) {
-          for (int c = 0; c < cfg_.n_classes; ++c) {
-            cls_tot += breg0_coeff * lp[c] * lp[c];
-            dlp[c] += 2.0f * breg0_coeff * lp[c];
-          }
-        } else {
-          const int s = t - 1;
-          const float w = post_w[static_cast<size_t>(b) * n_saccades + s];
-          const float bm = blind_m[static_cast<size_t>(b) * n_saccades + s];
-          cls_tot += static_cast<double>(w) * inv_pw_sum * (std::log(static_cast<float>(se) + 1e-12f) + mx - lp[lbl_b]);
-          for (int c = 0; c < cfg_.n_classes; ++c) {
-            cls_tot += bregp_coeff * bm * lp[c] * lp[c];
-            dlp[c] += w * inv_pw_sum * (probs[c] - (c == lbl_b ? 1.0f : 0.0f)) + 2.0f * bregp_coeff * bm * lp[c];
-          }
-        }
-
-        if (t < n_saccades) {
-          const size_t bt = static_cast<size_t>(b) * n_saccades + t;
-          const float adv = norm_adv_bt[bt];
-          const float vdiff = all_vals[bf] - v_targets_bt[bt];
-          val_tot += 0.5 * inv_bt * vdiff * vdiff;
-          d_vals_all[bf] = cfg_.val_coef * inv_bt * vdiff;
-          if (act_id == 2) {
-            const float *so = all_sacc.data() + bt * GG, *vis = visited_flat_seq.data() + bt * GG;
-            float *dso = d_sacc_all.data() + bt * GG;
-            float eff[256], p_pi[256], mx_e = -1e30f;
-            for (int g = 0; g < GG; ++g) { eff[g] = so[g] - 5.0f * vis[g]; if (eff[g] > mx_e) mx_e = eff[g]; }
-            double se_g = 0.0;
-            for (int g = 0; g < GG; ++g) { p_pi[g] = std::exp(eff[g] - mx_e); se_g += p_pi[g]; }
-            const float inv_sg = 1.0f / static_cast<float>(se_g + 1e-12);
-            const float lse_g = mx_e + std::log(static_cast<float>(se_g) + 1e-12f);
-            const int ch = act_grid_choice[bt];
-            pol_tot += -inv_bt * adv * (eff[ch] - lse_g);
-            double H_g = 0.0;
-            for (int g = 0; g < GG; ++g) { p_pi[g] *= inv_sg; H_g += -p_pi[g] * (eff[g] - lse_g); }
-            ent_tot += inv_bt * H_g;
-            for (int g = 0; g < GG; ++g) {
-              dso[g] = -cfg_.pol_coef * inv_bt * adv * ((g == ch ? 1.0f : 0.0f) - p_pi[g]) -
-                       cfg_.ent_coef * inv_bt * (-p_pi[g] * ((eff[g] - lse_g) + static_cast<float>(H_g)));
-            }
-          } else {
-            const float *mu = all_sacc.data() + bt * 2, *ac = act_const_seq.data() + bt * 2;
-            float *dso = d_sacc_all.data() + bt * 2;
-            const float z0 = (ac[0] - mu[0]) / st0, z1 = (ac[1] - mu[1]) / st1;
-            const float lp = -0.5f * ((z0 * z0 + 2.0f * lstd_cl0 + pi2_log) + (z1 * z1 + 2.0f * lstd_cl1 + pi2_log));
-            pol_tot += -inv_bt * adv * lp;
-            if (act_id == 1) {
-              const float sx = sq_sg_seq[bt * 2 + 0], sy = sq_sg_seq[bt * 2 + 1];
-              pol_tot += inv_bt * adv * (std::log(1.0f - sx * sx + 1e-5f) + std::log(1.0f - sy * sy + 1e-5f));
-            }
-            dso[0] = cfg_.pol_coef * (-inv_bt * adv * (z0 / st0));
-            dso[1] = cfg_.pol_coef * (-inv_bt * adv * (z1 / st1));
-            if (active_l0) g_lstd_total[0] += cfg_.pol_coef * (-inv_bt * adv * (z0 * z0 - 1.0f));
-            if (active_l1) g_lstd_total[1] += cfg_.pol_coef * (-inv_bt * adv * (z1 * z1 - 1.0f));
-          }
-        }
-      }
-    }
-    if (act_id != 2) {
-      const float half_1plog2pi = 0.5f * (1.0f + pi2_log);
-      ent_tot = (lstd_cl0 + half_1plog2pi) + (lstd_cl1 + half_1plog2pi);
-      if (active_l0) g_lstd_total[0] -= cfg_.ent_coef;
-      if (active_l1) g_lstd_total[1] -= cfg_.ent_coef;
-    }
+    const vsearch_host::ActiveLossSummary asum = vsearch_host::compute_active_rewards_gae_and_grads(
+        cfg_, images, B, labels, n_saccades, kl_scale, kl_val, lstd_raw, min_log_std_val,
+        pos_all.data(), visited_flat_seq.data(), act_const_seq.data(), sq_sg_seq.data(),
+        act_grid_choice.data(), step_cost_seq.data(),
+        all_logits.data(), all_sacc.data(), all_vals.data(),
+        d_logits_all, d_sacc_all, d_vals_all);
+    (void)P;
+    (void)inv_p;
 
     std::vector<float> dy_seeds(static_cast<size_t>(F) * y_bnd, 0.0f);
     std::vector<float> ro_grads(layout_.total_grad_floats - goff_haw_, 0.0f);
     if (goff_lstd_ != 0xFFFFFFFFu) {
-      ro_grads[goff_lstd_ - goff_haw_ + 0] += g_lstd_total[0];
-      ro_grads[goff_lstd_ - goff_haw_ + 1] += g_lstd_total[1];
+      ro_grads[goff_lstd_ - goff_haw_ + 0] += asum.g_lstd_total[0];
+      ro_grads[goff_lstd_ - goff_haw_ + 1] += asum.g_lstd_total[1];
     }
 
     const float *yfin_all = static_cast<const float *>(h_y_fin_stage_.mapped);
@@ -2606,21 +2069,15 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     }
     finish_backward_and_opt(B, kl_scale, apply_opt, lr, adam_step, ro_grads, out_grads);
 
-    const float cls_loss = static_cast<float>(cls_tot);
-    const float pol_loss = static_cast<float>(pol_tot);
-    const float val_loss = static_cast<float>(val_tot);
-    const float kl_loss = kl_scale * cfg_.kl_beta * kl_val;
-    const float total_loss = cls_loss + cfg_.pol_coef * pol_loss + cfg_.val_coef * val_loss -
-                             cfg_.ent_coef * static_cast<float>(ent_tot) + kl_loss;
-    out_aux9[0] = total_loss;
-    out_aux9[1] = cls_loss;
-    out_aux9[2] = pol_loss;
-    out_aux9[3] = val_loss;
+    out_aux9[0] = asum.total_loss;
+    out_aux9[1] = asum.cls_loss;
+    out_aux9[2] = asum.pol_loss;
+    out_aux9[3] = asum.val_loss;
     out_aux9[4] = kl_val;
-    out_aux9[5] = static_cast<float>(acc0 / std::max(1, B));
-    out_aux9[6] = static_cast<float>(accT / std::max(1, B));
-    out_aux9[7] = static_cast<float>(seen_sum / std::max(1, B));
-    out_aux9[8] = static_cast<float>(rew_tot / std::max(1, B));
+    out_aux9[5] = asum.acc0;
+    out_aux9[6] = asum.accT;
+    out_aux9[7] = asum.seen_rate;
+    out_aux9[8] = asum.mean_reward;
   }
 
   VisualSearchConfig cfg_;
@@ -2629,6 +2086,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   vk::VkCtx ctx_;
   std::string family_, dev_name_;
   std::vector<float> h_params_;
+  vsearch_host::HostReadoutOffsets ro_off_;
 
   std::vector<float> h_ep_f_buf_, h_patch_buf_, h_perin_buf_;
   uint32_t per_in_stride_ = 0u, fov_stride_ = 0u, per_work_stride_ = 0u, sens_stride_ = 0u;

@@ -27,6 +27,9 @@
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 namespace tvb::trn {
 
@@ -152,7 +155,13 @@ struct DeviceInfo {
 };
 
 inline std::string detect_cpu_brand() {
-#if defined(__linux__)
+#if defined(__APPLE__)
+  char buf[256] = {};
+  size_t len = sizeof(buf);
+  if (::sysctlbyname("machdep.cpu.brand_string", buf, &len, nullptr, 0) == 0 && buf[0] != '\0') {
+    return std::string(buf) + " (OpenMP SIMD)";
+  }
+#elif defined(__linux__)
   if (FILE *fp = std::fopen("/proc/cpuinfo", "r")) {
     char buf[512];
     while (std::fgets(buf, sizeof(buf), fp)) {
@@ -172,6 +181,22 @@ inline std::string detect_cpu_brand() {
   return "Host CPU (OpenMP SIMD)";
 }
 
+struct MetalDeviceSummary {
+  int ordinal = 0;
+  std::string name;
+  std::string kind;
+  size_t mem_free = 0;
+  size_t mem_total = 0;
+};
+
+#if defined(__APPLE__)
+std::vector<MetalDeviceSummary> enumerate_metal_devices();
+#else
+inline std::vector<MetalDeviceSummary> enumerate_metal_devices() {
+  return {};
+}
+#endif
+
 inline std::vector<DeviceInfo> enumerate_devices() {
   std::vector<DeviceInfo> out;
   {
@@ -186,20 +211,70 @@ inline std::vector<DeviceInfo> enumerate_devices() {
     cpu.is_software_rasterizer = false;
     out.push_back(std::move(cpu));
   }
-  const auto vk_devs = vk::VkCtx::enumerate();
-  for (const auto &vd : vk_devs) {
-    DeviceInfo d;
-    d.index = static_cast<int>(out.size());
-    d.name = "Vulkan" + std::to_string(vd.ordinal);
-    d.description = vd.name;
-    d.backend = "vulkan";
-    d.kind = vd.kind;
-    d.mem_free = vd.mem_free;
-    d.mem_total = vd.mem_total;
-    d.is_software_rasterizer = vd.is_software;
-    out.push_back(std::move(d));
-  }
+  auto append_vk = [&]() {
+    const auto vk_devs = vk::VkCtx::enumerate();
+    for (const auto &vd : vk_devs) {
+      DeviceInfo d;
+      d.index = static_cast<int>(out.size());
+      d.name = "Vulkan" + std::to_string(vd.ordinal);
+      d.description = vd.name;
+      d.backend = "vulkan";
+      d.kind = vd.kind;
+      d.mem_free = vd.mem_free;
+      d.mem_total = vd.mem_total;
+      d.is_software_rasterizer = vd.is_software;
+      out.push_back(std::move(d));
+    }
+  };
+  auto append_mtl = [&]() {
+    const auto mtl_devs = enumerate_metal_devices();
+    for (const auto &md : mtl_devs) {
+      DeviceInfo d;
+      d.index = static_cast<int>(out.size());
+      d.name = "Metal" + std::to_string(md.ordinal);
+      d.description = md.name;
+      d.backend = "metal";
+      d.kind = md.kind;
+      d.mem_free = md.mem_free;
+      d.mem_total = md.mem_total;
+      d.is_software_rasterizer = false;
+      out.push_back(std::move(d));
+    }
+  };
+#if defined(__APPLE__)
+  append_mtl();
+  append_vk();
+#else
+  append_vk();
+  append_mtl();
+#endif
   return out;
+}
+
+inline int parse_optional_ordinal(const std::string &key, size_t plen,
+                                  const std::string &orig_spec) {
+  if (key.size() == plen) return -1;
+  size_t pos = plen;
+  if (key[pos] == ':') ++pos;
+  if (pos >= key.size()) {
+    throw std::invalid_argument("Invalid backend ordinal in spec: '" + orig_spec + "'");
+  }
+  for (size_t i = pos; i < key.size(); ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(key[i]))) {
+      throw std::invalid_argument("Invalid backend spec: '" + orig_spec +
+                                  "' (expected 'cpu-openmp', 'vulkan[:idx]', 'metal[:idx]', or 'auto')");
+    }
+  }
+  int ord = -1;
+  try {
+    ord = std::stoi(key.substr(pos));
+  } catch (const std::exception &) {
+    throw std::invalid_argument("Out-of-range backend ordinal in spec: '" + orig_spec + "'");
+  }
+  if (ord < 0) {
+    throw std::invalid_argument("Negative backend ordinal in spec: '" + orig_spec + "'");
+  }
+  return ord;
 }
 
 inline std::pair<std::string, int> parse_backend_spec(const std::string &spec_in) {
@@ -209,6 +284,13 @@ inline std::pair<std::string, int> parse_backend_spec(const std::string &spec_in
   }
   if (key == "auto") {
     const auto devs = enumerate_devices();
+#if defined(__APPLE__)
+    for (const auto &d : devs) {
+      if (d.backend == "metal" && !d.is_software_rasterizer) {
+        return {"metal", -1};
+      }
+    }
+#endif
     for (const auto &d : devs) {
       if (d.backend == "vulkan" && !d.is_software_rasterizer) {
         return {"vulkan", -1};
@@ -217,16 +299,19 @@ inline std::pair<std::string, int> parse_backend_spec(const std::string &spec_in
     return {"cpu-openmp", 0};
   }
   if (key.rfind("vulkan", 0) == 0) {
-    int ord = -1;
-    if (key.size() > 6 && key[6] == ':') {
-      ord = std::stoi(key.substr(7));
-    } else if (key.size() > 6 && std::isdigit(static_cast<unsigned char>(key[6]))) {
-      ord = std::stoi(key.substr(6));
-    }
-    return {"vulkan", ord};
+    return {"vulkan", parse_optional_ordinal(key, 6u, spec_in)};
   }
   if (key.rfind("metal", 0) == 0 || key.rfind("mtl", 0) == 0) {
-    throw std::runtime_error("Metal GPU backend stub: run on macOS Metal target when ready (use 'cpu-openmp' or 'vulkan').");
+    const size_t plen = (key.rfind("metal", 0) == 0) ? 5u : 3u;
+    const int ord = parse_optional_ordinal(key, plen, spec_in);
+#if defined(__APPLE__)
+    return {"metal", ord};
+#else
+    (void)ord;
+    throw std::runtime_error(
+        "Standalone Metal backend is only available on macOS; "
+        "use 'cpu-openmp' or 'vulkan'.");
+#endif
   }
   throw std::invalid_argument("Unknown standalone backend spec: '" + spec_in +
                               "' (expected 'cpu-openmp', 'vulkan', 'metal', or 'auto')");
