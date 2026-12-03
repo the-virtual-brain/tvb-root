@@ -61,3 +61,11 @@ from tvb.simulator.plot.tools import (hinton_diagram, plot_3d_centres, plot_conn
                                       plot_pattern, plot_tri_matrix)
 from tvb.simulator.plot.utils import generate_region_demo_data
 
+
+def __getattr__(name):
+    if name in ("CorticoThalamicMHSA", "VariationalConnectivity"):
+        from tvb.simulator.models import ct_mhsa
+
+        return getattr(ct_mhsa, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+

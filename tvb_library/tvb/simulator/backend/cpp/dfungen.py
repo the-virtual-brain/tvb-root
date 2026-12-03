@@ -1149,7 +1149,7 @@ def _derived_field_spec(model):
     return fields, offset
 
 
-def pack_derived_data(model) -> np.ndarray:
+def pack_derived_data(model, n_nodes=None) -> np.ndarray:
     """Pack a configured model's runtime derived arrays into a contiguous 1D
     ``float32`` array matching the exact offsets in ``derived_fields``.
 
@@ -1157,6 +1157,10 @@ def pack_derived_data(model) -> np.ndarray:
     For multi-lane ``W > 1`` sweeps, callers lay out lane ``i`` at
     ``derived[offset * W + i]`` (shape ``(derived_size, W)`` in C order).
     """
+    if hasattr(model, "pack_cpp_derived_data"):
+        return np.ascontiguousarray(
+            model.pack_cpp_derived_data(n_nodes=n_nodes), dtype=np.float32
+        ).ravel()
     fields, total = _derived_field_spec(model)
     if total == 0:
         return np.empty((0,), dtype=np.float32)

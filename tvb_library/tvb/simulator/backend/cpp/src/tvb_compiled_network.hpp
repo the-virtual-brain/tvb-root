@@ -340,6 +340,7 @@ struct CompiledProjection {
   size_t n_coupling_params_spec = 0;
   float scale = 1.0f;
   std::vector<float> mode_map;         // (src.n_modes, tgt.n_modes)
+  bool is_contiguous_identity_channels = false;
 };
 
 struct CompiledNetwork {
@@ -537,11 +538,152 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     }
 
     // Validate optional packed runtime derived_data (with dynamic n_modes sizing
-    // for ReducedSet* models).
+    // for ReducedSet* models and dynamic head/dim sizing for CorticoThalamicMHSA).
     int expected_derived_size = (mi != nullptr) ? mi->derived_size : 0;
     const bool is_rs_fhn = (out.model_name == "ReducedSetFitzHughNagumo");
     const bool is_rs_hr = (out.model_name == "ReducedSetHindmarshRose");
-    if (is_rs_fhn || is_rs_hr) {
+    const bool is_ct_mhsa =
+        (mi != nullptr && out.model_id == 13 &&
+         out.model_name == "CorticoThalamicMHSA");
+    if (is_ct_mhsa) {
+      if (out.n_modes != 1) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA requires n_modes == 1");
+      }
+      auto read_int_param = [](float val, const char *name) -> int {
+        const float r = std::round(val);
+        if (!std::isfinite(val) || std::abs(val - r) > 1e-5f) {
+          throw std::invalid_argument(
+              std::string("compile_network: CorticoThalamicMHSA ") + name +
+              " must be an integer");
+        }
+        return static_cast<int>(r);
+      };
+      const int H = read_int_param(out.params[0], "n_heads");
+      const int d_k = read_int_param(out.params[1], "d_k");
+      const int d_v = read_int_param(out.params[2], "d_v");
+      const int D = read_int_param(out.params[3], "d_model");
+      if (H < 1 || H > 32 || d_k < 1 || d_k > 128 || d_v < 1 || d_v > 128 ||
+          D < 1 || D > 256) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA dims out of range "
+            "(1<=H<=32, 1<=d_k,d_v<=128, 1<=d_model<=256)");
+      }
+      for (int n = 1; n < out.n_nodes; ++n) {
+        const size_t base =
+            static_cast<size_t>(n) * static_cast<size_t>(out.n_parm);
+        if (std::abs(out.params[base + 0] - out.params[0]) > 1e-5f ||
+            std::abs(out.params[base + 1] - out.params[1]) > 1e-5f ||
+            std::abs(out.params[base + 2] - out.params[2]) > 1e-5f ||
+            std::abs(out.params[base + 3] - out.params[3]) > 1e-5f) {
+          throw std::invalid_argument(
+              "compile_network: CorticoThalamicMHSA structural dims "
+              "[n_heads, d_k, d_v, d_model] must be uniform across nodes");
+        }
+      }
+      const bool tau_disc0 = (out.params[6] <= 0.0f);
+      const bool tau_y_disc0 = (out.params[7] <= 0.0f);
+      if (tau_disc0 != tau_y_disc0) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA requires tau and tau_y to be "
+            "both <= 0 (discrete) or both > 0 (continuous)");
+      }
+      for (int n = 0; n < out.n_nodes; ++n) {
+        const size_t base =
+            static_cast<size_t>(n) * static_cast<size_t>(out.n_parm);
+        const int ak = read_int_param(out.params[base + 8], "act_kind");
+        if (ak < 0 || ak > 3) {
+          throw std::invalid_argument(
+              "compile_network: CorticoThalamicMHSA act_kind must be in {0, 1, 2, 3}");
+        }
+        const bool tau_disc_n = (out.params[base + 6] <= 0.0f);
+        const bool tau_y_disc_n = (out.params[base + 7] <= 0.0f);
+        if (tau_disc_n != tau_disc0 || tau_y_disc_n != tau_y_disc0) {
+          throw std::invalid_argument(
+              "compile_network: CorticoThalamicMHSA discrete/continuous sign of "
+              "tau and tau_y must be uniform across nodes");
+        }
+      }
+      const bool is_identity =
+          (out.integrator == IntegratorKind::Identity ||
+           out.integrator == IntegratorKind::IdentityStochastic);
+      if (tau_disc0 && !is_identity) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA with tau <= 0 and tau_y <= 0 "
+            "requires Identity or IdentityStochastic integrator");
+      }
+      if (!tau_disc0 && is_identity) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA with continuous tau > 0 and "
+            "tau_y > 0 cannot use Identity or IdentityStochastic integrator");
+      }
+      const size_t hv_k = detail::checked_mul(
+          static_cast<size_t>(H),
+          detail::checked_mul(static_cast<size_t>(d_v), static_cast<size_t>(d_k),
+                              "compile_network: CT-MHSA d_v*d_k"),
+          "compile_network: CT-MHSA H*d_v*d_k");
+      const size_t n_svar_sz = detail::checked_add(
+          static_cast<size_t>(D),
+          detail::checked_add(hv_k, static_cast<size_t>(H + 2),
+                              "compile_network: CT-MHSA M+s+voIs"),
+          "compile_network: CT-MHSA n_svar");
+      if (n_svar_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA n_svar exceeds INT_MAX");
+      }
+      out.n_cvar = D;
+      out.n_svar = static_cast<int>(n_svar_sz);
+      (void)detail::checked_mul(static_cast<size_t>(out.n_svar), node_modes,
+                                "compile_network: state size");
+      (void)detail::checked_mul(static_cast<size_t>(out.n_cvar), node_modes,
+                                "compile_network: coupling size");
+
+      if (in.derived_data.empty()) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA requires explicit derived_data");
+      }
+      const float flag = in.derived_data[0];
+      if (!std::isfinite(flag) ||
+          (std::abs(flag - 0.0f) > 1e-5f && std::abs(flag - 1.0f) > 1e-5f)) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA derived_data[0] per_region "
+            "flag must be 0.0 or 1.0");
+      }
+      const size_t N_w =
+          (flag >= 0.5f) ? static_cast<size_t>(out.n_nodes) : size_t{1};
+      const size_t dk_plus_dv = detail::checked_add(
+          static_cast<size_t>(d_k), static_cast<size_t>(d_v),
+          "compile_network: CT-MHSA d_k+d_v");
+      const size_t proj_per_head = detail::checked_mul(
+          detail::checked_mul(size_t{2}, static_cast<size_t>(D),
+                              "compile_network: CT-MHSA 2*D"),
+          dk_plus_dv, "compile_network: CT-MHSA proj_per_head");
+      const size_t nw_h = detail::checked_mul(
+          N_w, static_cast<size_t>(H), "compile_network: CT-MHSA N_w*H");
+      const size_t w_part = detail::checked_mul(
+          nw_h, proj_per_head, "compile_network: CT-MHSA weight size");
+      const size_t a_part = detail::checked_mul(
+          static_cast<size_t>(H),
+          detail::checked_mul(static_cast<size_t>(d_k), static_cast<size_t>(d_k),
+                              "compile_network: CT-MHSA d_k^2"),
+          "compile_network: CT-MHSA A size");
+      const size_t vec_part = detail::checked_mul(
+          size_t{4}, static_cast<size_t>(D), "compile_network: CT-MHSA 4*D");
+      const size_t total_derived = detail::checked_add(
+          size_t{1},
+          detail::checked_add(
+              w_part,
+              detail::checked_add(a_part, vec_part,
+                                  "compile_network: CT-MHSA A+vecs"),
+              "compile_network: CT-MHSA payload"),
+          "compile_network: CT-MHSA derived total");
+      if (total_derived > kMaxDerivedDataFloats ||
+          total_derived > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument(
+            "compile_network: CorticoThalamicMHSA derived_size exceeds maximum allowed");
+      }
+      expected_derived_size = static_cast<int>(total_derived);
+    } else if (is_rs_fhn || is_rs_hr) {
       const size_t nm = static_cast<size_t>(out.n_modes);
       const size_t nm2 =
           detail::checked_mul(nm, nm, "compile_network: ReducedSet n_modes^2");
@@ -1344,13 +1486,38 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
                               "compile_network: hist ring size");
   }
 
-  // Map each channel's src_cvars -> compact hist_cvar_slots.
+  // Map each channel's src_cvars -> compact hist_cvar_slots and detect
+  // contiguous single-mode identity channel layout for fast CSR coupling.
   for (CompiledProjection &p : validated_projs) {
     const auto &slot_map = svar_to_hist_slot[static_cast<size_t>(p.src_subnet)];
     for (CompiledChannel &ch : p.channels) {
       ch.hist_cvar_slots.reserve(ch.src_cvars.size());
       for (int scv : ch.src_cvars) {
         ch.hist_cvar_slots.push_back(slot_map.at(scv));
+      }
+    }
+    const CompiledSubnet &src_sn =
+        net->subnets[static_cast<size_t>(p.src_subnet)];
+    const CompiledSubnet &tgt_sn =
+        net->subnets[static_cast<size_t>(p.tgt_subnet)];
+    p.is_contiguous_identity_channels =
+        !p.channels.empty() &&
+        p.coupling_kind == CouplingKind::Linear &&
+        !p.has_pre &&
+        src_sn.n_modes == 1 &&
+        tgt_sn.n_modes == 1;
+    if (p.is_contiguous_identity_channels) {
+      for (size_t ck = 0; ck < p.channels.size(); ++ck) {
+        const CompiledChannel &ch = p.channels[ck];
+        if (ch.src_cvars.size() != 1u ||
+            ch.src_cvars[0] != static_cast<int>(ck) ||
+            ch.hist_cvar_slots.size() != 1u ||
+            ch.hist_cvar_slots[0] != static_cast<int>(ck) ||
+            ch.tgt_cvar != static_cast<int>(ck) ||
+            ch.target_scale != 1.0f) {
+          p.is_contiguous_identity_channels = false;
+          break;
+        }
       }
     }
   }

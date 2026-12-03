@@ -116,6 +116,10 @@ test = [
     "tvb-data",
     "tvb-gdist",
 ]
+train = [
+    "jax>=0.4.25",
+    "optax>=0.2.2",
+]
 
 [project.urls]
 Download = "https://github.com/the-virtual-brain/tvb-root"

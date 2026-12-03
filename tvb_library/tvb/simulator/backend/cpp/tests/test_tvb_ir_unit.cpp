@@ -15,6 +15,7 @@
 #include "../src/tvb_ir_specs.hpp"
 #include "../src/tvb_model_registry.hpp"
 #include "../src/tvb_monitor_plan.hpp"
+#include "../src/tvb_batch_runner.hpp"
 #include "../src/tvb_runner.hpp"
 #include "../src/tvb_sweep.hpp"
 
@@ -4003,6 +4004,712 @@ TEST(r7_review_cpp_fixes) {
     }
   }
   CHECK(any_diff);
+}
+
+// ---------------------------------------------------------------------------
+// CorticoThalamicMHSA, contiguous CSR fast path, & IrBatchRunner tests
+// ---------------------------------------------------------------------------
+
+inline std::vector<float> make_ct_mhsa_derived(int n_nodes, int H, int d_k,
+                                               int d_v, int D, bool per_region,
+                                               float seed_scale = 0.05f) {
+  const int N_w = per_region ? n_nodes : 1;
+  const size_t n_q = static_cast<size_t>(N_w) * H * D * d_k;
+  const size_t n_v = static_cast<size_t>(N_w) * H * D * d_v;
+  const size_t n_y = static_cast<size_t>(N_w) * H * d_v * D;
+  const size_t n_A = static_cast<size_t>(H) * d_k * d_k;
+  const size_t total = 1u + 2u * n_q + n_v + n_y + n_A + 4u * D;
+  std::vector<float> d(total, 0.0f);
+  d[0] = per_region ? 1.0f : 0.0f;
+  for (size_t idx = 1; idx < 1u + 2u * n_q + n_v + n_y; ++idx) {
+    const int signed_k = static_cast<int>(idx % 17u) - 8;
+    d[idx] = seed_scale * static_cast<float>(signed_k);
+  }
+  const size_t A_off = 1u + 2u * n_q + n_v + n_y;
+  for (int h = 0; h < H; ++h) {
+    for (int k = 0; k < d_k; ++k) {
+      d[A_off + (static_cast<size_t>(h) * d_k + k) * d_k + k] = 1.0f;
+    }
+  }
+  const size_t lg_off = A_off + n_A;
+  const size_t lb_off = lg_off + D;
+  const size_t weeg_off = lb_off + D;
+  const size_t wbw_off = weeg_off + D;
+  for (int i = 0; i < D; ++i) {
+    d[lg_off + i] = 1.0f;
+    d[lb_off + i] = 0.0f;
+    d[weeg_off + i] = (i % 2 == 0 ? 0.25f : -0.15f);
+    d[wbw_off + i] = (i % 3 == 0 ? 0.1f : 0.0f);
+  }
+  return d;
+}
+
+inline NetworkSpec make_ct_mhsa_spec(int n_nodes, int H, int d_k, int d_v, int D,
+                                     bool per_region, bool identity_channels,
+                                     double dt = 5.0,
+                                     IntegratorKind integ = IntegratorKind::Identity) {
+  NetworkSpec ns;
+  SubnetSpec sn;
+  sn.name = "ctx";
+  sn.model_name = "CorticoThalamicMHSA";
+  sn.n_nodes = n_nodes;
+  sn.n_modes = 1;
+  sn.dt = dt;
+  sn.integrator = integ;
+  sn.params = {static_cast<float>(H),
+               static_cast<float>(d_k),
+               static_cast<float>(d_v),
+               static_cast<float>(D),
+               0.4f,  // lam
+               0.05f, // leak
+               0.0f,  // tau
+               0.0f,  // tau_y
+               0.0f,  // act_kind = relu
+               1.0f,  // delta_rule
+               1.0f,  // norm_kq
+               1.0f,  // use_block_residual
+               0.0f,  // use_ln
+               3.0f,  // input_sat
+               0.5f,  // bw_alpha
+               0.2f}; // bw_beta
+  sn.derived_data = make_ct_mhsa_derived(n_nodes, H, d_k, d_v, D, per_region);
+  ns.subnets.push_back(std::move(sn));
+
+  ProjectionSpec pr;
+  pr.src_subnet = 0;
+  pr.tgt_subnet = 0;
+  pr.coupling_kind = CouplingKind::Linear;
+  pr.coupling_params = {1.0f, 0.0f};
+  pr.scale = 1.0f;
+  for (int i = 0; i < n_nodes; ++i) {
+    pr.indptr.push_back(static_cast<int32_t>(pr.indices.size()));
+    for (int j = 0; j < n_nodes; ++j) {
+      if (i != j) {
+        pr.indices.push_back(j);
+        pr.weights.push_back(0.08f * static_cast<float>((i + j) % 3 + 1));
+        pr.idelays.push_back((i + j) % 2);
+      }
+    }
+  }
+  pr.indptr.push_back(static_cast<int32_t>(pr.indices.size()));
+  for (int k = 0; k < D; ++k) {
+    const int c = identity_channels ? k : (D - 1 - k);
+    pr.channels.push_back(ChannelSpec{{c}, c, 1.0f, c});
+  }
+  ns.projections.push_back(std::move(pr));
+  return ns;
+}
+
+TEST(ct_mhsa_registry_and_dynamic_compile) {
+  const ModelInfo *mi =
+      ModelRegistry::instance().find_by_name("CorticoThalamicMHSA");
+  CHECK(mi != nullptr);
+  CHECK(mi->id == 13);
+  CHECK(mi->n_parm == 16);
+
+  // Shared derived layout.
+  auto net_s = compile_network(make_ct_mhsa_spec(3, 2, 4, 3, 6, false, true));
+  CHECK(net_s->subnets[0].n_cvar == 6);
+  CHECK(net_s->subnets[0].n_svar == 6 + 2 * 3 * 4 + 2 + 2);
+  CHECK(net_s->projections[0].is_contiguous_identity_channels);
+
+  // Per-region derived layout & non-identity channel ordering.
+  auto net_p = compile_network(make_ct_mhsa_spec(3, 2, 4, 3, 6, true, false));
+  CHECK(net_p->subnets[0].derived_size ==
+        static_cast<int>(net_p->subnets[0].derived_data.size()));
+  CHECK(!net_p->projections[0].is_contiguous_identity_channels);
+
+  // Sweep classification marks structural dims as Structural.
+  CHECK(classify_sweep_param("CorticoThalamicMHSA", "n_heads") ==
+        SweepParamClass::Structural);
+  CHECK(classify_sweep_param("CorticoThalamicMHSA", "d_model") ==
+        SweepParamClass::Structural);
+  CHECK(classify_sweep_param("CorticoThalamicMHSA", "lam") ==
+        SweepParamClass::LanePatchable);
+
+  // Validation failures.
+  {
+    auto bad = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true);
+    bad.subnets[0].derived_data.pop_back();
+    CHECK_THROWS(compile_network(bad), std::invalid_argument);
+  }
+  {
+    auto bad = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true);
+    auto p1 = bad.subnets[0].params;
+    bad.subnets[0].params.insert(bad.subnets[0].params.end(), p1.begin(),
+                                 p1.end());
+    bad.subnets[0].params[16 + 0] = 3.0f;  // non-uniform H across nodes
+    CHECK_THROWS(compile_network(bad), std::invalid_argument);
+  }
+  {
+    auto bad = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true);
+    bad.subnets[0].n_modes = 2;
+    CHECK_THROWS(compile_network(bad), std::invalid_argument);
+  }
+}
+
+TEST(ct_mhsa_multi_isa_and_options_parity) {
+  const int N = 2, H = 2, d_k = 4, d_v = 3, D = 6;
+  const int n_svar = D + H * d_v * d_k + H + 2;
+  auto derived = make_ct_mhsa_derived(N, H, d_k, d_v, D, true);
+
+  for (int act_kind : {0, 1, 2, 3}) {
+    for (int use_ln : {0, 1}) {
+      for (int delta : {0, 1}) {
+        std::vector<float> p1 = {
+            static_cast<float>(H),   static_cast<float>(d_k),
+            static_cast<float>(d_v), static_cast<float>(D),
+            0.35f,                   0.05f,
+            (use_ln ? 2.0f : 0.0f),  (use_ln ? 4.0f : 0.0f),
+            static_cast<float>(act_kind),
+            static_cast<float>(delta),
+            1.0f,
+            1.0f,
+            static_cast<float>(use_ln),
+            (delta ? 3.0f : 0.0f),
+            0.7f,
+            0.3f};
+        std::vector<float> p_all;
+        for (int n = 0; n < N; ++n) p_all.insert(p_all.end(), p1.begin(), p1.end());
+
+        std::vector<float> x1(static_cast<size_t>(n_svar) * N);
+        std::vector<float> c1(static_cast<size_t>(D) * N);
+        for (size_t i = 0; i < x1.size(); ++i) {
+          x1[i] = 0.03f * static_cast<float>(static_cast<int>(i % 13u) - 6);
+        }
+        for (size_t i = 0; i < c1.size(); ++i) {
+          c1[i] = 0.1f * static_cast<float>(static_cast<int>(i % 9u) - 4);
+        }
+
+        std::vector<float> dx_ref(x1.size(), 0.0f);
+        CHECK(tvb::eval_dfun_with_isa<1>(
+                  tvb::IsaKind::Sse42, 13, N, 1, 16, n_svar, D, x1.data(),
+                  c1.data(), p_all.data(), derived.data(), nullptr, 0,
+                  dx_ref.data()) == 1);
+
+        auto check_width = [&](int W, tvb::IsaKind isa) {
+          std::vector<float> xw(x1.size() * W);
+          std::vector<float> cw(c1.size() * W);
+          std::vector<float> pw(p_all.size() * W);
+          std::vector<float> dxw(x1.size() * W, 0.0f);
+          for (size_t k = 0; k < x1.size(); ++k)
+            for (int l = 0; l < W; ++l) xw[k * W + l] = x1[k];
+          for (size_t k = 0; k < c1.size(); ++k)
+            for (int l = 0; l < W; ++l) cw[k * W + l] = c1[k];
+          for (size_t k = 0; k < p_all.size(); ++k)
+            for (int l = 0; l < W; ++l) pw[k * W + l] = p_all[k];
+
+          int handled = 0;
+          if (W == 1)
+            handled = tvb::eval_dfun_with_isa<1>(
+                isa, 13, N, 1, 16, n_svar, D, xw.data(), cw.data(), pw.data(),
+                derived.data(), nullptr, 0, dxw.data());
+          else if (W == 4)
+            handled = tvb::eval_dfun_with_isa<4>(
+                isa, 13, N, 1, 16, n_svar, D, xw.data(), cw.data(), pw.data(),
+                derived.data(), nullptr, 0, dxw.data());
+          else if (W == 8)
+            handled = tvb::eval_dfun_with_isa<8>(
+                isa, 13, N, 1, 16, n_svar, D, xw.data(), cw.data(), pw.data(),
+                derived.data(), nullptr, 0, dxw.data());
+          else if (W == 16)
+            handled = tvb::eval_dfun_with_isa<16>(
+                isa, 13, N, 1, 16, n_svar, D, xw.data(), cw.data(), pw.data(),
+                derived.data(), nullptr, 0, dxw.data());
+          CHECK(handled == 1);
+          for (size_t k = 0; k < dx_ref.size(); ++k) {
+            for (int l = 0; l < W; ++l) {
+              CHECK_NEAR(dxw[k * W + l], dx_ref[k], 1e-6);
+            }
+          }
+        };
+
+        for (tvb::IsaKind isa : {tvb::IsaKind::Sse42, tvb::IsaKind::Avx2}) {
+          if (isa == tvb::IsaKind::Avx2 &&
+              tvb::detect_isa() != tvb::IsaKind::Avx2) {
+            continue;
+          }
+          check_width(1, isa);
+          check_width(4, isa);
+          check_width(8, isa);
+          check_width(16, isa);
+        }
+      }
+    }
+  }
+}
+
+TEST(ct_mhsa_contiguous_csr_fast_path_parity) {
+  auto net_fast = compile_network(make_ct_mhsa_spec(4, 2, 4, 4, 8, false, true));
+  auto net_gen = compile_network(make_ct_mhsa_spec(4, 2, 4, 4, 8, false, false));
+  CHECK(net_fast->projections[0].is_contiguous_identity_channels);
+  CHECK(!net_gen->projections[0].is_contiguous_identity_channels);
+
+  const int n_svar = net_fast->subnets[0].n_svar;
+  const int n_nodes = net_fast->subnets[0].n_nodes;
+  const int D = net_fast->subnets[0].n_cvar;
+  std::vector<float> x0(static_cast<size_t>(n_svar) * n_nodes, 0.0f);
+  std::vector<float> drv(static_cast<size_t>(D) * n_nodes, 0.0f);
+  for (int i = 0; i < D * n_nodes; ++i) {
+    x0[static_cast<size_t>(i)] = 0.05f * static_cast<float>((i % 7) - 3);
+    drv[static_cast<size_t>(i)] = 0.2f * static_cast<float>((i % 5) - 2);
+  }
+
+  IrRunner r_fast(net_fast);
+  IrRunner r_gen(net_gen);
+  r_fast.set_initial_state(0, x0.data(), x0.size());
+  r_gen.set_initial_state(0, x0.data(), x0.size());
+  r_fast.set_coupling_drive(0, drv.data(), drv.size());
+  r_gen.set_coupling_drive(0, drv.data(), drv.size());
+  r_fast.advance(12);
+  r_gen.advance(12);
+
+  const auto &sf = r_fast.state(0);
+  const auto &sg = r_gen.state(0);
+  CHECK(sf.size() == sg.size());
+  for (size_t k = 0; k < sf.size(); ++k) {
+    CHECK(float_bit_equal(sf[k], sg[k]));
+  }
+}
+
+TEST(ir_runner_closed_loop_mutators) {
+  auto net = compile_network(make_ct_mhsa_spec(3, 2, 4, 4, 6, true, true));
+  const int n_svar = net->subnets[0].n_svar;
+  const int n_nodes = net->subnets[0].n_nodes;
+  const int D = net->subnets[0].n_cvar;
+
+  IrRunner runner(net);
+  std::vector<float> drv(static_cast<size_t>(D) * n_nodes, 0.35f);
+  runner.set_coupling_drive(0, drv.data(), drv.size());
+  runner.advance(3);
+
+  std::vector<float> slice_y(static_cast<size_t>(D) * n_nodes, 0.0f);
+  runner.copy_svar_slice(0, 0, D, slice_y.data(), slice_y.size());
+  const auto &full_x = runner.state(0);
+  double norm_y = 0.0;
+  for (size_t k = 0; k < slice_y.size(); ++k) {
+    CHECK(float_bit_equal(slice_y[k], full_x[k]));
+    norm_y += std::abs(slice_y[k]);
+  }
+  CHECK(norm_y > 0.0);
+
+  // Update derived weights and clear external drive mid-session.
+  auto new_derived = make_ct_mhsa_derived(n_nodes, 2, 4, 4, D, true, 0.08f);
+  runner.update_derived_data(0, new_derived.data(), new_derived.size());
+  runner.clear_coupling_drive(0);
+  runner.advance(4);
+
+  const int sv_tail = n_svar - 4;
+  std::vector<float> tail_s(static_cast<size_t>(4) * n_nodes, 0.0f);
+  runner.copy_svar_slice(0, sv_tail, n_svar, tail_s.data(), tail_s.size());
+  const auto &full_x2 = runner.state(0);
+  for (size_t k = 0; k < tail_s.size(); ++k) {
+    CHECK(float_bit_equal(tail_s[k],
+                          full_x2[static_cast<size_t>(sv_tail) * n_nodes + k]));
+  }
+}
+
+TEST(ir_batch_runner_multithread_bw_eeg_parity) {
+  const int N = 3, H = 2, d_k = 4, d_v = 4, D = 6;
+  auto net = compile_network(make_ct_mhsa_spec(N, H, d_k, d_v, D, true, true, 5.0));
+  const int n_svar = net->subnets[0].n_svar;
+  const int sv_eeg = D + H * d_v * d_k + H;
+  const int sv_bw = sv_eeg + 1;
+
+  MonitorSpec m_bw;
+  m_bw.kind = MonitorKind::BalloonWindkessel;
+  m_bw.scope = MonitorScope::Global;
+  m_bw.period = 20.0;
+  m_bw.voi_indices = {sv_bw};
+  m_bw.bw_drive_baseline = 0.0;
+  m_bw.bw_drive_scale = 1.0;
+
+  MonitorSpec m_eeg;
+  m_eeg.kind = MonitorKind::Projection;
+  m_eeg.scope = MonitorScope::Global;
+  m_eeg.period = 10.0;
+  m_eeg.voi_indices = {sv_eeg};
+  m_eeg.n_sensors = 2;
+  m_eeg.gain = {1.0f, -0.5f, 0.25f, 0.3f, 0.6f, -0.4f};
+
+  auto plan = plan_monitors(net, {m_bw, m_eeg});
+
+  const int B = 5;
+  const size_t ep_state_sz = static_cast<size_t>(n_svar) * N;
+  const size_t ep_drv_sz = static_cast<size_t>(D) * N;
+  const size_t nnz = net->projections[0].weights.size();
+
+  std::vector<float> x0_batch(static_cast<size_t>(B) * ep_state_sz, 0.0f);
+  std::vector<float> drv1_batch(static_cast<size_t>(B) * ep_drv_sz, 0.0f);
+  std::vector<float> drv2_batch(static_cast<size_t>(B) * ep_drv_sz, 0.0f);
+  std::vector<float> w_batch(static_cast<size_t>(B) * nnz, 0.0f);
+
+  for (int b = 0; b < B; ++b) {
+    for (size_t k = 0; k < ep_state_sz; ++k) {
+      x0_batch[static_cast<size_t>(b) * ep_state_sz + k] =
+          0.01f * static_cast<float>(b + 1) *
+          static_cast<float>(static_cast<int>(k % 5u) - 2);
+    }
+    for (size_t k = 0; k < ep_drv_sz; ++k) {
+      drv1_batch[static_cast<size_t>(b) * ep_drv_sz + k] =
+          0.05f * static_cast<float>(b + 1) +
+          0.02f * static_cast<float>(k % 4u);
+      drv2_batch[static_cast<size_t>(b) * ep_drv_sz + k] =
+          -0.03f * static_cast<float>(b + 1) +
+          0.01f * static_cast<float>(k % 3u);
+    }
+    for (size_t nz = 0; nz < nnz; ++nz) {
+      w_batch[static_cast<size_t>(b) * nnz + nz] =
+          net->projections[0].weights[nz] * (0.6f + 0.15f * static_cast<float>(b));
+    }
+  }
+
+  // Reference: B independent IrRunners with per-episode projection weights.
+  std::vector<std::unique_ptr<IrRunner>> ref_runners;
+  for (int b = 0; b < B; ++b) {
+    auto spec_b = make_ct_mhsa_spec(N, H, d_k, d_v, D, true, true, 5.0);
+    spec_b.projections[0].weights.assign(
+        w_batch.begin() + static_cast<ptrdiff_t>(b * nnz),
+        w_batch.begin() + static_cast<ptrdiff_t>((b + 1) * nnz));
+    auto net_b = compile_network(spec_b);
+    auto plan_b = plan_monitors(net_b, {m_bw, m_eeg});
+    auto r = std::make_unique<IrRunner>(net_b, plan_b);
+    r->set_initial_state(0, x0_batch.data() + b * ep_state_sz, ep_state_sz);
+    r->set_coupling_drive(0, drv1_batch.data() + b * ep_drv_sz, ep_drv_sz);
+    ref_runners.push_back(std::move(r));
+  }
+  for (auto &r : ref_runners) r->advance(4);
+  std::vector<std::vector<DrainOutput>> ref_d1(static_cast<size_t>(B));
+  for (int b = 0; b < B; ++b) {
+    ref_d1[static_cast<size_t>(b)] = ref_runners[static_cast<size_t>(b)]->drain();
+    ref_runners[static_cast<size_t>(b)]->set_coupling_drive(
+        0, drv2_batch.data() + b * ep_drv_sz, ep_drv_sz);
+  }
+  for (auto &r : ref_runners) r->advance(6);
+  std::vector<std::vector<DrainOutput>> ref_d2(static_cast<size_t>(B));
+  for (int b = 0; b < B; ++b) {
+    ref_d2[static_cast<size_t>(b)] = ref_runners[static_cast<size_t>(b)]->drain();
+  }
+
+  for (int width : {1, 4, 8, 16}) {
+    BatchConfig cfg;
+    cfg.batch_size = B;
+    cfg.width = width;
+    cfg.n_threads = 2;
+    IrBatchRunner batch(net, plan, cfg);
+    CHECK(batch.width() == width);
+
+    batch.set_initial_states(0, x0_batch.data(), x0_batch.size());
+    batch.set_projection_weights_batch(0, w_batch.data(), w_batch.size());
+    batch.set_coupling_drive(0, drv1_batch.data(), drv1_batch.size());
+    batch.advance(4);
+    auto d1 = batch.drain();
+
+    batch.set_coupling_drive(0, drv2_batch.data(), drv2_batch.size());
+    batch.advance(6);
+    auto d2 = batch.drain();
+
+    std::vector<float> states_out(static_cast<size_t>(B) * ep_state_sz, 0.0f);
+    batch.copy_states(0, states_out.data(), states_out.size());
+    std::vector<float> y_slice(static_cast<size_t>(B) * ep_drv_sz, 0.0f);
+    batch.copy_svar_slice(0, 0, D, y_slice.data(), y_slice.size());
+
+    for (int b = 0; b < B; ++b) {
+      const auto &r_st = ref_runners[static_cast<size_t>(b)]->state(0);
+      for (size_t k = 0; k < ep_state_sz; ++k) {
+        CHECK(float_bit_equal(states_out[static_cast<size_t>(b) * ep_state_sz + k],
+                              r_st[k]));
+      }
+      for (size_t k = 0; k < ep_drv_sz; ++k) {
+        CHECK(float_bit_equal(y_slice[static_cast<size_t>(b) * ep_drv_sz + k],
+                              r_st[k]));
+      }
+      for (size_t mi = 0; mi < 2u; ++mi) {
+        CHECK(d1[mi].n_emit == ref_d1[static_cast<size_t>(b)][mi].n_emit);
+        CHECK(d2[mi].n_emit == ref_d2[static_cast<size_t>(b)][mi].n_emit);
+        const size_t sz1 = ref_d1[static_cast<size_t>(b)][mi].data.size();
+        for (size_t k = 0; k < sz1; ++k) {
+          CHECK(float_bit_equal(
+              d1[mi].data[static_cast<size_t>(b) * sz1 + k],
+              ref_d1[static_cast<size_t>(b)][mi].data[k]));
+        }
+        const size_t sz2 = ref_d2[static_cast<size_t>(b)][mi].data.size();
+        for (size_t k = 0; k < sz2; ++k) {
+          CHECK(float_bit_equal(
+              d2[mi].data[static_cast<size_t>(b) * sz2 + k],
+              ref_d2[static_cast<size_t>(b)][mi].data[k]));
+        }
+      }
+    }
+  }
+}
+
+TEST(ir_batch_runner_presigmoidal_classic_and_hybrid_parity) {
+  auto build_mpr_ps_net = [](CouplingKind kind, bool global_t) {
+    NetworkSpec ns;
+    SubnetSpec sn;
+    sn.name = "mpr";
+    sn.model_name = "MontbrioPazoRoxin";
+    sn.n_nodes = 3;
+    sn.n_modes = 1;
+    sn.dt = 0.01;
+    sn.integrator = IntegratorKind::Euler;
+    sn.params = {1.0f, 1.0f, -5.0f, 15.0f, 0.0f, 1.0f, 0.0f};
+    ns.subnets = {sn};
+
+    ProjectionSpec p;
+    p.src_subnet = 0;
+    p.tgt_subnet = 0;
+    p.indptr = {0, 1, 3, 4};
+    p.indices = {1, 0, 1, 1};
+    p.weights = {2.0f, 3.0f, 0.5f, 4.0f};
+    p.idelays = {0, 1, 0, 1};
+    p.channels = {ChannelSpec{{0, 1}, 0, 1.0f, 0}};
+    p.coupling_kind = kind;
+    p.coupling_params = {0.5f, 1.0f, 2.0f, 1.5f, 0.0f,
+                         global_t ? 1.0f : 0.0f};
+    ns.projections = {p};
+    return ns;
+  };
+
+  const int B = 5;
+  const size_t ep_sz = 6u;  // 2 * 3
+  std::vector<float> x0_batch(static_cast<size_t>(B) * ep_sz, 0.0f);
+  for (int b = 0; b < B; ++b) {
+    const float off = 0.05f * static_cast<float>(b);
+    x0_batch[static_cast<size_t>(b) * ep_sz + 0] = 0.2f + off;
+    x0_batch[static_cast<size_t>(b) * ep_sz + 1] = -0.4f + off;
+    x0_batch[static_cast<size_t>(b) * ep_sz + 2] = 0.7f - off;
+    x0_batch[static_cast<size_t>(b) * ep_sz + 3] = 0.5f - off;
+    x0_batch[static_cast<size_t>(b) * ep_sz + 4] = 0.1f + off;
+    x0_batch[static_cast<size_t>(b) * ep_sz + 5] = -0.3f + off;
+  }
+
+  for (const auto &cfg_case :
+       std::vector<std::pair<CouplingKind, bool>>{
+           {CouplingKind::PreSigmoidalClassicDynamic, false},
+           {CouplingKind::PreSigmoidalClassicDynamic, true},
+           {CouplingKind::PreSigmoidalMosaicDynamic, true}}) {
+    const NetworkSpec ns = build_mpr_ps_net(cfg_case.first, cfg_case.second);
+    const size_t nnz = ns.projections[0].weights.size();
+    std::vector<float> w_batch(static_cast<size_t>(B) * nnz, 0.0f);
+    for (int b = 0; b < B; ++b) {
+      for (size_t nz = 0; nz < nnz; ++nz) {
+        w_batch[static_cast<size_t>(b) * nnz + nz] =
+            ns.projections[0].weights[nz] * (0.5f + 0.2f * static_cast<float>(b));
+      }
+    }
+
+    std::vector<std::unique_ptr<IrRunner>> refs;
+    for (int b = 0; b < B; ++b) {
+      auto ns_b = ns;
+      ns_b.projections[0].weights.assign(
+          w_batch.begin() + static_cast<ptrdiff_t>(b * nnz),
+          w_batch.begin() + static_cast<ptrdiff_t>((b + 1) * nnz));
+      auto r = std::make_unique<IrRunner>(compile_network(ns_b));
+      r->set_initial_state(0, x0_batch.data() + b * ep_sz, ep_sz);
+      r->advance(4);
+      refs.push_back(std::move(r));
+    }
+
+    auto net = compile_network(ns);
+    for (int width : {1, 4, 8, 16}) {
+      BatchConfig cfg;
+      cfg.batch_size = B;
+      cfg.width = width;
+      IrBatchRunner batch(net, nullptr, cfg);
+      CHECK(batch.width() == width);
+      batch.set_initial_states(0, x0_batch.data(), x0_batch.size());
+      batch.set_projection_weights_batch(0, w_batch.data(), w_batch.size());
+      batch.advance(4);
+
+      std::vector<float> st_out(static_cast<size_t>(B) * ep_sz, 0.0f);
+      batch.copy_states(0, st_out.data(), st_out.size());
+      for (int b = 0; b < B; ++b) {
+        const auto &ref_st = refs[static_cast<size_t>(b)]->state(0);
+        for (size_t k = 0; k < ep_sz; ++k) {
+          CHECK(float_bit_equal(st_out[static_cast<size_t>(b) * ep_sz + k],
+                                ref_st[k]));
+        }
+      }
+    }
+  }
+}
+
+TEST(ir_batch_runner_tail_lane_mul_noise_guard) {
+  const int B = 5;
+  const int N = 2;
+  for (double ntau : {0.0, 2.0}) {
+    NetworkSpec ns =
+        make_linear_spec(N, 0.05, -0.5f, IntegratorKind::EulerStochastic);
+    ns.subnets[0].noise.kind = NoiseKind::Multiplicative;
+    ns.subnets[0].noise.rng_kind = RngKind::NumPyMT19937;
+    ns.subnets[0].noise.seed = 99u;
+    ns.subnets[0].noise.ntau = ntau;
+    ns.subnets[0].noise.nsig = {0.05};
+    // Inactive tail lanes have state 0.0 -> log(0.0) would be -inf if unguarded.
+    ns.subnets[0].noise.mul_equation.kind = EquationKind::Logarithm;
+
+    auto net = compile_network(ns);
+    std::vector<float> x0(static_cast<size_t>(B) * static_cast<size_t>(N), 0.0f);
+    for (int b = 0; b < B; ++b) {
+      x0[static_cast<size_t>(b) * 2u + 0u] = 2.0f + 0.3f * static_cast<float>(b);
+      x0[static_cast<size_t>(b) * 2u + 1u] = 3.0f + 0.2f * static_cast<float>(b);
+    }
+
+    BatchConfig cfg_ref;
+    cfg_ref.batch_size = B;
+    cfg_ref.width = 1;
+    IrBatchRunner ref_batch(net, nullptr, cfg_ref);
+    ref_batch.set_initial_states(0, x0.data(), x0.size());
+    ref_batch.advance(5);
+    std::vector<float> ref_out(static_cast<size_t>(B) * static_cast<size_t>(N),
+                               0.0f);
+    ref_batch.copy_states(0, ref_out.data(), ref_out.size());
+    for (float v : ref_out) CHECK(std::isfinite(v));
+
+    for (int width : {4, 8, 16}) {
+      BatchConfig cfg;
+      cfg.batch_size = B;
+      cfg.width = width;
+      IrBatchRunner batch(net, nullptr, cfg);
+      CHECK(batch.width() == width);
+      batch.set_initial_states(0, x0.data(), x0.size());
+      batch.advance(5);
+      std::vector<float> out(static_cast<size_t>(B) * static_cast<size_t>(N),
+                             0.0f);
+      batch.copy_states(0, out.data(), out.size());
+      for (size_t k = 0; k < out.size(); ++k) {
+        CHECK(std::isfinite(out[k]));
+        CHECK(float_bit_equal(out[k], ref_out[k]));
+      }
+    }
+  }
+}
+
+TEST(ct_mhsa_compile_validation_and_node_mask) {
+  {
+    auto bad_act = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true);
+    bad_act.subnets[0].params[8] = 4.0f;
+    CHECK_THROWS(compile_network(bad_act), std::invalid_argument);
+    bad_act.subnets[0].params[8] = -1.0f;
+    CHECK_THROWS(compile_network(bad_act), std::invalid_argument);
+  }
+  {
+    auto bad_mix = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true);
+    bad_mix.subnets[0].params[6] = 0.0f;
+    bad_mix.subnets[0].params[7] = 2.0f;
+    CHECK_THROWS(compile_network(bad_mix), std::invalid_argument);
+  }
+  {
+    auto bad_nonunif = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true);
+    std::vector<float> p2 = bad_nonunif.subnets[0].params;
+    p2.insert(p2.end(), bad_nonunif.subnets[0].params.begin(),
+              bad_nonunif.subnets[0].params.end());
+    p2[16 + 6] = 2.0f;
+    p2[16 + 7] = 2.0f;
+    bad_nonunif.subnets[0].params = std::move(p2);
+    CHECK_THROWS(compile_network(bad_nonunif), std::invalid_argument);
+  }
+  {
+    auto bad_integ1 = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true, 5.0,
+                                        IntegratorKind::Euler);
+    CHECK_THROWS(compile_network(bad_integ1), std::invalid_argument);
+    auto bad_integ2 = make_ct_mhsa_spec(2, 2, 4, 3, 6, false, true, 5.0,
+                                        IntegratorKind::Identity);
+    bad_integ2.subnets[0].params[6] = 2.0f;
+    bad_integ2.subnets[0].params[7] = 2.0f;
+    CHECK_THROWS(compile_network(bad_integ2), std::invalid_argument);
+  }
+
+  // IrRunner + IrBatchRunner set_node_mask / clear_node_mask parity
+  const int N = 3, H = 2, d_k = 4, d_v = 4, D = 6;
+  auto ns = make_ct_mhsa_spec(N, H, d_k, d_v, D, true, true, 5.0);
+  auto net = compile_network(ns);
+  const int n_svar = net->subnets[0].n_svar;
+  const int sv_eeg = n_svar - 2;
+  const int sv_bw = n_svar - 1;
+  const size_t ep_sz = static_cast<size_t>(n_svar) * N;
+  const size_t drv_sz = static_cast<size_t>(D) * N;
+  const int B = 5;
+
+  std::vector<float> x0_batch(static_cast<size_t>(B) * ep_sz, 0.0f);
+  std::vector<float> drv1_batch(static_cast<size_t>(B) * drv_sz, 0.0f);
+  std::vector<float> drv2_batch(static_cast<size_t>(B) * drv_sz, 0.0f);
+  std::vector<float> masks1(static_cast<size_t>(B) * N, 1.0f);
+  std::vector<float> masks2(static_cast<size_t>(B) * N, 1.0f);
+
+  for (int b = 0; b < B; ++b) {
+    for (size_t k = 0; k < ep_sz; ++k) {
+      x0_batch[static_cast<size_t>(b) * ep_sz + k] =
+          0.02f * static_cast<float>(b + 1) *
+          static_cast<float>(static_cast<int>(k % 5u) - 2);
+    }
+    for (size_t k = 0; k < drv_sz; ++k) {
+      drv1_batch[static_cast<size_t>(b) * drv_sz + k] =
+          0.1f * static_cast<float>(k % 4u + 1);
+      drv2_batch[static_cast<size_t>(b) * drv_sz + k] =
+          0.08f * static_cast<float>(k % 3u + 1);
+    }
+    masks1[static_cast<size_t>(b) * N + static_cast<size_t>(b % N)] = 0.0f;
+    masks2[static_cast<size_t>(b) * N + static_cast<size_t>((b + 1) % N)] = 0.0f;
+  }
+
+  std::vector<std::unique_ptr<IrRunner>> refs;
+  for (int b = 0; b < B; ++b) {
+    auto r = std::make_unique<IrRunner>(net);
+    r->set_initial_state(0, x0_batch.data() + b * ep_sz, ep_sz);
+    r->set_node_mask(0, masks1.data() + b * N, N);
+    const auto &st0 = r->state(0);
+    const int les0 = b % N;
+    for (int d = 0; d < D; ++d) CHECK_NEAR(st0[static_cast<size_t>(d) * N + les0], 0.0, 1e-12);
+    CHECK_NEAR(st0[static_cast<size_t>(sv_eeg) * N + les0], 0.0, 1e-12);
+    CHECK_NEAR(st0[static_cast<size_t>(sv_bw) * N + les0], 0.0, 1e-12);
+
+    r->set_coupling_drive(0, drv1_batch.data() + b * drv_sz, drv_sz);
+    r->advance(3);
+    const auto &st1 = r->state(0);
+    for (int d = 0; d < D; ++d) CHECK_NEAR(st1[static_cast<size_t>(d) * N + les0], 0.0, 1e-12);
+    CHECK_NEAR(st1[static_cast<size_t>(sv_eeg) * N + les0], 0.0, 1e-12);
+    CHECK_NEAR(st1[static_cast<size_t>(sv_bw) * N + les0], 0.0, 1e-12);
+
+    r->set_node_mask(0, masks2.data() + b * N, N);
+    r->set_coupling_drive(0, drv2_batch.data() + b * drv_sz, drv_sz);
+    r->advance(2);
+    const auto &st2 = r->state(0);
+    const int les1 = (b + 1) % N;
+    for (int d = 0; d < D; ++d) CHECK_NEAR(st2[static_cast<size_t>(d) * N + les1], 0.0, 1e-12);
+
+    r->clear_node_mask(0);
+    r->advance(2);
+    refs.push_back(std::move(r));
+  }
+
+  for (int width : {1, 4, 8}) {
+    BatchConfig cfg;
+    cfg.batch_size = B;
+    cfg.width = width;
+    IrBatchRunner batch(net, nullptr, cfg);
+    batch.set_initial_states(0, x0_batch.data(), x0_batch.size());
+    batch.set_node_mask(0, masks1.data(), masks1.size());
+    batch.set_coupling_drive(0, drv1_batch.data(), drv1_batch.size());
+    batch.advance(3);
+    batch.set_node_mask(0, masks2.data(), masks2.size());
+    batch.set_coupling_drive(0, drv2_batch.data(), drv2_batch.size());
+    batch.advance(2);
+    batch.clear_node_mask(0);
+    batch.advance(2);
+
+    std::vector<float> out(static_cast<size_t>(B) * ep_sz, 0.0f);
+    batch.copy_states(0, out.data(), out.size());
+    for (int b = 0; b < B; ++b) {
+      const auto &ref_st = refs[static_cast<size_t>(b)]->state(0);
+      for (size_t k = 0; k < ep_sz; ++k) {
+        CHECK(float_bit_equal(out[static_cast<size_t>(b) * ep_sz + k],
+                              ref_st[k]));
+      }
+    }
+  }
 }
 
 }  // namespace

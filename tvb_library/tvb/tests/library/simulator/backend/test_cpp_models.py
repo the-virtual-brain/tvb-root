@@ -1018,11 +1018,17 @@ def test_model_registry_three_handwritten_and_twenty_seven_generated():
     missing = set(ALL_30_MODEL_NAMES) - set(by_name)
     assert not missing, f"Models missing from ir.list_models(): {sorted(missing)}"
 
-    # Exactly 3 hand-written models remain
-    hw_names = {m.name for m in models if m.is_handwritten}
+    # Exactly 3 hand-written models remain among the 30 classic stock models
+    hw_names = {
+        m.name for m in models if m.is_handwritten and m.name in ALL_30_MODEL_NAMES
+    }
     assert hw_names == HANDWRITTEN_MODEL_NAMES, (
         f"Expected handwritten models {sorted(HANDWRITTEN_MODEL_NAMES)}, got {sorted(hw_names)}"
     )
+    ct_mhsa = ir.find_model_by_name("CorticoThalamicMHSA")
+    assert ct_mhsa is not None
+    assert ct_mhsa.id == 13
+    assert ct_mhsa.is_handwritten is True
 
     # All 10 retired duplicate models are now generated kernels (id >= 100)
     for name in sorted(RETIRED_DUPLICATE_NAMES):
