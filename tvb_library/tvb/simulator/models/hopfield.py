@@ -31,7 +31,7 @@ Hopfield model with modifications following Golos & Daucé.
 
 import numpy
 from .base import Model
-from tvb.basic.neotraits.api import NArray, List, Range, Final
+from tvb.basic.neotraits.api import Attr, NArray, List, Range, Final
 
 
 class Hopfield(Model):
@@ -113,19 +113,24 @@ class Hopfield(Model):
         doc="""Boolean value for static/dynamic threshold theta for (0/1).""",
     )
 
-    coupling_terms = Final(label="Coupling terms", default=["Coupling_Term"])
+    coupling_terms = List(
+        of=str,
+        label="Coupling terms",
+        default=["Coupling_Term"],
+    )
 
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default=["taux", "tauT"],
+        default=["taux", "tauT", "dynamic"],
     )
 
-    state_variable_dfuns = Final(
+    state_variable_dfuns = Attr(
+        field_type=dict,
         label="Drift functions for numba codegen",
         default={
             "x": "(-x + Coupling_Term) / taux",
-            "theta": "(-theta + Coupling_Term) / tauT",
+            "theta": "(-x + Coupling_Term) / taux",
         },
     )
 
@@ -160,11 +165,26 @@ class Hopfield(Model):
     def configure(self):
         """Set the threshold as a state variable for a dynamical threshold."""
         super(Hopfield, self).configure()
-        if self.dynamic:
+        if numpy.any(self.dynamic):
             self.dfun = self.dfunDyn
             self._nvar = 2
             self.cvar = numpy.array([0, 1], dtype=numpy.int32)
+            self.coupling_terms = ["Coupling_Term", "Coupling_Term_theta"]
+            self.state_variable_dfuns = {
+                "x": "(-x + Coupling_Term) / taux",
+                "theta": "(-theta + Coupling_Term_theta) / tauT",
+            }
             # self.variables_of_interest = ["x", "theta"]
+        else:
+            if "dfun" in self.__dict__:
+                del self.__dict__["dfun"]
+            self._nvar = 2
+            self.cvar = numpy.array([0], dtype=numpy.int32)
+            self.coupling_terms = ["Coupling_Term"]
+            self.state_variable_dfuns = {
+                "x": "(-x + Coupling_Term) / taux",
+                "theta": "(-x + Coupling_Term) / taux",
+            }
 
     def dfun(self, state_variables, coupling, local_coupling=0.0):
         r"""

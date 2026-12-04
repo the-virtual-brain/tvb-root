@@ -161,7 +161,7 @@ class EpileptorCodim3(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default=["b", "R", "c", "dstar", "Ks", "modification",
+        default=["b", "R", "c", "dstar", "Ks", "N", "modification",
                  "E0", "E1", "E2", "F0", "F1", "F2"],
     )
 
@@ -177,7 +177,13 @@ class EpileptorCodim3(ModelNumbaDfun):
             ("sqrt_disc", "(disc + 0j) ** 0.5"),
             ("q1", "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"),
             ("q2", "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"),
-            ("xs", "(q1 + q2).real"),
+            (
+                "xs",
+                "(q1 + q2).real if N == 1 else ("
+                "(-0.5 * (q1.real + q2.real) - 0.8660254037844386 * (q1.imag - q2.imag)) "
+                "if N == 2 else "
+                "(-0.5 * (q1.real + q2.real) + 0.8660254037844386 * (q1.imag - q2.imag)))",
+            ),
             ("dist", "math.sqrt((x - xs)**2 + y**2)"),
         ],
     )
@@ -618,7 +624,7 @@ class EpileptorCodim3SlowMod(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default=["b", "R", "c", "cA", "cB", "dstar", "Ks", "modification",
+        default=["b", "R", "c", "cA", "cB", "dstar", "Ks", "N", "modification",
                  "G0", "G1", "G2", "H0", "H1", "H2",
                  "L0", "L1", "L2", "M0", "M1", "M2"],
     )
@@ -659,7 +665,13 @@ class EpileptorCodim3SlowMod(ModelNumbaDfun):
             ("sqrt_disc", "(disc + 0j) ** 0.5"),
             ("q1", "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"),
             ("q2", "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"),
-            ("xs", "(q1 + q2).real"),
+            (
+                "xs",
+                "(q1 + q2).real if N == 1 else ("
+                "(-0.5 * (q1.real + q2.real) - 0.8660254037844386 * (q1.imag - q2.imag)) "
+                "if N == 2 else "
+                "(-0.5 * (q1.real + q2.real) + 0.8660254037844386 * (q1.imag - q2.imag)))",
+            ),
             ("dist", "math.sqrt((x - xs)**2 + y**2)"),
         ],
     )

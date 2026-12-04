@@ -502,7 +502,7 @@ class Kuramoto(Model):
     state_variable_dfuns = Final(
         label="Drift functions for numba codegen",
         default={
-            # local_coupling is deprecated for hybrid; the linear substitute is intentional for the codegen path.
+            # local_coupling is deprecated for C++ codegen; the linear substitute is intentional for the codegen path.
             "theta": "omega + Coupling_Term",
         },
     )
@@ -565,14 +565,13 @@ class Kuramoto(Model):
 
         I = coupling[0, :] + local_range_coupling
 
-        if not hasattr(self, "derivative"):
-            self.derivative = numpy.empty((1,) + theta.shape)
+        derivative = numpy.empty((1,) + theta.shape)
 
         # phase update
-        self.derivative[0] = self.omega + I
+        derivative[0] = self.omega + I
 
         # all this pi makeh me have great hungary, can has sum NaN?
-        return self.derivative
+        return derivative
 
 
 class SupHopf(ModelNumbaDfun):

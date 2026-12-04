@@ -10,7 +10,7 @@ Main packages:
 
 * `tvb.basic` – shared infrastructure used across TVB, including traits, logging, configuration, profiles, and common utilities. Changes here can have broad impact across the codebase.
 * `tvb.datatypes` – scientific data structures such as connectivity, surfaces, sensors, time series, and other objects exchanged between simulation, analysis, and visualization components.
-* `tvb.simulator` – the core brain simulation functionality, including neural mass models, coupling functions, integrators, monitors, stimuli, connectivity handling, and hybrid simulations.
+* `tvb.simulator` – the core brain simulation functionality, including neural mass models, coupling functions, integrators, monitors, stimuli, connectivity handling, and mosaic simulations.
 * `tvb.analyzers` – scientific analysis algorithms applied to TVB data and simulation results.
 
 Avoid modifying `tvb.basic` unless necessary, as changes there can affect most of TVB.
@@ -57,7 +57,7 @@ python -m build
 * Understand the scientific meaning of code before modifying simulation logic.
 * Preserve existing simulator behaviour unless the task explicitly changes it.
 * Be careful with array shapes, state variables, nodes, modes, delays, and numerical precision.
-* Consider both standard and hybrid simulation paths when changing shared simulator functionality.
+* Consider both standard and mosaic simulation paths when changing shared simulator functionality.
 * Avoid introducing unnecessary dependencies.
 
 ## Configuration and secrets
@@ -79,7 +79,7 @@ python -m build
 * Run focused tests during development and the relevant library test suite before considering the task complete.
 * Scientific/numerical changes should include checks for expected shapes, values, and numerical consistency.
 * Bug fixes should preferably include a regression test.
-* For hybrid simulation changes, test both Python and Numba backends when applicable.
+* For mosaic simulation changes, test both Python and C++ backends when applicable.
 
 ## Build and release
 

@@ -29,8 +29,8 @@ jobs:
       - name: install tools and dependencies
         if: steps.cache-local.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --upgrade setuptools pip wheel 
-          pip install -U numpy cython scikit-build pytest 
+          python -m pip install --upgrade setuptools pip wheel
+          pip install -U numpy cython "scikit-build-core>=0.10" "nanobind>=2.0" "cmake>=3.24" ninja pytest
           python3 -m pip install cryptography
           python3 -m pip install lockfile
           python3 -m pip install --no-build-isolation syncrypto
@@ -58,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           cd tvb_build
-          cmd /k "install_full_tvb.bat"
+          cmd /c "install_full_tvb.bat"
           cd ../tvb_framework
           pytest tvb/tests/framework
 

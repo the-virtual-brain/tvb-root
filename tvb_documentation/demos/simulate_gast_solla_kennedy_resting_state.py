@@ -59,7 +59,7 @@
 # resting state is a stable attractor; section 6 additionally computes the
 # rate-based functional connectivity of that perturbation transient. Section 7
 # then leaves the resting regime altogether: it sweeps the global coupling on
-# the numba backend in search of the regime whose rate-based FC best matches
+# the compiled C++ backend in search of the regime whose rate-based FC best matches
 # the structural connectome.
 
 # %% [markdown]
@@ -521,7 +521,7 @@ plt.show()
 # discussed in the Summary.
 
 # %% [markdown]
-# ## 7. Which coupling best reproduces the structure? A sweep on the numba backend
+# ## 7. Which coupling best reproduces the structure? A sweep on the C++ backend
 #
 # The deterministic resting state of sections 3-6 is silent, so its functional
 # connectivity is trivial (section 6): every region simply decays in lockstep.
@@ -531,9 +531,9 @@ plt.show()
 # simulations, one per coupling value.
 #
 # The second part is what TVB's unified **sweep API** is for:
-# `NbHybridBackend.sweep` compiles a single numba kernel that integrates *all*
+# `CppBackend.sweep` runs multithreaded SIMD batches in C++ that integrate *all*
 # coupling values in one launch and returns a `SweepResult` holding the
-# per-value time series. The network is written in the hybrid API: one
+# per-value time series. The network is written in the mosaic API: one
 # `Subnetwork` wrapping the two-population `GastSollaKennedy` with a
 # `HeunStochastic` scheme, and one `IntraProjection` carrying the connectome
 # weights and tract lengths.
@@ -554,11 +554,11 @@ plt.show()
 
 # %%
 import scipy.sparse as sp
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
-from tvb.simulator.hybrid.coupling import Linear
-from tvb.simulator.hybrid.intra_projection import IntraProjection
-from tvb.simulator.hybrid.network import NetworkSet
-from tvb.simulator.hybrid.subnetwork import Subnetwork
+from tvb.simulator.backend.cpp.backend import CppBackend
+from tvb.simulator.mosaic.coupling import Linear
+from tvb.simulator.mosaic.intra_projection import IntraProjection
+from tvb.simulator.mosaic.network import NetworkSet
+from tvb.simulator.mosaic.subnetwork import Subnetwork
 from tvb.simulator.integrators import HeunStochastic
 from tvb.simulator.noise import Additive
 
@@ -570,7 +570,7 @@ BLOCK = 100            # steps averaged into one 1 ms sample
 
 
 def build_sweep_network(nsig=NSIG):
-    """The 76-region connectome as a hybrid (numba) network set.
+    """The 76-region connectome as a mosaic network set.
 
     A single subnetwork holds one two-population ``GastSollaKennedy`` node per
     region, driven by additive white noise (`nsig`) and coupled through the
@@ -632,7 +632,7 @@ print("noise sigma    :", NSIG)
 # %%
 import time
 
-backend = NbHybridBackend()
+backend = CppBackend()
 grid = numpy.array([5.0, 14.0, 30.0, 50.0, 90.0], dtype=numpy.float32)
 repeats = 3
 couplings = numpy.repeat(grid, repeats)
@@ -642,12 +642,12 @@ sweep = backend.sweep(
     sweep_network,
     params={"coupling_scale": couplings},   # resolves to the cfun's 'a'
     nstep=NSTEP_SWEEP,
-    backend="cpu",
+    backend="cpp",
     monitor="tavg",
     initial_states=[sweep_state0],
 )
 print("backend        :", sweep.backend)
-print("wall clock     : %.1f s (includes kernel compilation)" % (time.perf_counter() - t0))
+print("wall clock     : %.1f s" % (time.perf_counter() - t0))
 print("tavg shape     :", sweep.merged_tavg.shape, "(sweeps, samples, voi, regions, modes)")
 print("sample step    : %.2f ms" % (sweep.times[1] - sweep.times[0]))
 
@@ -727,7 +727,7 @@ for nsig in noise_levels:
         build_sweep_network(nsig),
         params={"coupling_scale": numpy.array([grid[best]], dtype=numpy.float32)},
         nstep=NSTEP_SWEEP,
-        backend="cpu",
+        backend="cpp",
         monitor="tavg",
         initial_states=[sweep_state0],
     )
@@ -792,8 +792,8 @@ plt.show()
 # * The rate-based functional connectivity of the perturbation transient is
 #   dominated by the common-mode relaxation (near-unity off-diagonals); the
 #   silent resting run has no fluctuations left to correlate.
-# * A sweep over the global coupling with the numba backend
-#   (`NbHybridBackend.sweep`, 76 regions, weak white noise, three independent
+# * A sweep over the global coupling with the C++ backend
+#   (`CppBackend.sweep`, 76 regions, weak white noise, three independent
 #   noise realisations per value) shows that the SC imprint on the rate-based
 #   FC appears only at moderate coupling and the right noise level - the
 #   agreement requires an active, partially synchronized regime.

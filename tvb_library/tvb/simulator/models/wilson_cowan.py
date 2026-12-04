@@ -367,11 +367,18 @@ class WilsonCowan(ModelNumbaDfun):
         default=[
             ('x_e', 'alpha_e * (c_ee * E - c_ei * I + P - theta_e + Coupling_Term_E)'),
             ('x_i', 'alpha_i * (c_ie * E - c_ii * I + Q - theta_i)'),
-            # NOTE: s_e and s_i encode only the shift_sigmoid=True branch.
-            # The shift_sigmoid=False case is not supported by the hybrid codegen path
-            # (see nb_hybrid.py guard on WilsonCowan.shift_sigmoid).
-            ('s_e', 'c_e * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_e*(x_e - b_e))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_e * b_e)))'),
-            ('s_i', 'c_i * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_i*(x_i - b_i))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_i * b_i)))'),
+            (
+                's_e',
+                'c_e * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_e*(x_e - b_e))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_e * b_e))) '
+                'if shift_sigmoid > nb.float32(0.5) else '
+                'c_e / (nb.float32(1.0)+exp(-a_e*(x_e - b_e)))',
+            ),
+            (
+                's_i',
+                'c_i * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_i*(x_i - b_i))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_i * b_i))) '
+                'if shift_sigmoid > nb.float32(0.5) else '
+                'c_i / (nb.float32(1.0)+exp(-a_i*(x_i - b_i)))',
+            ),
         ]
     )
 

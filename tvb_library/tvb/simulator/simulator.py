@@ -37,6 +37,8 @@ simulation and the method for running the simulation.
 
 import math
 import time
+from collections.abc import Sequence
+
 import numpy
 
 from tvb.basic.neotraits.api import HasTraits, Attr, NArray, List, Float
@@ -158,7 +160,58 @@ class Simulator(HasTraits):
         required=True,
         doc="""The length of a simulation (default in milliseconds).""")
 
-    backend = ReferenceBackend()
+    backend = Attr(
+        field_type=str,
+        label="Execution backend",
+        default="python",
+        required=False,
+        doc="""Execution backend for Simulator: ``"python"`` (default NumPy
+        float64 reference), ``"cpp"`` (strict C++ IR execution; raises
+        NotImplementedError if unsupported), or ``"auto"`` (uses C++ IR when
+        supported, otherwise falls back to Python and records diagnostics).
+        C++ IR execution integrates internal state in ``float32`` with
+        ``float64`` precision islands (HRF BOLD, projection accumulators and
+        references, RNG/OU noise state, and timestamps); monitor output arrays
+        are returned as ``float64`` under ``scientific_profile="classic_compat"``
+        (matching classic Python TVB) and ``float32`` under
+        ``scientific_profile="unified_v2"``.""",
+    )
+
+    scientific_profile = Attr(
+        field_type=str,
+        label="Scientific profile",
+        default="classic_compat",
+        required=False,
+        doc="""Scientific profile for C++ IR execution: ``"classic_compat"``
+        (classic TVB semantics on ``float32`` internal state with ``float64``
+        precision islands and ``float64`` monitor output arrays) or
+        ``"unified_v2"`` (migrated complete-window monitor semantics on
+        ``float32`` internal state with ``float64`` precision islands and
+        ``float32`` monitor output arrays).""",
+    )
+
+    coupling_schedule = Attr(
+        field_type=str,
+        label="Coupling stage schedule",
+        default="once_per_step",
+        required=False,
+        doc="""Long-range coupling evaluation schedule: ``"once_per_step"``
+        (classic TVB schedule) or ``"per_stage"`` (re-evaluate delayed coupling
+        per integrator stage; supported with Heun/Euler/Identity in C++ IR).""",
+    )
+
+    rng_mode = Attr(
+        field_type=str,
+        label="Stochastic RNG mode",
+        default="numpy",
+        required=False,
+        doc="""Random number generator mode for stochastic C++ IR execution:
+        ``"numpy"`` (C++ NumPyMT19937 parity) or ``"philox"`` (counter-based
+        Philox4x32).""",
+    )
+
+    _ref_backend = ReferenceBackend()
+    last_run_diagnostics = None
 
     history = None  # type: SparseHistory
 
@@ -201,8 +254,19 @@ class Simulator(HasTraits):
         else:
             self.integrate_next_step = self.integrator.integrate
 
+    def _reject_balloon_windkessel(self):
+        requested = self.monitors
+        if not isinstance(requested, Sequence):
+            requested = (requested,)
+        if any(isinstance(monitor, monitors.BalloonWindkessel) for monitor in requested):
+            raise NotImplementedError(
+                "BalloonWindkessel requires the explicit C++ backend "
+                "(as a global monitor or local Recorder); classic Simulator execution is not supported"
+            )
+
     def preconfigure(self):
         """Configure just the basic fields, so that memory can be estimated."""
+        self._reject_balloon_windkessel()
         self.connectivity.configure()
         if self.surface:
             self.surface.configure()
@@ -302,13 +366,14 @@ class Simulator(HasTraits):
         """Update stimulus values for current time step."""
         if self.stimulus is not None:
             # TODO stim_step != current step
-            stim_step = step - (self.current_step + 1)
+            base_step = getattr(self, "_loop_start_step", None)
+            stim_step = step - (base_step if base_step is not None else (self.current_step + 1))
             stimulus[self.model.stvar, :, :] = self.stimulus(stim_step).reshape((1, -1, 1))
 
     def _loop_update_history(self, step, state):
         """Update history."""
         if self.surface is not None and state.shape[1] > self.connectivity.number_of_regions:
-            state = self.backend.surface_state_to_rois(self.surface.region_mapping, self.connectivity.number_of_regions, state)
+            state = self._ref_backend.surface_state_to_rois(self.surface.region_mapping, self.connectivity.number_of_regions, state)
         self.history.update(step, state)
 
     def _loop_monitor_output(self, step, state, node_coupling):
@@ -318,6 +383,406 @@ class Simulator(HasTraits):
                   for monitor in self.monitors]
         if any(outputi is not None for outputi in output):
             return output
+
+    def _resolve_cpp_execution(self, *, random_state=None, simulation_length=None, n_steps=None):
+        """Validate execution options and decide whether to dispatch to C++ IR.
+
+        Returns ``(use_cpp: bool, diagnostics: dict)``.
+        """
+        backend = self.backend
+        if backend not in ("python", "cpp", "auto"):
+            raise ValueError(
+                "Unsupported Simulator.backend %r; expected 'python', 'cpp', or 'auto'"
+                % (backend,)
+            )
+
+        profile = self.scientific_profile
+        if profile not in ("classic_compat", "unified_v2"):
+            raise ValueError(
+                "Unsupported Simulator.scientific_profile %r; "
+                "expected 'classic_compat' or 'unified_v2'" % (profile,)
+            )
+
+        schedule = self.coupling_schedule
+        if schedule not in ("once_per_step", "per_stage"):
+            raise ValueError(
+                "Unsupported Simulator.coupling_schedule %r; "
+                "expected 'once_per_step' or 'per_stage'" % (schedule,)
+            )
+
+        rng_mode = self.rng_mode
+        if rng_mode not in ("numpy", "philox"):
+            raise ValueError(
+                "Unsupported Simulator.rng_mode %r; expected 'numpy' or 'philox'"
+                % (rng_mode,)
+            )
+
+        is_stochastic = isinstance(self.integrator, integrators.IntegratorStochastic)
+        if not is_stochastic:
+            rng_label = "none"
+        elif rng_mode == "numpy":
+            rng_label = "numpy_mt19937"
+        else:
+            rng_label = "philox4x32"
+
+        raw_mons = self.monitors
+        if raw_mons is None:
+            mons_seq = ()
+        elif isinstance(raw_mons, Sequence):
+            mons_seq = raw_mons
+        else:
+            mons_seq = (raw_mons,)
+        n_obsnoise_mons = sum(
+            1 for mon in mons_seq if getattr(mon, "obsnoise", None) is not None
+        )
+        obs_rng_label_cpp = "numpy_mt19937" if rng_mode == "numpy" else "philox4x32"
+        obs_modes_py = ["numpy_mt19937"] * n_obsnoise_mons
+        obs_modes_cpp = [obs_rng_label_cpp] * n_obsnoise_mons
+
+        non_classic_opts = (
+            profile != "classic_compat"
+            or schedule != "once_per_step"
+            or rng_mode != "numpy"
+        )
+
+        if backend == "python":
+            if non_classic_opts:
+                raise NotImplementedError(
+                    "Non-classic options (scientific_profile=%r, coupling_schedule=%r, "
+                    "rng_mode=%r) require backend='cpp' or backend='auto'; the Python "
+                    "reference backend only implements classic_compat/once_per_step/numpy"
+                    % (profile, schedule, rng_mode)
+                )
+            return False, {
+                "requested_backend": "python",
+                "executor": "python",
+                "scientific_profile": "classic_compat",
+                "coupling_schedule": "once_per_step",
+                "state_precision": "float64",
+                "rng": rng_label,
+                "obsnoise_rng_modes": obs_modes_py,
+                "cpp_executor_supported": None,
+                "isa": None,
+                "fallback_reason": None,
+                "unsupported_reasons": [],
+            }
+
+        if random_state is not None and is_stochastic and rng_mode == "philox":
+            raise ValueError(
+                "Classic Simulator with rng_mode='philox' does not accept a NumPy "
+                "MT19937 random_state; configure noise.noise_seed instead"
+            )
+
+        try:
+            from tvb.simulator.backend.cpp import _cpp
+            from tvb.simulator.backend.cpp.ir_adapters import (
+                check_classic_cpp_support,
+            )
+        except Exception as exc:
+            reason = (
+                "C++ extension is not available"
+                if isinstance(exc, ImportError)
+                else f"C++ extension failed to load ({type(exc).__name__}: {exc})"
+            )
+            if backend == "cpp":
+                raise NotImplementedError(
+                    "C++ extension is not available for Simulator(backend='cpp')"
+                ) from exc
+            if non_classic_opts:
+                raise NotImplementedError(
+                    "C++ extension is not available and Python fallback cannot "
+                    "execute non-classic options (scientific_profile=%r, "
+                    "coupling_schedule=%r, rng_mode=%r)"
+                    % (profile, schedule, rng_mode)
+                ) from exc
+            if rng_mode == "numpy":
+                self._validate_random_state(random_state)
+            return False, {
+                "requested_backend": "auto",
+                "executor": "python",
+                "scientific_profile": "classic_compat",
+                "coupling_schedule": "once_per_step",
+                "state_precision": "float64",
+                "rng": "numpy_mt19937" if is_stochastic else "none",
+                "obsnoise_rng_modes": obs_modes_py,
+                "cpp_executor_supported": False,
+                "isa": None,
+                "fallback_reason": reason,
+                "unsupported_reasons": [reason],
+            }
+
+        sup_fn = getattr(_cpp, "cpp_executor_supported", None)
+        cpp_exec_supported = bool(sup_fn()) if callable(sup_fn) else True
+
+        supported, reasons = check_classic_cpp_support(
+            self,
+            profile=profile,
+            coupling_schedule=schedule,
+            rng_mode=rng_mode,
+        )
+        if not cpp_exec_supported and supported:
+            supported = False
+            reasons = [
+                "C++ IR executor is not supported on this CPU (requires SSE4.2 or higher)"
+            ]
+
+        # R4-M5: Validate incoming random_state tuple before advancing any step.
+        if supported and random_state is not None and is_stochastic and rng_mode == "numpy":
+            if isinstance(random_state, tuple) and len(random_state) == 5:
+                try:
+                    r_algo, r_key, r_pos, r_hg, r_cg = random_state
+                    if (
+                        r_algo != "MT19937"
+                        or len(r_key) != 624
+                        or int(r_pos) < 0
+                        or int(r_pos) > 624
+                        or int(r_hg) not in (0, 1)
+                        or (int(r_hg) == 1 and not math.isfinite(float(r_cg)))
+                    ):
+                        supported = False
+                        reasons.append("Unsupported random_state MT19937 tuple for C++ backend")
+                except Exception:
+                    supported = False
+                    reasons.append("Invalid random_state tuple for C++ backend")
+            else:
+                supported = False
+                reasons.append("Unsupported random_state type for C++ backend")
+
+        if (supported or backend == "auto") and rng_mode == "numpy":
+            self._validate_random_state(random_state)
+
+        # R4-B1 / stimulus parity: when n_steps exceeds Python's simulation_length
+        # stimulus grid, defer to Python (which raises IndexError on out-of-range step).
+        if supported and self.stimulus is not None and n_steps is not None:
+            try:
+                eff_sim_len = (
+                    float(simulation_length)
+                    if simulation_length is not None
+                    else float(self.simulation_length)
+                )
+                n_steps_i = int(n_steps)
+                if n_steps_i > 0 and self.integrator.dt > 0:
+                    py_stim_len = len(numpy.r_[0.0 : eff_sim_len : self.integrator.dt])
+                    if n_steps_i > py_stim_len:
+                        supported = False
+                        reasons.append(
+                            "n_steps (%d) exceeds stimulus grid length (%d) for simulation_length=%s"
+                            % (n_steps_i, py_stim_len, eff_sim_len)
+                        )
+            except Exception:
+                pass
+
+        if supported:
+            isa_fn = getattr(_cpp, "active_isa", None)
+            isa = str(isa_fn()) if callable(isa_fn) else None
+            return True, {
+                "requested_backend": backend,
+                "executor": "cpp",
+                "scientific_profile": profile,
+                "coupling_schedule": schedule,
+                "state_precision": "float32",
+                "rng": rng_label,
+                "obsnoise_rng_modes": obs_modes_cpp,
+                "cpp_executor_supported": cpp_exec_supported,
+                "isa": isa,
+                "fallback_reason": None,
+                "unsupported_reasons": [],
+            }
+
+        reason_msg = "; ".join(reasons)
+        if backend == "cpp":
+            raise NotImplementedError(
+                "Classic Simulator cannot run with backend='cpp': " + reason_msg
+            )
+        if non_classic_opts:
+            raise NotImplementedError(
+                "Classic Simulator cannot run with C++ backend (%s) and Python "
+                "fallback cannot execute non-classic options (scientific_profile=%r, "
+                "coupling_schedule=%r, rng_mode=%r)"
+                % (reason_msg, profile, schedule, rng_mode)
+            )
+        return False, {
+            "requested_backend": "auto",
+            "executor": "python",
+            "scientific_profile": "classic_compat",
+            "coupling_schedule": "once_per_step",
+            "state_precision": "float64",
+            "rng": "numpy_mt19937" if is_stochastic else "none",
+            "obsnoise_rng_modes": obs_modes_py,
+            "cpp_executor_supported": cpp_exec_supported,
+            "isa": None,
+            "fallback_reason": reason_msg,
+            "unsupported_reasons": list(reasons),
+        }
+
+    def _acquire_run_epoch(self):
+        """Increment and return the monotonic simulator execution ownership token."""
+        epoch = int(getattr(self, "_cpp_run_epoch", 0)) + 1
+        self._cpp_run_epoch = epoch
+        return epoch
+
+    def _validate_random_state(self, random_state):
+        """Validate MT19937 random_state without mutating simulator state or epoch."""
+        if random_state is None or not isinstance(
+            self.integrator, integrators.IntegratorStochastic
+        ):
+            return
+        if (
+            type(self.integrator).set_random_state
+            is integrators.IntegratorStochastic.set_random_state
+            and "set_random_state" not in vars(self.integrator)
+        ):
+            noise_obj = getattr(self.integrator, "noise", None)
+            rs = (
+                getattr(noise_obj, "random_stream", None)
+                if noise_obj is not None
+                else None
+            )
+            if type(rs) is numpy.random.RandomState and "set_state" not in (
+                getattr(rs, "__dict__", None) or ()
+            ):
+                numpy.random.RandomState().set_state(random_state)
+
+    def _begin_run_epoch(self, simulation_length, eff_sim_len, random_state):
+        """Acquire run ownership and apply RNG/metadata atomically on error."""
+        self._validate_random_state(random_state)
+        prev_epoch = int(getattr(self, "_cpp_run_epoch", 0))
+        prev_calls = self.calls
+        prev_sim_len = self.simulation_length
+        # R5-B2: Acquire run ownership AFTER input validation and BEFORE any
+        # state/RNG mutation; enforce ownership symmetrically across both executors.
+        run_epoch = self._acquire_run_epoch()
+        self.calls += 1
+        if simulation_length is not None:
+            self.simulation_length = eff_sim_len
+        try:
+            self._guesstimate_runtime()
+            self._calculate_storage_requirement()
+            # TODO a provided random_state should be used for history init
+            self.integrator.set_random_state(random_state)
+        except Exception:
+            if int(getattr(self, "_cpp_run_epoch", 0)) == run_epoch:
+                self._cpp_run_epoch = prev_epoch
+            self.calls = prev_calls
+            self.simulation_length = prev_sim_len
+            raise
+        return run_epoch
+
+    def _log_backend_execution(self, *, is_cpp):
+        """Log execution backend diagnostics once execution actually begins."""
+        backend = getattr(self, "backend", "python")
+        diag = getattr(self, "last_run_diagnostics", None)
+        if diag is None:
+            return
+        if is_cpp:
+            if backend in ("auto", "cpp"):
+                self.log.info(
+                    "Executing Simulator on %s backend (state_precision=%s, profile=%s, isa=%s)",
+                    diag["executor"],
+                    diag["state_precision"],
+                    diag["scientific_profile"],
+                    diag.get("isa"),
+                )
+        elif backend == "auto":
+            self.log.info(
+                "Executing Simulator on %s backend (state_precision=%s, fallback_reason=%s)",
+                diag["executor"],
+                diag["state_precision"],
+                diag.get("fallback_reason"),
+            )
+
+    def _iter_python(self, simulation_length=None, random_state=None, n_steps=None):
+        eff_sim_len = (
+            float(simulation_length)
+            if simulation_length is not None
+            else float(self.simulation_length)
+        )
+        if n_steps is None:
+            resolved_steps = int(math.ceil(eff_sim_len / self.integrator.dt))
+        else:
+            if not numpy.issubdtype(type(n_steps), numpy.integer):
+                raise TypeError("Incorrect type for n_steps: %s, expected integer" % type(n_steps))
+            resolved_steps = int(n_steps)
+        if resolved_steps < 0:
+            raise ValueError("n_steps must be >= 0, got %d" % resolved_steps)
+
+        run_epoch = self._begin_run_epoch(simulation_length, eff_sim_len, random_state)
+        local_coupling = self._prepare_local_coupling()
+        stimulus = self._prepare_stimulus()
+        state = self.current_state
+        start_step = self.current_step + 1
+        node_coupling = self._loop_compute_node_coupling(start_step)
+        n_steps = resolved_steps
+        if n_steps > 0:
+            self._log_backend_execution(is_cpp=False)
+
+        self._loop_start_step = start_step
+        try:
+            for step in range(start_step, start_step + n_steps):
+                if int(getattr(self, "_cpp_run_epoch", 0)) != run_epoch:
+                    raise RuntimeError(
+                        "Classic simulator iterator was superseded by a newer run "
+                        "on the same Simulator instance."
+                    )
+                self._loop_update_stimulus(step, stimulus)
+                state = self.integrate_next_step(state, self.model, node_coupling, local_coupling, stimulus)
+                self._loop_update_history(step, state)
+                node_coupling = self._loop_compute_node_coupling(step + 1)
+                output = self._loop_monitor_output(step, state, node_coupling)
+                self.current_state = state
+                self.current_step = step
+                if output is not None:
+                    yield output
+                    if int(getattr(self, "_cpp_run_epoch", 0)) != run_epoch:
+                        raise RuntimeError(
+                            "Classic simulator iterator was superseded by a newer run "
+                            "on the same Simulator instance."
+                        )
+                    state = self.current_state
+        finally:
+            if int(getattr(self, "_cpp_run_epoch", 0)) == run_epoch:
+                self._loop_start_step = None
+
+    def _iter_cpp(self, simulation_length=None, random_state=None, n_steps=None):
+        from tvb.simulator.backend.cpp.ir_adapters import (
+            stream_classic_simulator,
+        )
+
+        if n_steps is not None and not numpy.issubdtype(type(n_steps), numpy.integer):
+            raise TypeError("Incorrect type for n_steps: %s, expected integer" % type(n_steps))
+        eff_sim_len = (
+            float(simulation_length)
+            if simulation_length is not None
+            else float(self.simulation_length)
+        )
+        resolved_steps = (
+            int(n_steps)
+            if n_steps is not None
+            else int(math.ceil(eff_sim_len / self.integrator.dt))
+        )
+        if resolved_steps < 0:
+            raise ValueError("n_steps must be >= 0, got %d" % resolved_steps)
+
+        # R5-B2: Acquire run ownership AFTER input validation and BEFORE
+        # set_random_state or zero-step early return.
+        run_epoch = self._begin_run_epoch(simulation_length, eff_sim_len, random_state)
+
+        if resolved_steps == 0:
+            if self.stimulus is not None:
+                self._prepare_stimulus()
+            return
+
+        self._log_backend_execution(is_cpp=True)
+
+        yield from stream_classic_simulator(
+            self,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            profile=self.scientific_profile,
+            coupling_schedule=self.coupling_schedule,
+            rng_mode=self.rng_mode,
+            _run_epoch=run_epoch,
+        )
 
     def __call__(self, simulation_length=None, random_state=None, n_steps=None):
         """
@@ -330,40 +795,29 @@ class Simulator(HasTraits):
         :param n_steps: Length of the simulation to perform in integration steps. Overrides simulation_length.
         :return: Iterator over monitor outputs.
         """
-
-        self.calls += 1
-        if simulation_length is not None:
-            self.simulation_length = float(simulation_length)
-
-        # initialization
-        self._guesstimate_runtime()
-        self._calculate_storage_requirement()
-        # TODO a provided random_state should be used for history init
-        self.integrator.set_random_state(random_state)
-        local_coupling = self._prepare_local_coupling()
-        stimulus = self._prepare_stimulus()
-        state = self.current_state
-        start_step = self.current_step + 1
-        node_coupling = self._loop_compute_node_coupling(start_step)
-
-        # integration loop
-        if n_steps is None:
-            n_steps = int(math.ceil(self.simulation_length / self.integrator.dt))
-        else:
+        self._reject_balloon_windkessel()
+        if n_steps is not None:
             if not numpy.issubdtype(type(n_steps), numpy.integer):
                 raise TypeError("Incorrect type for n_steps: %s, expected integer" % type(n_steps))
-
-        for step in range(start_step, start_step + n_steps):
-            self._loop_update_stimulus(step, stimulus)
-            state = self.integrate_next_step(state, self.model, node_coupling, local_coupling, stimulus)
-            self._loop_update_history(step, state)
-            node_coupling = self._loop_compute_node_coupling(step + 1)
-            output = self._loop_monitor_output(step, state, node_coupling)
-            if output is not None:
-                yield output
-
-        self.current_state = state
-        self.current_step = self.current_step + n_steps
+            if int(n_steps) < 0:
+                raise ValueError("n_steps must be >= 0, got %d" % int(n_steps))
+        use_cpp, diag = self._resolve_cpp_execution(
+            random_state=random_state,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+        )
+        self.last_run_diagnostics = diag
+        if use_cpp:
+            return self._iter_cpp(
+                simulation_length=simulation_length,
+                random_state=random_state,
+                n_steps=n_steps,
+            )
+        return self._iter_python(
+            simulation_length=simulation_length,
+            random_state=random_state,
+            n_steps=n_steps,
+        )
 
     def _configure_history(self, initial_conditions=None):
         "Initialize history instance; cf. from_simulator for more information."
@@ -425,11 +879,20 @@ class Simulator(HasTraits):
 
     def _configure_monitors(self):
         """ Configure the requested Monitors for this Simulator """
+        self._reject_balloon_windkessel()
         # Coerce to list if required
         if not isinstance(self.monitors, (list, tuple)):
             self.monitors = [self.monitors]
-        # Configure monitors
+        # Configure monitors and reset any stale C++ IR continuation sidecars
         for monitor in self.monitors:
+            for attr in (
+                "_cpp_window_state",
+                "_cpp_proj_state",
+                "_cpp_philox_step",
+                "_cpp_philox_meta",
+            ):
+                if attr in vars(monitor):
+                    delattr(monitor, attr)
             monitor.config_for_sim(self)
 
     def _configure_stimuli(self):
@@ -619,6 +1082,85 @@ class Simulator(HasTraits):
 
     def run(self, **kwds):
         """Convenience method to call the simulator with **kwds and collect output data."""
+        self._reject_balloon_windkessel()
+        has_custom_call = (
+            type(self).__call__ is not Simulator.__call__
+            or "__call__" in vars(self)
+        )
+        use_cpp, diag = self._resolve_cpp_execution(
+            random_state=kwds.get("random_state", None),
+            simulation_length=kwds.get("simulation_length", None),
+            n_steps=kwds.get("n_steps", None),
+        )
+        if use_cpp and not has_custom_call:
+            from tvb.simulator.backend.cpp.ir_adapters import (
+                run_classic_simulator,
+            )
+
+            allowed = {"simulation_length", "random_state", "n_steps"}
+            unknown = set(kwds) - allowed
+            if unknown:
+                bad = sorted(unknown)[0]
+                raise TypeError(
+                    "Simulator.run() got an unexpected keyword argument %r" % (bad,)
+                )
+
+            simulation_length = kwds.get("simulation_length", None)
+            random_state = kwds.get("random_state", None)
+            n_steps = kwds.get("n_steps", None)
+            if n_steps is not None and not numpy.issubdtype(type(n_steps), numpy.integer):
+                raise TypeError("Incorrect type for n_steps: %s, expected integer" % type(n_steps))
+            eff_sim_len = (
+                float(simulation_length)
+                if simulation_length is not None
+                else float(self.simulation_length)
+            )
+            resolved_steps = (
+                int(n_steps)
+                if n_steps is not None
+                else int(math.ceil(eff_sim_len / self.integrator.dt))
+            )
+            if resolved_steps < 0:
+                raise ValueError("n_steps must be >= 0, got %d" % resolved_steps)
+
+            self._begin_run_epoch(simulation_length, eff_sim_len, random_state)
+            self.last_run_diagnostics = diag
+
+            if resolved_steps == 0:
+                if self.stimulus is not None:
+                    self._prepare_stimulus()
+                out_dtype = (
+                    numpy.float64
+                    if self.scientific_profile == "classic_compat"
+                    else numpy.float32
+                )
+                return [
+                    (
+                        numpy.array([], dtype=numpy.float64),
+                        numpy.array([], dtype=out_dtype),
+                    )
+                    for _ in self.monitors
+                ]
+
+            self._log_backend_execution(is_cpp=True)
+
+            wall_time_start = time.time()
+            outputs = run_classic_simulator(
+                self,
+                simulation_length=simulation_length,
+                n_steps=n_steps,
+                profile=self.scientific_profile,
+                coupling_schedule=self.coupling_schedule,
+                rng_mode=self.rng_mode,
+            )
+            elapsed_wall_time = time.time() - wall_time_start
+            if self.simulation_length > 0.0:
+                self.log.info("%.3f s elapsed, %.3fx real time", elapsed_wall_time,
+                              elapsed_wall_time * 1e3 / self.simulation_length)
+            else:
+                self.log.info("%.3f s elapsed", elapsed_wall_time)
+            return outputs
+
         ts, xs = [], []
         for _ in self.monitors:
             ts.append([])
@@ -631,8 +1173,11 @@ class Simulator(HasTraits):
                     tl.append(t)
                     xl.append(x)
         elapsed_wall_time = time.time() - wall_time_start
-        self.log.info("%.3f s elapsed, %.3fx real time", elapsed_wall_time,
-                      elapsed_wall_time * 1e3 / self.simulation_length)
+        if self.simulation_length > 0.0:
+            self.log.info("%.3f s elapsed, %.3fx real time", elapsed_wall_time,
+                          elapsed_wall_time * 1e3 / self.simulation_length)
+        else:
+            self.log.info("%.3f s elapsed", elapsed_wall_time)
         for i in range(len(ts)):
             ts[i] = numpy.array(ts[i])
             xs[i] = numpy.array(xs[i])

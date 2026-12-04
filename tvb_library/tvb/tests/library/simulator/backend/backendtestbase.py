@@ -79,7 +79,8 @@ class BaseTestSim(unittest.TestCase):
             dt = integrator.dt
         sim = Simulator(connectivity=conn, model=mpr, integrator=integrator, 
             monitors=[Raw()],
-            simulation_length=0.1)  # 10 steps
+            simulation_length=0.1,
+            backend="python")  # 10 steps
         sim.configure()
         if not delays:
             self.assertTrue((conn.idelays == 0).all())
@@ -109,6 +110,7 @@ class BaseTestSim(unittest.TestCase):
             integrator=integrator,
             monitors=[Raw()],
             simulation_length=0.1,  # 10 steps
+            backend="python",
         )
         sim.configure()
         self._set_kionex_valid_ic(sim)
@@ -159,7 +161,8 @@ class BaseTestCoupling(unittest.TestCase):
             coupling=coupling,
             integrator=Identity(dt=1.0),
             monitors=[Raw()],
-            simulation_length=0.5
+            simulation_length=0.5,
+            backend="python",
             )
         sim.configure()
         return sim

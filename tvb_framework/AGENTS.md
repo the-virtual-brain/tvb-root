@@ -49,7 +49,7 @@ Run the relevant framework test suite before considering a task complete.
 * Keep scientific logic in `tvb_library` and application orchestration in `tvb_framework`.
 * Consider persistence, form validation, adapter configuration, and datatype compatibility when adding UI features.
 * For simulator changes, verify how parameters move from UI/forms to adapters and finally to `tvb_library`.
-* New hybrid-model UI functionality should build on the public hybrid APIs from `tvb_library` rather than duplicating simulation behavior.
+* New mosaic-model UI functionality should build on the public mosaic APIs from `tvb_library` rather than duplicating simulation behavior.
 * Avoid unnecessary dependencies.
 
 ## Configuration and secrets
@@ -71,7 +71,7 @@ Run the relevant framework test suite before considering a task complete.
 * Prefer regression tests for bug fixes.
 * Test form validation and adapter configuration for UI-facing changes.
 * Test both successful and invalid user input when applicable.
-* For hybrid simulation UI changes, verify that the generated configuration matches the expected `tvb_library` hybrid API.
+* For mosaic simulation UI changes, verify that the generated configuration matches the expected `tvb_library` mosaic API.
 * Run focused tests first, followed by the relevant framework suite.
 
 ## Build and integration
