@@ -35,7 +35,3 @@ coverage.xml
 
 # virtual environments
 .venv/
-
-# pi coding agent internal bookkeeping (goals, sessions)
-.pi/
-tvb_library/carlu-et-al*.pdf

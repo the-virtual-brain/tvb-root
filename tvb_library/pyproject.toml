@@ -162,6 +162,7 @@ exclude = [
     ".cmake",
     ".cmake/**",
     ".skbuild-info.json",
+    "*.pdf",
     "**/backend/cpp/*.so",
     "**/backend/cpp/*.pyd",
     "**/backend/cpp/*.dylib",

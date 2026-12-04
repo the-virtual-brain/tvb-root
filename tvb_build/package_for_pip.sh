@@ -22,7 +22,7 @@ for pipPackage in "${folders2pack[@]}"; do
 
     cd "$pipPackage"
     if [[ "$pipPackage" == "tvb_library" ]]; then
-        # Pre-generate all 4 dfungen files hermetically and build/verify the
+        # Pre-generate all 5 dfungen files hermetically and build/verify the
         # sdist only. Repaired platform wheels (manylinux/macOS/Windows) are
         # built and published via .github/workflows/wheels.yml — never upload
         # an unrepaired linux_x86_64.whl to PyPI.
