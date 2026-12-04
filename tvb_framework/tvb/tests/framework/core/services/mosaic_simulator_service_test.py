@@ -234,3 +234,36 @@ class TestMosaicSimulatorService(object):
     def test_same_grouping_of_nothing(self):
         assert self.service.same_grouping([], None)
         assert not self.service.same_grouping(self.subnetworks, [])
+
+    def test_copy_subnetworks_preserves_all_extended_attributes_independently(self):
+        self.subnetworks[0].model_class = 'ReducedWongWangExcInh'
+        self.subnetworks[0].model_params = {'w': [0.9], 'nested': {'k': 1}}
+        self.subnetworks[0].integrator_class = 'HeunStochastic'
+        self.subnetworks[0].integrator_dt = 0.25
+        self.subnetworks[0].noise_nsig = 0.02
+        self.subnetworks[0].intra_coupling_class = 'Sigmoidal'
+        self.subnetworks[0].intra_coupling_a = 0.05
+        self.subnetworks[0].intra_scale = 1.7
+        self.subnetworks[0].stimulus_amp = 0.3
+        self.subnetworks[0].stimulus_onset = 15.0
+        self.subnetworks[0].stimulus_duration = 5.0
+        self.subnetworks[0].stimulus_period = 60.0
+
+        copied = self.service.copy_subnetworks(self.subnetworks)
+        assert len(copied) == 1
+        c = copied[0]
+        assert c.model_class == 'ReducedWongWangExcInh'
+        assert c.model_params == {'w': [0.9], 'nested': {'k': 1}}
+        assert c.integrator_class == 'HeunStochastic'
+        assert c.integrator_dt == 0.25
+        assert c.noise_nsig == 0.02
+        assert c.intra_coupling_class == 'Sigmoidal'
+        assert c.intra_coupling_a == 0.05
+        assert c.intra_scale == 1.7
+        assert c.stimulus_amp == 0.3
+        assert c.stimulus_onset == 15.0
+        assert c.stimulus_duration == 5.0
+        assert c.stimulus_period == 60.0
+
+        c.model_params['nested']['k'] = 99
+        assert self.subnetworks[0].model_params['nested']['k'] == 1

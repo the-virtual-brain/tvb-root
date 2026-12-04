@@ -26,7 +26,14 @@
 from tvb.core.entities.file.simulator.burst_configuration_h5 import BurstConfigurationH5
 from tvb.core.entities.model.model_burst import BurstConfiguration
 from tvb.datatypes.connectivity import Connectivity
+from tvb.simulator.mosaic.network import NetworkSet
 from tvb.datatypes.fcd import Fcd
+from tvb.datatypes.inference import (
+    AmortizedPosterior,
+    PosteriorCalibrationReport,
+    PosteriorResult,
+    SimulationBank,
+)
 from tvb.datatypes.graph import ConnectivityMeasure, CorrelationCoefficients, Covariance
 from tvb.datatypes.local_connectivity import LocalConnectivity
 from tvb.datatypes.mode_decompositions import PrincipalComponents, IndependentComponents
@@ -47,8 +54,15 @@ from tvb.adapters.datatypes.h5.annotation_h5 import ConnectivityAnnotationsH5, C
 from tvb.adapters.datatypes.h5.connectivity_h5 import ConnectivityH5
 from tvb.adapters.datatypes.h5.fcd_h5 import FcdH5
 from tvb.adapters.datatypes.h5.graph_h5 import ConnectivityMeasureH5, CorrelationCoefficientsH5, CovarianceH5
+from tvb.adapters.datatypes.h5.inference_h5 import (
+    AmortizedPosteriorH5,
+    PosteriorCalibrationReportH5,
+    PosteriorResultH5,
+    SimulationBankH5,
+)
 from tvb.adapters.datatypes.h5.local_connectivity_h5 import LocalConnectivityH5
 from tvb.adapters.datatypes.h5.mapped_value_h5 import ValueWrapperH5, ValueWrapper
+from tvb.adapters.datatypes.h5.mosaic_network_h5 import MosaicNetworkH5
 from tvb.core.entities.file.simulator.datatype_measure_h5 import DatatypeMeasureH5, DatatypeMeasure
 from tvb.adapters.datatypes.h5.mode_decompositions_h5 import PrincipalComponentsH5, IndependentComponentsH5
 from tvb.adapters.datatypes.h5.patterns_h5 import StimuliRegionH5, StimuliSurfaceH5
@@ -70,9 +84,16 @@ from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.adapters.datatypes.db.fcd import FcdIndex
 from tvb.adapters.datatypes.db.graph import ConnectivityMeasureIndex, CorrelationCoefficientsIndex
 from tvb.adapters.datatypes.db.graph import CovarianceIndex
+from tvb.adapters.datatypes.db.inference import (
+    AmortizedPosteriorIndex,
+    PosteriorCalibrationReportIndex,
+    PosteriorResultIndex,
+    SimulationBankIndex,
+)
 from tvb.adapters.datatypes.db.local_connectivity import LocalConnectivityIndex
 from tvb.adapters.datatypes.db.mapped_value import DatatypeMeasureIndex, ValueWrapperIndex
 from tvb.adapters.datatypes.db.mode_decompositions import PrincipalComponentsIndex, IndependentComponentsIndex
+from tvb.adapters.datatypes.db.mosaic_network import MosaicNetworkIndex
 from tvb.adapters.datatypes.db.patterns import StimuliRegionIndex, StimuliSurfaceIndex, SpatioTemporalPatternIndex
 from tvb.adapters.datatypes.db.projections import ProjectionMatrixIndex
 from tvb.adapters.datatypes.db.region_mapping import RegionVolumeMappingIndex, RegionMappingIndex
@@ -132,3 +153,11 @@ def populate_datatypes_registry():
     REGISTRY.register_datatype(DatatypeMeasure, DatatypeMeasureH5, DatatypeMeasureIndex)
     REGISTRY.register_datatype(ConnectivityAnnotations, ConnectivityAnnotationsH5, ConnectivityAnnotationsIndex)
     REGISTRY.register_datatype(ValueWrapper, ValueWrapperH5, ValueWrapperIndex)
+    REGISTRY.register_datatype(NetworkSet, MosaicNetworkH5, MosaicNetworkIndex)
+    REGISTRY.register_datatype(SimulationBank, SimulationBankH5, SimulationBankIndex)
+    REGISTRY.register_datatype(AmortizedPosterior, AmortizedPosteriorH5, AmortizedPosteriorIndex)
+    REGISTRY.register_datatype(
+        PosteriorCalibrationReport, PosteriorCalibrationReportH5, PosteriorCalibrationReportIndex
+    )
+    REGISTRY.register_datatype(PosteriorResult, PosteriorResultH5, PosteriorResultIndex)
+    REGISTRY._populated = True

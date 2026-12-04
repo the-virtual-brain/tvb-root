@@ -23,10 +23,24 @@
 # https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 #
 #
+import json
 import socket
 import tempfile
+import uuid
 import webbrowser
 
+import numpy as np
+
+from tvb.adapters.analyzers.sbi_adapters import (
+    CalibratePosteriorAdapter,
+    CalibratePosteriorModel,
+    InferPosteriorAdapter,
+    InferPosteriorModel,
+    SimulatePriorBankAdapter,
+    SimulatePriorBankModel,
+    TrainCdePosteriorAdapter,
+    TrainCdePosteriorModel,
+)
 from tvb.basic.neotraits.api import HasTraits
 from tvb.config.init.datatypes_registry import populate_datatypes_registry
 from tvb.interfaces.rest.client.datatype.datatype_api import DataTypeApi
@@ -242,3 +256,135 @@ class TVBClient:
         Given an datatype gid, this function returns a dict containing the extra information of the datatype.
         """
         return self.datatype_api.get_extra_info(datatype_gid)
+
+    @staticmethod
+    def _coerce_optional_uuid(gid):
+        if gid is None:
+            return None
+        if isinstance(gid, uuid.UUID):
+            return gid
+        s = str(gid).strip()
+        return uuid.UUID(s) if s else None
+
+    @staticmethod
+    def _serialize_json_arg(value):
+        if isinstance(value, str):
+            return value
+        if hasattr(value, "to_dict"):
+            return json.dumps(value.to_dict())
+        return json.dumps(value)
+
+    @staticmethod
+    def _apply_vm_kwargs(vm, kwargs):
+        extra = dict(kwargs)
+        if "hidden_dims" in extra and "hidden_dims_json" not in extra:
+            hd = extra.pop("hidden_dims")
+            if isinstance(hd, (int, np.integer)):
+                hd_list = [int(hd)]
+            else:
+                hd_list = list(hd)
+            extra["hidden_dims_json"] = json.dumps(hd_list)
+        for key, val in extra.items():
+            if not hasattr(vm, key):
+                raise ValueError("Unknown parameter {!r} for {}".format(key, type(vm).__name__))
+            setattr(vm, key, val)
+
+    def simulate_prior_bank(
+        self,
+        project_gid,
+        mosaic_network_gid=None,
+        connectivity_gid=None,
+        priors=None,
+        features=None,
+        simulation_length=200.0,
+        n_sims=256,
+        **kwargs
+    ):
+        """Launch :class:`SimulatePriorBankAdapter` via REST and return the operation GID."""
+        vm = SimulatePriorBankModel(
+            mosaic_network=self._coerce_optional_uuid(mosaic_network_gid),
+            connectivity=self._coerce_optional_uuid(connectivity_gid),
+            simulation_length=float(simulation_length),
+            n_sims=int(n_sims),
+        )
+        if priors is not None:
+            vm.priors_json = self._serialize_json_arg(priors)
+        if features is not None:
+            vm.features_json = self._serialize_json_arg(features)
+        self._apply_vm_kwargs(vm, kwargs)
+        return self.launch_operation(project_gid, SimulatePriorBankAdapter, vm)
+
+    def train_cde_posterior(
+        self,
+        project_gid,
+        simulation_bank_gid=None,
+        mosaic_network_gid=None,
+        connectivity_gid=None,
+        priors=None,
+        features=None,
+        estimator_kind="MAF",
+        save_simulation_bank=False,
+        run_calibration=True,
+        **kwargs
+    ):
+        """Launch :class:`TrainCdePosteriorAdapter` via REST and return the operation GID."""
+        vm = TrainCdePosteriorModel(
+            simulation_bank=self._coerce_optional_uuid(simulation_bank_gid),
+            mosaic_network=self._coerce_optional_uuid(mosaic_network_gid),
+            connectivity=self._coerce_optional_uuid(connectivity_gid),
+            estimator_kind=str(estimator_kind),
+            save_simulation_bank=bool(save_simulation_bank),
+            run_calibration=bool(run_calibration),
+        )
+        if priors is not None:
+            vm.priors_json = self._serialize_json_arg(priors)
+        if features is not None:
+            vm.features_json = self._serialize_json_arg(features)
+        self._apply_vm_kwargs(vm, kwargs)
+        return self.launch_operation(project_gid, TrainCdePosteriorAdapter, vm)
+
+    def calibrate_posterior(
+        self,
+        project_gid,
+        posterior_gid,
+        calibration_bank_gid=None,
+        mosaic_network_gid=None,
+        connectivity_gid=None,
+        **kwargs
+    ):
+        """Launch :class:`CalibratePosteriorAdapter` via REST and return the operation GID."""
+        vm = CalibratePosteriorModel(
+            posterior=self._coerce_optional_uuid(posterior_gid),
+            calibration_bank=self._coerce_optional_uuid(calibration_bank_gid),
+            mosaic_network=self._coerce_optional_uuid(mosaic_network_gid),
+            connectivity=self._coerce_optional_uuid(connectivity_gid),
+        )
+        self._apply_vm_kwargs(vm, kwargs)
+        return self.launch_operation(project_gid, CalibratePosteriorAdapter, vm)
+
+    def infer_posterior(
+        self,
+        project_gid,
+        posterior_gid,
+        observed_time_series_gid=None,
+        x_obs=None,
+        n_samples=2000,
+        seed=0,
+        compute_active_subspace=True,
+        **kwargs
+    ):
+        """Launch :class:`InferPosteriorAdapter` via REST and return the operation GID."""
+        vm = InferPosteriorModel(
+            posterior=self._coerce_optional_uuid(posterior_gid),
+            observed_time_series=self._coerce_optional_uuid(observed_time_series_gid),
+            n_samples=int(n_samples),
+            seed=int(seed),
+            compute_active_subspace=bool(compute_active_subspace),
+        )
+        if x_obs is not None:
+            if isinstance(x_obs, str):
+                vm.x_obs_json = x_obs
+            else:
+                vm.x_obs_json = json.dumps(np.asarray(x_obs, dtype=float).tolist())
+        self._apply_vm_kwargs(vm, kwargs)
+        return self.launch_operation(project_gid, InferPosteriorAdapter, vm)

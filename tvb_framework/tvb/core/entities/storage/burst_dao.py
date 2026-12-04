@@ -30,6 +30,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.orm.exc import NoResultFound
 from tvb.core.entities.model.model_burst import BurstConfiguration
 from tvb.core.entities.model.model_datatype import DataType
+from tvb.core.entities.model.model_operation import Algorithm, Operation
 from tvb.core.entities.storage.root_dao import RootDAO, DEFAULT_PAGE_SIZE
 
 
@@ -54,6 +55,30 @@ class BurstDAO(RootDAO):
             self.logger.exception(excep)
             bursts = None
         return bursts
+
+    def get_mosaic_bursts_for_project(
+        self, project_id, algorithm_classname, page_size=DEFAULT_PAGE_SIZE, algorithm_module=None
+    ):
+        """Get latest Mosaic BurstConfiguration entities for the current project."""
+        try:
+            bursts = (
+                self.session.query(BurstConfiguration)
+                .join(Operation, BurstConfiguration.fk_simulation == Operation.id)
+                .join(Algorithm, Operation.fk_from_algo == Algorithm.id)
+                .filter(
+                    BurstConfiguration.fk_project == project_id,
+                    Algorithm.classname == algorithm_classname,
+                )
+            )
+            if algorithm_module is not None:
+                bursts = bursts.filter(Algorithm.module == algorithm_module)
+            bursts = bursts.order_by(desc(BurstConfiguration.start_time))
+            if page_size is not None:
+                bursts = bursts.limit(page_size)
+            return bursts.all()
+        except SQLAlchemyError as excep:
+            self.logger.exception(excep)
+            return []
 
     def get_max_burst_id(self):
         """

@@ -1,0 +1,33 @@
+{% if not is_embedded | default(false) %}
+    <link rel="stylesheet" type="text/css"
+          href="{{ deploy_context | default('') | safe }}/static/style/section_inference.css?{{ currentVersionJS | default('1') }}"/>
+    <script type="text/javascript" src="{{ deploy_context | default('') | safe }}/static/js/d3.v4.min.js"></script>
+    <script type="text/javascript"
+            src="{{ deploy_context | default('') | safe }}/static/js/sbi_visualizers.js?{{ currentVersionJS | default('1') }}"></script>
+{% endif %}
+
+<div class="sbi-viz-container" id="{{ container_id }}" data-sbi-viz-type="{{ sbi_viz_type }}">
+    <div class="sbi-empty-state">
+        {% if not has_data or (sbi_viz_type == 'subspace' and not (has_active_subspace | default(false))) %}
+            {{ empty_message }}
+        {% else %}
+            {{ sbi_loading_message }}
+        {% endif %}
+    </div>
+</div>
+<script type="application/json" id="{{ container_id }}-data">{{ payload_json | safe }}</script>
+<script type="text/javascript">
+    (function () {
+        function boot() {
+            const el = document.getElementById('{{ container_id }}');
+            if (window.TVB_SBI_VIZ && el) {
+                window.TVB_SBI_VIZ.mountElement(el);
+            }
+        }
+        if (typeof $ === 'function') {
+            $(document).ready(boot);
+        } else {
+            boot();
+        }
+    })();
+</script>
