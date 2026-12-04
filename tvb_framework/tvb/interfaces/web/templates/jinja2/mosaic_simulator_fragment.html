@@ -4,34 +4,78 @@
     declaring none leave that column empty, which is how it is cleared when moving on. -#}
 <form method="post" action="{{ renderer.form_action_url }}" id="{{ renderer.form_action_url }}" enctype="multipart/form-data"
       data-mosaic-context-url="{{ renderer.context_form_url if renderer.context_form_url else '' }}"
-      data-mosaic-context-title="{{ renderer.context_title if renderer.context_title else '' }}">
+      data-mosaic-context-title="{{ renderer.context_title if renderer.context_title else '' }}"
+      data-load-error="{{ renderer.load_error if renderer.load_error else '' }}">
     {% if renderer.is_subnetworks_summary_fragment %}
         {% include 'burst/mosaic_subnetworks_summary.html' %}
     {% else %}
         <fieldset>
-            <dl>
-                {#- No step title here: the classic cockpit only shows a legend for monitor fragments,
-                    every other step exposes just its parameter labels. -#}
-                {% if renderer.form.ordered_fields %}
-                    {% set form_fields = renderer.form.ordered_fields %}
-                {% else %}
-                    {% set form_fields = renderer.form.fields %}
-                {% endif %}
-                {% for field in form_fields %}
-                    <dt {% if field.label_classes %} class="{{ field.label_classes|join(' ') }}" {% endif %}>
-                        <label for="{{ field.name }}">{{ field.label }}</label>
-                        {{ ght.generate_help_tooltip(field.label, field.doc) }}
-                    </dt>
-                    <dd>
-                        {{ field | safe }}
-                        <p class="errorMessage">
-                            {% for error in field.errors %}
-                                <span> {{ error }} </span>
+            {% if renderer.form.global_fields is defined and renderer.form.global_fields %}
+                <dl>
+                    {% for field in renderer.form.global_fields %}
+                        <dt {% if field.label_classes %} class="{{ field.label_classes|join(' ') }}" {% endif %}>
+                            <label for="{{ field.name }}">{{ field.label }}</label>
+                            {{ ght.generate_help_tooltip(field.label, field.doc) }}
+                        </dt>
+                        <dd>
+                            {{ field | safe }}
+                            <p class="errorMessage">
+                                {% for error in field.errors %}
+                                    <span> {{ error }} </span>
+                                {% endfor %}
+                            </p>
+                        </dd>
+                    {% endfor %}
+                </dl>
+            {% endif %}
+
+            {% if renderer.form.subnetwork_groups is defined and renderer.form.subnetwork_groups %}
+                {% for group in renderer.form.subnetwork_groups %}
+                    <div class="mosaic-subnet-card">
+                        <h5 class="mosaic-subnet-card-title">{{ group.name }}</h5>
+                        <dl>
+                            {% for field in group.fields %}
+                                <dt {% if field.label_classes %} class="{{ field.label_classes|join(' ') }}" {% endif %}>
+                                    <label for="{{ field.name }}">{{ field.label }}</label>
+                                    {{ ght.generate_help_tooltip(field.label, field.doc) }}
+                                </dt>
+                                <dd>
+                                    {{ field | safe }}
+                                    <p class="errorMessage">
+                                        {% for error in field.errors %}
+                                            <span> {{ error }} </span>
+                                        {% endfor %}
+                                    </p>
+                                </dd>
                             {% endfor %}
-                        </p>
-                    </dd>
+                        </dl>
+                    </div>
                 {% endfor %}
-            </dl>
+            {% else %}
+                <dl>
+                    {#- No step title here: the classic cockpit only shows a legend for monitor fragments,
+                        every other step exposes just its parameter labels. -#}
+                    {% if renderer.form.ordered_fields %}
+                        {% set form_fields = renderer.form.ordered_fields %}
+                    {% else %}
+                        {% set form_fields = renderer.form.fields %}
+                    {% endif %}
+                    {% for field in form_fields %}
+                        <dt {% if field.label_classes %} class="{{ field.label_classes|join(' ') }}" {% endif %}>
+                            <label for="{{ field.name }}">{{ field.label }}</label>
+                            {{ ght.generate_help_tooltip(field.label, field.doc) }}
+                        </dt>
+                        <dd>
+                            {{ field | safe }}
+                            <p class="errorMessage">
+                                {% for error in field.errors %}
+                                    <span> {{ error }} </span>
+                                {% endfor %}
+                            </p>
+                        </dd>
+                    {% endfor %}
+                </dl>
+            {% endif %}
         </fieldset>
     {% endif %}
 
@@ -41,11 +85,19 @@
         </button>
     {% endif %}
 
-    <button name="next" type="button" class="btn btn-primary btn-next"
-            onclick="mosaicSubmit(this.parentElement)"
-            {% if not renderer.next_button_enabled %}
-                disabled="disabled"
-                title="The next configuration step is not available yet"
-            {% endif %}>{{ renderer.next_button_label }}
-    </button>
+    {% if renderer.include_next_button %}
+        <button name="next" type="button" class="btn btn-primary btn-next"
+                onclick="mosaicSubmit(this.parentElement)"
+                {% if not renderer.next_button_enabled %}
+                    disabled="disabled"
+                    title="The next configuration step is not available yet"
+                {% endif %}>{{ renderer.next_button_label }}
+        </button>
+    {% endif %}
+
+    {% if renderer.include_launch_button %}
+        <button id="launch_mosaic_simulation" name="launch_mosaic_simulation" type="button" class="btn btn-primary"
+                onclick="launchMosaicSimulation(this.parentElement, '{{ renderer.launch_url }}')">Launch
+        </button>
+    {% endif %}
 </form>

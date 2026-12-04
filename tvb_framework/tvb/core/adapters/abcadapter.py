@@ -49,7 +49,7 @@ from tvb.basic.profile import TvbProfile
 from tvb.core.adapters.exceptions import IntrospectionException, LaunchException, InvalidParameterException
 from tvb.core.adapters.exceptions import NoMemoryAvailableException
 from tvb.core.entities.generic_attributes import GenericAttributes
-from tvb.core.entities.load import load_entity_by_gid
+from tvb.core.entities.load import load_entity_by_gid, load_entity_in_project, normalize_uuid_hex
 from tvb.core.entities.model.model_datatype import DataType
 from tvb.core.entities.model.model_operation import Algorithm
 from tvb.core.entities.storage import dao
@@ -439,6 +439,34 @@ class ABCAdapter(object):
             # Only in case the BurstConfiguration references hasn't been set already, take it from the current DT
             self.generic_attributes.parent_burst = idx.fk_parent_burst
         return idx
+
+    def _resolve_entity_gid(self, data_gid, expected_cls=None, field_label="Datatype"):
+        """
+        Resolve ``data_gid`` as a strict UUID, enforcing ``self.current_project_id`` isolation
+        and ``invalid == False`` when running inside a project context.
+        """
+        norm_gid = normalize_uuid_hex(data_gid)
+        if norm_gid is None:
+            raise LaunchException("{} GID {!r} is invalid.".format(field_label, data_gid))
+        if getattr(self, 'current_project_id', None) is not None:
+            idx = load_entity_in_project(norm_gid, self.current_project_id, expected_cls=expected_cls)
+        else:
+            idx = load_entity_by_gid(norm_gid)
+            if idx is not None and getattr(idx, 'invalid', False):
+                idx = None
+            if idx is not None and expected_cls is not None and not isinstance(idx, expected_cls):
+                idx = None
+        if idx is None:
+            raise LaunchException(
+                "{} {!r} was not found or is not accessible in the current project.".format(field_label, data_gid)
+            )
+        if self.generic_attributes.parent_burst is None:
+            self.generic_attributes.parent_burst = idx.fk_parent_burst
+        return idx
+
+    def _load_traited_checked(self, data_gid, expected_cls=None, field_label="Datatype"):
+        idx = self._resolve_entity_gid(data_gid, expected_cls=expected_cls, field_label=field_label)
+        return h5.load_from_index(idx)
 
     def load_traited_by_gid(self, data_gid):
         # type: (typing.Union[uuid.UUID, str]) -> HasTraits

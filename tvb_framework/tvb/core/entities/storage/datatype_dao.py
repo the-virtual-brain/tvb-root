@@ -388,6 +388,43 @@ class DatatypeDAO(RootDAO):
         datatype = self.get_datatype_by_gid(datatype_gid, False, True)
         return datatype.get_extra_info()
 
+    def get_datatype_by_gid_in_project(self, gid, project_id, load_lazy=True):
+        """
+        Retrieve a non-invalid DataType DB reference by GID strictly within ``project_id``
+        (owned via Operation.fk_launched_in or linked via Links.fk_to_project).
+        """
+        try:
+            row = (
+                self.session.query(DataType.gid)
+                .join(Operation, Operation.id == DataType.fk_from_operation)
+                .outerjoin(
+                    Links,
+                    and_(
+                        or_(
+                            Links.fk_from_datatype == DataType.id,
+                            Links.fk_from_datatype == DataType.fk_datatype_group,
+                        ),
+                        Links.fk_to_project == project_id,
+                    ),
+                )
+                .filter(
+                    DataType.gid == gid,
+                    DataType.invalid == False,
+                    or_(
+                        Operation.fk_launched_in == project_id,
+                        Links.fk_to_project == project_id,
+                    ),
+                )
+                .distinct()
+                .first()
+            )
+            if row is None:
+                return None
+            return self.get_datatype_by_gid(row[0], load_lazy=load_lazy)
+        except SQLAlchemyError as excep:
+            self.logger.exception(excep)
+            return None
+
     def get_datatype_by_gid(self, gid, load_lazy=True, load_lazy_extra_info=False):
         """
         Retrieve a DataType DB reference by a global identifier.

@@ -1,0 +1,71 @@
+<!-- ====================================================== -->
+<!-- Display Bayesian Inference Cockpit with 3 columns      -->
+<!-- ====================================================== -->
+<div id="main" class="columnized colscheme-3-1st-narrow sbi-inference-layout">
+
+    <link rel="stylesheet" type="text/css"
+          href="{{ deploy_context | default('') | safe }}/static/style/section_inference.css?{{ currentVersionJS }}"/>
+
+    <script type="text/javascript"
+            src="{{ deploy_context | default('') | safe }}/static/js/d3.v4.min.js"></script>
+    <script type="text/javascript"
+            src="{{ deploy_context | default('') | safe }}/static/js/sbi_visualizers.js?{{ currentVersionJS }}"></script>
+    <script type="text/javascript"
+            src="{{ deploy_context | default('') | safe }}/static/js/inference_cockpit.js?{{ currentVersionJS }}"></script>
+
+    <!--! Col 1: SBI History & 1-click Actions -->
+    <section id="section-view-history" class="view-history view-column col-1">
+        {% include 'burst/inference_history.html' %}
+    </section>
+
+    <!--! Col 2: 4-Step SBI & CDE Wizard -->
+    <section id="section-simulator-main" class="edit-simulator view-column col-2 is-created">
+        <h4><span id="title-inference"><mark>Configure</mark> Bayesian inference (SBI / CDE)</span></h4>
+        <div id="inference-wizard-container">
+            {% include 'burst/inference_step_fragment.html' %}
+        </div>
+    </section>
+
+    <!--! Col 3: Interactive Visualizers -->
+    <section id="section" class="view-column col-3">
+        <h4>
+            <mark>Visualize</mark>
+            <span id="title-visualizers">Posterior &amp; Calibration Diagnostics</span>
+        </h4>
+        <input id="hiddenProjectId" type="hidden" value="{{ selectedProject.id if selectedProject else '' }}"/>
+
+        <ul id="inference-viz-tabs" class="view-switcher tabswitcher sbi-viz-tabs">
+            <li class="{{ 'active' if active_viz_tab == 'loss' else '' }}" data-viz-tab="loss">
+                <a href="#" onclick="TVB_INFERENCE.switchVizTab('loss'); return false;">Loss Curve</a>
+            </li>
+            <li class="{{ 'active' if active_viz_tab == 'calibration' else '' }}" data-viz-tab="calibration">
+                <a href="#" onclick="TVB_INFERENCE.switchVizTab('calibration'); return false;">Calibration</a>
+            </li>
+            <li class="{{ 'active' if active_viz_tab == 'pairplot' else '' }}" data-viz-tab="pairplot">
+                <a href="#" onclick="TVB_INFERENCE.switchVizTab('pairplot'); return false;">Pairplot</a>
+            </li>
+            <li class="{{ 'active' if active_viz_tab == 'subspace' else '' }}" data-viz-tab="subspace">
+                <a href="#" onclick="TVB_INFERENCE.switchVizTab('subspace'); return false;">Active Subspace</a>
+            </li>
+        </ul>
+
+        <div id="sbi-op-status-bar" class="sbi-inline-info" style="display: none; margin: 6px 8px;"></div>
+
+        <div id="sbi-viz-host" class="sbi-viz-host">
+            {% include initial_viz_template %}
+        </div>
+    </section>
+</div>
+
+<script type="text/javascript">
+    $(document).ready(function () {
+        if (window.TVB_SBI_VIZ) {
+            window.TVB_SBI_VIZ.mountAll(document.getElementById('sbi-viz-host'));
+        }
+        {% if state.last_operation_id %}
+            if (window.TVB_INFERENCE) {
+                window.TVB_INFERENCE.checkLastOperation({{ state.last_operation_id }});
+            }
+        {% endif %}
+    });
+</script>

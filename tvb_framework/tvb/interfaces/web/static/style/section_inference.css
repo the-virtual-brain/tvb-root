@@ -1,0 +1,535 @@
+/**
+ * TheVirtualBrain-Framework Package. This package holds all Data Management, and
+ * Web-UI helpful to run brain-simulations. To use it, you also need to download
+ * TheVirtualBrain-Scientific Package (for simulators). See content of the
+ * documentation-folder for more details. See also http://www.thevirtualbrain.org
+ *
+ * (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+ *
+ * This program is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software Foundation,
+ * either version 3 of the License, or (at your option) any later version.
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ * PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+ * You should have received a copy of the GNU General Public License along with this
+ * program.  If not, see <http://www.gnu.org/licenses/>.
+ **/
+
+/* Layout for /burst/inference/ 3-column cockpit */
+#main.sbi-inference-layout {
+    right: 15px;
+}
+
+#main.sbi-inference-layout .view-column.col-1 {
+    width: 18%;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+#main.sbi-inference-layout .view-column.col-2 {
+    width: 32%;
+    margin-right: 1%;
+    overflow-y: auto;
+}
+
+#main.sbi-inference-layout .view-column.col-3 {
+    width: 48%;
+    margin-right: 0;
+    overflow-y: auto;
+}
+
+.sbi-section-block {
+    margin: 8px 6px 12px 6px;
+}
+
+.sbi-history-heading {
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: rgba(250, 247, 228, 0.78);
+    margin: 10px 0 4px 0;
+    border-bottom: 1px solid rgba(250, 247, 228, 0.18);
+    padding-bottom: 2px;
+}
+
+.sbi-history-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.sbi-history-item {
+    background: rgba(250, 247, 228, 0.08);
+    border: 1px solid rgba(250, 247, 228, 0.16);
+    border-radius: 3px;
+    margin-bottom: 5px;
+    padding: 5px 6px;
+    font-size: 11px;
+}
+
+.sbi-history-item.is-selected {
+    background: rgba(250, 247, 228, 0.25);
+    border-color: #7fc0ff;
+}
+
+.sbi-history-title {
+    display: block;
+    font-weight: bold;
+    color: #faf7e4;
+    text-decoration: none;
+    word-break: break-word;
+    margin-bottom: 3px;
+}
+
+.sbi-history-meta {
+    font-size: 10px;
+    color: rgba(250, 247, 228, 0.72);
+    margin-bottom: 4px;
+}
+
+.sbi-history-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.sbi-mini-btn {
+    background: rgba(250, 247, 228, 0.14);
+    border: 1px solid rgba(250, 247, 228, 0.28);
+    border-radius: 2px;
+    color: #faf7e4;
+    cursor: pointer;
+    font-size: 10px;
+    padding: 2px 6px;
+}
+
+.sbi-mini-btn:hover {
+    background: rgba(250, 247, 228, 0.28);
+}
+
+.sbi-mini-btn.is-accent {
+    background: rgba(65, 146, 31, 0.35);
+    border-color: #6ab947;
+}
+
+.sbi-history-empty {
+    font-size: 11px;
+    color: rgba(250, 247, 228, 0.58);
+    font-style: italic;
+    margin: 3px 0 6px 0;
+}
+
+/* Col 2 Wizard */
+.sbi-stepper {
+    display: flex;
+    gap: 4px;
+    margin: 8px 10px;
+    flex-wrap: wrap;
+}
+
+.sbi-step-tab {
+    flex: 1 1 22%;
+    background: rgba(250, 247, 228, 0.1);
+    border: 1px solid rgba(250, 247, 228, 0.24);
+    border-radius: 3px;
+    color: rgba(250, 247, 228, 0.85);
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: bold;
+    padding: 6px 6px;
+    text-align: center;
+}
+
+.sbi-step-tab.is-active {
+    background: rgba(250, 247, 228, 0.9);
+    border-color: #faf7e4;
+    color: #1f2530;
+}
+
+.sbi-wizard-body {
+    padding: 4px 10px 16px 10px;
+}
+
+.sbi-step-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 4px 0 8px 0;
+}
+
+.sbi-step-header h5 {
+    margin: 0;
+    font-size: 13px;
+    color: #faf7e4;
+}
+
+.sbi-form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 10px;
+    margin-bottom: 10px;
+}
+
+.sbi-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.sbi-field.is-full {
+    grid-column: 1 / -1;
+}
+
+.sbi-field label {
+    font-size: 11px;
+    font-weight: bold;
+    color: rgba(250, 247, 228, 0.9);
+}
+
+.sbi-field input,
+.sbi-field select,
+.sbi-field textarea {
+    box-sizing: border-box;
+    width: 100%;
+    font-size: 11px;
+    padding: 4px 6px;
+    border-radius: 2px;
+    border: 1px solid rgba(0, 0, 0, 0.35);
+    background: rgba(250, 247, 228, 0.94);
+    color: #111;
+}
+
+.sbi-field textarea {
+    font-family: monospace;
+    min-height: 54px;
+    resize: vertical;
+}
+
+.sbi-checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: rgba(250, 247, 228, 0.92);
+    padding-top: 4px;
+}
+
+.sbi-checkbox-row input[type="checkbox"] {
+    width: auto;
+}
+
+.sbi-wizard-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(250, 247, 228, 0.18);
+}
+
+.sbi-inline-alert {
+    background: rgba(220, 68, 55, 0.2);
+    border: 1px solid #e26a5a;
+    border-radius: 3px;
+    color: #ffd7d2;
+    font-size: 11px;
+    padding: 6px 8px;
+    margin-bottom: 8px;
+}
+
+.sbi-inline-info {
+    background: rgba(65, 146, 219, 0.18);
+    border: 1px solid rgba(127, 192, 255, 0.45);
+    border-radius: 3px;
+    color: #e4f1ff;
+    font-size: 11px;
+    padding: 6px 8px;
+    margin-bottom: 8px;
+}
+
+.sbi-reuse-card {
+    background: rgba(250, 247, 228, 0.1);
+    border: 1px solid rgba(250, 247, 228, 0.25);
+    border-radius: 3px;
+    padding: 8px;
+    margin-top: 10px;
+}
+
+.sbi-reuse-card h6 {
+    margin: 0 0 6px 0;
+    font-size: 11px;
+    color: #faf7e4;
+    text-transform: uppercase;
+}
+
+/* Col 3 & Standalone Visualizer Containers */
+.sbi-viz-tabs {
+    margin-bottom: 6px;
+}
+
+.sbi-viz-host {
+    padding: 6px 8px 14px 8px;
+}
+
+.sbi-viz-container {
+    background: #ffffff;
+    border: 1px solid #d5dbe3;
+    border-radius: 4px;
+    color: #1e293b;
+    padding: 10px 12px;
+    box-sizing: border-box;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.sbi-viz-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 6px;
+    margin-bottom: 8px;
+}
+
+.sbi-viz-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.sbi-viz-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+}
+
+.sbi-viz-controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    color: #334155;
+}
+
+.sbi-viz-controls button,
+.sbi-viz-controls select {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 3px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #1e293b;
+    cursor: pointer;
+}
+
+.sbi-badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.sbi-badge {
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 3px;
+    font-size: 11px;
+    padding: 2px 7px;
+    color: #1e293b;
+}
+
+.sbi-badge strong {
+    color: #0f172a;
+}
+
+.sbi-badge.status-pass {
+    background: #dcfce7;
+    border-color: #86efac;
+    color: #166534;
+}
+
+.sbi-badge.status-warn {
+    background: #fef9c3;
+    border-color: #fde047;
+    color: #854d0e;
+}
+
+.sbi-badge.status-fail {
+    background: #fee2e2;
+    border-color: #fca5a5;
+    color: #991b1b;
+}
+
+.sbi-empty-state {
+    background: #f8fafc;
+    border: 1px dashed #cbd5e1;
+    border-radius: 4px;
+    color: #475569;
+    font-size: 12px;
+    padding: 20px 14px;
+    text-align: center;
+}
+
+.sbi-chart-stage {
+    position: relative;
+    width: 100%;
+    overflow-x: auto;
+}
+
+.sbi-tooltip {
+    position: absolute;
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.92);
+    color: #f8fafc;
+    border-radius: 3px;
+    padding: 5px 8px;
+    font-size: 11px;
+    line-height: 1.35;
+    z-index: 40;
+    display: none;
+    white-space: nowrap;
+}
+
+/* Calibration 4-panel grid */
+.sbi-cal-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(260px, 1fr));
+    gap: 10px;
+}
+
+.sbi-cal-panel {
+    background: #fcfdff;
+    border: 1px solid #e2e8f0;
+    border-radius: 4px;
+    padding: 8px;
+    position: relative;
+}
+
+.sbi-cal-panel-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #1e293b;
+    margin: 0 0 6px 0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.sbi-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.sbi-metric-card {
+    border: 1px solid #e2e8f0;
+    border-radius: 3px;
+    padding: 6px 8px;
+    background: #f8fafc;
+}
+
+.sbi-metric-card.is-pass {
+    border-left: 3px solid #16a34a;
+}
+
+.sbi-metric-card.is-warn {
+    border-left: 3px solid #d97706;
+}
+
+.sbi-metric-card.is-fail {
+    border-left: 3px solid #dc2626;
+}
+
+.sbi-metric-label {
+    font-size: 10px;
+    color: #64748b;
+}
+
+.sbi-metric-value {
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.sbi-metric-thresh {
+    font-size: 10px;
+    color: #64748b;
+}
+
+/* Pairplot matrix */
+.sbi-pairplot-readout {
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 3px;
+    font-size: 11px;
+    padding: 5px 8px;
+    margin-bottom: 8px;
+    color: #0f172a;
+    min-height: 18px;
+}
+
+.sbi-pairplot-matrix {
+    display: inline-grid;
+    gap: 3px;
+    margin-bottom: 10px;
+}
+
+.sbi-pairplot-cell {
+    position: relative;
+    border: 1px solid #e2e8f0;
+    background: #fff;
+}
+
+.sbi-pairplot-cell.is-empty {
+    border: none;
+    background: transparent;
+}
+
+.sbi-stats-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    margin-top: 8px;
+}
+
+.sbi-stats-table th,
+.sbi-stats-table td {
+    border-bottom: 1px solid #e2e8f0;
+    padding: 4px 6px;
+    text-align: left;
+}
+
+.sbi-stats-table th {
+    background: #f8fafc;
+    color: #334155;
+    font-weight: 600;
+}
+
+/* Active Subspace dual panel */
+.sbi-subspace-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 10px;
+}
+
+.sbi-axis text {
+    font-size: 10px;
+    fill: #475569;
+}
+
+.sbi-axis path,
+.sbi-axis line {
+    stroke: #94a3b8;
+}
+
+.sbi-grid-line {
+    stroke: #e2e8f0;
+    stroke-dasharray: 2, 2;
+}

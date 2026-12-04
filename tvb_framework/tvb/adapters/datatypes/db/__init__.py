@@ -37,9 +37,9 @@ from tvb.adapters.datatypes.db.removers.remover_surface import SurfaceRemover
 from tvb.adapters.datatypes.db.removers.remover_timeseries import TimeseriesRemover
 from tvb.adapters.datatypes.db.removers.remover_volume import VolumeRemover
 
-ALL_DATATYPES = ["annotation", "connectivity", "fcd", "graph", "local_connectivity", "mapped_value",
-                 "mode_decompositions", "patterns", "projections", "region_mapping", "sensors", "spectral",
-                 "surface", "temporal_correlations", "time_series", "tracts", "volume"]
+ALL_DATATYPES = ["annotation", "connectivity", "fcd", "graph", "inference", "local_connectivity", "mapped_value",
+                 "mode_decompositions", "mosaic_network", "patterns", "projections", "region_mapping", "sensors",
+                 "spectral", "surface", "temporal_correlations", "time_series", "tracts", "volume"]
 
 DATATYPE_REMOVERS = {
     "ConnectivityIndex": ConnectivityRemover,
