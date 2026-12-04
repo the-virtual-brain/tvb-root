@@ -50,6 +50,21 @@ def get_class_by_name(fqname):
         raise ImportError(str(e))
 
 
+def normalize_uuid_hex(gid):
+    """Validate a UUID instance or string and return lowercase 32-char hex, or None."""
+    if gid is None or isinstance(gid, bool):
+        return None
+    if isinstance(gid, uuid.UUID):
+        return gid.hex
+    text = str(gid).strip()
+    if not text:
+        return None
+    try:
+        return uuid.UUID(text).hex
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
 def load_entity_by_gid(data_gid):
     """
     Load a generic DataType, specified by GID.
@@ -58,6 +73,22 @@ def load_entity_by_gid(data_gid):
         data_gid = data_gid.hex
     datatype = dao.get_datatype_by_gid(data_gid)
     return datatype
+
+
+def load_entity_in_project(gid, project_id, expected_cls=None):
+    """
+    Resolve ``gid`` as a strict UUID inside ``project_id`` (owned or linked, non-invalid).
+    Returns the DB entity, or None when invalid/missing/cross-project/wrong class.
+    """
+    norm_gid = normalize_uuid_hex(gid)
+    if norm_gid is None or project_id is None:
+        return None
+    entity = dao.get_datatype_by_gid_in_project(norm_gid, int(project_id))
+    if entity is None:
+        return None
+    if expected_cls is not None and not isinstance(entity, expected_cls):
+        return None
+    return entity
 
 
 def get_filtered_datatypes(project_id, data_type_cls, filters=None, page_size=50):

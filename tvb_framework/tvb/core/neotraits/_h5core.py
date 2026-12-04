@@ -24,6 +24,7 @@
 #
 #
 from datetime import datetime
+import inspect
 import json
 import importlib
 import typing
@@ -36,7 +37,7 @@ from tvb.basic.neotraits.api import HasTraits, TupleEnum, Attr, List, NArray, Ra
 from tvb.basic.neotraits.ex import TraitFinalAttributeError
 from tvb.core.entities.generic_attributes import GenericAttributes
 from tvb.core.neotraits.h5 import EquationScalar, SparseMatrix, ReferenceList
-from tvb.core.neotraits.h5 import Uuid, Scalar, Accessor, DataSet, Reference, JsonFinal, Json, JsonRange, Enum
+from tvb.core.neotraits.h5 import Uuid, Scalar, Accessor, DataSet, Reference, JsonFinal, Json, JsonRange, JsonSanitizingEncoder, Enum
 from tvb.core.neotraits.view_model import DataTypeGidAttr
 from tvb.core.utils import string2date, date2string
 from tvb.datatypes.equations import Equation, EquationsEnum
@@ -44,6 +45,11 @@ from tvb.storage.h5.file.exceptions import MissingDataSetException
 from tvb.storage.storage_interface import StorageInterface
 
 LOGGER = get_logger(__name__)
+
+_SPARSE_TYPES = tuple(
+    cls for cls in (getattr(scipy.sparse, "spmatrix", None), getattr(scipy.sparse, "sparray", None))
+    if cls is not None
+)
 
 
 class H5File(object):
@@ -265,8 +271,10 @@ class H5File(object):
         # type: (str) -> typing.Type[H5File]
         h5file_class_fqn = H5File.get_metadata_param(path, H5File.KEY_WRITTEN_BY)
         if h5file_class_fqn is None:
-            return H5File(path)
+            return H5File
         package, cls_name = h5file_class_fqn.rsplit('.', 1)
+        if package == 'tvb.datatypes.inference_h5':
+            package = 'tvb.adapters.datatypes.h5.inference_h5'
         module = importlib.import_module(package)
         cls = getattr(module, cls_name)
         return cls
@@ -304,9 +312,9 @@ class ViewModelH5(H5File):
                 if issubclass(attr.element_type, HasTraits):
                     ref = ReferenceList(attr, self)
                 else:
-                    ref = Json(attr, self)
+                    ref = Json(attr, self, json_encoder=JsonSanitizingEncoder)
             elif issubclass(type(attr), Attr):
-                if attr.field_type is scipy.sparse.spmatrix:
+                if inspect.isclass(attr.field_type) and issubclass(attr.field_type, _SPARSE_TYPES):
                     ref = SparseMatrix(attr, self)
                 elif attr.field_type is numpy.random.RandomState:
                     continue
@@ -320,9 +328,11 @@ class ViewModelH5(H5File):
                     if attr.field_type == dict:
                         ref = JsonFinal(attr, self)
                     elif attr.field_type == list:
-                        ref = Json(attr, self)
+                        ref = Json(attr, self, json_encoder=JsonSanitizingEncoder)
                     else:
                         ref = Scalar(attr, self)
+                elif attr.field_type in (dict, list):
+                    ref = Json(attr, self, json_encoder=JsonSanitizingEncoder)
                 elif issubclass(attr.field_type, (HasTraits, TupleEnum)):
                     ref = Reference(attr, self)
                 elif issubclass(attr.field_type, TVBEnum):

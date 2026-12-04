@@ -24,6 +24,7 @@
 #
 #
 
+import threading
 import typing
 from enum import Enum
 
@@ -39,7 +40,7 @@ class Registry(object):
     between datatypes and H5Files that can read/write them to disk
     """
 
-    def __init__(self):
+    def __init__(self, populate_fn=None):
         self._datatype_for_h5file = {}
         self._h5file_for_datatype = {}
         self._h5file_for_index = {}
@@ -47,9 +48,27 @@ class Registry(object):
         self._datatype_for_index = {}
         self._index_for_h5file = {}
         self._index_to_subtype_factory = {}
+        self._populate_fn = populate_fn
+        self._populated = False
+        self._populating = False
+        self._lock = threading.RLock()
+
+    def _ensure_populated(self):
+        if self._populated or self._populating or self._populate_fn is None:
+            return
+        with self._lock:
+            if self._populated or self._populating or self._populate_fn is None:
+                return
+            self._populating = True
+            try:
+                self._populate_fn()
+                self._populated = True
+            finally:
+                self._populating = False
 
     def get_h5file_for_datatype(self, datatype_class):
         # type: (typing.Type[HasTraits]) -> typing.Type[H5File]
+        self._ensure_populated()
         if datatype_class in self._h5file_for_datatype:
             return self._h5file_for_datatype[datatype_class]
         for base in datatype_class.__bases__:
@@ -59,10 +78,12 @@ class Registry(object):
 
     def get_base_datatype_for_h5file(self, h5file_class):
         # type: (typing.Type[H5File]) -> typing.Type[HasTraits]
+        self._ensure_populated()
         return self._datatype_for_h5file[h5file_class]
 
     def get_datatype_for_h5file(self, h5file):
         # type: (H5File) -> typing.Type[HasTraits]
+        self._ensure_populated()
         base_dt = self._datatype_for_h5file[type(h5file)]
         subtype = h5file.read_subtype_attr()
         if subtype:
@@ -74,6 +95,7 @@ class Registry(object):
 
     def get_index_for_datatype(self, datatype_class):
         # type: (typing.Type[HasTraits]) -> typing.Type[DataType]
+        self._ensure_populated()
         if datatype_class in self._index_for_datatype:
             return self._index_for_datatype[datatype_class]
 
@@ -84,6 +106,7 @@ class Registry(object):
 
     def get_datatype_for_index(self, index):
         # type: (HasTraitsIndex) -> typing.Type[HasTraits]
+        self._ensure_populated()
         subtype = index.get_subtype_attr()
         if subtype:
             function, enum_class = self._index_to_subtype_factory[type(index)]
@@ -93,10 +116,12 @@ class Registry(object):
 
     def get_h5file_for_index(self, index_class):
         # type: (typing.Type[DataType]) -> typing.Type[H5File]
+        self._ensure_populated()
         return self._h5file_for_index[index_class]
 
     def get_index_for_h5file(self, h5file_class):
         # type: (typing.Type[H5File]) -> typing.Type[DataType]
+        self._ensure_populated()
         return self._index_for_h5file[h5file_class]
 
     def register_datatype(self, datatype_class, h5file_class, datatype_index, subtype_factory=None, subtype_enum=None):

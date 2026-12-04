@@ -52,6 +52,7 @@ class WebStructure(object):
 
     ### Subsections for BURST section.
     SUB_SECTION_BURST = "burst"
+    SUB_SECTION_INFERENCE = "inference"
     SUB_SECTION_MODEL_REGIONS = "regionmodel"
     SUB_SECTION_MODEL_SURFACE = "surfacemodel"
     SUB_SECTION_NOISE_CONFIGURATION = "noiseconfig"
@@ -78,6 +79,10 @@ class WebStructure(object):
     SUB_SECTION_ANALYZE_16 = "bctdensity"
     SUB_SECTION_ANALYZE_17 = "bctdistance"
     SUB_SECTION_ANALYZE_18 = "fcd_calculator"
+    SUB_SECTION_SBI_SIMULATE = "sbi_simulate"
+    SUB_SECTION_SBI_TRAIN = "sbi_train"
+    SUB_SECTION_SBI_CALIBRATE = "sbi_calibrate"
+    SUB_SECTION_SBI_INFER = "sbi_infer"
 
     ### Subsections for STIMULUS section.
     SUB_SECTION_STIMULUS_MENU = "stimulus"
@@ -119,6 +124,10 @@ class WebStructure(object):
     SUB_SECTION_VIEW_23 = "view_wavelet"
     SUB_SECTION_VIEW_24 = "view_annotations"
     SUB_SECTION_VIEW_25 = "view_matrix"
+    SUB_SECTION_VIEW_SBI_LOSS = "view_sbi_loss"
+    SUB_SECTION_VIEW_SBI_PAIRPLOT = "view_sbi_pairplot"
+    SUB_SECTION_VIEW_SBI_CALIBRATION = "view_sbi_calibration"
+    SUB_SECTION_VIEW_SBI_SUBSPACE = "view_sbi_subspace"
 
 
     ### Texts to appear in HTML page headers as section-title.
@@ -147,6 +156,7 @@ class WebStructure(object):
         SUB_SECTION_FIGURES: "Image Archive",
 
         SUB_SECTION_BURST: "",
+        SUB_SECTION_INFERENCE: "Bayesian Inference",
         SUB_SECTION_MODEL_REGIONS: "Region Model Parameters",
         SUB_SECTION_MODEL_SURFACE: "Surface Model Parameters",
         SUB_SECTION_NOISE_CONFIGURATION: "Noise dispersion configuration",
@@ -171,6 +181,10 @@ class WebStructure(object):
         SUB_SECTION_ANALYZE_16: "BCT Density",
         SUB_SECTION_ANALYZE_17: "BCT Distance",
         SUB_SECTION_ANALYZE_18: "Functional Connectivity Dynamics",
+        SUB_SECTION_SBI_SIMULATE: "SBI Prior Simulation Bank",
+        SUB_SECTION_SBI_TRAIN: "SBI Train CDE Posterior",
+        SUB_SECTION_SBI_CALIBRATE: "SBI Calibrate Posterior",
+        SUB_SECTION_SBI_INFER: "SBI Amortized Posterior Inference",
 
         SUB_SECTION_STIMULUS_MENU: "",
         SUB_SECTION_STIMULUS_SURFACE: "Region",
@@ -207,7 +221,11 @@ class WebStructure(object):
         SUB_SECTION_VIEW_22: "Topography Visualizer",
         SUB_SECTION_VIEW_23: "Wavelet Visualizer",
         SUB_SECTION_VIEW_24: "Annotations Visualizer",
-        SUB_SECTION_VIEW_25: "Matrix Visualizer"
+        SUB_SECTION_VIEW_25: "Matrix Visualizer",
+        SUB_SECTION_VIEW_SBI_LOSS: "CDE Training Loss Visualizer",
+        SUB_SECTION_VIEW_SBI_PAIRPLOT: "Posterior Pairplot Visualizer",
+        SUB_SECTION_VIEW_SBI_CALIBRATION: "Posterior Calibration Dashboard",
+        SUB_SECTION_VIEW_SBI_SUBSPACE: "Active Subspace Visualizer"
     }
 
 
@@ -240,7 +258,11 @@ class WebStructure(object):
         SUB_SECTION_VIEW_22: "topographic-visualizer",
         SUB_SECTION_VIEW_23: "wavelet-spectrogram-visualizer",
         SUB_SECTION_VIEW_24: "annotations-visualizer",
-        SUB_SECTION_VIEW_25: "matrix-visualizer"
+        SUB_SECTION_VIEW_25: "matrix-visualizer",
+        SUB_SECTION_VIEW_SBI_LOSS: "cde-training-loss-visualizer",
+        SUB_SECTION_VIEW_SBI_PAIRPLOT: "posterior-pairplot-visualizer",
+        SUB_SECTION_VIEW_SBI_CALIBRATION: "posterior-calibration-dashboard",
+        SUB_SECTION_VIEW_SBI_SUBSPACE: "active-subspace-visualizer"
     }
 
 
@@ -267,4 +289,8 @@ class WebStructure(object):
         SUB_SECTION_ANALYZE_16: "brain-connectivity-toolbox-analyzers",
         SUB_SECTION_ANALYZE_17: "brain-connectivity-toolbox-analyzers",
         SUB_SECTION_ANALYZE_18: "functional-connectivity-dynamics-metric",
+        SUB_SECTION_SBI_SIMULATE: "sbi-prior-simulation-bank",
+        SUB_SECTION_SBI_TRAIN: "sbi-train-cde-posterior",
+        SUB_SECTION_SBI_CALIBRATE: "sbi-calibrate-posterior",
+        SUB_SECTION_SBI_INFER: "sbi-amortized-posterior-inference",
     }

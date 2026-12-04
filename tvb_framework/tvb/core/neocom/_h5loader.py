@@ -287,21 +287,37 @@ class ViewModelLoader(DirLoader):
     def get_class_path(self, vm):
         return vm.__class__.__module__ + '.' + vm.__class__.__name__
 
-    def store(self, view_model, fname=None):
-        # type: (ViewModel, str) -> str
+    @staticmethod
+    def _gid_hex(gid):
+        if isinstance(gid, uuid.UUID):
+            return gid.hex
+        return uuid.UUID(str(gid)).hex
+
+    def store(self, view_model, fname=None, _stored_gids=None):
+        # type: (ViewModel, str, typing.Optional[typing.Set[str]]) -> str
         """
         Completely store any ViewModel object to the directory specified by self.base_dir.
         Works recursively for view models that are serialized in multiple files (eg. SimulatorAdapterModel)
         """
+        if _stored_gids is None:
+            _stored_gids = set()
         if fname is None:
             h5_path = self.path_for_has_traits(type(view_model), view_model.gid)
         else:
             h5_path = os.path.join(self.base_dir, fname)
+
+        gid_hex = view_model.gid.hex
+        if gid_hex in _stored_gids:
+            return h5_path
+        _stored_gids.add(gid_hex)
+
         with ViewModelH5(h5_path, view_model) as h5_file:
-            self._store(h5_file, view_model)
+            self._store(h5_file, view_model, _stored_gids=_stored_gids)
         return h5_path
 
-    def _store(self, file, view_model):
+    def _store(self, file, view_model, _stored_gids=None):
+        if _stored_gids is None:
+            _stored_gids = {view_model.gid.hex}
         file.store(view_model)
         file.type.store(self.get_class_path(view_model))
         file.create_date.store(date2string(datetime.now()))
@@ -318,15 +334,22 @@ class ViewModelLoader(DirLoader):
             model_attr = getattr(view_model, trait_attr.field_name)
             if isinstance(gid, list):
                 for idx, sub_gid in enumerate(gid):
-                    self.store(model_attr[idx])
+                    self.store(model_attr[idx], _stored_gids=_stored_gids)
             else:
-                self.store(model_attr)
+                self.store(model_attr, _stored_gids=_stored_gids)
 
-    def load(self, gid=None, fname=None):
-        # type: (typing.Union[uuid.UUID, str], str) -> ViewModel
+    def load(self, gid=None, fname=None, _loaded_by_gid=None):
+        # type: (typing.Union[uuid.UUID, str], str, typing.Optional[typing.Dict[str, ViewModel]]) -> ViewModel
         """
         Load a ViewModel object by reading the H5 file with the given GID, from the directory self.base_dir
         """
+        if _loaded_by_gid is None:
+            _loaded_by_gid = {}
+
+        gid_key = self._gid_hex(gid) if gid is not None else None
+        if gid_key is not None and gid_key in _loaded_by_gid:
+            return _loaded_by_gid[gid_key]
+
         if fname is None:
             if gid is None:
                 raise ValueError("Neither gid nor filename is provided to load!")
@@ -338,27 +361,45 @@ class ViewModelLoader(DirLoader):
         view_model = view_model_class()
 
         with ViewModelH5(fname, view_model) as h5_file:
-            self._load(h5_file, view_model)
+            if gid_key is None:
+                loaded_gid = h5_file.gid.load()
+                if loaded_gid is not None:
+                    gid_key = self._gid_hex(loaded_gid)
+            if gid_key is not None:
+                if gid_key in _loaded_by_gid:
+                    return _loaded_by_gid[gid_key]
+                _loaded_by_gid[gid_key] = view_model
+            self._load(h5_file, view_model, _loaded_by_gid=_loaded_by_gid)
         return view_model
 
-    def _load(self, file, view_model):
+    def _load(self, file, view_model, _loaded_by_gid=None):
+        if _loaded_by_gid is None:
+            _loaded_by_gid = {}
         file.load_into(view_model)
+        _loaded_by_gid[view_model.gid.hex] = view_model
         references = file.gather_references()
         view_model.create_date = string2date(file.create_date.load())
         view_model.generic_attributes = file.load_generic_attributes()
-        for trait_attr, gid in references:
-            if not gid:
+        for trait_attr, ref_gid in references:
+            if not ref_gid:
                 continue
-            if isinstance(gid, list):
+            if isinstance(ref_gid, list):
                 loaded_ref = []
-                for idx, sub_gid in enumerate(gid):
-                    ref = self.load(sub_gid)
+                for idx, sub_gid in enumerate(ref_gid):
+                    ref = self.load(sub_gid, _loaded_by_gid=_loaded_by_gid)
                     loaded_ref.append(ref)
             else:
-                loaded_ref = self.load(gid)
+                loaded_ref = self.load(ref_gid, _loaded_by_gid=_loaded_by_gid)
             setattr(view_model, trait_attr.field_name, loaded_ref)
 
-    def gather_reference_files(self, gid, vm_ref_files, dt_ref_files, load_dts=None):
+    def gather_reference_files(self, gid, vm_ref_files, dt_ref_files, load_dts=None, _visited_gids=None):
+        if _visited_gids is None:
+            _visited_gids = set()
+        gid_key = self._gid_hex(gid)
+        if gid_key in _visited_gids:
+            return
+        _visited_gids.add(gid_key)
+
         vm_path = self.find_file_by_gid(gid)
         vm_ref_files.append(vm_path)
         view_model_class = H5File.determine_type(vm_path)
@@ -367,14 +408,18 @@ class ViewModelLoader(DirLoader):
         with ViewModelH5(vm_path, view_model) as vm_h5:
             references = vm_h5.gather_references()
 
-            for _, gid in references:
-                if not gid:
+            for _, ref_gid in references:
+                if not ref_gid:
                     continue
-                if isinstance(gid, (list, tuple)):
-                    for list_gid in gid:
-                        self.gather_reference_files(list_gid, vm_ref_files, dt_ref_files, load_dts)
+                if isinstance(ref_gid, (list, tuple)):
+                    for list_gid in ref_gid:
+                        self.gather_reference_files(
+                            list_gid, vm_ref_files, dt_ref_files, load_dts, _visited_gids=_visited_gids
+                        )
                 else:
-                    self.gather_reference_files(gid, vm_ref_files, dt_ref_files, load_dts)
+                    self.gather_reference_files(
+                        ref_gid, vm_ref_files, dt_ref_files, load_dts, _visited_gids=_visited_gids
+                    )
             if load_dts:
                 load_dts(vm_h5, dt_ref_files)
 
@@ -391,11 +436,18 @@ class DtLoader(ViewModelLoader):
     def __init__(self, base_dir, registry):
         super().__init__(base_dir, registry)
 
-    def load(self, gid=None, fname=None):
-        # type: (typing.Union[uuid.UUID, str], str) -> ViewModel
+    def load(self, gid=None, fname=None, _loaded_by_gid=None):
+        # type: (typing.Union[uuid.UUID, str], str, typing.Optional[typing.Dict[str, HasTraits]]) -> HasTraits
         """
         Load a HasTraits datatype object by reading the H5 file with the given GID, from the directory self.base_dir
         """
+        if _loaded_by_gid is None:
+            _loaded_by_gid = {}
+
+        gid_key = self._gid_hex(gid) if gid is not None else None
+        if gid_key is not None and gid_key in _loaded_by_gid:
+            return _loaded_by_gid[gid_key]
+
         if fname is None:
             if gid is None:
                 raise ValueError("Neither gid nor filename is provided to load!")
@@ -409,27 +461,51 @@ class DtLoader(ViewModelLoader):
         ht_datatype_h5 = self.registry.get_h5file_for_datatype(ht_datatype.__class__)
         if ht_datatype_h5 != H5File:
             with ht_datatype_h5(fname) as file:
-                self._load(file, ht_datatype)
+                if gid_key is None:
+                    loaded_gid = file.gid.load()
+                    if loaded_gid is not None:
+                        gid_key = self._gid_hex(loaded_gid)
+                if gid_key is not None:
+                    if gid_key in _loaded_by_gid:
+                        return _loaded_by_gid[gid_key]
+                    _loaded_by_gid[gid_key] = ht_datatype
+                self._load(file, ht_datatype, _loaded_by_gid=_loaded_by_gid)
         else:
             with ViewModelH5(fname, ht_datatype) as h5_file:
-                self._load(h5_file, ht_datatype)
+                if gid_key is None:
+                    loaded_gid = h5_file.gid.load()
+                    if loaded_gid is not None:
+                        gid_key = self._gid_hex(loaded_gid)
+                if gid_key is not None:
+                    if gid_key in _loaded_by_gid:
+                        return _loaded_by_gid[gid_key]
+                    _loaded_by_gid[gid_key] = ht_datatype
+                self._load(h5_file, ht_datatype, _loaded_by_gid=_loaded_by_gid)
         return ht_datatype
 
-    def store(self, ht_datatype, fname=None):
-        # type: (HasTraits, str) -> str
+    def store(self, ht_datatype, fname=None, _stored_gids=None):
+        # type: (HasTraits, str, typing.Optional[typing.Set[str]]) -> str
         """
         Completely store any HasTraits datatype object to the directory specified by self.base_dir.
         Works recursively for datatypes that are serialized in multiple files (eg. Simulator)
         """
+        if _stored_gids is None:
+            _stored_gids = set()
         if fname is None:
             h5_path = self.path_for_has_traits(type(ht_datatype), ht_datatype.gid)
         else:
             h5_path = os.path.join(self.base_dir, fname)
+
+        gid_hex = ht_datatype.gid.hex
+        if gid_hex in _stored_gids:
+            return h5_path
+        _stored_gids.add(gid_hex)
+
         ht_datatype_h5 = self.registry.get_h5file_for_datatype(ht_datatype.__class__)
         if ht_datatype_h5 != H5File:
             with ht_datatype_h5(h5_path) as file:
-                self._store(file, ht_datatype)
+                self._store(file, ht_datatype, _stored_gids=_stored_gids)
         else:
             with ViewModelH5(h5_path, ht_datatype) as h5_file:
-                self._store(h5_file, ht_datatype)
+                self._store(h5_file, ht_datatype, _stored_gids=_stored_gids)
         return h5_path
