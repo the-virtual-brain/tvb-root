@@ -69,8 +69,8 @@ void main() {
   // Mode 2: compute topdown foveal gain = 1 + tanh(cue_scale * task_embed @ cf_w + cf_b)
   if (pc.mode == 2u) {
     if (pc.use_td == 0u) return;
-    if (lid < pc.D) {
-      sh_d[lid] = cue_scale * params[pc.off_te + tid_b * pc.D + lid];
+    for (uint d = lid; d < pc.D; d += 64u) {
+      sh_d[d] = cue_scale * params[pc.off_te + tid_b * pc.D + d];
     }
     barrier();
     if (lid < pc.C2) {
@@ -95,15 +95,15 @@ void main() {
       sens_b_grads[sbase + pc.sgoff_cfb + lid] += d_fg_pre;
     }
     barrier();
-    if (lid < pc.D) {
-      float tf_d = cue_scale * params[pc.off_te + tid_b * pc.D + lid];
+    for (uint d = lid; d < pc.D; d += 64u) {
+      float tf_d = cue_scale * params[pc.off_te + tid_b * pc.D + d];
       float d_tf = 0.0;
       for (uint c = 0u; c < pc.C2; ++c) {
         float g = sh_ff[c];
-        sens_b_grads[sbase + pc.sgoff_cfw + lid * pc.C2 + c] += tf_d * g;
-        d_tf += g * params[pc.off_cfw + lid * pc.C2 + c];
+        sens_b_grads[sbase + pc.sgoff_cfw + d * pc.C2 + c] += tf_d * g;
+        d_tf += g * params[pc.off_cfw + d * pc.C2 + c];
       }
-      sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + lid] += d_tf * cue_scale;
+      sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + d] += d_tf * cue_scale;
     }
     return;
   }
