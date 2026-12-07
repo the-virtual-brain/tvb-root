@@ -193,6 +193,13 @@ inline int dispatch_dfun_isa_with_isa(IsaKind isa, int model_id, int n_node,
         }
       }
       return 1;
+    case MOD_CT_MHSA:
+      for (int j = 0; j < n_node; ++j) {
+        for (int m = 0; m < n_modes; ++m) {
+          dfun_ct_mhsa<W>(dx, x, j, m, n_node, n_modes, c, p, n_parm, derived);
+        }
+      }
+      return 1;
     default:
       return 0;
   }

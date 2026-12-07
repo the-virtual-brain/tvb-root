@@ -1,0 +1,269 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufAh { float A_h[]; };         // [H, dk, dk]
+layout(std430, set = 0, binding = 2) readonly buffer BufCortU { uint cort_u[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BufCEp { float c_ep[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BufYTl { float y_tl[]; };
+layout(std430, set = 0, binding = 5) buffer BufCortWork { float cort_work[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer BufDXDriveTl { float dx_drive_tl[]; }; // [T_tot, B, N, D]
+layout(std430, set = 0, binding = 7) buffer BufDCEp { float dc_ep[]; };                      // [B, N, N]
+layout(std430, set = 0, binding = 8) buffer BufDCoreIn { float d_core_in[]; };               // [B, N, D]
+
+layout(push_constant) uniform PC {
+  uint mode;      // 0: single step ks (QKV norm/act/Ah bwd + QKV->x_in + coupling bwd), 1: scan_qkv_bwd only (K*B*N)
+  uint flags;     // bit0: per_reg_w, bit1: norm_kq, bits5..7: act_kind
+  uint B;
+  uint N;
+  uint H;
+  uint dk;
+  uint dv;
+  uint D;
+  uint max_lag;
+  uint gstep;     // mode 0: gstep in timeline; mode 1: K
+  uint ks;
+  uint nnz;
+} pc;
+
+shared float sh_dqn[64];
+shared float sh_dkn[64];
+shared float sh_dqr[64];
+shared float sh_dkr[64];
+shared float sh_dvr[64];
+shared float sh_dx[128];
+shared float sh_r[64];
+shared float sh_r2[64];
+
+float apply_act_bwd(float go, float z_in, float z_act, uint kind) {
+  if (kind == 0u) return (z_in > 0.0) ? go : 0.0;
+  if (kind == 1u) return (z_in >= 0.0) ? go : (go * z_act);
+  if (kind == 3u) return go * (1.0 - z_act * z_act);
+  return go;
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint act_kind = (pc.flags >> 5u) & 7u;
+  bool norm_kq = (pc.flags & 2u) != 0u;
+
+  uint off_qr   = cort_u[11];
+  uint off_kr   = cort_u[12];
+  uint off_qa   = cort_u[13];
+  uint off_ka   = cort_u[14];
+  uint off_ikiq = cort_u[21];
+  uint off_dAq  = cort_u[27];
+  uint off_dkn  = cort_u[28];
+  uint off_dqr  = cort_u[29];
+  uint off_dkr  = cort_u[30];
+  uint off_dvr  = cort_u[31];
+
+  // Mode 1: standalone backward of Ah + norm_kq + act over (ks, b, i)
+  if (pc.mode == 1u) {
+    uint total_bi = pc.gstep * pc.B * pc.N;
+    uint bi = gl_WorkGroupID.x;
+    if (bi >= total_bi) return;
+    uint i = bi % pc.N;
+    uint tmp = bi / pc.N;
+    uint b = tmp % pc.B;
+    uint ks_i = tmp / pc.B;
+    uint base_bi = (ks_i * pc.B + b) * pc.N + i;
+
+    for (uint h = 0u; h < pc.H; ++h) {
+      uint nh_step = base_bi * pc.H + h;
+      uint q_off = nh_step * pc.dk;
+      float nk = cort_work[off_ikiq + nh_step * 2u + 0u];
+      float nq = cort_work[off_ikiq + nh_step * 2u + 1u];
+      float ik = norm_kq ? (1.0 / (nk + 1e-3)) : 1.0;
+      float iq = norm_kq ? (1.0 / (nq + 1e-3)) : 1.0;
+
+      float dqn_l = 0.0, dkn_l = 0.0, ka_l = 0.0, qa_l = 0.0;
+      if (lid < pc.dk) {
+        // dqn = A_h^T @ dAq -> dqn[ki] = sum_j A_h[h, j, ki] * dAq[j]
+        for (uint j = 0u; j < pc.dk; ++j) {
+          dqn_l += A_h[(h * pc.dk + j) * pc.dk + lid] * cort_work[off_dAq + q_off + j];
+        }
+        dkn_l = cort_work[off_dkn + q_off + lid];
+        ka_l = cort_work[off_ka + q_off + lid];
+        qa_l = cort_work[off_qa + q_off + lid];
+      }
+      if (norm_kq) {
+        sh_r[lid]  = (lid < pc.dk) ? (dkn_l * ka_l) : 0.0;
+        sh_r2[lid] = (lid < pc.dk) ? (dqn_l * qa_l) : 0.0;
+        barrier();
+        for (uint st = 32u; st > 0u; st >>= 1u) {
+          if (lid < st) {
+            sh_r[lid] += sh_r[lid + st];
+            sh_r2[lid] += sh_r2[lid + st];
+          }
+          barrier();
+        }
+        float ck = -sh_r[0] * ik * ik / nk;
+        float cq = -sh_r2[0] * iq * iq / nq;
+        if (lid < pc.dk) {
+          dkn_l = dkn_l * ik + ck * ka_l;
+          dqn_l = dqn_l * iq + cq * qa_l;
+        }
+      }
+      if (lid < pc.dk) {
+        cort_work[off_dkr + q_off + lid] = apply_act_bwd(dkn_l, cort_work[off_kr + q_off + lid], ka_l, act_kind);
+        cort_work[off_dqr + q_off + lid] = apply_act_bwd(dqn_l, cort_work[off_qr + q_off + lid], qa_l, act_kind);
+      }
+      barrier();
+    }
+    return;
+  }
+
+  // Mode 0: workgroup (b, i) for current step (gstep, ks)
+  uint b = gl_WorkGroupID.x / pc.N;
+  uint i = gl_WorkGroupID.x - b * pc.N;
+  if (b >= pc.B || i >= pc.N) return;
+
+  bool per_reg_w  = (pc.flags & 1u) != 0u;
+  bool has_dx_tr  = (pc.flags & 4u) != 0u;
+  bool has_lesion = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0;
+
+  uint off_wq     = cort_u[0];
+  uint off_wk     = cort_u[1];
+  uint off_wv     = cort_u[2];
+  uint off_xin    = cort_u[10];
+  uint off_dy_res = cort_u[26];
+  uint in_meta_base = cort_u[32];
+  uint off_dx_tr  = cort_u[36];
+
+  uint bi_off = (b * pc.N + i) * pc.D;
+  uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_off = ((pc.gstep * pc.B + b) * pc.N + i) * pc.D;
+
+  float dx0 = (lid < pc.D) ? cort_work[off_dy_res + bi_off + lid] : 0.0;
+  float dx1 = (lid + 64u < pc.D) ? cort_work[off_dy_res + bi_off + lid + 64u] : 0.0;
+  if (has_dx_tr) {
+    if (lid < pc.D) dx0 += cort_work[off_dx_tr + step_off + lid];
+    if (lid + 64u < pc.D) dx1 += cort_work[off_dx_tr + step_off + lid + 64u];
+  }
+
+  for (uint h = 0u; h < pc.H; ++h) {
+    uint w_slot = per_reg_w ? (i * pc.H + h) : h;
+    uint nh_step = base_bi * pc.H + h;
+    uint q_off = nh_step * pc.dk;
+    uint v_off = nh_step * pc.dv;
+
+    float nk = cort_work[off_ikiq + nh_step * 2u + 0u];
+    float nq = cort_work[off_ikiq + nh_step * 2u + 1u];
+    float ik = norm_kq ? (1.0 / (nk + 1e-3)) : 1.0;
+    float iq = norm_kq ? (1.0 / (nq + 1e-3)) : 1.0;
+
+    float dqn_l = 0.0, dkn_l = 0.0, ka_l = 0.0, qa_l = 0.0;
+    if (lid < pc.dk) {
+      for (uint j = 0u; j < pc.dk; ++j) {
+        dqn_l += A_h[(h * pc.dk + j) * pc.dk + lid] * cort_work[off_dAq + q_off + j];
+      }
+      dkn_l = cort_work[off_dkn + q_off + lid];
+      ka_l = cort_work[off_ka + q_off + lid];
+      qa_l = cort_work[off_qa + q_off + lid];
+    }
+    if (norm_kq) {
+      sh_r[lid]  = (lid < pc.dk) ? (dkn_l * ka_l) : 0.0;
+      sh_r2[lid] = (lid < pc.dk) ? (dqn_l * qa_l) : 0.0;
+      barrier();
+      for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (lid < st) {
+          sh_r[lid] += sh_r[lid + st];
+          sh_r2[lid] += sh_r2[lid + st];
+        }
+        barrier();
+      }
+      float ck = -sh_r[0] * ik * ik / nk;
+      float cq = -sh_r2[0] * iq * iq / nq;
+      if (lid < pc.dk) {
+        dkn_l = dkn_l * ik + ck * ka_l;
+        dqn_l = dqn_l * iq + cq * qa_l;
+      }
+    }
+    if (lid < pc.dk) {
+      float dkr = apply_act_bwd(dkn_l, cort_work[off_kr + q_off + lid], ka_l, act_kind);
+      float dqr = apply_act_bwd(dqn_l, cort_work[off_qr + q_off + lid], qa_l, act_kind);
+      sh_dkr[lid] = dkr;
+      sh_dqr[lid] = dqr;
+      cort_work[off_dkr + q_off + lid] = dkr;
+      cort_work[off_dqr + q_off + lid] = dqr;
+    }
+    if (lid < pc.dv) {
+      sh_dvr[lid] = cort_work[off_dvr + v_off + lid];
+    }
+    barrier();
+
+    uint wq_base = off_wq + w_slot * pc.D * pc.dk;
+    uint wk_base = off_wk + w_slot * pc.D * pc.dk;
+    uint wv_base = off_wv + w_slot * pc.D * pc.dv;
+    if (lid < pc.D) {
+      float acc = 0.0;
+      for (uint k = 0u; k < pc.dk; ++k) {
+        acc += sh_dqr[k] * params[wq_base + lid * pc.dk + k];
+        acc += sh_dkr[k] * params[wk_base + lid * pc.dk + k];
+      }
+      for (uint v = 0u; v < pc.dv; ++v) {
+        acc += sh_dvr[v] * params[wv_base + lid * pc.dv + v];
+      }
+      dx0 += acc;
+    }
+    if (lid + 64u < pc.D) {
+      uint d = lid + 64u;
+      float acc = 0.0;
+      for (uint k = 0u; k < pc.dk; ++k) {
+        acc += sh_dqr[k] * params[wq_base + d * pc.dk + k];
+        acc += sh_dkr[k] * params[wk_base + d * pc.dk + k];
+      }
+      for (uint v = 0u; v < pc.dv; ++v) {
+        acc += sh_dvr[v] * params[wv_base + d * pc.dv + v];
+      }
+      dx1 += acc;
+    }
+    barrier();
+  }
+
+  // Backprop x_in = 3 * tanh(x_raw / 3) * lm
+  float dr0 = 0.0, dr1 = 0.0;
+  float inv_3lm = (abs(lm) > 1e-8) ? (1.0 / (3.0 * lm)) : 0.0;
+  if (lid < pc.D) {
+    float th = cort_work[off_xin + base_bi * pc.D + lid] * inv_3lm;
+    dr0 = dx0 * lm * (1.0 - th * th);
+    sh_dx[lid] = dr0;
+    dx_drive_tl[(pc.gstep * pc.B + b) * pc.N * pc.D + i * pc.D + lid] = dr0;
+    d_core_in[bi_off + lid] += dr0 * lm;
+  }
+  if (lid + 64u < pc.D) {
+    uint d = lid + 64u;
+    float th = cort_work[off_xin + base_bi * pc.D + d] * inv_3lm;
+    dr1 = dx1 * lm * (1.0 - th * th);
+    sh_dx[d] = dr1;
+    dx_drive_tl[(pc.gstep * pc.B + b) * pc.N * pc.D + i * pc.D + d] = dr1;
+    d_core_in[bi_off + d] += dr1 * lm;
+  }
+  barrier();
+
+  // Delayed incoming edges gradient dc_ep[b, i, src]
+  uint e0 = cort_u[in_meta_base + i];
+  uint e1 = cort_u[in_meta_base + i + 1u];
+  uint in_srcs_off = in_meta_base + pc.N + 1u;
+  uint in_lags_off = in_srcs_off + pc.nnz;
+  uint NN = pc.N * pc.N;
+
+  for (uint ei = e0; ei < e1; ++ei) {
+    uint src = cort_u[in_srcs_off + ei];
+    uint lag = cort_u[in_lags_off + ei];
+    uint r_slot = pc.gstep + pc.max_lag - lag;
+    uint y_base = ((r_slot * pc.B + b) * pc.N + src) * pc.D;
+    float psum = 0.0;
+    if (lid < pc.D) psum += sh_dx[lid] * y_tl[y_base + lid];
+    if (lid + 64u < pc.D) psum += sh_dx[lid + 64u] * y_tl[y_base + lid + 64u];
+    sh_r[lid] = psum;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) sh_r[lid] += sh_r[lid + st];
+      barrier();
+    }
+    if (lid == 0u) dc_ep[b * NN + i * pc.N + src] += sh_r[0];
+  }
+}

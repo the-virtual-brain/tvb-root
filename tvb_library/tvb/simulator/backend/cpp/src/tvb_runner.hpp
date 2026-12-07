@@ -528,6 +528,10 @@ class IrRunner {
     noise_buf_.resize(n_sn);
     noise_rt_.resize(n_sn);
     coupling_.resize(n_sn);
+    ext_drive_.resize(n_sn);
+    node_masks_.resize(n_sn);
+    has_node_mask_.assign(n_sn, 0u);
+    mutable_derived_.resize(n_sn);
     hist_rings_.resize(n_sn);
     subnet_steps_.assign(n_sn, 0u);
 
@@ -588,6 +592,181 @@ class IrRunner {
     require_not_terminal_error("copy_state");
     check_subnet_idx(si, "copy_state");
     return states_[static_cast<size_t>(si)];
+  }
+
+  void copy_svar_slice(int si, int sv_begin, int sv_end, float *dst,
+                       size_t len) const {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("copy_svar_slice");
+    check_subnet_idx(si, "copy_svar_slice");
+    const size_t s = static_cast<size_t>(si);
+    const CompiledSubnet &sn = net_->subnets[s];
+    if (sv_begin < 0 || sv_begin > sv_end || sv_end > sn.n_svar) {
+      throw std::out_of_range(
+          "IrRunner::copy_svar_slice: svar range [sv_begin, sv_end) out of range");
+    }
+    const size_t node_modes =
+        static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_modes);
+    const size_t expected =
+        static_cast<size_t>(sv_end - sv_begin) * node_modes;
+    if (len != expected) {
+      throw std::invalid_argument(
+          "IrRunner::copy_svar_slice: destination length mismatch");
+    }
+    if (expected > 0u) {
+      if (dst == nullptr) {
+        throw std::invalid_argument(
+            "IrRunner::copy_svar_slice: dst must not be null");
+      }
+      std::memcpy(dst,
+                  states_[s].data() +
+                      static_cast<size_t>(sv_begin) * node_modes,
+                  expected * sizeof(float));
+    }
+  }
+
+  void set_coupling_drive(int si, const float *data, size_t len) {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("set_coupling_drive");
+    check_subnet_idx(si, "set_coupling_drive");
+    const size_t s = static_cast<size_t>(si);
+    const size_t expected = coupling_[s].size();
+    if (len != expected) {
+      throw std::invalid_argument(
+          "IrRunner::set_coupling_drive: length mismatch");
+    }
+    if (expected > 0u) {
+      if (data == nullptr) {
+        throw std::invalid_argument(
+            "IrRunner::set_coupling_drive: data must not be null");
+      }
+      for (size_t i = 0; i < len; ++i) {
+        if (!std::isfinite(data[i])) {
+          throw std::invalid_argument(
+              "IrRunner::set_coupling_drive: entries must be finite");
+        }
+      }
+      ext_drive_[s].assign(data, data + len);
+    } else {
+      ext_drive_[s].clear();
+    }
+  }
+
+  void clear_coupling_drive(int si) {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("clear_coupling_drive");
+    check_subnet_idx(si, "clear_coupling_drive");
+    ext_drive_[static_cast<size_t>(si)].clear();
+  }
+
+  void set_node_mask(int si, const float *mask, size_t len) {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("set_node_mask");
+    check_subnet_idx(si, "set_node_mask");
+    const size_t s = static_cast<size_t>(si);
+    const CompiledSubnet &sn = net_->subnets[s];
+    if (len != static_cast<size_t>(sn.n_nodes)) {
+      throw std::invalid_argument(
+          "IrRunner::set_node_mask: length must match subnet n_nodes");
+    }
+    if (len > 0u && mask == nullptr) {
+      throw std::invalid_argument(
+          "IrRunner::set_node_mask: mask must not be null");
+    }
+    for (size_t i = 0; i < len; ++i) {
+      if (!std::isfinite(mask[i])) {
+        throw std::invalid_argument(
+            "IrRunner::set_node_mask: entries must be finite");
+      }
+    }
+    node_masks_[s].assign(mask, mask + len);
+    has_node_mask_[s] = 1u;
+
+    apply_node_mask_to_state(s, states_[s].data());
+    const size_t n_hc = sn.hist_cvars.size();
+    if (n_hc > 0u) {
+      if (t_abs_ == 0u && !has_stepped_) {
+        if (sn.hist_space == SpaceKind::Node) {
+          const size_t hist_node_modes =
+              static_cast<size_t>(sn.hist_n_nodes) * static_cast<size_t>(sn.n_modes);
+          float *ring = hist_rings_[s].data();
+          const float *mw = node_masks_[s].data();
+          for (size_t c = 0; c < n_hc; ++c) {
+            for (int n = 0; n < sn.hist_n_nodes; ++n) {
+              const float w = mw[static_cast<size_t>(n)];
+              for (int m = 0; m < sn.n_modes; ++m) {
+                float *slots =
+                    ring + (c * hist_node_modes +
+                            static_cast<size_t>(n) * static_cast<size_t>(sn.n_modes) +
+                            static_cast<size_t>(m)) *
+                               static_cast<size_t>(sn.H_cap);
+                for (int sl = 0; sl < sn.H_cap; ++sl) {
+                  slots[sl] *= w;
+                }
+              }
+            }
+          }
+        } else {
+          prefill_ring_from_state(s);
+        }
+      } else if (subnet_steps_[s] > 0u) {
+        const uint32_t slot = static_cast<uint32_t>(
+            (subnet_steps_[s] - 1u) & static_cast<uint64_t>(sn.H_cap - 1u));
+        if (sn.hist_space == SpaceKind::Node) {
+          const size_t hist_node_modes =
+              static_cast<size_t>(sn.hist_n_nodes) * static_cast<size_t>(sn.n_modes);
+          float *ring = hist_rings_[s].data();
+          const float *mw = node_masks_[s].data();
+          for (size_t c = 0; c < n_hc; ++c) {
+            for (int n = 0; n < sn.hist_n_nodes; ++n) {
+              const float w = mw[static_cast<size_t>(n)];
+              for (int m = 0; m < sn.n_modes; ++m) {
+                ring[(c * hist_node_modes +
+                      static_cast<size_t>(n) * static_cast<size_t>(sn.n_modes) +
+                      static_cast<size_t>(m)) *
+                         static_cast<size_t>(sn.H_cap) +
+                     slot] *= w;
+              }
+            }
+          }
+        } else {
+          push_state_to_ring(s, slot);
+        }
+      }
+    }
+  }
+
+  void clear_node_mask(int si) {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("clear_node_mask");
+    check_subnet_idx(si, "clear_node_mask");
+    const size_t s = static_cast<size_t>(si);
+    has_node_mask_[s] = 0u;
+    node_masks_[s].clear();
+  }
+
+  void update_derived_data(int si, const float *data, size_t len) {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("update_derived_data");
+    check_subnet_idx(si, "update_derived_data");
+    const size_t s = static_cast<size_t>(si);
+    const CompiledSubnet &sn = net_->subnets[s];
+    if (sn.derived_size <= 0 ||
+        len != static_cast<size_t>(sn.derived_size)) {
+      throw std::invalid_argument(
+          "IrRunner::update_derived_data: length must match subnet derived_size");
+    }
+    if (data == nullptr) {
+      throw std::invalid_argument(
+          "IrRunner::update_derived_data: data must not be null");
+    }
+    for (size_t i = 0; i < len; ++i) {
+      if (!std::isfinite(data[i])) {
+        throw std::invalid_argument(
+            "IrRunner::update_derived_data: entries must be finite");
+      }
+    }
+    mutable_derived_[s].assign(data, data + len);
   }
 
   const std::vector<float> &coupling(int si) const {
@@ -697,6 +876,9 @@ class IrRunner {
       std::fill(rk_k4_[s].begin(), rk_k4_[s].end(), 0.0f);
       std::fill(stim_dx_[s].begin(), stim_dx_[s].end(), 0.0f);
       std::fill(coupling_[s].begin(), coupling_[s].end(), 0.0f);
+      ext_drive_[s].clear();
+      has_node_mask_[s] = 0u;
+      node_masks_[s].clear();
       if (s < pre_step_coupling_.size()) {
         std::fill(pre_step_coupling_[s].begin(), pre_step_coupling_[s].end(), 0.0f);
       }
@@ -744,6 +926,7 @@ class IrRunner {
       throw std::invalid_argument("set_initial_state: length mismatch");
     }
     std::copy(x0, x0 + len, states_[s].begin());
+    apply_node_mask_to_state(s, states_[s].data());
     prefill_ring_from_state(s);
     std::fill(coupling_[s].begin(), coupling_[s].end(), 0.0f);
     if (s < pre_step_coupling_.size()) {
@@ -1918,7 +2101,9 @@ class IrRunner {
       eval_local_coupling_channels(sn, x_in, lc_src_buf_, lc_val_buf_);
     }
     const float *derived =
-        sn.derived_data.empty() ? nullptr : sn.derived_data.data();
+        !mutable_derived_[s].empty()
+            ? mutable_derived_[s].data()
+            : (sn.derived_data.empty() ? nullptr : sn.derived_data.data());
     const float *lc = sn.has_local_coupling ? lc_val_buf_.data() : nullptr;
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *c_ptr = coupling_[s].empty() ? nullptr : coupling_[s].data();
@@ -1960,29 +2145,85 @@ class IrRunner {
     return amp_out != 0.0f;
   }
 
-  void apply_coupling_stimuli(size_t s, uint64_t t_abs_cur,
-                              uint64_t stim_step_cur) {
+  void apply_node_mask_to_coupling(size_t s, float *buf) const {
+    if (s >= has_node_mask_.size() || !has_node_mask_[s]) return;
     const CompiledSubnet &sn = net_->subnets[s];
-    if (sn.stimuli.empty()) return;
-    float *c_dst = coupling_[s].data();
-    for (const CompiledStim &st : sn.stimuli) {
-      if (st.target != StimTarget::CouplingSlot) continue;
-      const uint64_t idx =
-          (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
-      float amp = 0.0f;
-      if (!eval_stim_amp(st, idx, amp)) continue;
-      for (int cv : st.target_indices) {
-        float *cv_base = c_dst + static_cast<size_t>(cv) *
-                                     static_cast<size_t>(sn.n_nodes) *
-                                     static_cast<size_t>(sn.n_modes);
-        for (int j = 0; j < sn.n_nodes; ++j) {
-          const float add = st.spatial_weights[static_cast<size_t>(j)] * amp;
-          float *row = cv_base + static_cast<size_t>(j) *
-                                     static_cast<size_t>(sn.n_modes);
-          for (int m = 0; m < sn.n_modes; ++m) row[m] += add;
+    const float *mw = node_masks_[s].data();
+    const size_t node_modes =
+        static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_modes);
+    for (int cv = 0; cv < sn.n_cvar; ++cv) {
+      float *cv_base = buf + static_cast<size_t>(cv) * node_modes;
+      for (int n = 0; n < sn.n_nodes; ++n) {
+        const float w = mw[static_cast<size_t>(n)];
+        float *row =
+            cv_base + static_cast<size_t>(n) * static_cast<size_t>(sn.n_modes);
+        for (int m = 0; m < sn.n_modes; ++m) {
+          row[m] *= w;
         }
       }
     }
+  }
+
+  void apply_node_mask_to_state(size_t s, float *x) const {
+    if (s >= has_node_mask_.size() || !has_node_mask_[s]) return;
+    const CompiledSubnet &sn = net_->subnets[s];
+    const float *mw = node_masks_[s].data();
+    const size_t node_modes =
+        static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_modes);
+    auto mask_svar = [&](int sv) {
+      if (sv < 0 || sv >= sn.n_svar) return;
+      float *sv_base = x + static_cast<size_t>(sv) * node_modes;
+      for (int n = 0; n < sn.n_nodes; ++n) {
+        const float w = mw[static_cast<size_t>(n)];
+        float *row =
+            sv_base + static_cast<size_t>(n) * static_cast<size_t>(sn.n_modes);
+        for (int m = 0; m < sn.n_modes; ++m) {
+          row[m] *= w;
+        }
+      }
+    };
+    for (int sv : sn.hist_cvars) {
+      mask_svar(sv);
+    }
+    if (sn.model_id == 13 && sn.n_svar >= 2) {
+      mask_svar(sn.n_svar - 2);
+      mask_svar(sn.n_svar - 1);
+    }
+  }
+
+  void apply_coupling_stimuli(size_t s, uint64_t t_abs_cur,
+                              uint64_t stim_step_cur) {
+    const CompiledSubnet &sn = net_->subnets[s];
+    if (!ext_drive_[s].empty()) {
+      float *c_dst = coupling_[s].data();
+      const float *drv = ext_drive_[s].data();
+      const size_t n_c = coupling_[s].size();
+      for (size_t k = 0; k < n_c; ++k) {
+        c_dst[k] += drv[k];
+      }
+    }
+    if (!sn.stimuli.empty()) {
+      float *c_dst = coupling_[s].data();
+      for (const CompiledStim &st : sn.stimuli) {
+        if (st.target != StimTarget::CouplingSlot) continue;
+        const uint64_t idx =
+            (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
+        float amp = 0.0f;
+        if (!eval_stim_amp(st, idx, amp)) continue;
+        for (int cv : st.target_indices) {
+          float *cv_base = c_dst + static_cast<size_t>(cv) *
+                                       static_cast<size_t>(sn.n_nodes) *
+                                       static_cast<size_t>(sn.n_modes);
+          for (int j = 0; j < sn.n_nodes; ++j) {
+            const float add = st.spatial_weights[static_cast<size_t>(j)] * amp;
+            float *row = cv_base + static_cast<size_t>(j) *
+                                       static_cast<size_t>(sn.n_modes);
+            for (int m = 0; m < sn.n_modes; ++m) row[m] += add;
+          }
+        }
+      }
+    }
+    apply_node_mask_to_coupling(s, coupling_[s].data());
   }
 
   bool compute_state_deriv_stimuli(size_t s, uint64_t subnet_abs_step_0based,
@@ -2109,6 +2350,58 @@ class IrRunner {
           (intra_base - static_cast<uint64_t>(d)) & Hm1);
       return src_ring[base + slot];
     };
+
+    if (!stage2 && p.is_contiguous_identity_channels && Ksrc == 1u) {
+      const size_t D = p.channels.size();
+      const float ts_scale = p.scale * p.mode_map[0];
+      const size_t src_ch_stride =
+          static_cast<size_t>(n_src_ring) * static_cast<size_t>(src.H_cap);
+      csr_vec_buf_.resize(D);
+      if (roi_rows) {
+        roi_c_buf_.resize(static_cast<size_t>(n_rows) * D);
+      }
+      for (int j = 0; j < n_rows; ++j) {
+        std::fill(csr_vec_buf_.begin(), csr_vec_buf_.end(), 0.0f);
+        const int i0 = p.indptr[static_cast<size_t>(j)];
+        const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+        for (int nz = i0; nz < i1; ++nz) {
+          const uint32_t slot = static_cast<uint32_t>(
+              (t_abs_cur - 1u -
+               static_cast<uint64_t>(p.idelays[static_cast<size_t>(nz)])) &
+              Hm1);
+          const int src_node = p.indices[static_cast<size_t>(nz)];
+          const float wgt = p.weights[static_cast<size_t>(nz)];
+          const size_t node_off =
+              static_cast<size_t>(src_node) * static_cast<size_t>(src.H_cap) +
+              static_cast<size_t>(slot);
+          for (size_t cv = 0; cv < D; ++cv) {
+            csr_vec_buf_[cv] += wgt * src_ring[cv * src_ch_stride + node_off];
+          }
+        }
+        for (size_t cv = 0; cv < D; ++cv) {
+          float cx = csr_vec_buf_[cv];
+          tvb::cfun_post<1>(cfun_id, &cx, cfp);
+          const float scaled = ts_scale * cx;
+          if (roi_rows) {
+            roi_c_buf_[static_cast<size_t>(j) * D + cv] = scaled;
+          } else {
+            tgt_c[cv * static_cast<size_t>(nn_tgt) +
+                  static_cast<size_t>(j)] += scaled;
+          }
+        }
+      }
+      if (roi_rows) {
+        for (int v = 0; v < nn_tgt; ++v) {
+          const int r = tgt.region_mapping[static_cast<size_t>(v)];
+          for (size_t cv = 0; cv < D; ++cv) {
+            tgt_c[cv * static_cast<size_t>(nn_tgt) +
+                  static_cast<size_t>(v)] +=
+                roi_c_buf_[static_cast<size_t>(r) * D + cv];
+          }
+        }
+      }
+      return;
+    }
 
     for (const CompiledChannel &ch : p.channels) {
       float *out = tgt_c + static_cast<size_t>(ch.tgt_cvar) *
@@ -2665,6 +2958,7 @@ class IrRunner {
         break;
       }
     }
+    apply_node_mask_to_state(s, states_[s].data());
   }
 
   void step_once_per_step() {
@@ -2798,6 +3092,7 @@ class IrRunner {
         }
       }
       apply_constraints(s, xi);
+      apply_node_mask_to_state(s, xi);
     }
 
     // Stage 2: coupling from predictors `xi` (for idelay == 0) and shifted
@@ -2857,6 +3152,7 @@ class IrRunner {
       } else {
         std::copy(xi, xi + n, x);
       }
+      apply_node_mask_to_state(s, x);
 
       ++subnet_steps_[s];
       const uint32_t slot = static_cast<uint32_t>(
@@ -3115,6 +3411,9 @@ class IrRunner {
         for (const CompiledProjection &p : net_->projections) {
           apply_projection(p, t_abs_ + 1u, /*stage2=*/false, &post_coupling_);
         }
+        for (size_t s = 0; s < post_coupling_.size(); ++s) {
+          apply_node_mask_to_coupling(s, post_coupling_[s].data());
+        }
       }
 
       const uint64_t t1 = t_abs_ + 1u;
@@ -3177,6 +3476,10 @@ class IrRunner {
   std::vector<std::vector<float>> noise_buf_;
   std::vector<SubnetNoiseRuntime> noise_rt_;
   std::vector<std::vector<float>> coupling_;
+  std::vector<std::vector<float>> ext_drive_;
+  std::vector<std::vector<float>> node_masks_;
+  std::vector<uint8_t> has_node_mask_;
+  std::vector<std::vector<float>> mutable_derived_;
   std::vector<std::vector<float>> pre_step_coupling_;
   std::vector<std::vector<float>> post_coupling_;
   std::vector<std::vector<float>> hist_rings_;
@@ -3195,6 +3498,7 @@ class IrRunner {
   std::vector<float> src_xi_roi_buf_;
   std::vector<float> tgt_x_roi_buf_;
   std::vector<float> roi_c_buf_;
+  std::vector<float> csr_vec_buf_;
   std::vector<float> ps_theta_col_buf_;
   std::vector<float> ps_c0_buf_;
   std::vector<float> gthr_buf_;

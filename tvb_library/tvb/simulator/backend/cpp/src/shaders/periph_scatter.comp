@@ -1,0 +1,435 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+// ep_f[b * 12 + ...]: 0:task_id_f, 1:px, 2:py, 3:cue_scale, 4:fpres,
+//                     5:per_pres0, 6:per_pres1, 7:per_inv_sum0, 8:per_inv_sum1
+layout(std430, set = 0, binding = 1) readonly buffer BufEpF { float ep_f[]; };
+// per_in_mask[b * per_in_stride + bi * (GG * (cp_in + 1)) + ...]: [0..GG*cp_in): per_in, [GG*cp_in..+GG): per_mask
+layout(std430, set = 0, binding = 2) readonly buffer BufPerIn { float per_in_mask[]; };
+// per_work[b * per_work_stride + ...]:
+//   [0..D): pos_raw
+//   followed for bi=0..nb-1, stride_bi = GG*pc + pc(p_mid) + pc(td_g) + 2*pc(pooled) + D(xn) + 1(is) + D(pre):
+//     per_h1[GG, pc], p_mid[pc], per_td_g[pc], per_pooled[2*pc], per_ln_xn[D], per_ln_is[1], per_pre[D]
+layout(std430, set = 0, binding = 3) buffer BufPerWork { float per_work[]; };
+// mode 0: reads fov_out[B, D]; mode 1: writes d_fov_out[B, D]
+layout(std430, set = 0, binding = 4) buffer BufFovOut { float fov_out[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer BufCoreIn { float core_in[]; };
+layout(std430, set = 0, binding = 6) readonly buffer BufDCoreIn { float d_core_in[]; };
+layout(std430, set = 0, binding = 7) buffer BufSensGrads { float sens_b_grads[]; };
+
+layout(push_constant) uniform PC {
+  uint flags;      // bit0: mode (0:fwd, 1:bwd), bit1: use_td, bit2: bilat, bit3: sym_motor
+  uint B;
+  uint N;
+  uint D;
+  uint GG;
+  uint cp_in;
+  uint pc_ch;
+  uint n_tasks;
+  uint per_in_stride;
+  uint per_work_stride;
+  uint sens_stride;
+  uint off_te;
+  uint off_pew;
+  uint off_peb;
+  uint off_pcw;
+  uint off_pcb;
+  uint off_pow;
+  uint off_pob;
+  uint off_plng;
+  uint off_plnb;
+  uint off_cpw;
+  uint off_cpb;
+  uint sgoff_pew;
+  uint sgoff_pcw;
+  uint sgoff_pow;
+  uint sgoff_plng;
+  uint sgoff_cpw;
+  uint sgoff_te;
+  uint roi_pack_r; // v1 | (pcip << 10) | (pfc << 20)
+  uint roi_pack_l; // v1 | (pcip << 10) | (pfc << 20)
+} pc;
+
+shared float sh_r[64];
+shared float sh_r2[64];
+shared float sh_tf[128];
+shared float sh_d[128];
+shared float sh_dl[128];
+shared float sh_pool[128];
+shared float sh_gain[64];
+
+float sigmoid_f(float x) {
+  return (x >= 0.0) ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+}
+
+void main() {
+  uint b = gl_WorkGroupID.x;
+  uint lid = gl_LocalInvocationID.x;
+  if (b >= pc.B) return;
+
+  bool is_bwd    = (pc.flags & 1u) != 0u;
+  bool use_td    = (pc.flags & 2u) != 0u;
+  bool bilat     = (pc.flags & 4u) != 0u;
+  bool sym_motor = (pc.flags & 8u) != 0u;
+  uint nb = bilat ? 2u : 1u;
+
+  uint tid_b = uint(ep_f[b * 12u + 0u] + 0.5);
+  bool valid_tid = (tid_b < pc.n_tasks);
+  float px = ep_f[b * 12u + 1u];
+  float cue_scale = ep_f[b * 12u + 3u];
+
+  uint pib = b * pc.per_in_stride;
+  uint pwb = b * pc.per_work_stride;
+  uint sb = b * pc.sens_stride;
+  uint bi_in_stride = pc.GG * (pc.cp_in + 1u);
+  uint bi_wk_stride = pc.GG * pc.pc_ch + 4u * pc.pc_ch + 2u * pc.D + 1u;
+
+  // tf_b[d]
+  if (lid < pc.D) sh_tf[lid] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + lid]) : 0.0;
+  if (lid + 64u < pc.D) sh_tf[lid + 64u] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + lid + 64u]) : 0.0;
+  barrier();
+
+  uint r_v1 = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? (pc.roi_pack_r & 0x3FFu) : 35u;
+  uint r_pc = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? ((pc.roi_pack_r >> 10u) & 0x3FFu) : 14u;
+  uint r_pf = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? ((pc.roi_pack_r >> 20u) & 0x3FFu) : 18u;
+  uint l_v1 = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? (pc.roi_pack_l & 0x3FFu) : 73u;
+  uint l_pc = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? ((pc.roi_pack_l >> 10u) & 0x3FFu) : 52u;
+  uint l_pf = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? ((pc.roi_pack_l >> 20u) & 0x3FFu) : 56u;
+
+  if (!is_bwd) {
+    float py = ep_f[b * 12u + 2u];
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      uint d = lid + pass * 64u;
+      if (d < pc.D) {
+        float w0 = params[pc.off_pew + d];
+        float w1 = params[pc.off_pew + pc.D + d];
+        float pb = params[pc.off_peb + d];
+        float pr = px * w0 + py * w1 + pb;
+        per_work[pwb + d] = pr;
+        sh_d[d] = 0.35 * tanh(pr);
+        if (bilat && sym_motor) {
+          float pr_l = (-px) * w0 + py * w1 + pb;
+          per_work[pwb + pc.D + d] = pr_l;
+          sh_dl[d] = 0.35 * tanh(pr_l);
+        }
+      }
+    }
+
+    // Zero core_in[b, N, D]
+    uint cbase = b * pc.N * pc.D;
+    uint ND = pc.N * pc.D;
+    for (uint i = lid; i < ND; i += 64u) core_in[cbase + i] = 0.0;
+    barrier();
+
+    float per_o[2][2];  // [bi][d_pass: 0..1 for D<=128]
+    for (uint bi = 0u; bi < nb; ++bi) {
+      uint ibase = pib + bi * bi_in_stride;
+      uint wbase = pwb + 2u * pc.D + bi * bi_wk_stride;
+      float per_pres = ep_f[b * 12u + 5u + bi];
+      float inv_sum = ep_f[b * 12u + 7u + bi];
+
+      uint o_h1 = wbase;
+      uint o_mid = o_h1 + pc.GG * pc.pc_ch;
+      uint o_td = o_mid + pc.pc_ch;
+      uint o_pool = o_td + pc.pc_ch;
+      uint o_xn = o_pool + 2u * pc.pc_ch;
+      uint o_is = o_xn + pc.D;
+      uint o_pre = o_is + 1u;
+
+      if (use_td && lid < pc.pc_ch) {
+        float acc = params[pc.off_cpb + lid];
+        for (uint d = 0u; d < pc.D; ++d) {
+          acc += sh_tf[d] * params[pc.off_cpw + d * pc.pc_ch + lid];
+        }
+        float tg = 1.0 + tanh(acc);
+        sh_gain[lid] = tg;
+        per_work[o_td + lid] = tg;
+      }
+      barrier();
+
+      if (lid < pc.pc_ch) {
+        float ps = 0.0, pmx = -1e30;
+        uint pmid = 0u;
+        float gn = use_td ? sh_gain[lid] : 1.0;
+        for (uint g = 0u; g < pc.GG; ++g) {
+          float acc = params[pc.off_pcb + lid];
+          uint xin_off = ibase + g * pc.cp_in;
+          for (uint i = 0u; i < pc.cp_in; ++i) {
+            acc += per_in_mask[xin_off + i] * params[pc.off_pcw + i * pc.pc_ch + lid];
+          }
+          float msk = per_in_mask[ibase + pc.GG * pc.cp_in + g];
+          float v = max(acc, 0.0) * gn * msk;
+          per_work[o_h1 + g * pc.pc_ch + lid] = v;
+          ps += v;
+          if (v > pmx) { pmx = v; pmid = g; }
+        }
+        float av = ps * inv_sum;
+        per_work[o_mid + lid] = float(pmid);
+        sh_pool[lid] = av;
+        sh_pool[pc.pc_ch + lid] = pmx;
+        per_work[o_pool + lid] = av;
+        per_work[o_pool + pc.pc_ch + lid] = pmx;
+      }
+      barrier();
+
+      uint n_p2 = 2u * pc.pc_ch;
+      float td0 = 0.0, td1 = 0.0;
+      if (lid < pc.D) {
+        float acc = params[pc.off_pob + lid];
+        for (uint k = 0u; k < n_p2; ++k) acc += sh_pool[k] * params[pc.off_pow + k * pc.D + lid];
+        td0 = acc;
+        sh_r[lid] = acc;
+      } else {
+        sh_r[lid] = 0.0;
+      }
+      if (lid + 64u < pc.D) {
+        float acc1 = params[pc.off_pob + lid + 64u];
+        for (uint k = 0u; k < n_p2; ++k) acc1 += sh_pool[k] * params[pc.off_pow + k * pc.D + lid + 64u];
+        td1 = acc1;
+        sh_r[lid] += acc1;
+      }
+      barrier();
+      for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (lid < st) sh_r[lid] += sh_r[lid + st];
+        barrier();
+      }
+      float mean = sh_r[0] / float(pc.D);
+      barrier();
+
+      float vs = 0.0;
+      if (lid < pc.D) { float d0 = td0 - mean; vs += d0 * d0; }
+      if (lid + 64u < pc.D) { float d1 = td1 - mean; vs += d1 * d1; }
+      sh_r[lid] = vs;
+      barrier();
+      for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (lid < st) sh_r[lid] += sh_r[lid + st];
+        barrier();
+      }
+      float inv_s = inversesqrt(sh_r[0] / float(pc.D) + 1e-5);
+      if (lid == 0u) per_work[o_is] = inv_s;
+
+      if (lid < pc.D) {
+        float xn = (td0 - mean) * inv_s;
+        float pre = xn * params[pc.off_plng + lid] + params[pc.off_plnb + lid];
+        per_work[o_xn + lid] = xn;
+        per_work[o_pre + lid] = pre;
+        per_o[bi][0] = tanh(pre) * per_pres;
+      }
+      if (lid + 64u < pc.D) {
+        uint d = lid + 64u;
+        float xn = (td1 - mean) * inv_s;
+        float pre = xn * params[pc.off_plng + d] + params[pc.off_plnb + d];
+        per_work[o_xn + d] = xn;
+        per_work[o_pre + d] = pre;
+        per_o[bi][1] = tanh(pre) * per_pres;
+      }
+      barrier();
+    }
+
+    float wfr = bilat ? sigmoid_f(-px / 0.15) : 1.0;
+    float wfl = bilat ? sigmoid_f(+px / 0.15) : 0.0;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      uint d = lid + pass * 64u;
+      if (d < pc.D) {
+        float fv_r = fov_out[b * pc.D + d];
+        core_in[cbase + r_v1 * pc.D + d] = wfr * fv_r + per_o[0][pass];
+        core_in[cbase + r_pc * pc.D + d] = sh_d[d];
+        core_in[cbase + r_pf * pc.D + d] = sh_tf[d];
+        if (bilat) {
+          float fv_l = sym_motor ? fov_out[(pc.B + b) * pc.D + d] : fv_r;
+          core_in[cbase + l_v1 * pc.D + d] = wfl * fv_l + per_o[1][pass];
+          core_in[cbase + l_pc * pc.D + d] = sym_motor ? sh_dl[d] : sh_d[d];
+          core_in[cbase + l_pf * pc.D + d] = sh_tf[d];
+        }
+      }
+    }
+    return;
+  }
+
+  // Backward mode: read d_core_in[b, N, D] -> overwrite fov_out with dfov_out & accumulate sens_b_grads
+  float py = ep_f[b * 12u + 2u];
+  float wfr = bilat ? sigmoid_f(-px / 0.15) : 1.0;
+  float wfl = bilat ? sigmoid_f(+px / 0.15) : 0.0;
+  uint dc_base = b * pc.N * pc.D;
+
+  uint sgoff_peb = pc.sgoff_pew + 2u * pc.D;
+  uint sgoff_pcb = pc.sgoff_pcw + pc.cp_in * pc.pc_ch;
+  uint sgoff_pob = pc.sgoff_pow + 2u * pc.pc_ch * pc.D;
+  uint sgoff_plnb = pc.sgoff_plng + pc.D;
+  uint sgoff_cpb = pc.sgoff_cpw + pc.D * pc.pc_ch;
+
+  float d_pos0 = 0.0, d_pos1 = 0.0;
+  float d_tf0 = 0.0, d_tf1 = 0.0;
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    uint d = lid + pass * 64u;
+    if (d < pc.D) {
+      float drv1 = d_core_in[dc_base + r_v1 * pc.D + d];
+      float drpc = d_core_in[dc_base + r_pc * pc.D + d];
+      float drpf = d_core_in[dc_base + r_pf * pc.D + d];
+      float dlv1 = bilat ? d_core_in[dc_base + l_v1 * pc.D + d] : 0.0;
+      float dlpc = bilat ? d_core_in[dc_base + l_pc * pc.D + d] : 0.0;
+      float dlpf = bilat ? d_core_in[dc_base + l_pf * pc.D + d] : 0.0;
+
+      if (bilat && sym_motor) {
+        fov_out[b * pc.D + d] = wfr * drv1;
+        fov_out[(pc.B + b) * pc.D + d] = wfl * dlv1;
+        float thr = tanh(per_work[pwb + d]);
+        float thl = tanh(per_work[pwb + pc.D + d]);
+        float dpr = drpc * 0.35 * (1.0 - thr * thr);
+        float dpl = dlpc * 0.35 * (1.0 - thl * thl);
+        sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * (dpr - dpl);
+        sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * (dpr + dpl);
+        sens_b_grads[sb + sgoff_peb + d] += dpr + dpl;
+      } else {
+        fov_out[b * pc.D + d] = bilat ? (wfr * drv1 + wfl * dlv1) : drv1;
+        float th = tanh(per_work[pwb + d]);
+        float dp_raw = (drpc + dlpc) * 0.35 * (1.0 - th * th);
+        sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * dp_raw;
+        sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * dp_raw;
+        sens_b_grads[sb + sgoff_peb + d] += dp_raw;
+      }
+      if (pass == 0u) { d_tf0 = drpf + dlpf; }
+      else { d_tf1 = drpf + dlpf; }
+    }
+  }
+  barrier();
+
+  for (uint bi = 0u; bi < nb; ++bi) {
+    uint ibase = pib + bi * bi_in_stride;
+    uint wbase = pwb + 2u * pc.D + bi * bi_wk_stride;
+    float per_pres = ep_f[b * 12u + 5u + bi];
+    float inv_sum = ep_f[b * 12u + 7u + bi];
+    uint roi_v1 = (bi == 0u) ? r_v1 : l_v1;
+
+    uint o_h1 = wbase;
+    uint o_mid = o_h1 + pc.GG * pc.pc_ch;
+    uint o_td = o_mid + pc.pc_ch;
+    uint o_pool = o_td + pc.pc_ch;
+    uint o_xn = o_pool + 2u * pc.pc_ch;
+    uint o_is = o_xn + pc.D;
+    uint o_pre = o_is + 1u;
+
+    float inv_s = per_work[o_is];
+    float sg = 0.0, sgxn = 0.0;
+    float dp0 = 0.0, dp1 = 0.0, xn0 = 0.0, xn1 = 0.0;
+    if (lid < pc.D) {
+      float th = tanh(per_work[o_pre + lid]);
+      dp0 = d_core_in[dc_base + roi_v1 * pc.D + lid] * per_pres * (1.0 - th * th);
+      xn0 = per_work[o_xn + lid];
+      sens_b_grads[sb + pc.sgoff_plng + lid] += dp0 * xn0;
+      sens_b_grads[sb + sgoff_plnb + lid] += dp0;
+      float g = dp0 * params[pc.off_plng + lid];
+      sg += g;
+      sgxn += g * xn0;
+    }
+    if (lid + 64u < pc.D) {
+      uint d = lid + 64u;
+      float th = tanh(per_work[o_pre + d]);
+      dp1 = d_core_in[dc_base + roi_v1 * pc.D + d] * per_pres * (1.0 - th * th);
+      xn1 = per_work[o_xn + d];
+      sens_b_grads[sb + pc.sgoff_plng + d] += dp1 * xn1;
+      sens_b_grads[sb + sgoff_plnb + d] += dp1;
+      float g = dp1 * params[pc.off_plng + d];
+      sg += g;
+      sgxn += g * xn1;
+    }
+    sh_r[lid] = sg;
+    sh_r2[lid] = sgxn;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) {
+        sh_r[lid] += sh_r[lid + st];
+        sh_r2[lid] += sh_r2[lid + st];
+      }
+      barrier();
+    }
+    float sum_g = sh_r[0];
+    float sum_gxn = sh_r2[0];
+    float inv_d = 1.0 / float(pc.D);
+
+    if (lid < pc.D) {
+      float dlin = inv_s * (dp0 * params[pc.off_plng + lid] - inv_d * (sum_g + xn0 * sum_gxn));
+      sh_d[lid] = dlin;
+      sens_b_grads[sb + sgoff_pob + lid] += dlin;
+    }
+    if (lid + 64u < pc.D) {
+      uint d = lid + 64u;
+      float dlin = inv_s * (dp1 * params[pc.off_plng + d] - inv_d * (sum_g + xn1 * sum_gxn));
+      sh_d[d] = dlin;
+      sens_b_grads[sb + sgoff_pob + d] += dlin;
+    }
+    barrier();
+
+    uint n_p2 = 2u * pc.pc_ch;
+    for (uint k = lid; k < n_p2; k += 64u) {
+      float pk = per_work[o_pool + k];
+      float dpk = 0.0;
+      for (uint d = 0u; d < pc.D; ++d) {
+        float dl = sh_d[d];
+        sens_b_grads[sb + pc.sgoff_pow + k * pc.D + d] += pk * dl;
+        dpk += params[pc.off_pow + k * pc.D + d] * dl;
+      }
+      sh_pool[k] = dpk;
+    }
+    barrier();
+
+    if (lid < pc.pc_ch) {
+      float dp_avg = sh_pool[lid];
+      float dp_max = sh_pool[pc.pc_ch + lid];
+      uint pmid = uint(per_work[o_mid + lid] + 0.5);
+      float tdg = use_td ? per_work[o_td + lid] : 1.0;
+
+      float d_pg = 0.0;
+      float g_pcb = 0.0;
+      for (uint g = 0u; g < pc.GG; ++g) {
+        float msk = per_in_mask[ibase + pc.GG * pc.cp_in + g];
+        float yh = per_work[o_h1 + g * pc.pc_ch + lid];
+        if (yh > 0.0 && msk > 0.0) {
+          float gm = dp_avg * inv_sum + ((g == pmid) ? dp_max : 0.0);
+          float gpost = gm * msk;
+          if (use_td) {
+            d_pg += gpost * (yh / (tdg * msk));
+            gpost *= tdg;
+          }
+          g_pcb += gpost;
+          uint xin_off = ibase + g * pc.cp_in;
+          for (uint i = 0u; i < pc.cp_in; ++i) {
+            sens_b_grads[sb + pc.sgoff_pcw + i * pc.pc_ch + lid] += per_in_mask[xin_off + i] * gpost;
+          }
+        }
+      }
+      sens_b_grads[sb + sgoff_pcb + lid] += g_pcb;
+      if (use_td) {
+        float th_g = tdg - 1.0;
+        float dpg_pre = d_pg * (1.0 - th_g * th_g);
+        sh_gain[lid] = dpg_pre;
+        sens_b_grads[sb + sgoff_cpb + lid] += dpg_pre;
+      }
+    }
+    barrier();
+
+    if (use_td) {
+      for (uint pass = 0u; pass < 2u; ++pass) {
+        uint d = lid + pass * 64u;
+        if (d < pc.D) {
+          float dt_add = 0.0;
+          float tfd = sh_tf[d];
+          for (uint c = 0u; c < pc.pc_ch; ++c) {
+            float g = sh_gain[c];
+            sens_b_grads[sb + pc.sgoff_cpw + d * pc.pc_ch + c] += tfd * g;
+            dt_add += g * params[pc.off_cpw + d * pc.pc_ch + c];
+          }
+          if (pass == 0u) d_tf0 += dt_add;
+          else d_tf1 += dt_add;
+        }
+      }
+      barrier();
+    }
+  }
+
+  if (valid_tid) {
+    if (lid < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid] += d_tf0 * cue_scale;
+    if (lid + 64u < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid + 64u] += d_tf1 * cue_scale;
+  }
+}

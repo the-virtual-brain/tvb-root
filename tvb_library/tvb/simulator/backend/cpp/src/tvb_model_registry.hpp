@@ -170,6 +170,15 @@ class ModelRegistry {
       add_handwritten(12, "CerebellarMF", 5, 2, 0, std::move(crbl));
     }
 
+    // 13: CorticoThalamicMHSA (dynamic n_svar/n_cvar/derived_size in compile_network)
+    {
+      std::vector<std::string> mhsa = {
+          "n_heads", "d_k", "d_v", "d_model", "lam", "leak", "tau", "tau_y",
+          "act_kind", "delta_rule", "norm_kq", "use_block_residual",
+          "use_ln", "input_sat", "bw_alpha", "bw_beta"};
+      add_handwritten(13, "CorticoThalamicMHSA", 2116, 64, 0, std::move(mhsa));
+    }
+
 #ifdef TVB_HAVE_BUILTIN_GEN
     const int n_builtin = ::tvb_gen_model_meta_count();
     for (int i = 0; i < n_builtin; ++i) {

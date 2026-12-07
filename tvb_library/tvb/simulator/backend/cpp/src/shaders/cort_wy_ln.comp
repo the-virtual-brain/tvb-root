@@ -1,0 +1,117 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufCortU { uint cort_u[]; };
+layout(std430, set = 0, binding = 2) buffer BufCortWork { float cort_work[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufYTl { float y_tl[]; };
+
+layout(push_constant) uniform PC {
+  uint flags;     // bit0: per_reg_w, bit1: use_block_res, bit2: use_ln, bit3: ring_mode, bit4: save_bwd
+  uint B;
+  uint N;
+  uint H;
+  uint dv;
+  uint D;
+  uint max_lag;
+  uint write_slot;
+  uint ks;
+} pc;
+
+shared float sh_o[64];
+shared float sh_r[64];
+
+void main() {
+  uint b = gl_WorkGroupID.x / pc.N;
+  uint i = gl_WorkGroupID.x - b * pc.N;
+  uint lid = gl_LocalInvocationID.x;
+  if (b >= pc.B || i >= pc.N) return;
+
+  bool per_reg_w     = (pc.flags & 1u) != 0u;
+  bool use_block_res = (pc.flags & 2u) != 0u;
+  bool use_ln        = (pc.flags & 4u) != 0u;
+  bool save_bwd      = (pc.flags & 16u) != 0u;
+  bool has_lesion    = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0;
+
+  uint off_wy     = cort_u[3];
+  uint off_lng    = cort_u[4];
+  uint off_lnb    = cort_u[5];
+  uint off_xin    = cort_u[10];
+  uint off_o      = cort_u[20];
+  uint off_yln_xn = cort_u[22];
+  uint off_yln_is = cort_u[23];
+
+  uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  float y0 = 0.0, y1 = 0.0;
+  if (use_block_res) {
+    if (lid < pc.D) y0 = cort_work[off_xin + base_bi * pc.D + lid];
+    if (lid + 64u < pc.D) y1 = cort_work[off_xin + base_bi * pc.D + lid + 64u];
+  }
+
+  for (uint h = 0u; h < pc.H; ++h) {
+    uint w_slot = per_reg_w ? (i * pc.H + h) : h;
+    uint v_off = (base_bi * pc.H + h) * pc.dv;
+    if (lid < pc.dv) sh_o[lid] = cort_work[off_o + v_off + lid];
+    barrier();
+
+    uint wy_base = off_wy + w_slot * pc.dv * pc.D;
+    if (lid < pc.D) {
+      float acc = 0.0;
+      for (uint vi = 0u; vi < pc.dv; ++vi) {
+        acc += sh_o[vi] * params[wy_base + vi * pc.D + lid];
+      }
+      y0 += acc;
+    }
+    if (lid + 64u < pc.D) {
+      uint d = lid + 64u;
+      float acc = 0.0;
+      for (uint vi = 0u; vi < pc.dv; ++vi) {
+        acc += sh_o[vi] * params[wy_base + vi * pc.D + d];
+      }
+      y1 += acc;
+    }
+    barrier();
+  }
+
+  uint y_dst_base = ((pc.write_slot * pc.B + b) * pc.N + i) * pc.D;
+  if (!use_ln) {
+    if (lid < pc.D) y_tl[y_dst_base + lid] = y0 * lm;
+    if (lid + 64u < pc.D) y_tl[y_dst_base + lid + 64u] = y1 * lm;
+    return;
+  }
+
+  float rs = (lid < pc.D ? y0 : 0.0) + (lid + 64u < pc.D ? y1 : 0.0);
+  sh_r[lid] = rs;
+  barrier();
+  for (uint st = 32u; st > 0u; st >>= 1u) {
+    if (lid < st) sh_r[lid] += sh_r[lid + st];
+    barrier();
+  }
+  float mean = sh_r[0] / float(pc.D);
+  barrier();
+
+  float vs = 0.0;
+  if (lid < pc.D) { float d0 = y0 - mean; vs += d0 * d0; }
+  if (lid + 64u < pc.D) { float d1 = y1 - mean; vs += d1 * d1; }
+  sh_r[lid] = vs;
+  barrier();
+  for (uint st = 32u; st > 0u; st >>= 1u) {
+    if (lid < st) sh_r[lid] += sh_r[lid + st];
+    barrier();
+  }
+  float inv_s = inversesqrt(sh_r[0] / float(pc.D) + 1e-5);
+  if (save_bwd && lid == 0u) cort_work[off_yln_is + base_bi] = inv_s;
+
+  if (lid < pc.D) {
+    float xn = (y0 - mean) * inv_s;
+    if (save_bwd) cort_work[off_yln_xn + base_bi * pc.D + lid] = xn;
+    y_tl[y_dst_base + lid] = (xn * params[off_lng + lid] + params[off_lnb + lid]) * lm;
+  }
+  if (lid + 64u < pc.D) {
+    uint d = lid + 64u;
+    float xn = (y1 - mean) * inv_s;
+    if (save_bwd) cort_work[off_yln_xn + base_bi * pc.D + d] = xn;
+    y_tl[y_dst_base + d] = (xn * params[off_lng + d] + params[off_lnb + d]) * lm;
+  }
+}

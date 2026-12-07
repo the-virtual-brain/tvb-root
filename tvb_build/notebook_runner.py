@@ -68,6 +68,7 @@ if __name__ == '__main__':
         'RateML_CUDA_on_HPC.ipynb',
         'simulate_surface_seeg_eeg_meg.ipynb',
         'Zerlaut_parametersweep_HPC.ipynb',
+        'cpp_ct_mhsa_visual_search_training.ipynb',  # multi-minute C++ training/homotopy notebook (inference demo runs in CI)
         'simulate_for_mouse.ipynb', # run separately because of allensdk dependency
         'interacting_with_Allen.ipynb'
     ]

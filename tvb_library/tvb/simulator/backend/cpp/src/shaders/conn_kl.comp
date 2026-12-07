@@ -1,0 +1,107 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+// graph_f packed as 6 * NN: [0..NN): c_anat_masked, [NN..2*NN): m_new, [2*NN..3*NN): active_mask,
+//                            [3*NN..4*NN): mu0, [4*NN..5*NN): inv_var0, [5*NN..6*NN): log_var0
+layout(std430, set = 0, binding = 1) readonly buffer BufGraph { float graph_f[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufEpsConn { float eps_conn[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufCEp { float c_ep[]; };
+layout(std430, set = 0, binding = 4) buffer BufZConn { float z_conn[]; };
+layout(std430, set = 0, binding = 5) buffer BufDCEp { float dc_ep[]; };
+layout(std430, set = 0, binding = 6) buffer BufGrads { float grads[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer BufKlVec { float kl_vec[]; };
+
+layout(push_constant) uniform PC {
+  uint mode;       // 0: fwd (sample c_ep, z_conn & kl_vec), 1: bwd (dc_ep + kl -> grads[conn_mu/lv])
+  uint B;
+  uint NN;
+  uint freeze_conn;
+  uint off_cmu;
+  uint off_clv;
+  uint goff_cmu;
+  uint goff_clv;
+  float coupling_g;
+  float kl_w;      // kl_scale * kl_beta
+} pc;
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (pc.mode == 0u) {
+    uint total = pc.B * pc.NN;
+    if (gid >= total) return;
+    uint b = gid / pc.NN;
+    uint idx = gid - b * pc.NN;
+
+    float c_anat = graph_f[idx];
+    if (pc.freeze_conn != 0u) {
+      c_ep[gid] = pc.coupling_g * c_anat;
+      z_conn[gid] = 0.0;
+      if (b == 0u) kl_vec[idx] = 0.0;
+      return;
+    }
+
+    float mu = params[pc.off_cmu + idx];
+    float lv_raw = params[pc.off_clv + idx];
+    float lv = clamp(lv_raw, -12.0, 2.0);
+    float st = exp(0.5 * lv);
+    float z = mu + st * eps_conn[gid];
+    z_conn[gid] = z;
+
+    float m_new = graph_f[pc.NN + idx];
+    float e_a = c_anat * exp(clamp(z, -10.0, 4.0));
+    float e_n = m_new * exp(clamp(z, -12.0, 2.0));
+    c_ep[gid] = pc.coupling_g * (e_a + e_n);
+
+    if (b == 0u) {
+      float act = graph_f[2u * pc.NN + idx];
+      if (act > 0.0) {
+        float mu0 = graph_f[3u * pc.NN + idx];
+        float iv0 = graph_f[4u * pc.NN + idx];
+        float lv0 = graph_f[5u * pc.NN + idx];
+        float diff = mu - mu0;
+        kl_vec[idx] = act * 0.5 * ((exp(lv) + diff * diff) * iv0 - 1.0 - lv + lv0);
+      } else {
+        kl_vec[idx] = 0.0;
+      }
+    }
+    return;
+  }
+
+  // mode == 1u: deterministic per-edge backward reduction across b = 0..B-1
+  uint idx = gid;
+  if (idx >= pc.NN || pc.freeze_conn != 0u) return;
+  float act = graph_f[2u * pc.NN + idx];
+  if (act <= 0.0) return;
+
+  float c_anat = graph_f[idx];
+  float m_new = graph_f[pc.NN + idx];
+  float mu0 = graph_f[3u * pc.NN + idx];
+  float iv0 = graph_f[4u * pc.NN + idx];
+  float mu = params[pc.off_cmu + idx];
+  float lv_raw = params[pc.off_clv + idx];
+  float lv = clamp(lv_raw, -12.0, 2.0);
+  float st = exp(0.5 * lv);
+  float v = exp(lv);
+
+  float kl_w_eff = pc.kl_w * act;
+  float g_mu_acc = kl_w_eff * (mu - mu0) * iv0;
+  float g_lv_acc = (lv_raw >= -12.0 && lv_raw <= 2.0) ? (kl_w_eff * 0.5 * (v * iv0 - 1.0)) : 0.0;
+
+  for (uint b = 0u; b < pc.B; ++b) {
+    uint b_idx = b * pc.NN + idx;
+    float dc = dc_ep[b_idx] * pc.coupling_g;
+    float z = z_conn[b_idx];
+    float dz = 0.0;
+    if (z >= -10.0 && z <= 4.0) dz += dc * c_anat * exp(z);
+    if (z >= -12.0 && z <= 2.0) dz += dc * m_new * exp(z);
+    g_mu_acc += dz;
+    if (lv_raw >= -12.0 && lv_raw <= 2.0) {
+      g_lv_acc += dz * 0.5 * st * eps_conn[b_idx];
+    }
+    dc_ep[b_idx] = 0.0;
+  }
+
+  if (pc.goff_cmu != 0xFFFFFFFFu) grads[pc.goff_cmu + idx] += g_mu_acc;
+  if (pc.goff_clv != 0xFFFFFFFFu) grads[pc.goff_clv + idx] += g_lv_acc;
+}

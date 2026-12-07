@@ -1,0 +1,146 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufParams { float params[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufCortU { uint cort_u[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufCEp { float c_ep[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BufDXDriveTl { float dx_drive_tl[]; }; // [T_tot, B, N, D]
+layout(std430, set = 0, binding = 4) readonly buffer BufDYSeed { float dy_seed[]; };         // [B, N, D]
+layout(std430, set = 0, binding = 5) buffer BufCortWork { float cort_work[]; };
+
+layout(push_constant) uniform PC {
+  uint flags;     // bit0: per_reg_w, bit1: use_block_res, bit2: use_ln, bit3: add_dy_seed
+  uint B;
+  uint N;
+  uint H;
+  uint dv;
+  uint D;
+  uint gstep;     // current micro-step in [0..T_tot-1]
+  uint ks;        // current step in fixation [0..K-1]
+  uint T_tot;
+  uint nnz;
+} pc;
+
+shared float sh_dy[128];
+shared float sh_r[64];
+shared float sh_r2[64];
+
+void main() {
+  uint b = gl_WorkGroupID.x / pc.N;
+  uint i = gl_WorkGroupID.x - b * pc.N;
+  uint lid = gl_LocalInvocationID.x;
+  if (b >= pc.B || i >= pc.N) return;
+
+  bool per_reg_w     = (pc.flags & 1u) != 0u;
+  bool use_block_res = (pc.flags & 2u) != 0u;
+  bool use_ln        = (pc.flags & 4u) != 0u;
+  bool add_dy_seed   = (pc.flags & 8u) != 0u;
+  bool add_dy_tr     = (pc.flags & 16u) != 0u;
+  bool has_lesion    = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0;
+
+  uint off_wy     = cort_u[3];
+  uint off_lng    = cort_u[4];
+  uint off_yln_xn = cort_u[22];
+  uint off_yln_is = cort_u[23];
+  uint off_do     = cort_u[24];
+  uint off_dyp    = cort_u[25];
+  uint off_dy_res = cort_u[26];
+  uint off_dy_tr  = cort_u[37];
+
+  uint out_meta_base = cort_u[33];
+  uint e0 = cort_u[out_meta_base + i];
+  uint e1 = cort_u[out_meta_base + i + 1u];
+  uint out_dsts_off = out_meta_base + pc.N + 1u;
+  uint out_lags_off = out_dsts_off + pc.nnz;
+  uint NN = pc.N * pc.N;
+
+  uint bi_off = (b * pc.N + i) * pc.D;
+  uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_off = ((pc.gstep * pc.B + b) * pc.N + i) * pc.D;
+
+  float dyt0 = 0.0, dyt1 = 0.0;
+  if (add_dy_seed) {
+    if (lid < pc.D) dyt0 = dy_seed[bi_off + lid];
+    if (lid + 64u < pc.D) dyt1 = dy_seed[bi_off + lid + 64u];
+  }
+  if (add_dy_tr) {
+    if (lid < pc.D) dyt0 += cort_work[off_dy_tr + step_off + lid];
+    if (lid + 64u < pc.D) dyt1 += cort_work[off_dy_tr + step_off + lid + 64u];
+  }
+
+  for (uint ei = e0; ei < e1; ++ei) {
+    uint dst = cort_u[out_dsts_off + ei];
+    uint lag = cort_u[out_lags_off + ei];
+    uint fut = pc.gstep + lag;
+    if (fut < pc.T_tot) {
+      float c_di = c_ep[b * NN + dst * pc.N + i];
+      uint src_off = ((fut * pc.B + b) * pc.N + dst) * pc.D;
+      if (lid < pc.D) dyt0 += c_di * dx_drive_tl[src_off + lid];
+      if (lid + 64u < pc.D) dyt1 += c_di * dx_drive_tl[src_off + lid + 64u];
+    }
+  }
+
+  dyt0 *= lm;
+  dyt1 *= lm;
+
+  if (use_ln) {
+    float inv_s = cort_work[off_yln_is + base_bi];
+    float sg = 0.0, sgxn = 0.0;
+    float xn0 = 0.0, xn1 = 0.0, g0 = 0.0, g1 = 0.0;
+    if (lid < pc.D) {
+      xn0 = cort_work[off_yln_xn + base_bi * pc.D + lid];
+      g0 = dyt0 * params[off_lng + lid];
+      sg += g0;
+      sgxn += g0 * xn0;
+    }
+    if (lid + 64u < pc.D) {
+      uint d = lid + 64u;
+      xn1 = cort_work[off_yln_xn + base_bi * pc.D + d];
+      g1 = dyt1 * params[off_lng + d];
+      sg += g1;
+      sgxn += g1 * xn1;
+    }
+    sh_r[lid] = sg;
+    sh_r2[lid] = sgxn;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (lid < st) {
+        sh_r[lid] += sh_r[lid + st];
+        sh_r2[lid] += sh_r2[lid + st];
+      }
+      barrier();
+    }
+    float sum_g = sh_r[0];
+    float sum_gxn = sh_r2[0];
+    float inv_d = 1.0 / float(pc.D);
+    if (lid < pc.D) dyt0 = inv_s * (g0 - inv_d * (sum_g + xn0 * sum_gxn));
+    if (lid + 64u < pc.D) dyt1 = inv_s * (g1 - inv_d * (sum_g + xn1 * sum_gxn));
+  }
+
+  if (lid < pc.D) {
+    sh_dy[lid] = dyt0;
+    cort_work[off_dyp + base_bi * pc.D + lid] = dyt0;
+    cort_work[off_dy_res + bi_off + lid] = use_block_res ? dyt0 : 0.0;
+  }
+  if (lid + 64u < pc.D) {
+    uint d = lid + 64u;
+    sh_dy[d] = dyt1;
+    cort_work[off_dyp + base_bi * pc.D + d] = dyt1;
+    cort_work[off_dy_res + bi_off + d] = use_block_res ? dyt1 : 0.0;
+  }
+  barrier();
+
+  for (uint h = 0u; h < pc.H; ++h) {
+    if (lid < pc.dv) {
+      uint w_slot = per_reg_w ? (i * pc.H + h) : h;
+      uint wy_base = off_wy + w_slot * pc.dv * pc.D;
+      uint row_off = wy_base + lid * pc.D;
+      float acc = 0.0;
+      for (uint d = 0u; d < pc.D; ++d) {
+        acc += sh_dy[d] * params[row_off + d];
+      }
+      cort_work[off_do + (base_bi * pc.H + h) * pc.dv + lid] = acc;
+    }
+  }
+}

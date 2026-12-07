@@ -995,7 +995,11 @@ def test_ir_model_registry_and_compile_validation():
     z1 = ir.find_model_by_name("ZerlautAdaptationFirstOrder")
     assert z1 is not None
     assert z1.is_handwritten is True
-    assert len([m for m in models_list if m.is_handwritten]) == 3
+    assert len([m for m in models_list if m.is_handwritten and m.name != "CorticoThalamicMHSA"]) == 3
+    ct_mhsa = ir.find_model_by_name("CorticoThalamicMHSA")
+    assert ct_mhsa is not None
+    assert ct_mhsa.id == 13
+    assert ct_mhsa.is_handwritten is True
 
     assert ir.find_model_by_name("DoesNotExistModel") is None
 

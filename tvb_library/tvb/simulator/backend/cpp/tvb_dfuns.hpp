@@ -67,6 +67,7 @@ static constexpr int MOD_MPR = 0;      // legacy alias -> dfun_MontbrioPazoRoxin
 static constexpr int MOD_ZER1 = 10;    // ZerlautAdaptationFirstOrder
 static constexpr int MOD_ZER2 = 11;    // ZerlautAdaptationSecondOrder
 static constexpr int MOD_CRBL = 12;    // CerebellarMF
+static constexpr int MOD_CT_MHSA = 13; // CorticoThalamicMHSA
 
 // state access helper: (svar, node, mode, lane) layout
 #define XOFF(sv) (((size_t)(sv) * (size_t)n_node * (size_t)n_modes + (size_t)node * (size_t)n_modes + (size_t)mode) * (size_t)W)
@@ -128,6 +129,7 @@ TVB_NOINLINE static void dfun_dispatch(
   case MOD_ZER1: dfun_zerlaut1<W>(dx, x, node, mode, n_node, n_modes, c, p, n_parm, lc); break;
   case MOD_ZER2: dfun_zerlaut2<W>(dx, x, node, mode, n_node, n_modes, c, p, n_parm, lc); break;
   case MOD_CRBL: dfun_crbl<W>(dx, x, node, mode, n_node, n_modes, c, p, n_parm); break;
+  case MOD_CT_MHSA: dfun_ct_mhsa<W>(dx, x, node, mode, n_node, n_modes, c, p, n_parm, derived); break;
   default: throw std::runtime_error("unknown model id " + std::to_string(model_id));
   }
 }

@@ -482,5 +482,90 @@ class Simulator(t.HasTraits):
             result.append((t, data))
         return result
 
+    def reset_session(
+        self,
+        initial_states=None,
+        *,
+        batch_size: int = 1,
+        projection_weights=None,
+        n_threads: int = 0,
+        seed=None,
+        width: int = 0,
+    ):
+        """Initialize or reset a persistent C++ IR closed-loop session."""
+        from tvb.simulator.backend.cpp.session import CppSession
+
+        sess = getattr(self, "_cpp_session", None)
+        if (
+            sess is not None
+            and not sess._closed
+            and sess.batch_size == int(batch_size)
+            and sess.n_threads == int(n_threads)
+            and sess.seed == seed
+            and sess.width == int(width)
+        ):
+            sess.reset(initial_states=initial_states, projection_weights=projection_weights)
+            return sess
+        if sess is not None:
+            sess.close()
+        sess = CppSession.from_mosaic_simulator(
+            self,
+            batch_size=batch_size,
+            projection_weights=projection_weights,
+            n_threads=n_threads,
+            seed=seed,
+            width=width,
+            initial_states=initial_states,
+        )
+        self._cpp_session = sess
+        return sess
+
+    def step(
+        self,
+        n_steps: int = 1,
+        *,
+        drive=None,
+        drain_monitors: bool = True,
+        slice_svars=None,
+        subnet_idx: int = 0,
+    ):
+        """Advance the persistent C++ session by ``n_steps`` micro-steps."""
+        sess = getattr(self, "_cpp_session", None)
+        if sess is None or sess._closed:
+            sess = self.reset_session()
+        return sess.step(
+            n_steps=n_steps,
+            drive=drive,
+            drain_monitors=drain_monitors,
+            slice_svars=slice_svars,
+            subnet_idx=subnet_idx,
+        )
+
+    def update_session_weights(
+        self,
+        *,
+        derived_data=None,
+        projection_weights=None,
+        subnet_idx: int = 0,
+        proj_idx: int = 0,
+    ) -> None:
+        """Hot-swap derived model weights or CSR projection weights on the active session."""
+        sess = getattr(self, "_cpp_session", None)
+        if sess is None or sess._closed:
+            sess = self.reset_session()
+        sess.update_weights(
+            derived_data=derived_data,
+            projection_weights=projection_weights,
+            subnet_idx=subnet_idx,
+            proj_idx=proj_idx,
+        )
+
+    def close_session(self) -> None:
+        """Close and free resources held by the active C++ session."""
+        sess = getattr(self, "_cpp_session", None)
+        if sess is not None:
+            sess.close()
+            self._cpp_session = None
+
 
 MosaicSimulator = Simulator

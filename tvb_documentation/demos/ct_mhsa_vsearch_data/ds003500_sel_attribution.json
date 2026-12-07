@@ -1,0 +1,216 @@
+{
+  "dataset": {
+    "openneuro_id": "ds003500",
+    "version": "1.2.0",
+    "doi": "10.18112/openneuro.ds003500.v1.2.0",
+    "url": "https://openneuro.org/datasets/ds003500/versions/1.2.0",
+    "license": "CC0-1.0",
+    "title": "Response inhibition and selective attention in adults and children with and without ADHD",
+    "authors": "James R. Booth; Douglas D. Burman; Darren R. Gitelman; Marisa N. Lytle; Marsel M. Mesulam; Joel R. Meyer Jr.; Todd R. Parrish; Barbara Trommer",
+    "citations": [
+      "Lytle MN, Burman DD, & Booth JR (2021). Response inhibition and selective attention in adults and children with and without ADHD. OpenNeuro, doi:10.18112/openneuro.ds003500.",
+      "Booth JR, Burman DD, Meyer JR, Lei Z, Trommer BL, Davenport ND, Li W, Parrish TB, Gitelman DR, & Mesulam MM (2003). Neural development of selective attention and response inhibition. NeuroImage, 20(2), 737-751.",
+      "Booth JR, Burman DD, Meyer JR, Lei Z, Trommer BL, Davenport ND, Li W, Parrish TB, Gitelman DR, & Mesulam MM (2005). Larger deficits in brain networks for response inhibition than for visual selective attention in ADHD. J Child Psychol Psychiatry, 46(1), 94-111."
+    ],
+    "preprocessing": {
+      "source": "Open-fMIND (cbarbano/open-fmind, https://huggingface.co/datasets/cbarbano/open-fmind)",
+      "pipeline": "fMRIPrep 25.2.3 (quasiraw ROI timeseries, 0.0039 Hz DCT + z-score)",
+      "atlas": "Schaefer2018 100-parcel 17-Network MNI152 (MIT License)"
+    },
+    "condition_subset": "Selective Attention only (Feat19Sel & Conj19Sel; group-averaged aggregates, no individual subject identifiers or clinical/Go-NoGo runs)"
+  },
+  "cohorts": {
+    "train": {
+      "n_subjects": 18,
+      "n_runs_quasiraw": 106,
+      "fc_sel_spectrum": {
+        "r1_frac": 0.28306078256945744,
+        "eff_rank": 30.599189693325332
+      },
+      "r1_frac_run_mean": 0.32364806370198423,
+      "eff_rank_run_mean": 18.83691709446457,
+      "behavior": {
+        "Feat19Sel_single_acc": {
+          "mean": 0.9662309368191722,
+          "sem": 0.0046316708780180915,
+          "n": 102
+        },
+        "Feat19Sel_single_rt": {
+          "mean": 0.5623627450980393,
+          "sem": 0.009785711217103518,
+          "n": 102
+        },
+        "Feat19Sel_single_fp_rate": {
+          "mean": 0.021786492374727667,
+          "sem": 0.003458229333401637,
+          "n": 102
+        },
+        "Feat19Sel_single_fn_rate": {
+          "mean": 0.00980392156862745,
+          "sem": 0.0024854469246724945,
+          "n": 102
+        },
+        "Feat19Sel_array_acc": {
+          "mean": 0.9444444444444445,
+          "sem": 0.007184589301891569,
+          "n": 102
+        },
+        "Feat19Sel_array_rt": {
+          "mean": 0.6355450980392157,
+          "sem": 0.011847188765136487,
+          "n": 102
+        },
+        "Feat19Sel_array_fp_rate": {
+          "mean": 0.02287581699346405,
+          "sem": 0.0038784348035705418,
+          "n": 102
+        },
+        "Feat19Sel_array_fn_rate": {
+          "mean": 0.0261437908496732,
+          "sem": 0.003588649500690979,
+          "n": 102
+        },
+        "Conj19Sel_single_acc": {
+          "mean": 0.9583333333333334,
+          "sem": 0.004993952633474176,
+          "n": 108
+        },
+        "Conj19Sel_single_rt": {
+          "mean": 0.5995805555555556,
+          "sem": 0.010580175435215644,
+          "n": 108
+        },
+        "Conj19Sel_single_fp_rate": {
+          "mean": 0.020576131687242795,
+          "sem": 0.003220065391175874,
+          "n": 108
+        },
+        "Conj19Sel_single_fn_rate": {
+          "mean": 0.01800411522633745,
+          "sem": 0.003239409853418371,
+          "n": 108
+        },
+        "Conj19Sel_array_acc": {
+          "mean": 0.9537037037037038,
+          "sem": 0.00546818200243552,
+          "n": 108
+        },
+        "Conj19Sel_array_rt": {
+          "mean": 0.7908796296296295,
+          "sem": 0.011129485020880597,
+          "n": 108
+        },
+        "Conj19Sel_array_fp_rate": {
+          "mean": 0.01080246913580247,
+          "sem": 0.0023526102081639646,
+          "n": 108
+        },
+        "Conj19Sel_array_fn_rate": {
+          "mean": 0.030349794238683128,
+          "sem": 0.004203292466830903,
+          "n": 108
+        }
+      }
+    },
+    "test": {
+      "n_subjects": 8,
+      "n_runs_quasiraw": 48,
+      "fc_sel_spectrum": {
+        "r1_frac": 0.2129058539938976,
+        "eff_rank": 38.74230339113313
+      },
+      "r1_frac_run_mean": 0.23327896550652008,
+      "eff_rank_run_mean": 24.772370100021362,
+      "behavior": {
+        "Feat19Sel_single_acc": {
+          "mean": 0.9741602067183464,
+          "sem": 0.008442307174305462,
+          "n": 43
+        },
+        "Feat19Sel_single_rt": {
+          "mean": 0.572320930232558,
+          "sem": 0.02078609817447657,
+          "n": 43
+        },
+        "Feat19Sel_single_fp_rate": {
+          "mean": 0.014211886304909561,
+          "sem": 0.004866197474889886,
+          "n": 43
+        },
+        "Feat19Sel_single_fn_rate": {
+          "mean": 0.010335917312661497,
+          "sem": 0.004569997361833024,
+          "n": 43
+        },
+        "Feat19Sel_array_acc": {
+          "mean": 0.9563492063492063,
+          "sem": 0.008053744830357555,
+          "n": 42
+        },
+        "Feat19Sel_array_rt": {
+          "mean": 0.6239785714285715,
+          "sem": 0.02161342110958496,
+          "n": 42
+        },
+        "Feat19Sel_array_fp_rate": {
+          "mean": 0.013227513227513229,
+          "sem": 0.004102458928680721,
+          "n": 42
+        },
+        "Feat19Sel_array_fn_rate": {
+          "mean": 0.026455026455026457,
+          "sem": 0.005985532385086722,
+          "n": 42
+        },
+        "Conj19Sel_single_acc": {
+          "mean": 0.9586288416075649,
+          "sem": 0.008761103823195695,
+          "n": 47
+        },
+        "Conj19Sel_single_rt": {
+          "mean": 0.599504255319149,
+          "sem": 0.01695397624792431,
+          "n": 47
+        },
+        "Conj19Sel_single_fp_rate": {
+          "mean": 0.02364066193853428,
+          "sem": 0.005218292811815694,
+          "n": 47
+        },
+        "Conj19Sel_single_fn_rate": {
+          "mean": 0.01182033096926714,
+          "sem": 0.004709232382458269,
+          "n": 47
+        },
+        "Conj19Sel_array_acc": {
+          "mean": 0.9594907407407408,
+          "sem": 0.007805352240040583,
+          "n": 48
+        },
+        "Conj19Sel_array_rt": {
+          "mean": 0.7949541666666665,
+          "sem": 0.020528172748065558,
+          "n": 48
+        },
+        "Conj19Sel_array_fp_rate": {
+          "mean": 0.008101851851851851,
+          "sem": 0.00326937717142714,
+          "n": 48
+        },
+        "Conj19Sel_array_fn_rate": {
+          "mean": 0.03125,
+          "sem": 0.006103884001657693,
+          "n": 48
+        }
+      }
+    }
+  },
+  "noise_ceilings_train_vs_test": {
+    "fc_sel_pearson_r": 0.9155354139544399,
+    "fc_all_runs_pearson_r": 0.9385365785441743,
+    "arr_minus_sng_all_100_r": 0.9602712139809172,
+    "arr_minus_sng_nonvis_87_r": 0.8639439609235134,
+    "arr_minus_sng_vis_13_r": 0.9739955813400933,
+    "arr_minus_sng_exec_r": 0.898840836606163
+  }
+}
