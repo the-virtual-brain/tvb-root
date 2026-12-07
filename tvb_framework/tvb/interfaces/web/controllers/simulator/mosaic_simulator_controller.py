@@ -433,7 +433,7 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_fragment('mosaic_simulator_fragment')
     @context_selected
     @parse_positional_params
-    def load_burst(self, burst_id: int):
+    def load_burst(self, burst_id: int, **_data):
         burst_config = self.burst_service.load_burst_configuration(burst_id)
         if (
             burst_config is None

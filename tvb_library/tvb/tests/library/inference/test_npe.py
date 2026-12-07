@@ -413,6 +413,12 @@ def test_resolve_attn_token_shape_kwargs_edges():
     resolve_attn_token_shape_kwargs("AttnMAF", {"token_shape": (2, 3)}, arr_2d, kw_user)
     assert kw_user == {"n_tokens": 3}
 
+    # Malformed token_shape degrades gracefully to features_arr fallback
+    for bad_tok in ((None, 3), ("bad", 3)):
+        kw_bad = {}
+        resolve_attn_token_shape_kwargs("AttnMAF", {"token_shape": bad_tok}, arr_2d, kw_bad)
+        assert kw_bad == {"seq_len": 6, "token_dim": 1}
+
     # Non-AttnMAF estimators remain untouched
     kw_maf = {}
     resolve_attn_token_shape_kwargs("MAF", {"token_shape": (2, 3)}, arr_2d, kw_maf)

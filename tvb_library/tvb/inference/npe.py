@@ -1850,7 +1850,10 @@ def resolve_attn_token_shape_kwargs(
 
     tok_shape = (feature_config or {}).get("token_shape")
     if isinstance(tok_shape, (list, tuple)) and len(tok_shape) == 2:
-        sl, td = int(tok_shape[0]), int(tok_shape[1])
+        try:
+            sl, td = int(tok_shape[0]), int(tok_shape[1])
+        except (TypeError, ValueError):
+            sl, td = 0, 0
         if sl > 0 and td > 0:
             shape_ok = (
                 features_arr is None
