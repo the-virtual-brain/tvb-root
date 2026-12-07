@@ -17,6 +17,7 @@ layout(push_constant) uniform PC {
   uint dv;
   uint ks_or_K;    // mode 0: ks; mode 1: K
   uint flags;      // bit0: delta_rule, bit1: has_ds
+  uint s_K;        // total K per fixation for mode 0 s_out offset
 } pc;
 
 shared float sh_mat[8][64];
@@ -56,7 +57,7 @@ void main() {
 
   uint ks_start = (pc.mode == 0u) ? pc.ks_or_K : (pc.ks_or_K - 1u);
   uint ks_count = (pc.mode == 0u) ? 1u : pc.ks_or_K;
-  uint s_off_base = pc.ks_or_K * total_bnh;
+  uint s_off_base = ((pc.mode == 0u && pc.s_K > 0u) ? pc.s_K : pc.ks_or_K) * total_bnh;
 
   for (uint iter = 0u; iter < ks_count; ++iter) {
     uint ks = ks_start - iter;

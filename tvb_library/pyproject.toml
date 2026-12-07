@@ -179,6 +179,7 @@ exclude = [
     "**/backend/cpp/M1_MODEL_INVENTORY.md",
     "**/backend/cpp/M6_CHARACTERIZATION.md",
     "**/backend/cpp/parity_audit.md",
+    "**/schaefer100_hcp.npz",
 ]
 
 [tool.scikit-build.wheel]
@@ -214,6 +215,7 @@ exclude = [
     "tvb/simulator/backend/cpp/M1_MODEL_INVENTORY.md",
     "tvb/simulator/backend/cpp/M6_CHARACTERIZATION.md",
     "tvb/simulator/backend/cpp/parity_audit.md",
+    "tvb/simulator/active/vsearch/schaefer100_hcp.npz",
 ]
 # The compiled C++ extension targets the CPython 3.12 stable ABI
 # (nanobind stable ABI): one cp312-abi3 wheel serves CPython >= 3.12

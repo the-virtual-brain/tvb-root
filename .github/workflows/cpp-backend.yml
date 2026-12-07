@@ -139,12 +139,25 @@ jobs:
                             tvb/tests/library/simulator/backend/test_cpp_balloon_windkessel.py \
                             -q -p no:cacheprovider
 
+      - name: Run CT-MHSA and active visual search suites
+        working-directory: tvb_library
+        run: |
+          python -m pytest tvb/tests/library/simulator/backend/test_cpp_ct_mhsa.py \
+                            tvb/tests/library/simulator/backend/test_cpp_standalone_ir.py \
+                            tvb/tests/library/simulator/test_cpp_standalone_vsearch.py \
+                            tvb/tests/library/simulator/test_active_vsearch.py \
+                            tvb/tests/library/simulator/test_vsearch_parity_and_neuro.py \
+                            -q -p no:cacheprovider
+
       # Bounded smoke check of the public regional BW demo. The script is the
       # jupytext source of the paired notebook and carries its own assertions
       # (midpoint grids, complete windows, no incomplete tail, zero-drive rest,
       # finite regional response), so running it is the check.
       - name: Run the public regional Balloon-Windkessel demo
         run: python tvb_documentation/demos/cpp_balloon_windkessel.py
+
+      - name: Run the CT-MHSA active visual search inference demo
+        run: python tvb_documentation/demos/cpp_ct_mhsa_visual_search.py
 
       - name: Auto-rebuild smoke test (touch src/nb_ir.cpp, fresh import)
         working-directory: tvb_library
@@ -262,7 +275,7 @@ jobs:
 
           assert m.cpp_executor_supported() is True
           reg_models = m.ir.list_models()
-          assert len(reg_models) == 30, len(reg_models)
+          assert len(reg_models) == 31, len(reg_models)
 
           a = np.linspace(-1.0, 1.0, 257, dtype=np.float32)
           b = np.linspace(0.5, -0.75, 257, dtype=np.float32)
@@ -723,9 +736,11 @@ jobs:
           whl = glob.glob("pregen-wheels/tvb_library-*.whl")[0]
           os.makedirs("unpacked", exist_ok=True)
           with zipfile.ZipFile(whl) as zf:
-              so_members = [n for n in zf.namelist() if n.endswith(".so")]
-              assert so_members, "No .so found in pregen wheel"
-              so_path = zf.extract(so_members[0], "unpacked")
+              so_members = [n for n in zf.namelist() if n.endswith((".so", ".pyd"))]
+              assert so_members, "No compiled extension found in pregen wheel"
+              cpp_members = [n for n in so_members if os.path.basename(n).startswith("_cpp.")]
+              assert cpp_members, f"_cpp extension missing from wheel members: {so_members}"
+              so_path = zf.extract(cpp_members[0], "unpacked")
 
           spec = importlib.util.spec_from_file_location("_cpp", so_path)
           mod = importlib.util.module_from_spec(spec)
@@ -1147,7 +1162,7 @@ jobs:
           CIBW_CONFIG_SETTINGS: 'cmake.define.TVB_CPP_USE_PREGENERATED=ON'
           CIBW_TEST_REQUIRES: numpy
           CIBW_TEST_COMMAND: >-
-            python -c "import numpy as np; import tvb.simulator.backend.cpp._cpp as m; from tvb.datatypes.connectivity import Connectivity; from tvb.simulator import coupling, integrators, models, monitors; from tvb.simulator.simulator import Simulator; isa = m.active_isa(); print(m.__file__, isa); assert m.__file__.endswith(('.so', '.pyd')); assert isa in ('avx2', 'sse42', 'neon'), isa; assert m.cpp_executor_supported() is True; assert len(m.generic_model_table()) == 27; reg_names = {mi.name for mi in m.ir.list_models()}; assert len(reg_names) == 30, len(reg_names); assert {'MontbrioPazoRoxin', 'ZerlautAdaptationFirstOrder', 'ZerlautAdaptationSecondOrder', 'CerebellarMF'}.issubset(reg_names); info = m.ir.find_model_by_name('MontbrioPazoRoxin'); assert info is not None and int(info.id) >= 100; sn = m.ir.SubnetSpec(); sn.name = 'mpr'; sn.model_name = 'MontbrioPazoRoxin'; sn.n_nodes = 2; sn.n_modes = 1; sn.dt = 0.01; sn.integrator = m.ir.IntegratorKind.Heun; sn.params = np.tile(np.array([1.0, 1.0, -5.0, 15.0, 0.0, 0.5, 0.5], dtype=np.float32), 2); net = m.ir.NetworkSpec(); net.subnets = [sn]; net.projections = []; net.coupling_schedule = m.ir.CouplingStageMode.OncePerStep; net.profile = m.ir.ScientificProfile.ClassicCompat; compiled = m.ir.compile_network(net); ms = m.ir.MonitorSpec(); ms.kind = m.ir.MonitorKind.Raw; ms.scope = m.ir.MonitorScope.Local; ms.subnet_idx = 0; ms.sample_mode = m.ir.SampleMode.Point; ms.mode_reduction = m.ir.ModeReduction.Preserve; plan = m.ir.plan_monitors(compiled, [ms]); x0 = np.array([[[0.25], [0.4]], [[-0.8], [-0.4]]], dtype=np.float32); runner = m.ir.IrRunner(compiled, plan); runner.set_initial_state(0, x0); (t_arr, y_arr), = runner.run(20); assert y_arr.shape == (20, 2, 2, 1) and np.all(np.isfinite(y_arr)) and np.any(y_arr != 0.0); ov = m.ir.SweepOverrideSpec(); ov.target = m.ir.OverrideTarget.SubnetParam; ov.index = 0; ov.param_idx = 2; ov.values = np.linspace(-5.0, -3.25, 8, dtype=np.float32); cfg = m.ir.SweepConfig(); cfg.n_sweep = 8; cfg.width = 4; cfg.n_threads = 2; cfg.n_steps = 20; cfg.retain_traces = True; cfg.overrides = [ov]; cfg.initial_states = [x0.ravel()]; sres = m.ir.SweepRunner(compiled, plan, cfg).run(); t_sw, y_sw = sres.monitor_outputs[0]; assert y_sw.shape == (8, 20, 2, 2, 1) and np.all(np.isfinite(y_sw)); np.testing.assert_allclose(y_sw[0], y_arr, rtol=1e-5, atol=1e-5); assert not np.allclose(y_sw[0], y_sw[-1]); w = np.array([[0.0, 0.4, 0.2], [0.5, 0.0, 0.3], [0.2, 0.45, 0.0]], dtype=np.float64); tr = np.array([[0.0, 0.02, 0.04], [0.03, 0.0, 0.01], [0.02, 0.03, 0.0]], dtype=np.float64); conn = Connectivity(weights=w, tract_lengths=tr, speed=np.array([1.0]), centres=np.zeros((3, 3), dtype=np.float64), region_labels=np.array(['r0', 'r1', 'r2'])); conn.configure(); conn.set_idelays(0.01); h = int(conn.horizon); ic = np.zeros((h, 2, 3, 1), dtype=np.float64); ic[:, 0, :, 0] = np.array([0.2, 0.35, 0.45]); ic[:, 1, :, 0] = np.array([-0.8, -0.5, -0.3]); sim_a = Simulator(connectivity=conn, model=models.MontbrioPazoRoxin(variables_of_interest=('r', 'V')), coupling=coupling.Linear(a=np.array([0.05])), integrator=integrators.HeunDeterministic(dt=0.01), monitors=[monitors.Raw()], initial_conditions=ic.copy(), simulation_length=0.2, backend='auto').configure(); (ta, ya), = sim_a.run(n_steps=20); assert sim_a.last_run_diagnostics['executor'] == 'cpp', sim_a.last_run_diagnostics; sim_p = Simulator(connectivity=conn, model=models.MontbrioPazoRoxin(variables_of_interest=('r', 'V')), coupling=coupling.Linear(a=np.array([0.05])), integrator=integrators.HeunDeterministic(dt=0.01), monitors=[monitors.Raw()], initial_conditions=ic.copy(), simulation_length=0.2, backend='python').configure(); (tp, yp), = sim_p.run(n_steps=20); np.testing.assert_allclose(ta, tp, rtol=1e-6, atol=1e-6); np.testing.assert_allclose(ya, yp, rtol=1e-4, atol=1e-4); print('wheel smoke OK (30 models, IrRunner, SweepRunner W=4 x 2 threads, Simulator auto parity):', isa, y_sw.shape)"
+            python -c "import numpy as np; import tvb.simulator.backend.cpp._cpp as m; from tvb.datatypes.connectivity import Connectivity; from tvb.simulator import coupling, integrators, models, monitors; from tvb.simulator.simulator import Simulator; isa = m.active_isa(); print(m.__file__, isa); assert m.__file__.endswith(('.so', '.pyd')); assert isa in ('avx2', 'sse42', 'neon'), isa; assert m.cpp_executor_supported() is True; assert len(m.generic_model_table()) == 27; reg_names = {mi.name for mi in m.ir.list_models()}; assert len(reg_names) == 31, len(reg_names); assert {'MontbrioPazoRoxin', 'ZerlautAdaptationFirstOrder', 'ZerlautAdaptationSecondOrder', 'CerebellarMF', 'CorticoThalamicMHSA'}.issubset(reg_names); info = m.ir.find_model_by_name('MontbrioPazoRoxin'); assert info is not None and int(info.id) >= 100; sn = m.ir.SubnetSpec(); sn.name = 'mpr'; sn.model_name = 'MontbrioPazoRoxin'; sn.n_nodes = 2; sn.n_modes = 1; sn.dt = 0.01; sn.integrator = m.ir.IntegratorKind.Heun; sn.params = np.tile(np.array([1.0, 1.0, -5.0, 15.0, 0.0, 0.5, 0.5], dtype=np.float32), 2); net = m.ir.NetworkSpec(); net.subnets = [sn]; net.projections = []; net.coupling_schedule = m.ir.CouplingStageMode.OncePerStep; net.profile = m.ir.ScientificProfile.ClassicCompat; compiled = m.ir.compile_network(net); ms = m.ir.MonitorSpec(); ms.kind = m.ir.MonitorKind.Raw; ms.scope = m.ir.MonitorScope.Local; ms.subnet_idx = 0; ms.sample_mode = m.ir.SampleMode.Point; ms.mode_reduction = m.ir.ModeReduction.Preserve; plan = m.ir.plan_monitors(compiled, [ms]); x0 = np.array([[[0.25], [0.4]], [[-0.8], [-0.4]]], dtype=np.float32); runner = m.ir.IrRunner(compiled, plan); runner.set_initial_state(0, x0); (t_arr, y_arr), = runner.run(20); assert y_arr.shape == (20, 2, 2, 1) and np.all(np.isfinite(y_arr)) and np.any(y_arr != 0.0); ov = m.ir.SweepOverrideSpec(); ov.target = m.ir.OverrideTarget.SubnetParam; ov.index = 0; ov.param_idx = 2; ov.values = np.linspace(-5.0, -3.25, 8, dtype=np.float32); cfg = m.ir.SweepConfig(); cfg.n_sweep = 8; cfg.width = 4; cfg.n_threads = 2; cfg.n_steps = 20; cfg.retain_traces = True; cfg.overrides = [ov]; cfg.initial_states = [x0.ravel()]; sres = m.ir.SweepRunner(compiled, plan, cfg).run(); t_sw, y_sw = sres.monitor_outputs[0]; assert y_sw.shape == (8, 20, 2, 2, 1) and np.all(np.isfinite(y_sw)); np.testing.assert_allclose(y_sw[0], y_arr, rtol=1e-5, atol=1e-5); assert not np.allclose(y_sw[0], y_sw[-1]); w = np.array([[0.0, 0.4, 0.2], [0.5, 0.0, 0.3], [0.2, 0.45, 0.0]], dtype=np.float64); tr = np.array([[0.0, 0.02, 0.04], [0.03, 0.0, 0.01], [0.02, 0.03, 0.0]], dtype=np.float64); conn = Connectivity(weights=w, tract_lengths=tr, speed=np.array([1.0]), centres=np.zeros((3, 3), dtype=np.float64), region_labels=np.array(['r0', 'r1', 'r2'])); conn.configure(); conn.set_idelays(0.01); h = int(conn.horizon); ic = np.zeros((h, 2, 3, 1), dtype=np.float64); ic[:, 0, :, 0] = np.array([0.2, 0.35, 0.45]); ic[:, 1, :, 0] = np.array([-0.8, -0.5, -0.3]); sim_a = Simulator(connectivity=conn, model=models.MontbrioPazoRoxin(variables_of_interest=('r', 'V')), coupling=coupling.Linear(a=np.array([0.05])), integrator=integrators.HeunDeterministic(dt=0.01), monitors=[monitors.Raw()], initial_conditions=ic.copy(), simulation_length=0.2, backend='auto').configure(); (ta, ya), = sim_a.run(n_steps=20); assert sim_a.last_run_diagnostics['executor'] == 'cpp', sim_a.last_run_diagnostics; sim_p = Simulator(connectivity=conn, model=models.MontbrioPazoRoxin(variables_of_interest=('r', 'V')), coupling=coupling.Linear(a=np.array([0.05])), integrator=integrators.HeunDeterministic(dt=0.01), monitors=[monitors.Raw()], initial_conditions=ic.copy(), simulation_length=0.2, backend='python').configure(); (tp, yp), = sim_p.run(n_steps=20); np.testing.assert_allclose(ta, tp, rtol=1e-6, atol=1e-6); np.testing.assert_allclose(ya, yp, rtol=1e-4, atol=1e-4); print('wheel smoke OK (31 models, IrRunner, SweepRunner W=4 x 2 threads, Simulator auto parity):', isa, y_sw.shape)"
 
       - name: Clean unpacked sdist and verify clean directory
         run: |
@@ -1189,7 +1204,7 @@ jobs:
 
           assert sys.version_info[:2] == (3, 13), sys.version_info
           assert m.cpp_executor_supported() is True
-          assert len(m.ir.list_models()) == 30
+          assert len(m.ir.list_models()) == 31
           w = np.array([[0.0, 0.3], [0.4, 0.0]], dtype=np.float64)
           tr = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
           conn = Connectivity(

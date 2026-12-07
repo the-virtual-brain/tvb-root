@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -131,6 +131,16 @@ class CtMhsaIrSession:
         self.horizon = int(horizon)
         self._csr_indptr = np.ascontiguousarray(csr_indptr, dtype=np.int32)
         self._csr_indices = np.ascontiguousarray(csr_indices, dtype=np.int32)
+        if (
+            self._csr_indptr.ndim != 1
+            or self._csr_indptr.size != self.n_nodes + 1
+            or int(self._csr_indptr[0]) != 0
+            or bool(np.any(np.diff(self._csr_indptr) < 0))
+            or int(self._csr_indptr[-1]) != self._csr_indices.size
+        ):
+            raise ValueError(
+                "CtMhsaIrSession: invalid csr_indptr (must be 1D non-decreasing of length n_nodes + 1 starting at 0 and ending at nnz)"
+            )
         self._csr_rows = self._expand_csr_rows(self._csr_indptr)
         self._sess = mod.CtMhsaIrSession(
             backend=str(backend),
@@ -223,6 +233,7 @@ class CtMhsaIrSession:
             nets, monitors=[], profile=ir.ScientificProfile.MosaicLegacy, nstep=0
         )
         cnet = ir.compile_network(net_spec)
+        snspec = net_spec.subnets[0]
         csn = cnet.subnets[0]
 
         if csn.integrator != ir.IntegratorKind.Identity:
@@ -233,6 +244,30 @@ class CtMhsaIrSession:
         if csn.has_surface_map or csn.has_local_coupling or csn.n_modes != 1:
             raise NotImplementedError(
                 "Surface/local-coupling and multi-mode networks stay on _cpp."
+            )
+        if (
+            len(snspec.stimuli) > 0
+            or snspec.noise.kind != ir.NoiseKind.Disabled
+            or len(snspec.clamp_idx) > 0
+            or bool(np.any(np.isfinite(snspec.sv_lo)))
+            or bool(np.any(np.isfinite(snspec.sv_hi)))
+            or int(csn.n_int_svar) != int(csn.n_svar)
+        ):
+            raise NotImplementedError(
+                "Stimuli, stochastic noise, state bounds/clamping, and non-integrated "
+                "state variables execute on _cpp."
+            )
+        if (
+            int(sn.model.n_heads) < 1
+            or int(sn.model.d_k) < 1
+            or int(sn.model.d_k) > 64
+            or int(sn.model.d_v) < 1
+            or int(sn.model.d_v) > 64
+            or int(sn.model.d_model) < 1
+            or int(sn.model.d_model) > 128
+        ):
+            raise NotImplementedError(
+                "Dimensions d_k > 64, d_v > 64, or d_model > 128 execute on _cpp."
             )
 
         n_nodes = int(csn.n_nodes)
@@ -401,14 +436,27 @@ def init_visual_search_np(
 
     if getattr(hp, "bilateral_mode", False) and int(hp.mhsa.n_regions) < 76:
         raise ValueError(f"bilateral_mode requires n_regions >= 76, got {hp.mhsa.n_regions}")
+    if getattr(hp, "atlas_mode", "cocomac") == "schaefer100" and int(hp.mhsa.n_regions) < 100:
+        raise ValueError(f"atlas_mode='schaefer100' requires n_regions >= 100, got {hp.mhsa.n_regions}")
 
     if connectome_weights is None or connectome_lengths is None:
-        c_anat_np, lengths_np, _ = load_right_connectome(int(hp.mhsa.n_regions))
-        c_anat = np.asarray(c_anat_np, dtype=np.float32)
-        lengths = np.asarray(lengths_np, dtype=np.float32)
+        if getattr(hp, "atlas_mode", "cocomac") == "schaefer100":
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
+
+            c_anat_def, lengths_def, _, _ = load_schaefer100_connectome_np()
+        else:
+            c_anat_def, lengths_def, _ = load_right_connectome(int(hp.mhsa.n_regions))
+        c_anat = np.asarray(c_anat_def if connectome_weights is None else connectome_weights, dtype=np.float32)
+        lengths = np.asarray(lengths_def if connectome_lengths is None else connectome_lengths, dtype=np.float32)
     else:
         c_anat = np.asarray(connectome_weights, dtype=np.float32)
         lengths = np.asarray(connectome_lengths, dtype=np.float32)
+    N_exp = int(hp.mhsa.n_regions)
+    if c_anat.shape != (N_exp, N_exp) or lengths.shape != (N_exp, N_exp):
+        raise ValueError(
+            f"connectome_weights and connectome_lengths must have shape ({N_exp}, {N_exp}), "
+            f"got {c_anat.shape} and {lengths.shape}"
+        )
 
     rs = np.random.RandomState(int(seed))
 
@@ -438,6 +486,20 @@ def init_visual_search_np(
     W_K = _init_linear(prefix + (D, dk))
     W_V = _init_linear(prefix + (D, dv))
     W_Y = _init_linear(prefix + (dv, D))
+    if getattr(hp, "bilateral_mode", False) and getattr(hp, "symmetric_motor", False) and hp.mhsa.per_region_weights:
+        if getattr(hp, "atlas_mode", "cocomac") == "schaefer100":
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_mirror_np
+
+            mir_rh = load_schaefer100_mirror_np()[50:]
+            W_Q[50:] = W_Q[mir_rh]
+            W_K[50:] = W_K[mir_rh]
+            W_V[50:] = W_V[mir_rh]
+            W_Y[50:] = W_Y[mir_rh]
+        else:
+            W_Q[38:] = W_Q[:38]
+            W_K[38:] = W_K[:38]
+            W_V[38:] = W_V[:38]
+            W_Y[38:] = W_Y[:38]
     A_arr = np.asarray(make_apical_matrix(hp.mhsa.sigma_a, dk, H), dtype=np.float32)
 
     core_params = CTMHSAParams(
@@ -477,6 +539,8 @@ def init_visual_search_np(
     hm = 2 if getattr(hp, "bilateral_mode", False) else 1
     ha_w, ha_b = _dense(2 * hm * D, int(hp.n_classes), scale=0.1)
     hs_w, hs_b = _dense(hm * D, 2, scale=0.05)
+    if getattr(hp, "bilateral_mode", False) and getattr(hp, "symmetric_motor", False):
+        hs_w[D:] = np.stack([-hs_w[:D, 0], hs_w[:D, 1]], axis=-1)
     hv_w, hv_b = _dense(hm * D, 1, scale=0.1)
     cf_w, cf_b = _dense(D, c2, scale=0.2)
     cp_w, cp_b = _dense(D, int(hp.periph_channels), scale=0.2)
@@ -534,7 +598,9 @@ def _make_vsearch_cfg(
     gamma: float = 0.99,
     gae_lam: float = 0.95,
     grad_clip: float = 1.0,
+    target_present_prob: float = 1.0,
 ) -> Any:
+    from tvb.simulator.active.vsearch.agent import _get_bilateral_anchors
     from tvb.simulator.models.ct_mhsa import ACT_KIND_MAP
 
     mod = require_cpp_train()
@@ -551,6 +617,7 @@ def _make_vsearch_cfg(
     cfg.use_ln = bool(hp.mhsa.use_ln)
     cfg.per_region_weights = bool(hp.mhsa.per_region_weights)
     cfg.steps_per_token = int(hp.mhsa.steps_per_token)
+    cfg.image_size = int(getattr(hp, "image_size", 128))
     cfg.patch_size = int(hp.patch_size)
     cfg.periph_grid = int(hp.periph_grid)
     cfg.n_tasks = int(hp.n_tasks)
@@ -571,6 +638,29 @@ def _make_vsearch_cfg(
     cfg.freeze_conn = bool(getattr(hp, "freeze_conn", False))
     cfg.transient_precue = bool(getattr(hp, "cue_mode", "persistent") == "transient_precue")
     cfg.bilateral_mode = bool(getattr(hp, "bilateral_mode", False))
+    cfg.symmetric_motor = bool(getattr(hp, "symmetric_motor", False))
+    cfg.ior_suppression = float(getattr(hp, "ior_suppression", 0.0))
+    cfg.cortical_noise_std = float(getattr(hp, "cortical_noise_std", 0.0))
+    cfg.target_present_prob = float(target_present_prob)
+
+    anc = _get_bilateral_anchors(hp)
+    cfg.roi_r_v1 = int(anc["r_v1"])
+    cfg.roi_l_v1 = int(anc["l_v1"])
+    cfg.roi_r_pcip = int(anc["r_pcip"])
+    cfg.roi_l_pcip = int(anc["l_pcip"])
+    cfg.roi_r_pfc = int(anc["r_pfc"])
+    cfg.roi_l_pfc = int(anc["l_pfc"])
+    cfg.roi_r_fef = int(anc["r_fef"])
+    cfg.roi_l_fef = int(anc["l_fef"])
+    cfg.roi_r_tci = int(anc["r_tci"])
+    cfg.roi_l_tci = int(anc["l_tci"])
+    cfg.roi_r_cca = int(anc["r_cca"])
+    cfg.roi_l_cca = int(anc["l_cca"])
+    if "r_v2" in anc:
+        cfg.roi_r_v2 = int(anc["r_v2"])
+    if "l_v2" in anc:
+        cfg.roi_l_v2 = int(anc["l_v2"])
+
     cfg.kl_beta = float(kl_beta)
     cfg.info_reward = float(info_reward)
     cfg.foveate_reward = float(foveate_reward)
@@ -623,7 +713,24 @@ def _flat_dict_to_params(
             shape = np.asarray(t_arr).shape
             repl[f] = np.asarray(raw[f], dtype=np.float32).reshape(shape)
         elif f in raw:
-            repl[f] = np.asarray(raw[f], dtype=np.float32)
+            arr_raw = np.asarray(raw[f], dtype=np.float32)
+            D = int(getattr(template, "fovea_ln_gamma").size)
+            c2 = int(getattr(template, "fovea_conv2_b").size)
+            pc = int(getattr(template, "periph_conv_b").size)
+            hm_d2 = int(np.asarray(getattr(template, "head_answer_w")).shape[0])
+            fallback_shapes = {
+                "cue_fovea_w": (D, c2),
+                "cue_fovea_b": (c2,),
+                "cue_periph_w": (D, pc),
+                "cue_periph_b": (pc,),
+                "head_priority_w": (hm_d2, int(arr_raw.size) // max(1, hm_d2)),
+                "head_priority_b": (int(arr_raw.size),),
+            }
+            fb = fallback_shapes.get(f)
+            if fb is not None and int(np.prod(fb)) == int(arr_raw.size):
+                repl[f] = arr_raw.reshape(fb)
+            else:
+                repl[f] = arr_raw
         elif t_arr is not None and zero_missing:
             repl[f] = np.zeros(np.asarray(t_arr).shape, dtype=np.float32)
     return template._replace(**repl)
@@ -665,6 +772,8 @@ class CppVisualSearchTrainer:
         A_hdk = np.ascontiguousarray(params.core.A, dtype=np.float32)
 
         cfg = _make_vsearch_cfg(hp, **train_kwargs)
+        self._image_size = int(cfg.image_size)
+        self._last_seg_shape: Optional[Tuple[int, int, int]] = None
         self._trainer = mod.VisualSearchTrainer(
             cfg=cfg,
             backend=str(backend),
@@ -702,6 +811,255 @@ class CppVisualSearchTrainer:
     def get_params(self) -> Any:
         return _flat_dict_to_params(dict(self._trainer.get_params()), self._template_params)
 
+    def set_connectome_schedule(self, prior_new_mean: float, new_edge_scale: float) -> None:
+        pnm = float(prior_new_mean)
+        nes = float(new_edge_scale)
+        if not np.isfinite(pnm) or not np.isfinite(nes) or nes < 0.0:
+            raise ValueError(
+                f"set_connectome_schedule: require finite prior_new_mean and finite new_edge_scale >= 0, got {pnm}, {nes}"
+            )
+        self._trainer.set_connectome_schedule(pnm, nes)
+
+    def set_lesion_mask(self, mask_n: Optional[np.ndarray] = None) -> None:
+        if mask_n is None:
+            m = None
+        else:
+            m = np.ascontiguousarray(mask_n, dtype=np.float32)
+            if m.size != int(self.hp.mhsa.n_regions) or not bool(np.all(np.isfinite(m))) or bool(np.any((m < 0.0) | (m > 1.0))):
+                raise ValueError("set_lesion_mask: mask entries must be finite in [0, 1] with length n_regions")
+        self._trainer.set_lesion_mask(m)
+
+    def set_frozen_slots(self, names: Sequence[str]) -> None:
+        expanded: List[str] = []
+        for nm in names:
+            if nm == "core":
+                expanded.extend(
+                    ["core.W_Q", "core.W_K", "core.W_V", "core.W_Y", "core.ln_gamma", "core.ln_beta"]
+                )
+            else:
+                expanded.append(str(nm))
+        self._trainer.set_frozen_slots(expanded)
+
+    def zero_grad_accum(self) -> None:
+        self._trainer.zero_grad_accum()
+
+    def add_param_grad(self, name: str, grad: np.ndarray, scale: float = 1.0) -> None:
+        sc = float(scale)
+        if not np.isfinite(sc):
+            raise ValueError(f"add_param_grad: scale must be finite, got {sc}")
+        self._trainer.add_param_grad(
+            str(name), np.ascontiguousarray(grad, dtype=np.float32).ravel(), sc
+        )
+
+    def add_param_grads_tree(self, grads_tree: Any, scale: float = 1.0) -> None:
+        sc = float(scale)
+        if not np.isfinite(sc):
+            raise ValueError(f"add_param_grads_tree: scale must be finite, got {sc}")
+        flat = _params_to_flat_dict(grads_tree)
+        for name, arr in flat.items():
+            self._trainer.add_param_grad(name, arr, sc)
+
+    def scale_and_commit_last_bwd(self, scale: float = 1.0, max_norm: float = 0.0) -> float:
+        sc = float(scale)
+        mn = float(max_norm)
+        if not np.isfinite(sc) or not np.isfinite(mn) or mn < 0.0:
+            raise ValueError(
+                f"scale_and_commit_last_bwd: require finite scale and finite max_norm >= 0, got {sc}, {mn}"
+            )
+        return float(self._trainer.scale_and_commit_last_bwd(sc, mn))
+
+    def step_adam_from_accum(self, lr: float, adam_step: int) -> float:
+        lr_f = float(lr)
+        if not np.isfinite(lr_f) or lr_f < 0.0:
+            raise ValueError(f"step_adam_from_accum: lr must be finite and >= 0, got {lr_f}")
+        step_i = int(adam_step)
+        if step_i < 1:
+            raise ValueError(f"step_adam_from_accum: adam_step must be >= 1, got {step_i}")
+        return float(self._trainer.step_adam_from_accum(lr_f, step_i))
+
+    def get_accum_grads(self) -> Any:
+        return _flat_dict_to_params(
+            dict(self._trainer.get_accum_grads()), self._template_params, zero_missing=True
+        )
+
+    def _validate_images(self, imgs: np.ndarray, caller: str, *, allow_empty: bool = False) -> None:
+        if allow_empty and imgs.size == 0:
+            return
+        if imgs.ndim != 4 or imgs.shape[1:] != (self._image_size, self._image_size, 3):
+            raise ValueError(
+                f"{caller}: images must have shape (N, {self._image_size}, {self._image_size}, 3), got {imgs.shape}"
+            )
+
+    def forward_segments(
+        self,
+        images_nb: np.ndarray,
+        seg_img_idx: np.ndarray,
+        seg_pos: np.ndarray,
+        seg_task_ids: np.ndarray,
+        seg_vis: np.ndarray,
+        seg_cue_scale: np.ndarray,
+        seg_K: Optional[np.ndarray] = None,
+        eps_conn: Optional[np.ndarray] = None,
+        cort_noise: Optional[np.ndarray] = None,
+        want_traces: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]:
+        self._last_seg_shape = None
+        imgs = np.ascontiguousarray(images_nb, dtype=np.float32)
+        idx = np.ascontiguousarray(seg_img_idx, dtype=np.int32)
+        if idx.ndim != 2:
+            raise ValueError(f"forward_segments: seg_img_idx must be 2D (F, B), got {idx.shape}")
+        F, B = int(idx.shape[0]), int(idx.shape[1])
+        if F < 1 or B < 1:
+            raise ValueError(f"forward_segments: F and B must be >= 1, got {(F, B)}")
+        if np.any(idx < -1):
+            raise ValueError(f"forward_segments: min seg_img_idx {int(np.min(idx))} < -1")
+        if np.any(idx >= 0) and (imgs.ndim < 1 or int(np.max(idx)) >= int(imgs.shape[0])):
+            raise ValueError(
+                f"forward_segments: max seg_img_idx {int(np.max(idx))} out of bounds for {imgs.shape}"
+            )
+        self._validate_images(imgs, "forward_segments", allow_empty=not bool(np.any(idx >= 0)))
+
+        pos = np.ascontiguousarray(seg_pos, dtype=np.float32)
+        if pos.shape != (F, B, 2):
+            raise ValueError(f"forward_segments: seg_pos must have shape ({F}, {B}, 2), got {pos.shape}")
+        tids = np.ascontiguousarray(seg_task_ids, dtype=np.int32)
+        if tids.shape != (F, B):
+            raise ValueError(f"forward_segments: seg_task_ids must have shape ({F}, {B}), got {tids.shape}")
+        n_tasks = int(self.hp.n_tasks)
+        if bool(np.any((tids < 0) | (tids >= n_tasks))):
+            raise ValueError(f"forward_segments: seg_task_ids entries must be in [0, {n_tasks})")
+        GG = int(self.hp.periph_grid) ** 2
+        vis = np.ascontiguousarray(seg_vis, dtype=np.float32)
+        if vis.shape != (F, B, GG):
+            raise ValueError(f"forward_segments: seg_vis must have shape ({F}, {B}, {GG}), got {vis.shape}")
+
+        cue_arr = np.asarray(seg_cue_scale, dtype=np.float32)
+        if cue_arr.ndim == 0:
+            cues = np.full((F,), float(cue_arr), dtype=np.float32)
+        elif cue_arr.shape == (F,):
+            cues = np.ascontiguousarray(cue_arr, dtype=np.float32)
+        elif cue_arr.shape == (F, 1):
+            cues = np.ascontiguousarray(cue_arr[:, 0], dtype=np.float32)
+        elif cue_arr.shape == (1,):
+            cues = np.full((F,), float(cue_arr[0]), dtype=np.float32)
+        else:
+            raise ValueError(
+                f"forward_segments: seg_cue_scale must be scalar, (F,), or (F, 1) with F={F}, got {cue_arr.shape}"
+            )
+
+        if seg_K is None:
+            sk = None
+            T_tot = F * int(self.hp.mhsa.steps_per_token)
+        else:
+            sk = np.ascontiguousarray(seg_K, dtype=np.int32).ravel()
+            if sk.size != F:
+                raise ValueError(f"forward_segments: seg_K must have F={F} elements, got {sk.size}")
+            if bool(np.any(sk < 1)):
+                raise ValueError("forward_segments: seg_K entries must be >= 1")
+            T_tot = int(np.sum(sk))
+
+        N = int(self.hp.mhsa.n_regions)
+        D = int(self.hp.mhsa.d_model)
+        ec = self._validate_eps_conn(eps_conn, B, "forward_segments")
+
+        if cort_noise is None:
+            cn = None
+        else:
+            cn_arr = np.asarray(cort_noise, dtype=np.float32)
+            if cn_arr.shape != (T_tot, B, N, D):
+                raise ValueError(
+                    f"forward_segments: cort_noise must have shape ({T_tot}, {B}, {N}, {D}), got {cn_arr.shape}"
+                )
+            cn = np.ascontiguousarray(cn_arr, dtype=np.float32)
+        lo, sa, va, kl, xtr, ytr, strc = self._trainer.forward_segments(
+            imgs, idx, pos, tids, vis, cues, sk, ec, cn, bool(want_traces)
+        )
+        self._last_seg_shape = (F, B, T_tot)
+        return (
+            np.asarray(lo, dtype=np.float32),
+            np.asarray(sa, dtype=np.float32),
+            np.asarray(va, dtype=np.float32),
+            float(kl),
+            np.asarray(xtr, dtype=np.float32),
+            np.asarray(ytr, dtype=np.float32),
+            np.asarray(strc, dtype=np.float32),
+        )
+
+    def backward_segments(
+        self,
+        d_logits: Optional[np.ndarray] = None,
+        d_sacc: Optional[np.ndarray] = None,
+        d_values: Optional[np.ndarray] = None,
+        dx_tr: Optional[np.ndarray] = None,
+        dy_tr: Optional[np.ndarray] = None,
+        dsurp_tr: Optional[np.ndarray] = None,
+        kl_weight: float = 0.0,
+    ) -> Any:
+        if self._last_seg_shape is None:
+            raise RuntimeError("backward_segments: forward_segments must be called before backward_segments")
+        if not np.isfinite(float(kl_weight)):
+            raise ValueError(f"backward_segments: kl_weight must be finite, got {kl_weight}")
+        F, B, T_tot = self._last_seg_shape
+        N = int(self.hp.mhsa.n_regions)
+        D = int(self.hp.mhsa.d_model)
+        H = int(self.hp.mhsa.n_heads)
+        C = int(self.hp.n_classes)
+        sacc_dim = (int(self.hp.periph_grid) ** 2) if str(self.hp.action_mode) == "grid64" else 2
+
+        def _opt_chk(x: Optional[np.ndarray], exp_shape: Tuple[int, ...], name: str) -> Optional[np.ndarray]:
+            if x is None:
+                return None
+            arr = np.ascontiguousarray(x, dtype=np.float32)
+            if arr.shape != exp_shape:
+                raise ValueError(f"backward_segments: {name} expected shape {exp_shape}, got {arr.shape}")
+            return arr
+
+        raw = self._trainer.backward_segments(
+            _opt_chk(d_logits, (F, B, C), "d_logits"),
+            _opt_chk(d_sacc, (F, B, sacc_dim), "d_sacc"),
+            _opt_chk(d_values, (F, B), "d_values"),
+            _opt_chk(dx_tr, (T_tot, B, N, D), "dx_tr"),
+            _opt_chk(dy_tr, (T_tot, B, N, D), "dy_tr"),
+            _opt_chk(dsurp_tr, (T_tot, B, N, H), "dsurp_tr"),
+            float(kl_weight),
+        )
+        return _flat_dict_to_params(dict(raw), self._template_params, zero_missing=True)
+
+    def _validate_eps_conn(
+        self, eps_conn: Optional[np.ndarray], B: int, caller: str
+    ) -> Optional[np.ndarray]:
+        if eps_conn is None:
+            return None
+        N = int(self.hp.mhsa.n_regions)
+        ec_arr = np.asarray(eps_conn, dtype=np.float32)
+        if ec_arr.shape == (N, N):
+            return np.ascontiguousarray(
+                np.broadcast_to(ec_arr[None, :, :], (B, N, N)), dtype=np.float32
+            )
+        if ec_arr.shape == (B, N, N):
+            return np.ascontiguousarray(ec_arr, dtype=np.float32)
+        raise ValueError(
+            f"{caller}: eps_conn must have shape ({B}, {N}, {N}) or ({N}, {N}), got {ec_arr.shape}"
+        )
+
+    def _validate_tids(self, task_ids: np.ndarray, B: int, caller: str) -> np.ndarray:
+        tids = np.ascontiguousarray(task_ids, dtype=np.int32)
+        if tids.shape != (B,):
+            raise ValueError(f"{caller}: task_ids must have shape ({B},), got {tids.shape}")
+        n_tasks = int(self.hp.n_tasks)
+        if bool(np.any((tids < 0) | (tids >= n_tasks))):
+            raise ValueError(f"{caller}: task_ids entries must be in [0, {n_tasks})")
+        return tids
+
+    def _validate_labels(self, labels: np.ndarray, B: int, caller: str) -> np.ndarray:
+        lbls = np.ascontiguousarray(labels, dtype=np.int32)
+        if lbls.shape != (B,):
+            raise ValueError(f"{caller}: labels must have shape ({B},), got {lbls.shape}")
+        n_classes = int(self.hp.n_classes)
+        if bool(np.any((lbls < 0) | (lbls >= n_classes))):
+            raise ValueError(f"{caller}: labels entries must be in [0, {n_classes})")
+        return lbls
+
     def forward_passive(
         self,
         images: np.ndarray,
@@ -710,9 +1068,13 @@ class CppVisualSearchTrainer:
         eps_conn: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, float]:
         imgs = np.ascontiguousarray(images, dtype=np.float32)
-        tids = np.ascontiguousarray(task_ids, dtype=np.int32)
+        self._validate_images(imgs, "forward_passive")
+        B = int(imgs.shape[0])
+        tids = self._validate_tids(task_ids, B, "forward_passive")
         scans = np.ascontiguousarray(scanpaths, dtype=np.float32)
-        ec = None if eps_conn is None else np.ascontiguousarray(eps_conn, dtype=np.float32)
+        if scans.ndim != 3 or scans.shape[0] != B or scans.shape[1] < 2 or scans.shape[2] != 2:
+            raise ValueError(f"forward_passive: scanpaths must have shape ({B}, >=2, 2), got {scans.shape}")
+        ec = self._validate_eps_conn(eps_conn, B, "forward_passive")
         logits_bt, kl = self._trainer.forward_passive(imgs, tids, scans, ec)
         return np.asarray(logits_bt, dtype=np.float32), float(kl)
 
@@ -725,11 +1087,17 @@ class CppVisualSearchTrainer:
         eps_conn: Optional[np.ndarray] = None,
         kl_scale: float = 1.0,
     ) -> Tuple[float, Dict[str, Any], Any]:
+        if not np.isfinite(float(kl_scale)):
+            raise ValueError(f"passive_loss_and_grads: kl_scale must be finite, got {kl_scale}")
         imgs = np.ascontiguousarray(images, dtype=np.float32)
-        tids = np.ascontiguousarray(task_ids, dtype=np.int32)
-        lbls = np.ascontiguousarray(labels, dtype=np.int32)
+        self._validate_images(imgs, "passive_loss_and_grads")
+        B = int(imgs.shape[0])
+        tids = self._validate_tids(task_ids, B, "passive_loss_and_grads")
+        lbls = self._validate_labels(labels, B, "passive_loss_and_grads")
         scans = np.ascontiguousarray(scanpaths, dtype=np.float32)
-        ec = None if eps_conn is None else np.ascontiguousarray(eps_conn, dtype=np.float32)
+        if scans.ndim != 3 or scans.shape[0] != B or scans.shape[1] < 2 or scans.shape[2] != 2:
+            raise ValueError(f"passive_loss_and_grads: scanpaths must have shape ({B}, >=2, 2), got {scans.shape}")
+        ec = self._validate_eps_conn(eps_conn, B, "passive_loss_and_grads")
         raw = self._trainer.passive_loss_and_grads(imgs, tids, lbls, scans, ec, float(kl_scale))
         grads_tree = _flat_dict_to_params(
             dict(raw["grads"]), self._template_params, zero_missing=True
@@ -754,13 +1122,27 @@ class CppVisualSearchTrainer:
         min_log_std: float = -2.2,
         deterministic: bool = False,
     ) -> Tuple[float, Dict[str, Any], Any]:
+        if not np.isfinite(float(kl_scale)) or not np.isfinite(float(min_log_std)):
+            raise ValueError("active_loss_and_grads: kl_scale and min_log_std must be finite")
         imgs = np.ascontiguousarray(images, dtype=np.float32)
-        tids = np.ascontiguousarray(task_ids, dtype=np.int32)
-        lbls = np.ascontiguousarray(labels, dtype=np.int32)
+        self._validate_images(imgs, "active_loss_and_grads")
+        S = int(n_saccades)
+        if S < 1:
+            raise ValueError(f"active_loss_and_grads: n_saccades must be >= 1, got {n_saccades}")
+        B = int(imgs.shape[0])
+        tids = self._validate_tids(task_ids, B, "active_loss_and_grads")
+        lbls = self._validate_labels(labels, B, "active_loss_and_grads")
+        act_dim = 1 if str(self.hp.action_mode) == "grid64" else 2
         ea = np.ascontiguousarray(eps_actions, dtype=np.float32)
-        ec = None if eps_conn is None else np.ascontiguousarray(eps_conn, dtype=np.float32)
+        if act_dim == 1 and ea.shape == (B, S):
+            ea = ea[:, :, None]
+        elif ea.shape != (B, S, act_dim):
+            raise ValueError(
+                f"active_loss_and_grads: eps_actions must have shape ({B}, {S}, {act_dim}), got {ea.shape}"
+            )
+        ec = self._validate_eps_conn(eps_conn, B, "active_loss_and_grads")
         raw = self._trainer.active_loss_and_grads(
-            imgs, tids, lbls, int(n_saccades), ec, ea, float(kl_scale), float(min_log_std), bool(deterministic)
+            imgs, tids, lbls, S, ec, ea, float(kl_scale), float(min_log_std), bool(deterministic)
         )
         grads_tree = _flat_dict_to_params(
             dict(raw["grads"]), self._template_params, zero_missing=True
@@ -780,6 +1162,7 @@ class CppVisualSearchTrainer:
 
 def train_visual_search_cpp(
     *,
+    hp: Optional[Any] = None,
     train_steps: int = 3000,
     passive_warmup_steps: int = 1500,
     batch_size: int = 64,
@@ -803,6 +1186,16 @@ def train_visual_search_cpp(
     use_periph_radial: bool = False,
     timescale_mode: str = "uniform",
     cue_mode: str = "persistent",
+    n_classes: Optional[int] = None,
+    bilateral_mode: bool = False,
+    symmetric_motor: bool = False,
+    atlas_mode: str = "cocomac",
+    ior_suppression: float = 0.0,
+    cortical_noise_std: float = 0.0,
+    target_present_prob: float = 1.0,
+    connectome_weights: Optional[np.ndarray] = None,
+    connectome_lengths: Optional[np.ndarray] = None,
+    prior_new_mean: Optional[float] = None,
     seed: int = 42,
     checkpoint: Optional[str] = None,
     log_every: int = 100,
@@ -819,28 +1212,117 @@ def train_visual_search_cpp(
         default_visual_search_hp,
         load_checkpoint,
         load_right_connectome,
+        make_causal_lags_np,
         save_checkpoint,
         summarize_connectome_posterior,
     )
 
-    _, _, region_names = load_right_connectome(38)
+    raw_atlas = str(atlas_mode)
     if checkpoint is not None:
-        params, hp, lags, _ = load_checkpoint(checkpoint, as_jax=False)
-        if lags is None:
-            raise ValueError(f"Checkpoint {checkpoint!r} has lags=None")
+        params, hp, lags, ckpt_extra = load_checkpoint(checkpoint, as_jax=False)
+        eff_n_classes = int(hp.n_classes)
+        eff_bilat = bool(getattr(hp, "bilateral_mode", False))
+        eff_atlas = str(getattr(hp, "atlas_mode", "schaefer100" if int(hp.mhsa.n_regions) == 100 else raw_atlas))
+        if eff_atlas == "cocomac76":
+            eff_atlas = "cocomac"
     else:
-        hp = default_visual_search_hp(
-            coupling_g=coupling_g,
-            allow_new_pos_edges=bool(allow_new_pos_edges),
-            steps_per_token=steps_per_token,
-            action_mode=action_mode,
-            use_topdown_gain=bool(use_topdown_gain),
-            freeze_kv=bool(freeze_kv),
-            use_periph_radial=bool(use_periph_radial),
-            timescale_mode=timescale_mode,
-            cue_mode=cue_mode,
+        if raw_atlas not in ("cocomac", "cocomac76", "schaefer100"):
+            raise ValueError(f"Unknown atlas_mode: {raw_atlas!r} (expected 'cocomac', 'cocomac76', or 'schaefer100')")
+        eff_atlas = "cocomac" if raw_atlas == "cocomac76" else raw_atlas
+        eff_n_classes = int(n_classes) if n_classes is not None else (3 if float(target_present_prob) < 1.0 else 2)
+        eff_bilat = bool(bilateral_mode) or (raw_atlas in ("cocomac76", "schaefer100"))
+        ckpt_extra = None
+
+    eff_tpp = float(target_present_prob)
+    if checkpoint is not None:
+        saved_tpp = None
+        if isinstance(ckpt_extra, dict) and isinstance(ckpt_extra.get("args"), dict):
+            saved_tpp = ckpt_extra["args"].get("target_present_prob")
+        if saved_tpp is not None and eff_tpp == 1.0:
+            eff_tpp = float(saved_tpp)
+        elif eff_n_classes >= 3 and eff_tpp >= 1.0:
+            eff_tpp = 0.8
+
+    if checkpoint is not None:
+        exp_n = int(hp.mhsa.n_regions)
+        if connectome_weights is not None and np.asarray(connectome_weights).shape != (exp_n, exp_n):
+            raise ValueError(
+                f"connectome_weights must have shape ({exp_n}, {exp_n}), got {np.asarray(connectome_weights).shape}"
+            )
+        if connectome_lengths is not None and np.asarray(connectome_lengths).shape != (exp_n, exp_n):
+            raise ValueError(
+                f"connectome_lengths must have shape ({exp_n}, {exp_n}), got {np.asarray(connectome_lengths).shape}"
+            )
+
+    if connectome_weights is not None:
+        eff_n_regions = int(np.asarray(connectome_weights).shape[0])
+        if eff_atlas == "schaefer100" and eff_n_regions == 100:
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
+
+            c_anat_def, lengths_def, region_names, _ = load_schaefer100_connectome_np()
+        elif eff_n_regions in (38, 76):
+            c_anat_def, lengths_def, region_names = load_right_connectome(eff_n_regions)
+        else:
+            c_anat_def, lengths_def = None, None
+            region_names = [f"ROI_{i:03d}" for i in range(eff_n_regions)]
+    elif eff_atlas == "schaefer100":
+        from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
+
+        c_anat_def, lengths_def, region_names, _ = load_schaefer100_connectome_np()
+        eff_n_regions = 100
+    else:
+        eff_n_regions = int(hp.mhsa.n_regions) if hp is not None else (76 if eff_bilat else 38)
+        if eff_n_regions in (38, 76):
+            c_anat_def, lengths_def, region_names = load_right_connectome(eff_n_regions)
+        else:
+            c_anat_def, lengths_def = None, None
+            region_names = [f"ROI_{i:03d}" for i in range(eff_n_regions)]
+
+    if checkpoint is not None:
+        if lags is None:
+            if connectome_lengths is not None:
+                lags, _ = make_causal_lags_np(
+                    np.asarray(connectome_lengths, dtype=np.float32),
+                    dt=float(hp.mhsa.dt),
+                    v_c=float(hp.mhsa.v_c),
+                )
+            elif lengths_def is not None:
+                lags, _ = make_causal_lags_np(
+                    np.asarray(lengths_def, dtype=np.float32),
+                    dt=float(hp.mhsa.dt),
+                    v_c=float(hp.mhsa.v_c),
+                )
+            else:
+                lags = np.ones((eff_n_regions, eff_n_regions), dtype=np.int32)
+    else:
+        if hp is None:
+            hp_kwargs: Dict[str, Any] = dict(
+                n_regions=eff_n_regions,
+                n_classes=eff_n_classes,
+                coupling_g=coupling_g,
+                allow_new_pos_edges=bool(allow_new_pos_edges),
+                steps_per_token=steps_per_token,
+                action_mode=action_mode,
+                use_topdown_gain=bool(use_topdown_gain),
+                freeze_kv=bool(freeze_kv),
+                use_periph_radial=bool(use_periph_radial),
+                timescale_mode=timescale_mode,
+                cue_mode=cue_mode,
+                bilateral_mode=eff_bilat,
+                symmetric_motor=bool(symmetric_motor),
+                atlas_mode=eff_atlas,
+                ior_suppression=float(ior_suppression),
+                cortical_noise_std=float(cortical_noise_std),
+            )
+            if prior_new_mean is not None:
+                hp_kwargs["prior_new_mean"] = float(prior_new_mean)
+            hp = default_visual_search_hp(**hp_kwargs)
+        params, _, lags = init_visual_search_np(
+            hp,
+            seed=int(seed),
+            connectome_weights=connectome_weights,
+            connectome_lengths=connectome_lengths,
         )
-        params, _, lags = init_visual_search_np(hp, seed=int(seed))
 
     stages = [int(x.strip()) for x in curriculum.split(",") if x.strip()] if curriculum else [int(n_objects)]
     trainer = CppVisualSearchTrainer(
@@ -855,6 +1337,7 @@ def train_visual_search_cpp(
         term_reward=term_reward,
         step_cost=step_cost,
         ent_coef=ent_coef,
+        target_present_prob=eff_tpp,
     )
     if verbose:
         print(
@@ -977,6 +1460,13 @@ def train_visual_search_cpp(
             "use_periph_radial": bool(use_periph_radial),
             "timescale_mode": timescale_mode,
             "cue_mode": cue_mode,
+            "n_classes": eff_n_classes,
+            "bilateral_mode": eff_bilat,
+            "symmetric_motor": bool(symmetric_motor),
+            "atlas_mode": eff_atlas,
+            "ior_suppression": float(ior_suppression),
+            "cortical_noise_std": float(cortical_noise_std),
+            "target_present_prob": eff_tpp,
             "seed": int(seed),
         }
         ckpt_path = os.path.join(out_dir, "checkpoint.pkl")
@@ -987,10 +1477,10 @@ def train_visual_search_cpp(
             lags,
             extra={"args": train_args, "history": history},
         )
-        with open(os.path.join(out_dir, "history.json"), "w") as f:
+        with open(os.path.join(out_dir, "history.json"), "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
         post_summary = summarize_connectome_posterior(params_out, hp, region_names, top_k=10)
-        with open(os.path.join(out_dir, "connectome_posterior.json"), "w") as f:
+        with open(os.path.join(out_dir, "connectome_posterior.json"), "w", encoding="utf-8") as f:
             json.dump(post_summary, f, indent=2)
         if verbose:
             print(

@@ -38,6 +38,8 @@ from tvb.simulator.active.vsearch.agent import (
     NetworkState,
     VisualSearchHyperparameters,
     VisualSearchParams,
+    _get_bilateral_anchors,
+    _norm_vec_np,
     _precompute_lag_buckets,
     default_visual_search_hp,
     init_visual_search,
@@ -52,6 +54,7 @@ from tvb.simulator.active.vsearch.agent import (
     summarize_connectome_posterior,
 )
 from tvb.simulator.active.vsearch.data import make_batch_generator
+from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
 
 
 class TrainConfig(NamedTuple):
@@ -111,10 +114,13 @@ def make_rollout(
     deterministic: bool = False,
     deterministic_conn: Optional[bool] = None,
     lag_buckets: Optional[Tuple[Any, Any]] = None,
+    lesion_mask: Optional[Any] = None,
+    return_traces: bool = False,
 ):
     """Build JIT-friendly active rollout function over ``n_saccades`` + final fixation."""
     det_conn = deterministic if deterministic_conn is None else deterministic_conn
     is_precue = getattr(hp, "cue_mode", "persistent") == "transient_precue"
+    use_cort_noise = float(getattr(hp, "cortical_noise_std", 0.0)) > 0.0
 
     def rollout_fn(
         params: VisualSearchParams,
@@ -123,6 +129,8 @@ def make_rollout(
         images: Any,
         task_ids: Any,
         key: Optional[Any],
+        prior_new_mean_override: Optional[Any] = None,
+        new_edge_scale_override: Optional[Any] = None,
     ):
         import jax
         import jax.numpy as jnp
@@ -133,14 +141,31 @@ def make_rollout(
             else lag_buckets
         )
         B = images.shape[0]
-        if key is None:
+        has_key = key is not None
+        if not has_key:
             k_conn = None
             k_scan = jax.random.PRNGKey(0)
+            k_precue_noise = None
+            k_fin_noise = None
+        elif use_cort_noise:
+            if is_precue:
+                k_conn, k_precue_noise, k_scan, k_fin_noise = jax.random.split(key, 4)
+            else:
+                k_conn, k_scan, k_fin_noise = jax.random.split(key, 3)
+                k_precue_noise = None
         else:
             k_conn, k_scan = jax.random.split(key, 2)
+            k_precue_noise = None
+            k_fin_noise = None
 
         c_batch, kl_conn = sample_connectome_jax(
-            params, hp, k_conn, B, deterministic=det_conn
+            params,
+            hp,
+            k_conn,
+            B,
+            deterministic=det_conn,
+            prior_new_mean_override=prior_new_mean_override,
+            new_edge_scale_override=new_edge_scale_override,
         )
         pos_init = jnp.zeros((B, 2), dtype=jnp.float32)
         state_start = init_state
@@ -161,7 +186,10 @@ def make_rollout(
                 hp,
                 visited_mask=None,
                 cue_scale=1.0,
+                lesion_mask=lesion_mask,
+                return_traces=False,
                 lag_buckets=buckets,
+                noise_key=k_precue_noise,
             )
         cue_search = 0.0 if is_precue else 1.0
 
@@ -173,11 +201,23 @@ def make_rollout(
         gy, gx = jnp.meshgrid(coords_1d, coords_1d, indexing="ij")
         grid_xy_flat = jnp.stack([gx.ravel(), gy.ravel()], axis=-1)
         visited_init = jnp.zeros((B, hp.periph_grid, hp.periph_grid, 1), dtype=jnp.float32)
+        use_dorsal_ior = (float(getattr(hp, "ior_suppression", 0.0)) > 0.0) and (hp.action_mode == "delta")
+        if use_dorsal_ior:
+            ch16 = images.shape[1] // 16
+            cw16 = images.shape[2] // 16
+            g16_y = ((jnp.arange(16, dtype=jnp.float32) * ch16 + ch16 * 0.5) / float(images.shape[1])) * 2.0 - 1.0
+            g16_x = ((jnp.arange(16, dtype=jnp.float32) * cw16 + cw16 * 0.5) / float(images.shape[2])) * 2.0 - 1.0
+            gy16, gx16 = jnp.meshgrid(g16_y, g16_x, indexing="ij")
+            grid16_xy = jnp.stack([gx16.ravel(), gy16.ravel()], axis=-1)
+            sal16_base = jnp.mean(jnp.sum(images.reshape(B, 16, ch16, 16, cw16, 3), axis=-1), axis=(2, 4))
+            vis16_init = jnp.zeros((B, 16, 16), dtype=jnp.float32)
+        else:
+            vis16_init = jnp.zeros((B, 1, 1), dtype=jnp.float32)
         log_std = jnp.clip(params.saccade_log_std, -2.2, -0.5)
         std = jnp.exp(log_std)
 
         def step_body(carry, _step_idx):
-            state, pos, visited, k = carry
+            state, pos, visited, vis16, k = carry
             cur_foot = jnp.exp(
                 -12.0
                 * (
@@ -186,8 +226,23 @@ def make_rollout(
                 )
             )
             visited_now = jax.lax.stop_gradient(jnp.maximum(visited, cur_foot))
+            if use_dorsal_ior:
+                foot16 = jnp.exp(
+                    -10.0
+                    * (
+                        (gx16[None, :, :] - pos[:, 0, None, None]) ** 2
+                        + (gy16[None, :, :] - pos[:, 1, None, None]) ** 2
+                    )
+                )
+                vis16_now = jax.lax.stop_gradient(jnp.maximum(vis16, foot16))
+            else:
+                vis16_now = vis16
             patches = jax_extract_patches(images, pos, hp.patch_size)
-            new_state, (logits, mu, value, surprise) = jax_agent_step(
+            if has_key and use_cort_noise:
+                k, k_step_noise = jax.random.split(k)
+            else:
+                k_step_noise = None
+            step_res = jax_agent_step(
                 params,
                 state,
                 images,
@@ -199,20 +254,49 @@ def make_rollout(
                 hp,
                 visited_mask=visited_now,
                 cue_scale=cue_search,
+                lesion_mask=lesion_mask,
+                return_traces=return_traces,
                 lag_buckets=buckets,
+                noise_key=k_step_noise,
             )
+            if return_traces:
+                new_state, (logits, mu, value, surprise), (x_tr, y_tr) = step_res
+            else:
+                new_state, (logits, mu, value, surprise) = step_res
 
             if hp.action_mode == "delta":
-                if deterministic:
-                    action = mu
-                    log_prob = jnp.zeros((B,), dtype=jnp.float32)
+                if use_dorsal_ior:
+                    fef_bias = 1.0 + 0.25 * jnp.tanh(
+                        mu[:, 0, None, None] * gx16[None, :, :] + mu[:, 1, None, None] * gy16[None, :, :]
+                    )
+                    pri_map = sal16_base * jnp.maximum(1.0 - float(hp.ior_suppression) * vis16_now, 0.02) * fef_bias
+                    pri_flat = pri_map.reshape(B, -1)
+                    p_max = jnp.max(pri_flat, axis=-1, keepdims=True)
+                    w_peak = jnp.exp((pri_flat - p_max) / 0.008) * (pri_flat > 1e-4).astype(jnp.float32)
+                    w_sum = jnp.sum(w_peak, axis=-1, keepdims=True)
+                    peak_xy = jnp.where(w_sum > 1e-6, (w_peak @ grid16_xy) / (w_sum + 1e-8), pos)
+                    if deterministic:
+                        next_pos = jax.lax.stop_gradient(jnp.clip(peak_xy, -0.75, 0.75))
+                        action = jax.lax.stop_gradient(next_pos - pos)
+                        log_prob = jnp.zeros((B,), dtype=jnp.float32)
+                    else:
+                        k, k_eps = jax.random.split(k)
+                        eps = jax.random.normal(k_eps, shape=mu.shape)
+                        next_pos = jax.lax.stop_gradient(jnp.clip(peak_xy + 0.03 * eps, -0.75, 0.75))
+                        action = jax.lax.stop_gradient(next_pos - pos)
+                        log_prob = gaussian_log_prob(action, mu, log_std)
+                    mu_out = mu
                 else:
-                    k, k_eps = jax.random.split(k)
-                    eps = jax.random.normal(k_eps, shape=mu.shape)
-                    action = jax.lax.stop_gradient(mu + std[None, :] * eps)
-                    log_prob = gaussian_log_prob(action, mu, log_std)
-                next_pos = jax.lax.stop_gradient(jnp.clip(pos + action, -0.75, 0.75))
-                mu_out = mu
+                    if deterministic:
+                        action = mu
+                        log_prob = jnp.zeros((B,), dtype=jnp.float32)
+                    else:
+                        k, k_eps = jax.random.split(k)
+                        eps = jax.random.normal(k_eps, shape=mu.shape)
+                        action = jax.lax.stop_gradient(mu + std[None, :] * eps)
+                        log_prob = gaussian_log_prob(action, mu, log_std)
+                    next_pos = jax.lax.stop_gradient(jnp.clip(pos + action, -0.75, 0.75))
+                    mu_out = mu
             elif hp.action_mode == "tanh_abs":
                 if deterministic:
                     squashed = jnp.tanh(mu)
@@ -245,14 +329,18 @@ def make_rollout(
             else:
                 raise ValueError(f"Unknown action_mode: {hp.action_mode!r}")
 
-            return (new_state, next_pos, visited_now, k), (
-                logits, mu_out, action, pos, log_prob, value, surprise
-            )
+            base_out = (logits, mu_out, action, pos, log_prob, value, surprise)
+            if return_traces:
+                return (new_state, next_pos, visited_now, vis16_now, k), base_out + (x_tr, y_tr)
+            return (new_state, next_pos, visited_now, vis16_now, k), base_out
 
-        (state_T, pos_T, visited_end, _), scan_out = jax.lax.scan(
-            step_body, (state_start, pos_init, visited_init, k_scan), jnp.arange(n_saccades)
+        (state_T, pos_T, visited_end, _, _), scan_seq = jax.lax.scan(
+            step_body, (state_start, pos_init, visited_init, vis16_init, k_scan), jnp.arange(n_saccades)
         )
-        logits_seq, mu_seq, actions_seq, pos_seq, log_probs_seq, values_seq, surprise_seq = scan_out
+        if return_traces:
+            logits_seq, mu_seq, actions_seq, pos_seq, log_probs_seq, values_seq, surprise_seq, x_tr_seq, y_tr_seq = scan_seq
+        else:
+            logits_seq, mu_seq, actions_seq, pos_seq, log_probs_seq, values_seq, surprise_seq = scan_seq
 
         foot_T = jnp.exp(
             -12.0
@@ -263,7 +351,7 @@ def make_rollout(
         )
         visited_T = jax.lax.stop_gradient(jnp.maximum(visited_end, foot_T))
         patches_T = jax_extract_patches(images, pos_T, hp.patch_size)
-        _, (logits_T, _, value_T, surprise_T) = jax_agent_step(
+        fin_res = jax_agent_step(
             params,
             state_T,
             images,
@@ -275,8 +363,15 @@ def make_rollout(
             hp,
             visited_mask=visited_T,
             cue_scale=cue_search,
+            lesion_mask=lesion_mask,
+            return_traces=return_traces,
             lag_buckets=buckets,
+            noise_key=k_fin_noise,
         )
+        if return_traces:
+            _, (logits_T, _, value_T, surprise_T), (x_tr_T, y_tr_T) = fin_res
+        else:
+            _, (logits_T, _, value_T, surprise_T) = fin_res
 
         logits_seq = jnp.transpose(logits_seq, (1, 0, 2))
         mu_seq = jnp.transpose(mu_seq, (1, 0, 2))
@@ -290,7 +385,14 @@ def make_rollout(
         pos_all = jnp.concatenate([pos_seq, pos_T[:, None, :]], axis=1)
         values_all = jnp.concatenate([values_seq, value_T[:, None]], axis=1)
         surprise_all = jnp.concatenate([surprise_seq, surprise_T[:, None, :, :, :]], axis=1)
-        return logits_all, mu_seq, actions_seq, pos_all, log_probs_seq, values_all, surprise_all, kl_conn
+        out = (logits_all, mu_seq, actions_seq, pos_all, log_probs_seq, values_all, surprise_all, kl_conn)
+        if return_traces:
+            x_tr_seq = jnp.transpose(x_tr_seq, (1, 0, 2, 3, 4))
+            y_tr_seq = jnp.transpose(y_tr_seq, (1, 0, 2, 3, 4))
+            x_all = jnp.concatenate([x_tr_seq, x_tr_T[:, None, :, :, :]], axis=1)
+            y_all = jnp.concatenate([y_tr_seq, y_tr_T[:, None, :, :, :]], axis=1)
+            return out + (x_all, y_all)
+        return out
 
     return rollout_fn
 
@@ -299,9 +401,13 @@ def make_passive_rollout(
     hp: VisualSearchHyperparameters,
     deterministic_conn: bool = False,
     lag_buckets: Optional[Tuple[Any, Any]] = None,
+    lesion_mask: Optional[Any] = None,
+    return_traces: bool = False,
+    return_saccades: bool = False,
 ):
     """Build Stage-1 forced-scanpath passive rollout over ``scanpaths (B, T+1, 2)``."""
     is_precue = getattr(hp, "cue_mode", "persistent") == "transient_precue"
+    use_cort_noise = float(getattr(hp, "cortical_noise_std", 0.0)) > 0.0
 
     def passive_rollout_fn(
         params: VisualSearchParams,
@@ -311,6 +417,7 @@ def make_passive_rollout(
         task_ids: Any,
         scanpaths: Any,
         key: Optional[Any],
+        prior_new_mean_override: Optional[Any] = None,
     ):
         import jax
         import jax.numpy as jnp
@@ -321,8 +428,30 @@ def make_passive_rollout(
             else lag_buckets
         )
         B = images.shape[0]
+        if key is None:
+            k_conn = None
+            k_precue_noise = None
+            k_scan_noise = jax.random.PRNGKey(0)
+            k_fin_noise = None
+        elif use_cort_noise:
+            if is_precue:
+                k_conn, k_precue_noise, k_scan_noise, k_fin_noise = jax.random.split(key, 4)
+            else:
+                k_conn, k_scan_noise, k_fin_noise = jax.random.split(key, 3)
+                k_precue_noise = None
+        else:
+            k_conn = key
+            k_precue_noise = None
+            k_scan_noise = jax.random.PRNGKey(0)
+            k_fin_noise = None
+
         c_batch, kl_conn = sample_connectome_jax(
-            params, hp, key, B, deterministic=deterministic_conn
+            params,
+            hp,
+            k_conn,
+            B,
+            deterministic=deterministic_conn,
+            prior_new_mean_override=prior_new_mean_override,
         )
         state_start = init_state
         if is_precue:
@@ -343,7 +472,10 @@ def make_passive_rollout(
                 hp,
                 visited_mask=None,
                 cue_scale=1.0,
+                lesion_mask=lesion_mask,
+                return_traces=False,
                 lag_buckets=buckets,
+                noise_key=k_precue_noise,
             )
         cue_search = 0.0 if is_precue else 1.0
 
@@ -355,8 +487,9 @@ def make_passive_rollout(
         gy, gx = jnp.meshgrid(coords_1d, coords_1d, indexing="ij")
         visited_init = jnp.zeros((B, hp.periph_grid, hp.periph_grid, 1), dtype=jnp.float32)
 
-        def step_body(carry, pos_t):
-            state, visited = carry
+        def step_body(carry, step_in):
+            state, visited, k_n = carry
+            pos_t = step_in
             cur_foot = jnp.exp(
                 -12.0
                 * (
@@ -366,7 +499,12 @@ def make_passive_rollout(
             )
             visited_now = jax.lax.stop_gradient(jnp.maximum(visited, cur_foot))
             patches = jax_extract_patches(images, pos_t, hp.patch_size)
-            new_state, (logits, _, _, _) = jax_agent_step(
+            if use_cort_noise and key is not None:
+                k_n_next, k_step_noise = jax.random.split(k_n)
+            else:
+                k_n_next = k_n
+                k_step_noise = None
+            step_res = jax_agent_step(
                 params,
                 state,
                 images,
@@ -378,14 +516,39 @@ def make_passive_rollout(
                 hp,
                 visited_mask=visited_now,
                 cue_scale=cue_search,
+                lesion_mask=lesion_mask,
+                return_traces=return_traces,
                 lag_buckets=buckets,
+                noise_key=k_step_noise,
             )
-            return (new_state, visited_now), logits
+            if return_traces:
+                new_state, (logits, sac_out, _, surprise), (x_tr, y_tr) = step_res
+                if return_saccades:
+                    return (new_state, visited_now, k_n_next), (logits, surprise, x_tr, y_tr, sac_out)
+                return (new_state, visited_now, k_n_next), (logits, surprise, x_tr, y_tr)
+            new_state, (logits, sac_out, _, _) = step_res
+            if return_saccades:
+                return (new_state, visited_now, k_n_next), (logits, sac_out)
+            return (new_state, visited_now, k_n_next), logits
 
         scan_prefix = jnp.transpose(scanpaths[:, :-1, :], (1, 0, 2))
-        (state_T, visited_end), logits_seq = jax.lax.scan(
-            step_body, (state_start, visited_init), scan_prefix
+        (state_T, visited_end, _), scan_out = jax.lax.scan(
+            step_body, (state_start, visited_init, k_scan_noise), scan_prefix
         )
+        sac_seq = None
+        if return_traces:
+            if return_saccades:
+                logits_seq, surprise_seq, x_tr_seq, y_tr_seq, sac_seq = scan_out
+                sac_seq = jnp.transpose(sac_seq, (1, 0, 2))
+            else:
+                logits_seq, surprise_seq, x_tr_seq, y_tr_seq = scan_out
+        else:
+            if return_saccades:
+                logits_seq, sac_seq = scan_out
+                sac_seq = jnp.transpose(sac_seq, (1, 0, 2))
+            else:
+                logits_seq = scan_out
+
         pos_T = scanpaths[:, -1, :]
         foot_T = jnp.exp(
             -12.0
@@ -396,7 +559,7 @@ def make_passive_rollout(
         )
         visited_T = jax.lax.stop_gradient(jnp.maximum(visited_end, foot_T))
         patches_T = jax_extract_patches(images, pos_T, hp.patch_size)
-        _, (logits_T, _, _, _) = jax_agent_step(
+        fin_res = jax_agent_step(
             params,
             state_T,
             images,
@@ -408,13 +571,236 @@ def make_passive_rollout(
             hp,
             visited_mask=visited_T,
             cue_scale=cue_search,
+            lesion_mask=lesion_mask,
+            return_traces=return_traces,
             lag_buckets=buckets,
+            noise_key=k_fin_noise,
         )
+        if return_traces:
+            _, (logits_T, _, _, surprise_T), (x_tr_T, y_tr_T) = fin_res
+            logits_all = jnp.concatenate([jnp.transpose(logits_seq, (1, 0, 2)), logits_T[:, None, :]], axis=1)
+            surprise_all = jnp.concatenate(
+                [jnp.transpose(surprise_seq, (1, 0, 2, 3, 4)), surprise_T[:, None, :, :, :]], axis=1
+            )
+            x_all = jnp.concatenate(
+                [jnp.transpose(x_tr_seq, (1, 0, 2, 3, 4)), x_tr_T[:, None, :, :, :]], axis=1
+            )
+            y_all = jnp.concatenate(
+                [jnp.transpose(y_tr_seq, (1, 0, 2, 3, 4)), y_tr_T[:, None, :, :, :]], axis=1
+            )
+            if return_saccades:
+                return logits_all, kl_conn, surprise_all, x_all, y_all, sac_seq
+            return logits_all, kl_conn, surprise_all, x_all, y_all
+
+        _, (logits_T, _, _, _) = fin_res
         logits_seq = jnp.transpose(logits_seq, (1, 0, 2))
         logits_all = jnp.concatenate([logits_seq, logits_T[:, None, :]], axis=1)
+        if return_saccades:
+            return logits_all, kl_conn, sac_seq
         return logits_all, kl_conn
 
     return passive_rollout_fn
+
+
+def _readout_step_logits(
+    params: VisualSearchParams, hp: VisualSearchHyperparameters, y_steps: Any
+) -> Any:
+    """Apply cortical TCI+PFCDL answer readout across micro-steps ``(B, K, N, D) -> (B, K, C)``."""
+    anc = _get_bilateral_anchors(hp)
+    use_jax = type(y_steps).__module__.startswith("jax")
+    if use_jax:
+        import jax.numpy as jnp
+
+        def _nv(v):
+            return (v - jnp.mean(v, axis=-1, keepdims=True)) / jnp.sqrt(jnp.var(v, axis=-1, keepdims=True) + 1e-5)
+
+        if getattr(hp, "bilateral_mode", False):
+            tci_act = jnp.concatenate([_nv(y_steps[:, :, anc["r_tci"], :]), _nv(y_steps[:, :, anc["l_tci"], :])], axis=-1)
+            pfc_act = jnp.concatenate([_nv(y_steps[:, :, anc["r_pfc"], :]), _nv(y_steps[:, :, anc["l_pfc"], :])], axis=-1)
+        else:
+            tci_act = _nv(y_steps[:, :, anc["r_tci"], :])
+            pfc_act = _nv(y_steps[:, :, anc["r_pfc"], :])
+        ans_act = jnp.concatenate([tci_act, pfc_act], axis=-1)
+        return ans_act @ params.head_answer_w + params.head_answer_b
+
+    y_np = onp.asarray(y_steps, dtype=onp.float32)
+    if getattr(hp, "bilateral_mode", False):
+        tci_act = onp.concatenate(
+            [_norm_vec_np(y_np[:, :, anc["r_tci"], :]), _norm_vec_np(y_np[:, :, anc["l_tci"], :])], axis=-1
+        )
+        pfc_act = onp.concatenate(
+            [_norm_vec_np(y_np[:, :, anc["r_pfc"], :]), _norm_vec_np(y_np[:, :, anc["l_pfc"], :])], axis=-1
+        )
+    else:
+        tci_act = _norm_vec_np(y_np[:, :, anc["r_tci"], :])
+        pfc_act = _norm_vec_np(y_np[:, :, anc["r_pfc"], :])
+    ans_act = onp.concatenate([tci_act, pfc_act], axis=-1)
+    return ans_act @ onp.asarray(params.head_answer_w, dtype=onp.float32) + onp.asarray(params.head_answer_b, dtype=onp.float32)
+
+
+def make_stream_rollout(
+    hp: VisualSearchHyperparameters,
+    post_blank_steps: int = 0,
+    deterministic_conn: bool = False,
+    lag_buckets: Optional[Tuple[Any, Any]] = None,
+    lesion_mask: Optional[Any] = None,
+    return_traces: bool = False,
+    reset_each_trial: bool = False,
+):
+    """Build JIT-friendly continuous multi-trial foveal stream rollout over ``(B, L_seq, H, W, 3)``."""
+    hp_post = (
+        hp._replace(mhsa=hp.mhsa._replace(steps_per_token=post_blank_steps))
+        if post_blank_steps > 0
+        else None
+    )
+
+    def stream_rollout_fn(
+        params: VisualSearchParams,
+        init_state: NetworkState,
+        lags: Optional[Any],
+        images_seq: Any,
+        task_ids_seq: Any,
+        key: Optional[Any] = None,
+        cue_scale: Any = 1.0,
+        prior_new_mean_override: Optional[Any] = None,
+        new_edge_scale_override: Optional[Any] = None,
+    ):
+        import jax
+        import jax.numpy as jnp
+
+        buckets = (
+            _precompute_lag_buckets(lags)
+            if (lag_buckets is None and lags is not None)
+            else lag_buckets
+        )
+        B, L_seq = images_seq.shape[0], images_seq.shape[1]
+        init_b = init_state if init_state.M.shape[0] == B else make_fresh_state(init_state, B)
+        if key is None:
+            k_conn = None
+            k_trials = None
+        else:
+            k_conn, k_seq = jax.random.split(key, 2)
+            k_trials = jax.random.split(k_seq, L_seq)
+
+        c_batch, kl_conn = sample_connectome_jax(
+            params,
+            hp,
+            k_conn,
+            B,
+            deterministic=deterministic_conn,
+            prior_new_mean_override=prior_new_mean_override,
+            new_edge_scale_override=new_edge_scale_override,
+        )
+        pos0 = jnp.zeros((B, 2), dtype=jnp.float32)
+        visited_zero = jnp.zeros((B, hp.periph_grid, hp.periph_grid, 1), dtype=jnp.float32)
+        if post_blank_steps > 0:
+            blank_imgs = jnp.zeros_like(images_seq[:, 0])
+            blank_patches = jnp.zeros(
+                (B, hp.patch_size, hp.patch_size, images_seq.shape[-1]), dtype=jnp.float32
+            )
+        else:
+            blank_imgs = None
+            blank_patches = None
+
+        tids_seq = (
+            jnp.broadcast_to(task_ids_seq[:, None], (B, L_seq))
+            if task_ids_seq.ndim == 1
+            else task_ids_seq
+        )
+
+        def step_body(state, xs):
+            if k_trials is not None:
+                imgs_t, tids_t, k_step = xs
+            else:
+                imgs_t, tids_t = xs
+                k_step = None
+            state_in = init_b if reset_each_trial else state
+            patches_t = jax_extract_patches(imgs_t, pos0, hp.patch_size)
+            if k_step is not None and post_blank_steps > 0:
+                k_stim, k_blank = jax.random.split(k_step, 2)
+            else:
+                k_stim, k_blank = k_step, None
+
+            st1, (logits1, _, value1, surp1), (x1, y1) = jax_agent_step(
+                params,
+                state_in,
+                imgs_t,
+                patches_t,
+                pos0,
+                tids_t,
+                c_batch,
+                lags,
+                hp,
+                visited_mask=visited_zero,
+                cue_scale=cue_scale,
+                lesion_mask=lesion_mask,
+                return_traces=True,
+                lag_buckets=buckets,
+                noise_key=k_stim,
+            )
+            if post_blank_steps > 0:
+                st2, (logits2, _, value2, surp2), (x2, y2) = jax_agent_step(
+                    params,
+                    st1,
+                    blank_imgs,
+                    blank_patches,
+                    pos0,
+                    tids_t,
+                    c_batch,
+                    lags,
+                    hp_post,
+                    visited_mask=visited_zero,
+                    cue_scale=cue_scale,
+                    lesion_mask=lesion_mask,
+                    return_traces=True,
+                    lag_buckets=buckets,
+                    noise_key=k_blank,
+                )
+                state_out = st2
+                logits_t = logits2
+                value_t = value2
+                surp_t = jnp.concatenate([surp1, surp2], axis=1)
+                x_t = jnp.concatenate([x1, x2], axis=1)
+                y_t = jnp.concatenate([y1, y2], axis=1)
+            else:
+                state_out = st1
+                logits_t = logits1
+                value_t = value1
+                surp_t = surp1
+                x_t = x1
+                y_t = y1
+
+            step_logits_t = _readout_step_logits(params, hp, y_t)
+            if return_traces:
+                return state_out, (logits_t, step_logits_t, value_t, surp_t, x_t, y_t)
+            return state_out, (logits_t, step_logits_t, value_t, surp_t)
+
+        imgs_T = jnp.transpose(images_seq, (1, 0, 2, 3, 4))
+        tids_T = jnp.transpose(tids_seq, (1, 0))
+        scan_xs = (imgs_T, tids_T, k_trials) if k_trials is not None else (imgs_T, tids_T)
+        _, seq_out = jax.lax.scan(step_body, init_b, scan_xs)
+
+        if return_traces:
+            logits_s, step_logits_s, values_s, surp_s, x_s, y_s = seq_out
+            return (
+                jnp.transpose(logits_s, (1, 0, 2)),
+                jnp.transpose(step_logits_s, (1, 0, 2, 3)),
+                jnp.transpose(values_s, (1, 0)),
+                jnp.transpose(surp_s, (1, 0, 2, 3, 4)),
+                kl_conn,
+                jnp.transpose(x_s, (1, 0, 2, 3, 4)),
+                jnp.transpose(y_s, (1, 0, 2, 3, 4)),
+            )
+        logits_s, step_logits_s, values_s, surp_s = seq_out
+        return (
+            jnp.transpose(logits_s, (1, 0, 2)),
+            jnp.transpose(step_logits_s, (1, 0, 2, 3)),
+            jnp.transpose(values_s, (1, 0)),
+            jnp.transpose(surp_s, (1, 0, 2, 3, 4)),
+            kl_conn,
+        )
+
+    return stream_rollout_fn
 
 
 def photoreceptor_cls_loss(
@@ -480,13 +866,19 @@ def make_passive_loss_fn(
         scanpaths: Any,
         key: Any,
         kl_scale: Any,
+        prior_new_mean_override: Optional[Any] = None,
     ):
         import jax
         import jax.numpy as jnp
 
-        logits_all, kl_conn = passive_rollout_fn(
-            params, init_state, lags, images, task_ids, scanpaths, key
-        )
+        if prior_new_mean_override is not None:
+            logits_all, kl_conn = passive_rollout_fn(
+                params, init_state, lags, images, task_ids, scanpaths, key, prior_new_mean_override
+            )
+        else:
+            logits_all, kl_conn = passive_rollout_fn(
+                params, init_state, lags, images, task_ids, scanpaths, key
+            )
         patches_next = jax.vmap(lambda p_t: jax_extract_patches(images, p_t, hp.patch_size))(
             scanpaths[:, 1:].transpose(1, 0, 2)
         )
@@ -519,6 +911,7 @@ def make_loss_fn(rollout_fn, hp: VisualSearchHyperparameters, cfg: TrainConfig):
         key: Any,
         kl_scale: Any,
         min_log_std: Optional[Any] = None,
+        prior_new_mean_override: Optional[Any] = None,
     ):
         import jax
         import jax.numpy as jnp
@@ -528,6 +921,12 @@ def make_loss_fn(rollout_fn, hp: VisualSearchHyperparameters, cfg: TrainConfig):
             if min_log_std is not None
             else params
         )
+        if prior_new_mean_override is not None:
+            rollout_res = rollout_fn(
+                params_eff, init_state, lags, images, task_ids, key, prior_new_mean_override
+            )
+        else:
+            rollout_res = rollout_fn(params_eff, init_state, lags, images, task_ids, key)
         (
             logits_all,
             mu_seq,
@@ -537,7 +936,7 @@ def make_loss_fn(rollout_fn, hp: VisualSearchHyperparameters, cfg: TrainConfig):
             values_all,
             _surprise_all,
             kl_conn,
-        ) = rollout_fn(params_eff, init_state, lags, images, task_ids, key)
+        ) = rollout_res[:8]
 
         patches_next = jax.vmap(
             lambda p_t: jax_extract_patches(images, p_t, hp.patch_size)
@@ -651,6 +1050,13 @@ def train_visual_search(
     use_periph_radial: bool = False,
     timescale_mode: str = "uniform",
     cue_mode: str = "persistent",
+    n_classes: Optional[int] = None,
+    bilateral_mode: bool = False,
+    symmetric_motor: bool = False,
+    atlas_mode: str = "cocomac",
+    ior_suppression: float = 0.0,
+    cortical_noise_std: float = 0.0,
+    target_present_prob: float = 1.0,
     seed: int = 42,
     checkpoint: Optional[str] = None,
     log_every: int = 100,
@@ -662,6 +1068,12 @@ def train_visual_search(
     n_threads: int = 0,
 ) -> Tuple[VisualSearchParams, VisualSearchHyperparameters, Any, Dict[str, List[Dict[str, float]]]]:
     """Run two-stage zero-oracle passive + active RL training using JAX or standalone C++ (cpu-openmp/vulkan/metal)."""
+    raw_atlas = str(atlas_mode)
+    if raw_atlas not in ("cocomac", "cocomac76", "schaefer100"):
+        raise ValueError(f"Unknown atlas_mode: {raw_atlas!r} (expected 'cocomac', 'cocomac76', or 'schaefer100')")
+    eff_n_classes = int(n_classes) if n_classes is not None else (3 if float(target_present_prob) < 1.0 else 2)
+    eff_bilat = bool(bilateral_mode) or (raw_atlas in ("cocomac76", "schaefer100"))
+    eff_atlas_arg = "cocomac" if raw_atlas == "cocomac76" else raw_atlas
     if engine in ("cpp", "cpu-openmp", "vulkan", "metal"):
         from tvb.simulator.backend.cpp.train_backend import train_visual_search_cpp
 
@@ -690,6 +1102,13 @@ def train_visual_search(
             use_periph_radial=use_periph_radial,
             timescale_mode=timescale_mode,
             cue_mode=cue_mode,
+            n_classes=eff_n_classes,
+            bilateral_mode=eff_bilat,
+            symmetric_motor=bool(symmetric_motor),
+            atlas_mode=eff_atlas_arg,
+            ior_suppression=float(ior_suppression),
+            cortical_noise_std=float(cortical_noise_std),
+            target_present_prob=float(target_present_prob),
             seed=seed,
             checkpoint=checkpoint,
             log_every=log_every,
@@ -711,17 +1130,49 @@ def train_visual_search(
     if verbose:
         print(f"JAX backend: {jax.default_backend()}, devices: {jax.devices()}", flush=True)
 
-    c_anat_np, lengths_np, region_names = load_right_connectome(38)
-    c_anat = jnp.asarray(c_anat_np, dtype=jnp.float32)
-    lengths = jnp.asarray(lengths_np, dtype=jnp.float32)
     key = jax.random.PRNGKey(int(seed))
     key, k_init = jax.random.split(key)
 
+    eff_tpp = float(target_present_prob)
     if checkpoint is not None:
-        params, hp, lags, _ = load_checkpoint(checkpoint, as_jax=True)
-        _, state_proto, _ = init_visual_search(hp, k_init, c_anat, lengths)
+        params, hp, lags, ckpt_extra = load_checkpoint(checkpoint, as_jax=True)
+        eff_n_classes = int(hp.n_classes)
+        eff_bilat = bool(getattr(hp, "bilateral_mode", False))
+        eff_atlas = str(getattr(hp, "atlas_mode", "schaefer100" if int(hp.mhsa.n_regions) == 100 else eff_atlas_arg))
+        if eff_atlas == "cocomac76":
+            eff_atlas = "cocomac"
+        saved_tpp = None
+        if isinstance(ckpt_extra, dict) and isinstance(ckpt_extra.get("args"), dict):
+            saved_tpp = ckpt_extra["args"].get("target_present_prob")
+        if saved_tpp is not None and eff_tpp == 1.0:
+            eff_tpp = float(saved_tpp)
+        elif eff_n_classes >= 3 and eff_tpp >= 1.0:
+            eff_tpp = 0.8
+    else:
+        eff_atlas = eff_atlas_arg
+
+    if eff_atlas == "schaefer100":
+        c_anat_np, lengths_np, region_names, _ = load_schaefer100_connectome_np()
+        eff_n_regions = 100
+    else:
+        eff_n_regions = int(hp.mhsa.n_regions) if checkpoint is not None else (76 if eff_bilat else 38)
+        if eff_n_regions in (38, 76):
+            c_anat_np, lengths_np, region_names = load_right_connectome(eff_n_regions)
+        else:
+            c_anat_np = np.asarray(params.core.C, dtype=np.float32)
+            lengths_np = np.full((eff_n_regions, eff_n_regions), 10.0, dtype=np.float32)
+            region_names = [f"ROI_{i:03d}" for i in range(eff_n_regions)]
+    c_anat = jnp.asarray(c_anat_np, dtype=jnp.float32)
+    lengths = jnp.asarray(lengths_np, dtype=jnp.float32)
+
+    if checkpoint is not None:
+        _, state_proto, def_lags = init_visual_search(hp, k_init, c_anat, lengths)
+        if lags is None:
+            lags = def_lags
     else:
         hp = default_visual_search_hp(
+            n_regions=eff_n_regions,
+            n_classes=eff_n_classes,
             coupling_g=coupling_g,
             allow_new_pos_edges=bool(allow_new_pos_edges),
             steps_per_token=steps_per_token,
@@ -731,6 +1182,11 @@ def train_visual_search(
             use_periph_radial=bool(use_periph_radial),
             timescale_mode=timescale_mode,
             cue_mode=cue_mode,
+            bilateral_mode=eff_bilat,
+            symmetric_motor=bool(symmetric_motor),
+            atlas_mode=eff_atlas,
+            ior_suppression=float(ior_suppression),
+            cortical_noise_std=float(cortical_noise_std),
         )
         params, state_proto, lags = init_visual_search(hp, k_init, c_anat, lengths)
 
@@ -745,7 +1201,12 @@ def train_visual_search(
         kl_beta=kl_beta,
     )
     stages = _parse_curriculum(curriculum, n_objects)
-    generators = {n: make_batch_generator(n_objects=n, search_mode=search_mode) for n in set(stages)}
+    generators = {
+        n: make_batch_generator(
+            n_objects=n, search_mode=search_mode, target_present_prob=eff_tpp
+        )
+        for n in set(stages)
+    }
 
     passive_history: List[Dict[str, float]] = []
     if passive_warmup_steps > 0 and checkpoint is None:
@@ -896,6 +1357,13 @@ def train_visual_search(
             "use_periph_radial": bool(use_periph_radial),
             "timescale_mode": timescale_mode,
             "cue_mode": cue_mode,
+            "n_classes": eff_n_classes,
+            "bilateral_mode": eff_bilat,
+            "symmetric_motor": bool(symmetric_motor),
+            "atlas_mode": eff_atlas,
+            "ior_suppression": float(ior_suppression),
+            "cortical_noise_std": float(cortical_noise_std),
+            "target_present_prob": eff_tpp,
             "seed": int(seed),
         }
         ckpt_path = os.path.join(out_dir, "checkpoint.pkl")
@@ -906,10 +1374,10 @@ def train_visual_search(
             lags,
             extra={"args": train_args, "history": history},
         )
-        with open(os.path.join(out_dir, "history.json"), "w") as f:
+        with open(os.path.join(out_dir, "history.json"), "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
         post_summary = summarize_connectome_posterior(params, hp, region_names, top_k=10)
-        with open(os.path.join(out_dir, "connectome_posterior.json"), "w") as f:
+        with open(os.path.join(out_dir, "connectome_posterior.json"), "w", encoding="utf-8") as f:
             json.dump(post_summary, f, indent=2)
         if verbose:
             print(
@@ -947,6 +1415,13 @@ def main() -> None:
     parser.add_argument("--use-periph-radial", type=int, default=0)
     parser.add_argument("--timescale-mode", type=str, default="uniform", choices=["uniform", "hierarchical"])
     parser.add_argument("--cue-mode", type=str, default="persistent", choices=["persistent", "transient_precue"])
+    parser.add_argument("--n-classes", type=int, default=None)
+    parser.add_argument("--bilateral-mode", type=int, default=0)
+    parser.add_argument("--symmetric-motor", type=int, default=0)
+    parser.add_argument("--atlas-mode", type=str, default="cocomac", choices=["cocomac", "cocomac76", "schaefer100"])
+    parser.add_argument("--ior-suppression", type=float, default=0.0)
+    parser.add_argument("--cortical-noise-std", type=float, default=0.0)
+    parser.add_argument("--target-present-prob", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--log-every", type=int, default=200)
@@ -984,6 +1459,13 @@ def main() -> None:
         use_periph_radial=bool(args.use_periph_radial),
         timescale_mode=args.timescale_mode,
         cue_mode=args.cue_mode,
+        n_classes=args.n_classes,
+        bilateral_mode=bool(args.bilateral_mode),
+        symmetric_motor=bool(args.symmetric_motor),
+        atlas_mode=args.atlas_mode,
+        ior_suppression=args.ior_suppression,
+        cortical_noise_std=args.cortical_noise_std,
+        target_present_prob=args.target_present_prob,
         seed=args.seed,
         checkpoint=args.checkpoint,
         log_every=args.log_every,

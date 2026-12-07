@@ -139,6 +139,7 @@ inline IrOpsVerifyResult verify_ir_ops_vulkan(int ordinal = -1) {
   };
 
   IrOpsVerifyResult res;
+  res.dev_name = ctx.dev_name;
   const uint32_t n_elem = M * K;
   const uint32_t wgx_e = (n_elem + 63u) / 64u;
   const float *outp = static_cast<const float *>(bout.mapped);
@@ -188,12 +189,25 @@ inline void benchmark_scan_vulkan(
     float *o_out, float *s_out, float *M_last,
     float *dk_in, float *dq_in, float *dv_in, float *dM0,
     double *out_fwd_ms, double *out_bwd_ms,
-    int warmup, int iters, int ordinal = -1) {
-  if (dk > 64 || dv > 64) {
-    throw std::invalid_argument("benchmark_scan_vulkan: dk and dv must be <= 64");
+    int warmup, int iters, int ordinal = -1,
+    std::string *out_dev_name = nullptr,
+    std::string *out_dev_desc = nullptr,
+    bool *out_is_sw = nullptr) {
+  if (K < 1 || B < 1 || N < 1 || H < 1 || dk < 1 || dk > 64 || dv < 1 || dv > 64 ||
+      act_kind < 0 || act_kind > 3 || warmup < 0 || iters < 0) {
+    throw std::invalid_argument(
+        "benchmark_scan_vulkan: invalid dimensions/parameters (require K,B,N,H >= 1, 1 <= dk,dv <= 64, 0 <= act_kind <= 3, warmup,iters >= 0)");
+  }
+  if (!k_in || !q_in || !v_in || !A_hdk || !lam_n || !leak_n || !M0 || !do_all ||
+      !o_out || !s_out || !M_last || !dk_in || !dq_in || !dv_in || !dM0 ||
+      !out_fwd_ms || !out_bwd_ms) {
+    throw std::invalid_argument("benchmark_scan_vulkan: null pointer argument");
   }
   vk::VkCtx ctx;
   ctx.init(ordinal);
+  if (out_dev_name) *out_dev_name = "Vulkan" + std::to_string(ctx.dev_ordinal);
+  if (out_dev_desc) *out_dev_desc = ctx.dev_name;
+  if (out_is_sw) *out_is_sw = ctx.is_software;
 
   const uint32_t total_bnh = static_cast<uint32_t>(B * N * H);
   const uint32_t mat_sz = static_cast<uint32_t>(dk * dv);
@@ -267,7 +281,7 @@ inline void benchmark_scan_vulkan(
   vk::VkPipe p_p1, p_mu, p_mb, p_qb;
   p_p1.create(&ctx, vk_spv::k_cort_step_part1_words, vk_spv::k_cort_step_part1_nwords, 7u, 52u);
   p_mu.create(&ctx, vk_spv::k_cort_m_update_words, vk_spv::k_cort_m_update_nwords, 7u, 40u);
-  p_mb.create(&ctx, vk_spv::k_cort_bwd_m_step_words, vk_spv::k_cort_bwd_m_step_nwords, 6u, 32u);
+  p_mb.create(&ctx, vk_spv::k_cort_bwd_m_step_words, vk_spv::k_cort_bwd_m_step_nwords, 6u, 36u);
   p_qb.create(&ctx, vk_spv::k_cort_bwd_qkv_couple_words, vk_spv::k_cort_bwd_qkv_couple_nwords, 9u, 48u);
 
   VkDescriptorSet ds_p1 = p_p1.alloc_and_bind({&b_dummy, &b_ah, &b_cu, &b_dummy, &b_dummy, &b_dummy, &b_cw});
@@ -294,12 +308,12 @@ inline void benchmark_scan_vulkan(
       0u, (delta_rule ? 1u : 0u) | 2u | 4u, 0u};
 
   struct MBPC {
-    uint32_t mode, B, N, H, dk, dv, ks_or_K, flags;
+    uint32_t mode, B, N, H, dk, dv, ks_or_K, flags, s_K;
   } mb_pc{
       1u,
       static_cast<uint32_t>(B), static_cast<uint32_t>(N), static_cast<uint32_t>(H),
       static_cast<uint32_t>(dk), static_cast<uint32_t>(dv), static_cast<uint32_t>(K),
-      (delta_rule ? 1u : 0u) | (ds_all ? 2u : 0u)};
+      (delta_rule ? 1u : 0u) | (ds_all ? 2u : 0u), 0u};
 
   struct QBPC {
     uint32_t mode, flags, B, N, H, dk, dv, D, max_lag, gstep, ks, nnz;
@@ -355,7 +369,8 @@ inline void benchmark_scan_vulkan(
   };
 
   double dummy1, dummy2;
-  for (int i = 0; i < warmup; ++i) run_once(dummy1, dummy2);
+  const int eff_warmup = (warmup == 0 && iters == 0) ? 1 : warmup;
+  for (int i = 0; i < eff_warmup; ++i) run_once(dummy1, dummy2);
   double sf = 0.0, sb = 0.0;
   for (int i = 0; i < iters; ++i) {
     double f = 0.0, b = 0.0;
@@ -363,8 +378,8 @@ inline void benchmark_scan_vulkan(
     sf += f;
     sb += b;
   }
-  *out_fwd_ms = sf / std::max(1, iters);
-  *out_bwd_ms = sb / std::max(1, iters);
+  *out_fwd_ms = (iters > 0) ? (sf / iters) : 0.0;
+  *out_bwd_ms = (iters > 0) ? (sb / iters) : 0.0;
 
   vk_detail::download_via_staging(ctx, b_cw, stage, o_out, v_n * sizeof(float), cu[20] * sizeof(float));
   vk_detail::download_via_staging(ctx, b_sout, stage, s_out, s_n * sizeof(float), 0u);
@@ -409,6 +424,8 @@ class VulkanCtMhsaSession : public CtMhsaSessionBase {
     if (cfg_.d_k > 64 || cfg_.d_v > 64 || cfg_.d_model > 128) {
       throw std::invalid_argument("VulkanCtMhsaSession: requires d_k <= 64, d_v <= 64, d_model <= 128");
     }
+    validate_ct_mhsa_session_config_and_csr(
+        cfg_, csr_weights, csr_indices, csr_indptr, csr_idelays, "VulkanCtMhsaSession");
     ctx_.init(ordinal);
     dev_name_ = "Vulkan" + std::to_string(ctx_.dev_ordinal);
     dev_desc_ = ctx_.dev_name;
@@ -689,15 +706,17 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
                             const float *leak_n,
                             int ordinal = -1)
       : cfg_(cfg), family_("vulkan") {
-    if (cfg_.d_k > 64 || cfg_.d_v > 64 || cfg_.d_model > 128) {
-      throw std::invalid_argument("VulkanVisualSearchTrainer: requires d_k <= 64, d_v <= 64, d_model <= 128");
-    }
+    vsearch_host::validate_vsearch_config(cfg_, "VulkanVisualSearchTrainer");
     ctx_.init(ordinal);
     dev_name_ = "Vulkan" + std::to_string(ctx_.dev_ordinal);
 
     layout_.build(cfg_);
     graph_.build(cfg_, c_anat_nn, lags_nn);
     h_params_.assign(layout_.total_param_floats, 0.0f);
+    lesion_mask_.assign(static_cast<size_t>(cfg_.n_regions), 1.0f);
+    slot_frozen_.assign(layout_.slots.size(), 0);
+    grad_accum_.assign(layout_.total_grad_floats, 0.0f);
+    last_bwd_grads_.assign(layout_.total_grad_floats, 0.0f);
 
     init_static_offsets();
     init_gpu_static_buffers(A_hdk, lam_n, leak_n);
@@ -716,6 +735,153 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_fill(ctx_.cmd_buf, b_vadam_.buf, 0u, b_vadam_.bytes, 0u);
       vk_detail::submit_and_wait(ctx_);
     }
+  }
+
+  void set_connectome_schedule(float prior_new_mean, float new_edge_scale) override {
+    graph_.update_schedule(cfg_.freeze_conn, prior_new_mean, new_edge_scale);
+    upload_graph_f();
+  }
+
+  void set_lesion_mask(const float *mask_n) override {
+    if (!mask_n) {
+      std::fill(lesion_mask_.begin(), lesion_mask_.end(), 1.0f);
+      has_lesion_ = false;
+    } else {
+      std::copy_n(mask_n, static_cast<size_t>(cfg_.n_regions), lesion_mask_.data());
+      has_lesion_ = false;
+      for (float v : lesion_mask_) {
+        if (v != 1.0f) { has_lesion_ = true; break; }
+      }
+    }
+    if (b_cort_wk_.buf && off_lesion_ != 0xFFFFFFFFu) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, lesion_mask_.data(),
+          lesion_mask_.size() * sizeof(float),
+          static_cast<size_t>(off_lesion_) * sizeof(float));
+    }
+  }
+
+  void set_frozen_slots(const std::vector<std::string> &names) override {
+    std::fill(slot_frozen_.begin(), slot_frozen_.end(), 0);
+    for (const auto &nm : names) {
+      auto it = layout_.index_by_name.find(nm);
+      if (it == layout_.index_by_name.end()) {
+        throw std::invalid_argument("VulkanVisualSearchTrainer::set_frozen_slots unknown slot '" + nm + "'");
+      }
+      slot_frozen_[it->second] = 1;
+    }
+  }
+
+  void zero_grad_accum() override {
+    std::fill(grad_accum_.begin(), grad_accum_.end(), 0.0f);
+  }
+
+  void add_param_grad(const std::string &name, const float *grad_data, size_t nelem, float scale) override {
+    if (!grad_data || nelem == 0) return;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (s.name != name) continue;
+      if (!s.trainable || slot_frozen_[sidx] != 0) return;
+      if (nelem != s.nelem) {
+        throw std::invalid_argument("VulkanVisualSearchTrainer::add_param_grad size mismatch for " + name);
+      }
+      float *dst = grad_accum_.data() + s.grad_offset;
+      for (size_t i = 0; i < nelem; ++i) dst[i] += grad_data[i] * scale;
+      return;
+    }
+    throw std::invalid_argument("VulkanVisualSearchTrainer::add_param_grad unknown slot " + name);
+  }
+
+  float scale_and_commit_last_bwd(float scale, float max_norm) override {
+    double sq = 0.0;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *gp = last_bwd_grads_.data() + s.grad_offset;
+      double lsq = 0.0;
+      for (size_t i = 0; i < s.nelem; ++i) {
+        const double gi = static_cast<double>(gp[i]) * scale;
+        lsq += gi * gi;
+      }
+      sq += lsq;
+    }
+    const float norm = static_cast<float>(std::sqrt(sq));
+    const float gscale = (max_norm > 0.0f && norm > max_norm) ? (max_norm / (norm + 1e-6f)) : 1.0f;
+    const float tot_scale = scale * gscale;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *src = last_bwd_grads_.data() + s.grad_offset;
+      float *dst = grad_accum_.data() + s.grad_offset;
+      for (size_t i = 0; i < s.nelem; ++i) dst[i] += src[i] * tot_scale;
+    }
+    return norm;
+  }
+
+  float step_adam_from_accum(float lr, int adam_step) override {
+    std::vector<float> tmp_g = grad_accum_;
+    double sq = 0.0;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (!s.trainable) continue;
+      if (slot_frozen_[sidx] != 0) {
+        std::fill_n(tmp_g.data() + s.grad_offset, s.nelem, 0.0f);
+      } else {
+        for (size_t i = 0; i < s.nelem; ++i) {
+          const double g = tmp_g[s.grad_offset + i];
+          sq += g * g;
+        }
+      }
+    }
+    const float norm = static_cast<float>(std::sqrt(sq));
+    vk_detail::upload_via_staging(ctx_, b_stage_, b_grads_, tmp_g.data(), tmp_g.size() * sizeof(float));
+
+    struct OptPC {
+      uint32_t mode, B, n_tr_slots, sens_stride, total_grad_floats, num_norm_wg;
+      float lr, grad_clip, inv_bc1, inv_bc2;
+    };
+    const uint32_t n_tr = static_cast<uint32_t>(layout_.trainable_slot_indices.size());
+    const uint32_t tg = static_cast<uint32_t>(layout_.total_grad_floats);
+    const uint32_t n_nwg = std::min(256u, (tg + 255u) / 256u);
+    const float inv_bc1 = 1.0f / (1.0f - std::pow(0.9f, static_cast<float>(adam_step)));
+    const float inv_bc2 = 1.0f / (1.0f - std::pow(0.999f, static_cast<float>(adam_step)));
+    OptPC opc{1u, 1u, n_tr, sens_stride_, tg, n_nwg, lr, cfg_.grad_clip, inv_bc1, inv_bc2};
+
+    vk_detail::begin_cmd(ctx_);
+    ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_opt_.pipe);
+    ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_opt_.layout, 0u, 1u, &ds_opt_, 0u, nullptr);
+    ctx_.cmd_push(ctx_.cmd_buf, p_opt_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(opc), &opc);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, n_nwg, 1u, 1u);
+    vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+
+    opc.mode = 2u;
+    ctx_.cmd_push(ctx_.cmd_buf, p_opt_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(opc), &opc);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, 1u, 1u, 1u);
+    vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+
+    opc.mode = 3u;
+    ctx_.cmd_push(ctx_.cmd_buf, p_opt_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(opc), &opc);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, (tg + 255u) / 256u, 1u, 1u);
+    vk_detail::submit_and_wait(ctx_);
+
+    vk_detail::download_via_staging(ctx_, b_params_, b_stage_, h_params_.data(),
+                                    h_params_.size() * sizeof(float));
+    return norm;
+  }
+
+  std::map<std::string, std::vector<float>> get_accum_grads() const override {
+    std::map<std::string, std::vector<float>> out;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (!s.trainable || slot_frozen_[sidx] != 0) {
+        out[s.name] = std::vector<float>(s.nelem, 0.0f);
+      } else {
+        std::vector<float> g(s.nelem);
+        std::copy_n(grad_accum_.data() + s.grad_offset, s.nelem, g.data());
+        out[s.name] = std::move(g);
+      }
+    }
+    return out;
   }
 
   void set_params(const std::map<std::string, std::vector<float>> &pdict) override {
@@ -852,11 +1018,21 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     return vsearch_host::run_passive_stage_loop(
         cfg_, steps, batch_size, n_objects, search_mode,
         peak_lr, end_lr, warmup_steps, decay_steps, log_every, seed,
-        [&](const float *imgs, const int32_t *tids, const int32_t *lbls,
+        [&, noise_rng = std::mt19937_64(seed ^ 0x9E3779B97F4A7C15ULL)](
+            const float *imgs, const int32_t *tids, const int32_t *lbls,
             const float *scans, int n_fix, const float *eps_c,
-            float kl_scale, float lr, int adam_step, float *aux5) {
+            float kl_scale, float lr, int adam_step, float *aux5) mutable {
+          const float *noise_ptr = nullptr;
+          if (cfg_.cortical_noise_std > 0.0f) {
+            const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
+            const size_t n_cnt = static_cast<size_t>(F) * cfg_.steps_per_token * batch_size * cfg_.n_regions * cfg_.d_model;
+            h_stage_noise_.resize(n_cnt);
+            std::normal_distribution<float> n01(0.0f, cfg_.cortical_noise_std);
+            for (size_t i = 0; i < n_cnt; ++i) h_stage_noise_[i] = n01(noise_rng);
+            noise_ptr = h_stage_noise_.data();
+          }
           run_passive_step_impl(imgs, batch_size, tids, lbls, scans, n_fix, eps_c,
-                                kl_scale, true, lr, adam_step, aux5, nullptr);
+                                kl_scale, true, lr, adam_step, aux5, nullptr, noise_ptr);
         });
   }
 
@@ -869,12 +1045,321 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     return vsearch_host::run_active_stage_loop(
         cfg_, steps, batch_size, n_saccades, curriculum, search_mode,
         peak_lr, end_lr, warmup_steps, decay_steps, log_every, seed,
-        [&](const float *imgs, const int32_t *tids, const int32_t *lbls,
+        [&, noise_rng = std::mt19937_64(seed ^ 0xBF58476D1CE4E5B9ULL)](
+            const float *imgs, const int32_t *tids, const int32_t *lbls,
             const float *eps_c, const float *eps_a,
-            float kl_scale, float min_lstd, float lr, int adam_step, float *aux9) {
+            float kl_scale, float min_lstd, float lr, int adam_step, float *aux9) mutable {
+          const float *noise_ptr = nullptr;
+          if (cfg_.cortical_noise_std > 0.0f) {
+            const int F = (n_saccades + 1) + (cfg_.transient_precue ? 1 : 0);
+            const size_t n_cnt = static_cast<size_t>(F) * cfg_.steps_per_token * batch_size * cfg_.n_regions * cfg_.d_model;
+            h_stage_noise_.resize(n_cnt);
+            std::normal_distribution<float> n01(0.0f, cfg_.cortical_noise_std);
+            for (size_t i = 0; i < n_cnt; ++i) h_stage_noise_[i] = n01(noise_rng);
+            noise_ptr = h_stage_noise_.data();
+          }
           run_active_step_impl(imgs, batch_size, tids, lbls, n_saccades, eps_c, eps_a,
-                               kl_scale, min_lstd, false, true, lr, adam_step, aux9, nullptr);
+                               kl_scale, min_lstd, false, true, lr, adam_step, aux9, nullptr, noise_ptr);
         });
+  }
+
+  SegmentOutputs forward_segments(
+      const float *images_nb, int n_img, int B, int F,
+      const int32_t *seg_img_idx, const float *seg_pos_fb2,
+      const int32_t *seg_task_ids_fb, const float *seg_vis_fbg,
+      const float *seg_cue_scale_f, const int32_t *seg_K_f,
+      const float *eps_conn_bnn, const float *cort_noise_tbnd,
+      bool want_traces) override {
+    const int N = cfg_.n_regions, H = cfg_.n_heads, D = cfg_.d_model;
+    const int max_lag = graph_.max_lag, NN = N * N;
+    const int GG = cfg_.periph_grid * cfg_.periph_grid;
+    const int act_id = cfg_.action_mode_id();
+    const int sacc_out_dim = (act_id == 2) ? GG : 2;
+    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3;
+    const size_t y_bnd = static_cast<size_t>(N) * D;
+
+    std::vector<int> k_offs(static_cast<size_t>(F) + 1u, 0);
+    int max_K = 1;
+    for (int f = 0; f < F; ++f) {
+      const int kf = seg_K_f ? seg_K_f[f] : cfg_.steps_per_token;
+      k_offs[f + 1] = k_offs[f] + kf;
+      if (kf > max_K) max_K = kf;
+    }
+    const int T_tot = k_offs[F];
+
+    cached_segs_.n_img = n_img;
+    cached_segs_.B = B;
+    cached_segs_.F = F;
+    cached_segs_.max_K = max_K;
+    cached_segs_.T_tot = T_tot;
+    if (n_img > 0 && images_nb) {
+      cached_segs_.images_nb.assign(images_nb, images_nb + static_cast<size_t>(n_img) * img_elems);
+    } else {
+      cached_segs_.images_nb.clear();
+    }
+    cached_segs_.seg_img_idx.assign(seg_img_idx, seg_img_idx + static_cast<size_t>(F) * B);
+    cached_segs_.seg_pos_fb2.assign(seg_pos_fb2, seg_pos_fb2 + static_cast<size_t>(F) * B * 2u);
+    cached_segs_.seg_task_ids_fb.assign(seg_task_ids_fb, seg_task_ids_fb + static_cast<size_t>(F) * B);
+    cached_segs_.seg_vis_fbg.assign(seg_vis_fbg, seg_vis_fbg + static_cast<size_t>(F) * B * GG);
+    cached_segs_.seg_cue_scale_f.assign(seg_cue_scale_f, seg_cue_scale_f + F);
+    cached_segs_.seg_K_f.resize(F);
+    for (int f = 0; f < F; ++f) cached_segs_.seg_K_f[f] = seg_K_f ? seg_K_f[f] : cfg_.steps_per_token;
+    cached_segs_.k_offs = std::move(k_offs);
+    if (eps_conn_bnn) {
+      cached_segs_.eps_conn_bnn.assign(eps_conn_bnn, eps_conn_bnn + static_cast<size_t>(B) * NN);
+    } else {
+      cached_segs_.eps_conn_bnn.clear();
+    }
+    const bool has_noise = (cort_noise_tbnd != nullptr);
+    if (has_noise) {
+      cached_segs_.cort_noise_tbnd.assign(
+          cort_noise_tbnd, cort_noise_tbnd + static_cast<size_t>(T_tot) * B * y_bnd);
+    } else {
+      cached_segs_.cort_noise_tbnd.clear();
+    }
+    cached_segs_.valid = true;
+
+    ensure_workspace_ext(B, F, max_K, T_tot, /*need_bwd=*/false, want_traces, has_noise);
+    upload_eps_conn(B, NN, eps_conn_bnn);
+    if (has_noise && T_tot > 0) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, cached_segs_.cort_noise_tbnd.data(),
+          cached_segs_.cort_noise_tbnd.size() * sizeof(float),
+          static_cast<size_t>(off_noise_) * sizeof(float));
+    }
+
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const float *imgs_ptr = cached_segs_.images_nb.empty() ? nullptr : cached_segs_.images_nb.data();
+    for (int f = 0; f < F; ++f) {
+      vsearch_host::prepare_segment_inputs(
+          cfg_, per_in_stride_, imgs_ptr, seg_img_idx + static_cast<size_t>(f) * B, B,
+          seg_task_ids_fb + static_cast<size_t>(f) * B,
+          seg_pos_fb2 + static_cast<size_t>(f) * B * 2u,
+          seg_vis_fbg + static_cast<size_t>(f) * B * GG,
+          seg_cue_scale_f[f],
+          h_ep_f_buf_.data() + static_cast<size_t>(f) * B_fov * 12u,
+          h_patch_buf_.data() + static_cast<size_t>(f) * B_fov * cfg_.patch_size * cfg_.patch_size * 3,
+          h_perin_buf_.data() + static_cast<size_t>(f) * B * per_in_stride_);
+    }
+    upload_sensory_fixations(F, B);
+
+    vk_detail::begin_cmd(ctx_);
+    dispatch_conn_fwd(B);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_mcur_.buf, 0u, b_mcur_.bytes, 0u);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_ytl_.buf, 0u, b_ytl_.bytes, 0u);
+    vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+
+    for (int f = 0; f < F; ++f) {
+      copy_fixation_inputs(f, B);
+      dispatch_sensory_fwd(f, B);
+      const int Kf = cached_segs_.seg_K_f[f];
+      const int t0_step = cached_segs_.k_offs[f];
+      for (int ks = 0; ks < Kf; ++ks) {
+        const uint32_t s_base = static_cast<uint32_t>(t0_step + ks) * static_cast<uint32_t>(B) * N * H;
+        dispatch_cort_fwd_step(
+            B, f, ks, t0_step + ks,
+            /*save_bwd=*/false, /*save_ckpt=*/false,
+            has_noise, want_traces, want_traces, s_base);
+      }
+    }
+    vk_detail::submit_and_wait(ctx_);
+
+    SegmentOutputs out;
+    out.logits.assign(static_cast<size_t>(F) * B * cfg_.n_classes, 0.0f);
+    out.sacc.assign(static_cast<size_t>(F) * B * sacc_out_dim, 0.0f);
+    out.values.assign(static_cast<size_t>(F) * B, 0.0f);
+    out.kl = compute_kl_readback(NN);
+
+    const size_t y_bytes = (static_cast<size_t>(max_lag) + T_tot) * B * y_bnd * sizeof(float);
+    std::vector<float> h_ytl(y_bytes / sizeof(float));
+    vk_detail::download_via_staging(ctx_, b_ytl_, b_stage_, h_ytl.data(), y_bytes);
+
+    for (int f = 0; f < F; ++f) {
+      const int t_end = max_lag + cached_segs_.k_offs[f + 1] - 1;
+      const float *yf = h_ytl.data() + static_cast<size_t>(t_end) * B * y_bnd;
+      for (int b = 0; b < B; ++b) {
+        const size_t fb = static_cast<size_t>(f) * B + b;
+        host_readouts_fwd(
+            yf + static_cast<size_t>(b) * y_bnd,
+            out.logits.data() + fb * cfg_.n_classes,
+            out.sacc.data() + fb * sacc_out_dim,
+            out.values.data() + fb,
+            true, true, true, nullptr, nullptr);
+      }
+    }
+
+    if (want_traces && T_tot > 0) {
+      const size_t tr_cnt = static_cast<size_t>(T_tot) * B * y_bnd;
+      out.x_tr.resize(tr_cnt);
+      vk_detail::download_via_staging(
+          ctx_, b_cort_wk_, b_stage_, out.x_tr.data(), tr_cnt * sizeof(float),
+          static_cast<size_t>(off_xtr_dxtr_) * sizeof(float));
+      out.y_tr.assign(
+          h_ytl.data() + static_cast<size_t>(max_lag) * B * y_bnd,
+          h_ytl.data() + (static_cast<size_t>(max_lag) + T_tot) * B * y_bnd);
+      out.surp_tr.resize(static_cast<size_t>(T_tot) * B * N * H);
+      vk_detail::download_via_staging(
+          ctx_, b_ds_s_, b_stage_, out.surp_tr.data(), out.surp_tr.size() * sizeof(float));
+    }
+    return out;
+  }
+
+  void backward_segments(
+      const float *d_logits_fbc, const float *d_sacc_fba, const float *d_values_fb,
+      const float *dx_tr_tbnd, const float *dy_tr_tbnd, const float *dsurp_tr_tbnh,
+      float kl_weight, std::map<std::string, std::vector<float>> *out_grads) override {
+    if (!cached_segs_.valid) {
+      throw std::runtime_error("VulkanVisualSearchTrainer::backward_segments called before forward_segments");
+    }
+    const int B = cached_segs_.B, F = cached_segs_.F, max_K = cached_segs_.max_K, T_tot = cached_segs_.T_tot;
+    const int N = cfg_.n_regions, H = cfg_.n_heads, D = cfg_.d_model;
+    const int max_lag = graph_.max_lag, NN = N * N;
+    const int GG = cfg_.periph_grid * cfg_.periph_grid;
+    const int sacc_out_dim = (cfg_.action_mode == "grid64") ? GG : 2;
+    const size_t y_bnd = static_cast<size_t>(B) * N * D;
+    const bool has_noise = !cached_segs_.cort_noise_tbnd.empty();
+    const bool has_dx_tr = (dx_tr_tbnd != nullptr);
+    const bool has_dy_tr = (dy_tr_tbnd != nullptr);
+    const bool has_ds_tr = (dsurp_tr_tbnh != nullptr);
+
+    ensure_workspace_ext(B, F, max_K, T_tot, /*need_bwd=*/true, has_dx_tr || has_dy_tr, has_noise);
+    upload_eps_conn(B, NN, cached_segs_.eps_conn_bnn.empty() ? nullptr : cached_segs_.eps_conn_bnn.data());
+    if (has_noise && T_tot > 0) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, cached_segs_.cort_noise_tbnd.data(),
+          cached_segs_.cort_noise_tbnd.size() * sizeof(float),
+          static_cast<size_t>(off_noise_) * sizeof(float));
+    }
+    if (has_dx_tr && T_tot > 0) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, dx_tr_tbnd,
+          static_cast<size_t>(T_tot) * y_bnd * sizeof(float),
+          static_cast<size_t>(off_xtr_dxtr_) * sizeof(float));
+    }
+    if (has_dy_tr && T_tot > 0) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, dy_tr_tbnd,
+          static_cast<size_t>(T_tot) * y_bnd * sizeof(float),
+          static_cast<size_t>(off_dytr_) * sizeof(float));
+    }
+
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const float *imgs_ptr = cached_segs_.images_nb.empty() ? nullptr : cached_segs_.images_nb.data();
+    for (int f = 0; f < F; ++f) {
+      vsearch_host::prepare_segment_inputs(
+          cfg_, per_in_stride_, imgs_ptr,
+          cached_segs_.seg_img_idx.data() + static_cast<size_t>(f) * B, B,
+          cached_segs_.seg_task_ids_fb.data() + static_cast<size_t>(f) * B,
+          cached_segs_.seg_pos_fb2.data() + static_cast<size_t>(f) * B * 2u,
+          cached_segs_.seg_vis_fbg.data() + static_cast<size_t>(f) * B * GG,
+          cached_segs_.seg_cue_scale_f[f],
+          h_ep_f_buf_.data() + static_cast<size_t>(f) * B_fov * 12u,
+          h_patch_buf_.data() + static_cast<size_t>(f) * B_fov * cfg_.patch_size * cfg_.patch_size * 3,
+          h_perin_buf_.data() + static_cast<size_t>(f) * B * per_in_stride_);
+    }
+    upload_sensory_fixations(F, B);
+
+    // Light Pass-2 forward timeline storing M_ckpts & y_tl
+    vk_detail::begin_cmd(ctx_);
+    dispatch_conn_fwd(B);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_mcur_.buf, 0u, b_mcur_.bytes, 0u);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_ytl_.buf, 0u, b_ytl_.bytes, 0u);
+    vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+    for (int f = 0; f < F; ++f) {
+      copy_fixation_inputs(f, B);
+      dispatch_sensory_fwd(f, B);
+      const int Kf = cached_segs_.seg_K_f[f];
+      const int t0_step = cached_segs_.k_offs[f];
+      for (int ks = 0; ks < Kf; ++ks) {
+        dispatch_cort_fwd_step(
+            B, f, ks, t0_step + ks,
+            /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0),
+            has_noise, false, false, 0u);
+      }
+    }
+    vk_detail::submit_and_wait(ctx_);
+
+    // Readout backward for segments that have readout differentials
+    std::vector<float> dy_seeds(static_cast<size_t>(F) * y_bnd, 0.0f);
+    std::vector<float> ro_grads(layout_.total_grad_floats - goff_haw_, 0.0f);
+    const bool has_lo = (d_logits_fbc != nullptr);
+    const bool has_so = (d_sacc_fba != nullptr);
+    const bool has_vo = (d_values_fb != nullptr);
+    if (has_lo || has_so || has_vo) {
+      const size_t y_bytes = (static_cast<size_t>(max_lag) + T_tot) * y_bnd * sizeof(float);
+      std::vector<float> h_ytl(y_bytes / sizeof(float));
+      vk_detail::download_via_staging(ctx_, b_ytl_, b_stage_, h_ytl.data(), y_bytes);
+      for (int f = F - 1; f >= 0; --f) {
+        const int t_end = max_lag + cached_segs_.k_offs[f + 1] - 1;
+        const float *yf = h_ytl.data() + static_cast<size_t>(t_end) * y_bnd;
+        float *dy_b = dy_seeds.data() + static_cast<size_t>(f) * y_bnd;
+        for (int b = 0; b < B; ++b) {
+          const size_t fb = static_cast<size_t>(f) * B + b;
+          host_readouts_bwd_acc(
+              yf + static_cast<size_t>(b) * N * D,
+              has_lo ? (d_logits_fbc + fb * cfg_.n_classes) : nullptr,
+              has_so ? (d_sacc_fba + fb * sacc_out_dim) : nullptr,
+              has_vo ? (d_values_fb + fb) : nullptr,
+              has_lo, has_so, has_vo, ro_grads,
+              dy_b + static_cast<size_t>(b) * N * D);
+        }
+      }
+    }
+    if (h_dy_seed_stage_.bytes < dy_seeds.size() * sizeof(float)) {
+      h_dy_seed_stage_.create(&ctx_, dy_seeds.size() * sizeof(float), 0u, true);
+    }
+    std::memcpy(h_dy_seed_stage_.mapped, dy_seeds.data(), dy_seeds.size() * sizeof(float));
+
+    // Pre-stage dsurp_tr if provided into b_stage_ -> per-segment copy to b_ds_s_
+    vk::VkBuf b_ds_host_stage;
+    if (has_ds_tr && T_tot > 0) {
+      const size_t ds_bytes = static_cast<size_t>(T_tot) * B * N * H * sizeof(float);
+      b_ds_host_stage.create(&ctx_, ds_bytes, 0u, true);
+      std::memcpy(b_ds_host_stage.mapped, dsurp_tr_tbnh, ds_bytes);
+    }
+    std::map<std::string, std::vector<float>> last_bwd_grads_map_tmp;
+
+    vk_detail::begin_cmd(ctx_);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_grads_.buf, 0u, b_grads_.bytes, 0u);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_sens_bg_.buf, 0u, b_sens_bg_.bytes, 0u);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_dcep_.buf, 0u, b_dcep_.bytes, 0u);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_dx_tl_.buf, 0u, b_dx_tl_.bytes, 0u);
+    ctx_.cmd_fill(ctx_.cmd_buf, b_dm_cur_.buf, 0u, b_dm_cur_.bytes, 0u);
+    vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+
+    for (int f = F - 1; f >= 0; --f) {
+      const int Kf = cached_segs_.seg_K_f[f];
+      const int t0_step = cached_segs_.k_offs[f];
+      copy_fixation_inputs(f, B);
+      dispatch_sensory_fwd(f, B);
+      VkBufferCopy cp_dy{static_cast<VkDeviceSize>(f) * y_bnd * sizeof(float), 0u, static_cast<VkDeviceSize>(y_bnd) * sizeof(float)};
+      ctx_.cmd_copy(ctx_.cmd_buf, h_dy_seed_stage_.buf, b_dy_seed_.buf, 1u, &cp_dy);
+      if (has_ds_tr) {
+        const size_t ds_seg_bytes = static_cast<size_t>(Kf) * B * N * H * sizeof(float);
+        VkBufferCopy cp_ds{static_cast<VkDeviceSize>(t0_step) * B * N * H * sizeof(float), 0u, static_cast<VkDeviceSize>(ds_seg_bytes)};
+        ctx_.cmd_copy(ctx_.cmd_buf, b_ds_host_stage.buf, b_ds_s_.buf, 1u, &cp_ds);
+      }
+      vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+
+      dispatch_cort_bwd_segment(
+          B, f, Kf, t0_step, T_tot,
+          has_noise, has_dx_tr, has_dy_tr, has_ds_tr);
+      dispatch_sensory_bwd(f, B);
+    }
+
+    finish_backward_and_opt(
+        B, kl_weight, /*apply_opt=*/false, 0.0f, 1, ro_grads, &last_bwd_grads_map_tmp,
+        /*kl_preweighted=*/true);
+
+    last_bwd_grads_.assign(layout_.total_grad_floats, 0.0f);
+    for (const auto &s : layout_.slots) {
+      if (!s.trainable) continue;
+      auto it = last_bwd_grads_map_tmp.find(s.name);
+      if (it != last_bwd_grads_map_tmp.end()) {
+        std::copy_n(it->second.data(), s.nelem, last_bwd_grads_.data() + s.grad_offset);
+      }
+    }
+    if (out_grads) *out_grads = std::move(last_bwd_grads_map_tmp);
   }
 
  private:
@@ -980,15 +1465,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     b_vadam_.create(&ctx_, layout_.total_grad_floats * sizeof(float), 0u, false);
     b_norm_part_.create(&ctx_, 260u * sizeof(float), 0u, true);
 
-    std::vector<float> gf(static_cast<size_t>(6) * NN);
-    std::copy_n(graph_.c_anat_masked.data(), NN, gf.data() + 0u * NN);
-    std::copy_n(graph_.m_new.data(),         NN, gf.data() + 1u * NN);
-    std::copy_n(graph_.active_mask.data(),   NN, gf.data() + 2u * NN);
-    std::copy_n(graph_.mu0.data(),           NN, gf.data() + 3u * NN);
-    std::copy_n(graph_.inv_var0.data(),      NN, gf.data() + 4u * NN);
-    std::copy_n(graph_.log_var0.data(),      NN, gf.data() + 5u * NN);
-    b_graph_f_.create(&ctx_, gf.size() * sizeof(float), 0u, false);
-    vk_detail::upload_via_staging(ctx_, b_stage_, b_graph_f_, gf.data(), gf.size() * sizeof(float));
+    b_graph_f_.create(&ctx_, static_cast<size_t>(6) * NN * sizeof(float), 0u, false);
+    upload_graph_f();
 
     b_kl_vec_.create(&ctx_, NN * sizeof(float), 0u, true);
     b_ah_.create(&ctx_, static_cast<size_t>(H) * dk * dk * sizeof(float), 0u, false);
@@ -1018,12 +1496,12 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     p_conv_.create(&ctx_, vk_spv::k_conv2d_3x3_words, vk_spv::k_conv2d_3x3_nwords, 9u, 56u);
     p_mp_.create(&ctx_, vk_spv::k_maxpool2x2_words, vk_spv::k_maxpool2x2_nwords, 5u, 32u);
     p_fov_.create(&ctx_, vk_spv::k_fovea_pool_ln_words, vk_spv::k_fovea_pool_ln_nwords, 8u, 96u);
-    p_per_.create(&ctx_, vk_spv::k_periph_scatter_words, vk_spv::k_periph_scatter_nwords, 8u, 112u);
+    p_per_.create(&ctx_, vk_spv::k_periph_scatter_words, vk_spv::k_periph_scatter_nwords, 8u, 120u);
     p_cp1_.create(&ctx_, vk_spv::k_cort_step_part1_words, vk_spv::k_cort_step_part1_nwords, 7u, 52u);
     p_cmu_.create(&ctx_, vk_spv::k_cort_m_update_words, vk_spv::k_cort_m_update_nwords, 7u, 40u);
     p_cwy_.create(&ctx_, vk_spv::k_cort_wy_ln_words, vk_spv::k_cort_wy_ln_nwords, 4u, 36u);
     p_cbwy_.create(&ctx_, vk_spv::k_cort_bwd_wy_ln_words, vk_spv::k_cort_bwd_wy_ln_nwords, 6u, 40u);
-    p_cbms_.create(&ctx_, vk_spv::k_cort_bwd_m_step_words, vk_spv::k_cort_bwd_m_step_nwords, 6u, 32u);
+    p_cbms_.create(&ctx_, vk_spv::k_cort_bwd_m_step_words, vk_spv::k_cort_bwd_m_step_nwords, 6u, 36u);
     p_cbqkv_.create(&ctx_, vk_spv::k_cort_bwd_qkv_couple_words, vk_spv::k_cort_bwd_qkv_couple_nwords, 9u, 48u);
     p_cwg_.create(&ctx_, vk_spv::k_cort_weight_grad_words, vk_spv::k_cort_weight_grad_nwords, 3u, 36u);
     p_opt_.create(&ctx_, vk_spv::k_grad_reduce_adamw_words, vk_spv::k_grad_reduce_adamw_nwords, 7u, 40u);
@@ -1045,40 +1523,66 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     ds_cbms_   = p_cbms_.alloc_and_bind({&b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_});
     ds_cbqkv_  = p_cbqkv_.alloc_and_bind({&b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_});
     ds_cwg_    = p_cwg_.alloc_and_bind({&b_dummy_, &b_dummy_, &b_dummy_});
-    ds_opt_    = p_opt_.alloc_and_bind({&b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_, &b_dummy_});
+    ds_opt_    = p_opt_.alloc_and_bind({&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_dummy_, &b_norm_part_, &b_slot_meta_});
+  }
+
+  void upload_graph_f() {
+    const int NN = cfg_.n_regions * cfg_.n_regions;
+    std::vector<float> gf(static_cast<size_t>(6) * NN);
+    std::copy_n(graph_.c_anat_masked.data(), NN, gf.data() + 0u * NN);
+    std::copy_n(graph_.m_new.data(),         NN, gf.data() + 1u * NN);
+    std::copy_n(graph_.active_mask.data(),   NN, gf.data() + 2u * NN);
+    std::copy_n(graph_.mu0.data(),           NN, gf.data() + 3u * NN);
+    std::copy_n(graph_.inv_var0.data(),      NN, gf.data() + 4u * NN);
+    std::copy_n(graph_.log_var0.data(),      NN, gf.data() + 5u * NN);
+    vk_detail::upload_via_staging(ctx_, b_stage_, b_graph_f_, gf.data(), gf.size() * sizeof(float));
   }
 
   void ensure_workspace(int B, int F, bool need_bwd) {
-    if (B == alloc_B_ && F <= alloc_F_ && (!need_bwd || alloc_bwd_)) return;
+    ensure_workspace_ext(B, F, cfg_.steps_per_token, F * cfg_.steps_per_token,
+                         need_bwd, false, cfg_.cortical_noise_std > 0.0f);
+  }
+
+  void ensure_workspace_ext(int B, int F, int max_K, int T_tot_arg,
+                            bool need_bwd, bool need_traces, bool need_noise) {
+    if (B == alloc_B_ && F <= alloc_F_ && max_K <= alloc_K_ && T_tot_arg <= alloc_T_tot_ &&
+        (!need_bwd || alloc_bwd_) && (!need_traces || alloc_traces_) && (!need_noise || alloc_noise_)) {
+      return;
+    }
     alloc_B_ = B;
     alloc_F_ = std::max(alloc_F_, F);
+    alloc_K_ = std::max(alloc_K_, max_K);
+    alloc_T_tot_ = std::max(alloc_T_tot_, T_tot_arg);
     alloc_bwd_ = alloc_bwd_ || need_bwd;
+    alloc_traces_ = alloc_traces_ || need_traces;
+    alloc_noise_ = alloc_noise_ || need_noise;
 
     const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
-    const int NN = N * N, K = cfg_.steps_per_token, max_lag = graph_.max_lag;
+    const int NN = N * N, K = alloc_K_, max_lag = graph_.max_lag;
     const int P = cfg_.patch_size, P2 = P / 2, HW2 = P2 * P2;
     const int c1 = cfg_.fovea_c1, c2 = cfg_.fovea_c2;
     const int G = cfg_.periph_grid, GG = G * G;
     const int cp_in = cfg_.use_periph_radial ? 17 : 15;
     const int pc = cfg_.periph_channels, nb = cfg_.bilateral_mode ? 2 : 1;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
 
     per_in_stride_ = static_cast<uint32_t>(nb * GG * (cp_in + 1));
     fov_stride_ = static_cast<uint32_t>(6 * c2 + HW2 * c2 + 2 * D + 1);
-    per_work_stride_ = static_cast<uint32_t>(D + nb * (GG * pc + 4 * pc + 2 * D + 1));
+    per_work_stride_ = static_cast<uint32_t>(2 * D + nb * (GG * pc + 4 * pc + 2 * D + 1));
 
-    const size_t T_tot = static_cast<size_t>(alloc_F_) * K;
-    const size_t patch_fix = static_cast<size_t>(B) * P * P * 3;
-    const size_t c1_cnt = static_cast<size_t>(B) * P * P * c1;
-    const size_t mp_cnt = static_cast<size_t>(B) * HW2 * c1;
-    const size_t c2_cnt = static_cast<size_t>(B) * HW2 * c2;
+    const size_t T_tot = static_cast<size_t>(alloc_T_tot_);
+    const size_t patch_fix = static_cast<size_t>(B_fov) * P * P * 3;
+    const size_t c1_cnt = static_cast<size_t>(B_fov) * P * P * c1;
+    const size_t mp_cnt = static_cast<size_t>(B_fov) * HW2 * c1;
+    const size_t c2_cnt = static_cast<size_t>(B_fov) * HW2 * c2;
 
     b_eps_conn_.create(&ctx_, static_cast<size_t>(B) * NN * sizeof(float), 0u, false);
     b_cep_.create(&ctx_, static_cast<size_t>(B) * NN * sizeof(float), 0u, false);
     b_zconn_.create(&ctx_, static_cast<size_t>(B) * NN * sizeof(float), 0u, false);
     b_dcep_.create(&ctx_, static_cast<size_t>(B) * NN * sizeof(float), 0u, false);
 
-    b_ep_f_all_.create(&ctx_, static_cast<size_t>(alloc_F_) * B * 12u * sizeof(float), 0u, false);
-    b_ep_f_fix_.create(&ctx_, static_cast<size_t>(B) * 12u * sizeof(float), 0u, false);
+    b_ep_f_all_.create(&ctx_, static_cast<size_t>(alloc_F_) * B_fov * 12u * sizeof(float), 0u, false);
+    b_ep_f_fix_.create(&ctx_, static_cast<size_t>(B_fov) * 12u * sizeof(float), 0u, false);
     b_patches_all_.create(&ctx_, static_cast<size_t>(alloc_F_) * patch_fix * sizeof(float), 0u, false);
     b_per_in_all_.create(&ctx_, static_cast<size_t>(alloc_F_) * B * per_in_stride_ * sizeof(float), 0u, false);
     b_per_in_fix_.create(&ctx_, static_cast<size_t>(B) * per_in_stride_ * sizeof(float), 0u, false);
@@ -1087,8 +1591,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     b_mp_y_.create(&ctx_, mp_cnt * sizeof(float), 0u, false);
     b_mp_win_.create(&ctx_, mp_cnt * sizeof(uint32_t), 0u, false);
     b_c2_y_.create(&ctx_, c2_cnt * sizeof(float), 0u, false);
-    b_fov_wk_.create(&ctx_, static_cast<size_t>(B) * fov_stride_ * sizeof(float), 0u, false);
-    b_fov_out_.create(&ctx_, static_cast<size_t>(B) * D * sizeof(float), 0u, false);
+    b_fov_wk_.create(&ctx_, static_cast<size_t>(B_fov) * fov_stride_ * sizeof(float), 0u, false);
+    b_fov_out_.create(&ctx_, static_cast<size_t>(B_fov) * D * sizeof(float), 0u, false);
     b_per_wk_.create(&ctx_, static_cast<size_t>(B) * per_work_stride_ * sizeof(float), 0u, false);
     b_core_in_.create(&ctx_, static_cast<size_t>(B) * N * D * sizeof(float), 0u, false);
 
@@ -1097,10 +1601,10 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       b_dmp_y_.create(&ctx_, mp_cnt * sizeof(float), 0u, false);
       b_dc1_y_.create(&ctx_, c1_cnt * sizeof(float), 0u, false);
       b_conv_scr_.create(&ctx_, std::max(c1_cnt, c2_cnt) * sizeof(float), 0u, false);
-      b_dgain_b_.create(&ctx_, static_cast<size_t>(B) * c2 * sizeof(float), 0u, false);
-      b_sens_bg_.create(&ctx_, static_cast<size_t>(B) * sens_stride_ * sizeof(float), 0u, false);
+      b_dgain_b_.create(&ctx_, static_cast<size_t>(B_fov) * c2 * sizeof(float), 0u, false);
+      b_sens_bg_.create(&ctx_, static_cast<size_t>(B_fov) * sens_stride_ * sizeof(float), 0u, false);
       b_d_core_in_.create(&ctx_, static_cast<size_t>(B) * N * D * sizeof(float), 0u, false);
-      b_dx_tl_.create(&ctx_, T_tot * B * N * D * sizeof(float), 0u, false);
+      b_dx_tl_.create(&ctx_, std::max<size_t>(1u, T_tot) * B * N * D * sizeof(float), 0u, false);
       b_dy_seed_.create(&ctx_, static_cast<size_t>(B) * N * D * sizeof(float), 0u, false);
       b_dm_cur_.create(&ctx_, static_cast<size_t>(B) * N * H * dk * dv * sizeof(float), 0u, false);
       b_m_ckpts_.create(&ctx_, static_cast<size_t>(std::max(1, alloc_F_ - 1)) * B * N * H * dk * dv * sizeof(float), 0u, false);
@@ -1120,6 +1624,11 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       b_m_fix_.create(&ctx_, 64u, 0u, false);
     }
 
+    const size_t ds_elems = (alloc_bwd_ || alloc_traces_)
+                                ? std::max<size_t>(16u, std::max<size_t>(2u * K, T_tot) * B * N * H)
+                                : 16u;
+    b_ds_s_.create(&ctx_, ds_elems * sizeof(float), 0u, false);
+
     b_ytl_.create(&ctx_, (static_cast<size_t>(max_lag) + T_tot) * B * N * D * sizeof(float), 0u, false);
     b_mcur_.create(&ctx_, static_cast<size_t>(B) * N * H * dk * dv * sizeof(float), 0u, false);
 
@@ -1129,10 +1638,11 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     const size_t kbnh_dv = static_cast<size_t>(alloc_bwd_ ? K : 1) * B * N * H * dv;
     const size_t kbnh = static_cast<size_t>(alloc_bwd_ ? K : 1) * B * N * H;
     const size_t bn = static_cast<size_t>(B) * N;
+    const size_t tr_tbnd = std::max<size_t>(16u, T_tot * bn * D);
 
     nnz_in_ = static_cast<uint32_t>(graph_.in_srcs.size());
     nnz_out_ = static_cast<uint32_t>(graph_.out_dsts.size());
-    std::vector<uint32_t> cu(36u + (N + 1u + 2u * nnz_in_) + (N + 1u + 2u * nnz_out_), 0u);
+    std::vector<uint32_t> cu(38u + (N + 1u + 2u * nnz_in_) + (N + 1u + 2u * nnz_out_), 0u);
     cu[0] = off_wq_;  cu[1] = off_wk_;  cu[2] = off_wv_;  cu[3] = off_wy_;
     cu[4] = off_lng_; cu[5] = off_lnb_;
     cu[6] = goff_wq_; cu[7] = goff_wk_; cu[8] = goff_wv_; cu[9] = goff_wy_;
@@ -1166,8 +1676,17 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       cw(30, kbnh_dk);             // dkr
       cw(31, kbnh_dv);             // dvr
     }
-    cu[32] = 36u;
-    const uint32_t out_base = 36u + static_cast<uint32_t>(N + 1u + 2u * nnz_in_);
+    cw(34, static_cast<size_t>(N));                   // lesion_mask
+    cw(35, alloc_noise_ ? tr_tbnd : 16u);             // cort_noise
+    cw(36, alloc_traces_ ? tr_tbnd : 16u);            // x_tr / dx_tr
+    cw(37, (alloc_traces_ && alloc_bwd_) ? tr_tbnd : 16u);  // dy_tr
+    off_lesion_ = cu[34];
+    off_noise_ = cu[35];
+    off_xtr_dxtr_ = cu[36];
+    off_dytr_ = cu[37];
+
+    cu[32] = 38u;
+    const uint32_t out_base = 38u + static_cast<uint32_t>(N + 1u + 2u * nnz_in_);
     cu[33] = out_base;
     for (int i = 0; i <= N; ++i) cu[cu[32] + i] = static_cast<uint32_t>(graph_.in_offsets[i]);
     for (uint32_t k = 0; k < nnz_in_; ++k) {
@@ -1182,9 +1701,13 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     b_cort_u_.create(&ctx_, cu.size() * sizeof(uint32_t), 0u, false);
     vk_detail::upload_via_staging(ctx_, b_stage_, b_cort_u_, cu.data(), cu.size() * sizeof(uint32_t));
     b_cort_wk_.create(&ctx_, cur * sizeof(float), 0u, false);
+    vk_detail::upload_via_staging(
+        ctx_, b_stage_, b_cort_wk_, lesion_mask_.data(),
+        lesion_mask_.size() * sizeof(float),
+        static_cast<size_t>(off_lesion_) * sizeof(float));
 
     // Host staging arrays for per-step fixation upload
-    h_ep_f_buf_.resize(static_cast<size_t>(alloc_F_) * B * 12u);
+    h_ep_f_buf_.resize(static_cast<size_t>(alloc_F_) * B_fov * 12u);
     h_patch_buf_.resize(static_cast<size_t>(alloc_F_) * patch_fix);
     h_perin_buf_.resize(static_cast<size_t>(alloc_F_) * B * per_in_stride_);
 
@@ -1200,10 +1723,10 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     p_fov_.update(ds_fov_td_, {&b_params_, &b_ep_f_fix_, &b_c2_y_, &b_fov_wk_, &b_fov_out_, &b_dc2_y_, &b_dgain_b_, &b_sens_bg_});
     p_per_.update(ds_per_, {&b_params_, &b_ep_f_fix_, &b_per_in_fix_, &b_per_wk_, &b_fov_out_, &b_core_in_, &b_d_core_in_, &b_sens_bg_});
     p_cp1_.update(ds_cp1_, {&b_params_, &b_ah_, &b_cort_u_, &b_cep_, &b_core_in_, &b_ytl_, &b_cort_wk_});
-    p_cmu_.update(ds_cmu_, {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_dummy_});
+    p_cmu_.update(ds_cmu_, {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_ds_s_});
     p_cwy_.update(ds_cwy_, {&b_params_, &b_cort_u_, &b_cort_wk_, &b_ytl_});
     p_cbwy_.update(ds_cbwy_, {&b_params_, &b_cort_u_, &b_cep_, &b_dx_tl_, &b_dy_seed_, &b_cort_wk_});
-    p_cbms_.update(ds_cbms_, {&b_cort_u_, &b_cort_wk_, &b_m_fix_, &b_dm_cur_, &b_ll_, &b_dummy_});
+    p_cbms_.update(ds_cbms_, {&b_cort_u_, &b_cort_wk_, &b_m_fix_, &b_dm_cur_, &b_ll_, &b_ds_s_});
     p_cbqkv_.update(ds_cbqkv_, {&b_params_, &b_ah_, &b_cort_u_, &b_cep_, &b_ytl_, &b_cort_wk_, &b_dx_tl_, &b_dcep_, &b_d_core_in_});
     p_cwg_.update(ds_cwg_, {&b_cort_u_, &b_cort_wk_, &b_grads_});
     p_opt_.update(ds_opt_, {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_});
@@ -1226,18 +1749,20 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       float cue_scale, bool blank_img,
       std::vector<float> &vis_prev, std::vector<float> &vis_now) {
     const int P = cfg_.patch_size;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
     const size_t patch_elems = static_cast<size_t>(P) * P * 3;
     vsearch_host::prepare_fixation_inputs(
         cfg_, per_in_stride_, images, B, task_ids, pos_seq, pos_stride_t, pos_stride_N,
         cue_scale, blank_img, vis_prev, vis_now,
-        h_ep_f_buf_.data() + static_cast<size_t>(f) * B * 12u,
-        h_patch_buf_.data() + static_cast<size_t>(f) * B * patch_elems,
+        h_ep_f_buf_.data() + static_cast<size_t>(f) * B_fov * 12u,
+        h_patch_buf_.data() + static_cast<size_t>(f) * B_fov * patch_elems,
         h_perin_buf_.data() + static_cast<size_t>(f) * B * per_in_stride_);
   }
 
   void upload_sensory_fixations(int F, int B) {
-    const size_t ep_cnt = static_cast<size_t>(F) * B * 12u;
-    const size_t pat_cnt = static_cast<size_t>(F) * B * cfg_.patch_size * cfg_.patch_size * 3;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const size_t ep_cnt = static_cast<size_t>(F) * B_fov * 12u;
+    const size_t pat_cnt = static_cast<size_t>(F) * B_fov * cfg_.patch_size * cfg_.patch_size * 3;
     const size_t per_cnt = static_cast<size_t>(F) * B * per_in_stride_;
     vk_detail::upload_via_staging(ctx_, b_stage_, b_ep_f_all_, h_ep_f_buf_.data(), ep_cnt * sizeof(float));
     vk_detail::upload_via_staging(ctx_, b_stage_, b_patches_all_, h_patch_buf_.data(), pat_cnt * sizeof(float));
@@ -1245,8 +1770,9 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   }
 
   void upload_one_fixation(int f, int B) {
-    const size_t ep_cnt = static_cast<size_t>(B) * 12u;
-    const size_t pat_cnt = static_cast<size_t>(B) * cfg_.patch_size * cfg_.patch_size * 3;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const size_t ep_cnt = static_cast<size_t>(B_fov) * 12u;
+    const size_t pat_cnt = static_cast<size_t>(B_fov) * cfg_.patch_size * cfg_.patch_size * 3;
     const size_t per_cnt = static_cast<size_t>(B) * per_in_stride_;
     vk_detail::upload_via_staging(ctx_, b_stage_, b_ep_f_all_,
                                   h_ep_f_buf_.data() + static_cast<size_t>(f) * ep_cnt,
@@ -1263,7 +1789,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   }
 
   void copy_fixation_inputs(int f, int B) {
-    const size_t ep_bytes = static_cast<size_t>(B) * 12u * sizeof(float);
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const size_t ep_bytes = static_cast<size_t>(B_fov) * 12u * sizeof(float);
     const size_t per_bytes = static_cast<size_t>(B) * per_in_stride_ * sizeof(float);
     VkBufferCopy c_ep{static_cast<VkDeviceSize>(f) * ep_bytes, 0u, ep_bytes};
     VkBufferCopy c_per{static_cast<VkDeviceSize>(f) * per_bytes, 0u, per_bytes};
@@ -1285,14 +1812,15 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     ctx_.cmd_dispatch(ctx_.cmd_buf, (static_cast<uint32_t>(B) * NN + 63u) / 64u, 1u, 1u);
   }
 
-  void dispatch_conn_bwd(int B, float kl_scale) {
+  void dispatch_conn_bwd(int B, float kl_scale, bool kl_preweighted = false) {
     if (cfg_.freeze_conn) return;
     const uint32_t NN = static_cast<uint32_t>(cfg_.n_regions * cfg_.n_regions);
+    const float kl_w = kl_preweighted ? kl_scale : (kl_scale * cfg_.kl_beta);
     struct PC {
       uint32_t mode, B, NN, freeze_conn, off_cmu, off_clv, goff_cmu, goff_clv;
       float coupling_g, kl_w;
     } pc{1u, static_cast<uint32_t>(B), NN, 0u,
-         off_cmu_, off_clv_, goff_cmu_, goff_clv_, cfg_.coupling_g, kl_scale * cfg_.kl_beta};
+         off_cmu_, off_clv_, goff_cmu_, goff_clv_, cfg_.coupling_g, kl_w};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conn_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conn_.layout, 0u, 1u, &ds_conn_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_conn_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
@@ -1308,29 +1836,31 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     const uint32_t GG = static_cast<uint32_t>(cfg_.periph_grid * cfg_.periph_grid);
     const uint32_t cp_in = cfg_.use_periph_radial ? 17u : 15u;
     const uint32_t pc_ch = static_cast<uint32_t>(cfg_.periph_channels);
-    const uint32_t pat_base = static_cast<uint32_t>(f * B) * P * P * 3u;
+    const bool sym_motor = (cfg_.bilateral_mode && cfg_.symmetric_motor);
+    const uint32_t B_fov = sym_motor ? static_cast<uint32_t>(2 * B) : static_cast<uint32_t>(B);
+    const uint32_t pat_base = static_cast<uint32_t>(f) * B_fov * P * P * 3u;
 
     struct ConvPC {
       uint32_t mode, B, H, W, Ci, Co, has_gain, off_w, off_b, goff_w, goff_b, x_base, y_base, gain_base;
     };
-    ConvPC pc1{0u, static_cast<uint32_t>(B), P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
+    ConvPC pc1{0u, B_fov, P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.layout, 0u, 1u, &ds_conv1_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_conv_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc1), &pc1);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, (static_cast<uint32_t>(B) * P * P * c1 + 63u) / 64u, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, (B_fov * P * P * c1 + 63u) / 64u, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{0u, static_cast<uint32_t>(B), P, P, c1, 0u, 0u, 0u};
+    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{0u, B_fov, P, P, c1, 0u, 0u, 0u};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_mp_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_mp_.layout, 0u, 1u, &ds_mp_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_mp_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mp), &mp);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, (static_cast<uint32_t>(B) * HW2 * c1 + 63u) / 64u, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, (B_fov * HW2 * c1 + 63u) / 64u, 1u, 1u);
 
     struct FovPC {
       uint32_t mode, B, HW2, P2, C2, D, use_td, fov_stride, sens_stride, n_tasks;
       uint32_t off_te, off_cfw, off_cfb, off_fow, off_fob, off_flng, off_flnb;
       uint32_t sgoff_fow, sgoff_fob, sgoff_flng, sgoff_flnb, sgoff_cfw, sgoff_cfb, sgoff_te;
-    } fpc{2u, static_cast<uint32_t>(B), HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
+    } fpc{2u, B_fov, HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
           fov_stride_, sens_stride_, static_cast<uint32_t>(cfg_.n_tasks),
           off_te_, off_cfw_, off_cfb_, off_fow_, off_fob_, off_flng_, off_flnb_,
           sgoff_fow_, sgoff_fob_, sgoff_flng_, sgoff_flnb_, sgoff_cfw_, sgoff_cfb_, sgoff_te_};
@@ -1338,34 +1868,36 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.pipe);
       ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.layout, 0u, 1u, &ds_fov_, 0u, nullptr);
       ctx_.cmd_push(ctx_.cmd_buf, p_fov_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(fpc), &fpc);
-      ctx_.cmd_dispatch(ctx_.cmd_buf, static_cast<uint32_t>(B), 1u, 1u);
+      ctx_.cmd_dispatch(ctx_.cmd_buf, B_fov, 1u, 1u);
     }
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-    ConvPC pc2{0u, static_cast<uint32_t>(B), P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
+    ConvPC pc2{0u, B_fov, P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
                off_fc2w_, off_fc2b_, goff_fc2w_, goff_fc2b_, 0u, 0u, fov_stride_};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.layout, 0u, 1u, &ds_conv2_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_conv_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc2), &pc2);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, (static_cast<uint32_t>(B) * HW2 * c2 + 63u) / 64u, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, (B_fov * HW2 * c2 + 63u) / 64u, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     fpc.mode = 0u;
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.layout, 0u, 1u, &ds_fov_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_fov_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(fpc), &fpc);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, static_cast<uint32_t>(B), 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, B_fov, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     struct PerPC {
-      uint32_t flags, B, N, D, GG, cp_in, pc_ch, f_idx, per_in_stride, per_work_stride, sens_stride;
+      uint32_t flags, B, N, D, GG, cp_in, pc_ch, n_tasks, per_in_stride, per_work_stride, sens_stride;
       uint32_t off_te, off_pew, off_peb, off_pcw, off_pcb, off_pow, off_pob, off_plng, off_plnb, off_cpw, off_cpb;
       uint32_t sgoff_pew, sgoff_pcw, sgoff_pow, sgoff_plng, sgoff_cpw, sgoff_te;
-    } ppc{(cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u),
-          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(f),
+      uint32_t roi_pack_r, roi_pack_l;
+    } ppc{(cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u) | (sym_motor ? 8u : 0u),
+          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(cfg_.n_tasks),
           per_in_stride_, per_work_stride_, sens_stride_,
           off_te_, off_pew_, off_peb_, off_pcw_, off_pcb_, off_pow_, off_pob_, off_plng_, off_plnb_, off_cpw_, off_cpb_,
-          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_};
+          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_,
+          cfg_.pack_sensory_rois_r(), cfg_.pack_sensory_rois_l()};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_per_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_per_.layout, 0u, 1u, &ds_per_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_per_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ppc), &ppc);
@@ -1381,17 +1913,21 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     const uint32_t GG = static_cast<uint32_t>(cfg_.periph_grid * cfg_.periph_grid);
     const uint32_t cp_in = cfg_.use_periph_radial ? 17u : 15u;
     const uint32_t pc_ch = static_cast<uint32_t>(cfg_.periph_channels);
-    const uint32_t pat_base = static_cast<uint32_t>(f * B) * P * P * 3u;
+    const bool sym_motor = (cfg_.bilateral_mode && cfg_.symmetric_motor);
+    const uint32_t B_fov = sym_motor ? static_cast<uint32_t>(2 * B) : static_cast<uint32_t>(B);
+    const uint32_t pat_base = static_cast<uint32_t>(f) * B_fov * P * P * 3u;
 
     struct PerPC {
-      uint32_t flags, B, N, D, GG, cp_in, pc_ch, f_idx, per_in_stride, per_work_stride, sens_stride;
+      uint32_t flags, B, N, D, GG, cp_in, pc_ch, n_tasks, per_in_stride, per_work_stride, sens_stride;
       uint32_t off_te, off_pew, off_peb, off_pcw, off_pcb, off_pow, off_pob, off_plng, off_plnb, off_cpw, off_cpb;
       uint32_t sgoff_pew, sgoff_pcw, sgoff_pow, sgoff_plng, sgoff_cpw, sgoff_te;
-    } ppc{1u | (cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u),
-          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(f),
+      uint32_t roi_pack_r, roi_pack_l;
+    } ppc{1u | (cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u) | (sym_motor ? 8u : 0u),
+          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(cfg_.n_tasks),
           per_in_stride_, per_work_stride_, sens_stride_,
           off_te_, off_pew_, off_peb_, off_pcw_, off_pcb_, off_pow_, off_pob_, off_plng_, off_plnb_, off_cpw_, off_cpb_,
-          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_};
+          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_,
+          cfg_.pack_sensory_rois_r(), cfg_.pack_sensory_rois_l()};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_per_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_per_.layout, 0u, 1u, &ds_per_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_per_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ppc), &ppc);
@@ -1402,30 +1938,30 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       uint32_t mode, B, HW2, P2, C2, D, use_td, fov_stride, sens_stride, n_tasks;
       uint32_t off_te, off_cfw, off_cfb, off_fow, off_fob, off_flng, off_flnb;
       uint32_t sgoff_fow, sgoff_fob, sgoff_flng, sgoff_flnb, sgoff_cfw, sgoff_cfb, sgoff_te;
-    } fpc{1u, static_cast<uint32_t>(B), HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
+    } fpc{1u, B_fov, HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
           fov_stride_, sens_stride_, static_cast<uint32_t>(cfg_.n_tasks),
           off_te_, off_cfw_, off_cfb_, off_fow_, off_fob_, off_flng_, off_flnb_,
           sgoff_fow_, sgoff_fob_, sgoff_flng_, sgoff_flnb_, sgoff_cfw_, sgoff_cfb_, sgoff_te_};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.layout, 0u, 1u, &ds_fov_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_fov_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(fpc), &fpc);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, static_cast<uint32_t>(B), 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, B_fov, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     struct ConvPC {
       uint32_t mode, B, H, W, Ci, Co, has_gain, off_w, off_b, goff_w, goff_b, x_base, y_base, gain_base;
     };
-    ConvPC pc2{1u, static_cast<uint32_t>(B), P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
+    ConvPC pc2{1u, B_fov, P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
                off_fc2w_, off_fc2b_, goff_fc2w_, goff_fc2b_, 0u, 0u, fov_stride_};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.layout, 0u, 1u, &ds_conv2_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_conv_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc2), &pc2);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, static_cast<uint32_t>(B) * c2, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, B_fov * c2, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     pc2.mode = 2u;
     ctx_.cmd_push(ctx_.cmd_buf, p_conv_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc2), &pc2);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, (static_cast<uint32_t>(B) * HW2 * c1 + 63u) / 64u, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, (B_fov * HW2 * c1 + 63u) / 64u, 1u, 1u);
     pc2.mode = 3u;
     ctx_.cmd_push(ctx_.cmd_buf, p_conv_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc2), &pc2);
     ctx_.cmd_dispatch(ctx_.cmd_buf, 9u * c1 * c2 + c2, 1u, 1u);
@@ -1435,22 +1971,22 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.pipe);
       ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_fov_.layout, 0u, 1u, &ds_fov_td_, 0u, nullptr);
       ctx_.cmd_push(ctx_.cmd_buf, p_fov_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(fpc), &fpc);
-      ctx_.cmd_dispatch(ctx_.cmd_buf, static_cast<uint32_t>(B), 1u, 1u);
+      ctx_.cmd_dispatch(ctx_.cmd_buf, B_fov, 1u, 1u);
     }
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{1u, static_cast<uint32_t>(B), P, P, c1, 0u, 0u, 0u};
+    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{1u, B_fov, P, P, c1, 0u, 0u, 0u};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_mp_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_mp_.layout, 0u, 1u, &ds_mp_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_mp_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mp), &mp);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, (static_cast<uint32_t>(B) * HW2 * c1 + 63u) / 64u, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, (B_fov * HW2 * c1 + 63u) / 64u, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-    ConvPC pc1{1u, static_cast<uint32_t>(B), P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
+    ConvPC pc1{1u, B_fov, P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_conv_.layout, 0u, 1u, &ds_conv1_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_conv_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc1), &pc1);
-    ctx_.cmd_dispatch(ctx_.cmd_buf, static_cast<uint32_t>(B) * c1, 1u, 1u);
+    ctx_.cmd_dispatch(ctx_.cmd_buf, B_fov * c1, 1u, 1u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     pc1.mode = 3u;
@@ -1459,12 +1995,15 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
   }
 
-  void dispatch_cort_fwd_step(int B, int f, int ks, int gstep, bool save_bwd, bool save_ckpt) {
+  void dispatch_cort_fwd_step(int B, int f, int ks, int gstep, bool save_bwd, bool save_ckpt,
+                              bool has_noise = false, bool save_xtr = false,
+                              bool save_s = false, uint32_t s_base = 0u) {
     const uint32_t N = static_cast<uint32_t>(cfg_.n_regions), H = static_cast<uint32_t>(cfg_.n_heads);
     const uint32_t dk = static_cast<uint32_t>(cfg_.d_k), dv = static_cast<uint32_t>(cfg_.d_v), D = static_cast<uint32_t>(cfg_.d_model);
     const uint32_t bn = static_cast<uint32_t>(B) * N, bnh = bn * H;
     const uint32_t f_p1 = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.norm_kq ? 2u : 0u) |
-                          (save_bwd ? 16u : 0u) | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u);
+                          (save_bwd ? 16u : 0u) | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u) |
+                          (has_lesion_ ? 256u : 0u) | (has_noise ? 512u : 0u) | (save_xtr ? 1024u : 0u);
     const uint32_t ks_use = save_bwd ? static_cast<uint32_t>(ks) : 0u;
 
     struct P1PC {
@@ -1482,7 +2021,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       uint32_t mode, B, N, H, dk, dv, ks_or_K, ckpt_idx, flags, s_base;
     } mu_pc{0u, static_cast<uint32_t>(B), N, H, dk, dv, ks_use,
             static_cast<uint32_t>(std::max(0, f - 1)),
-            (cfg_.delta_rule ? 1u : 0u) | (save_ckpt ? 2u : 0u), 0u};
+            (cfg_.delta_rule ? 1u : 0u) | (save_ckpt ? 2u : 0u) | (save_s ? 4u : 0u), s_base};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cmu_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cmu_.layout, 0u, 1u, &ds_cmu_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_cmu_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mu_pc), &mu_pc);
@@ -1492,7 +2031,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     struct WYPC {
       uint32_t flags, B, N, H, dv, D, max_lag, write_slot, ks;
     } wy_pc{(cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) |
-                (cfg_.use_ln ? 4u : 0u) | (save_bwd ? 16u : 0u),
+                (cfg_.use_ln ? 4u : 0u) | (save_bwd ? 16u : 0u) | (has_lesion_ ? 256u : 0u),
             static_cast<uint32_t>(B), N, H, dv, D, static_cast<uint32_t>(graph_.max_lag),
             static_cast<uint32_t>(gstep + graph_.max_lag), ks_use};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cwy_.pipe);
@@ -1502,13 +2041,17 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
   }
 
-  void dispatch_cort_bwd_fixation(int B, int f, int K, int T_tot) {
+  void dispatch_cort_bwd_fixation(int B, int f, int K, int T_tot, bool has_noise = false) {
+    dispatch_cort_bwd_segment(B, f, K, f * K, T_tot, has_noise, false, false, false);
+  }
+
+  void dispatch_cort_bwd_segment(int B, int f, int K, int t0_step, int T_tot,
+                                 bool has_noise, bool has_dx_tr, bool add_dy_tr, bool has_ds_tr) {
     const uint32_t N = static_cast<uint32_t>(cfg_.n_regions), H = static_cast<uint32_t>(cfg_.n_heads);
     const uint32_t dk = static_cast<uint32_t>(cfg_.d_k), dv = static_cast<uint32_t>(cfg_.d_v), D = static_cast<uint32_t>(cfg_.d_model);
     const uint32_t bn = static_cast<uint32_t>(B) * N, bnh = bn * H;
     const uint32_t max_lag = static_cast<uint32_t>(graph_.max_lag);
 
-    // 1. Replay M_ckpt[f-1] (or zeros if f==0) + cortical forward across ks=0..K-1
     struct MUPC {
       uint32_t mode, B, N, H, dk, dv, ks_or_K, ckpt_idx, flags, s_base;
     } mu_load{1u, static_cast<uint32_t>(B), N, H, dk, dv, 0u,
@@ -1520,7 +2063,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     const uint32_t f_p1 = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.norm_kq ? 2u : 0u) |
-                          16u | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u);
+                          16u | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u) |
+                          (has_lesion_ ? 256u : 0u) | (has_noise ? 512u : 0u);
     struct P1PC {
       uint32_t mode, flags, B, N, H, dk, dv, D, max_lag, gstep, ks, nnz;
       float input_sat;
@@ -1529,15 +2073,15 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cp1_.layout, 0u, 1u, &ds_cp1_, 0u, nullptr);
     for (int ks = 0; ks < K; ++ks) {
       P1PC p1_pc{0u, f_p1, static_cast<uint32_t>(B), N, H, dk, dv, D,
-                 max_lag, static_cast<uint32_t>(f * K + ks), static_cast<uint32_t>(ks), nnz_in_, 3.0f};
+                 max_lag, static_cast<uint32_t>(t0_step + ks), static_cast<uint32_t>(ks), nnz_in_, 3.0f};
       ctx_.cmd_push(ctx_.cmd_buf, p_cp1_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(p1_pc), &p1_pc);
       ctx_.cmd_dispatch(ctx_.cmd_buf, bn, 1u, 1u);
     }
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-    // Run K-step fast M scan saving M_fix[0..K], err_fix, o_fix
     MUPC mu_scan{2u, static_cast<uint32_t>(B), N, H, dk, dv, static_cast<uint32_t>(K), 0u,
-                 (cfg_.delta_rule ? 1u : 0u), 0u};
+                 (cfg_.delta_rule ? 1u : 0u) | (has_ds_tr ? 4u : 0u),
+                 static_cast<uint32_t>(K) * bnh};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cmu_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cmu_.layout, 0u, 1u, &ds_cmu_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_cmu_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mu_scan), &mu_scan);
@@ -1551,29 +2095,31 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cwy_.pipe);
       ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cwy_.layout, 0u, 1u, &ds_cwy_, 0u, nullptr);
       for (int ks = 0; ks < K; ++ks) {
-        WYPC wy_pc{(cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) | 4u | 16u,
+        WYPC wy_pc{(cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) |
+                       4u | 16u | (has_lesion_ ? 256u : 0u),
                    static_cast<uint32_t>(B), N, H, dv, D, max_lag,
-                   static_cast<uint32_t>(f * K + ks) + max_lag, static_cast<uint32_t>(ks)};
+                   static_cast<uint32_t>(t0_step + ks) + max_lag, static_cast<uint32_t>(ks)};
         ctx_.cmd_push(ctx_.cmd_buf, p_cwy_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(wy_pc), &wy_pc);
         ctx_.cmd_dispatch(ctx_.cmd_buf, bn, 1u, 1u);
       }
       vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
     }
 
-    // 2. Reverse scan ks = K-1 .. 0
     ctx_.cmd_fill(ctx_.cmd_buf, b_d_core_in_.buf, 0u, b_d_core_in_.bytes, 0u);
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     struct BWYPC { uint32_t flags, B, N, H, dv, D, gstep, ks, T_tot, nnz; };
-    struct BMSPC { uint32_t mode, B, N, H, dk, dv, ks_or_K, flags; };
+    struct BMSPC { uint32_t mode, B, N, H, dk, dv, ks_or_K, flags, s_K; };
     struct BQKVPC { uint32_t mode, flags, B, N, H, dk, dv, D, max_lag, gstep, ks, nnz; };
     const uint32_t qb_flags = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.norm_kq ? 2u : 0u) |
-                              (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u);
+                              (has_dx_tr ? 4u : 0u) | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u) |
+                              (has_lesion_ ? 256u : 0u);
 
     for (int ks = K - 1; ks >= 0; --ks) {
-      const uint32_t gstep = static_cast<uint32_t>(f * K + ks);
+      const uint32_t gstep = static_cast<uint32_t>(t0_step + ks);
       const uint32_t wy_fl = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) |
-                             (cfg_.use_ln ? 4u : 0u) | ((ks == K - 1) ? 8u : 0u);
+                             (cfg_.use_ln ? 4u : 0u) | ((ks == K - 1) ? 8u : 0u) |
+                             (add_dy_tr ? 16u : 0u) | (has_lesion_ ? 256u : 0u);
       BWYPC bwypc{wy_fl, static_cast<uint32_t>(B), N, H, dv, D, gstep, static_cast<uint32_t>(ks),
                   static_cast<uint32_t>(T_tot), nnz_out_};
       ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cbwy_.pipe);
@@ -1582,7 +2128,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_dispatch(ctx_.cmd_buf, bn, 1u, 1u);
       vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-      BMSPC bmspc{0u, static_cast<uint32_t>(B), N, H, dk, dv, static_cast<uint32_t>(ks), cfg_.delta_rule ? 1u : 0u};
+      BMSPC bmspc{0u, static_cast<uint32_t>(B), N, H, dk, dv, static_cast<uint32_t>(ks),
+                  (cfg_.delta_rule ? 1u : 0u) | (has_ds_tr ? 2u : 0u), static_cast<uint32_t>(K)};
       ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cbms_.pipe);
       ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cbms_.layout, 0u, 1u, &ds_cbms_, 0u, nullptr);
       ctx_.cmd_push(ctx_.cmd_buf, p_cbms_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(bmspc), &bmspc);
@@ -1597,7 +2144,6 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
     }
 
-    // 3. Accumulate cortical weight gradients W_Q, W_K, W_V, W_Y across K*B
     struct WGPC { uint32_t which, K, B, N, H, dk, dv, D, per_reg_w; };
     const uint32_t nw = cfg_.per_region_weights ? (N * H) : H;
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_cwg_.pipe);
@@ -1638,8 +2184,9 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   void finish_backward_and_opt(
       int B, float kl_scale, bool apply_opt, float lr, int adam_step,
       const std::vector<float> &ro_grads,
-      std::map<std::string, std::vector<float>> *out_grads) {
-    dispatch_conn_bwd(B, kl_scale);
+      std::map<std::string, std::vector<float>> *out_grads,
+      bool kl_preweighted = false) {
+    dispatch_conn_bwd(B, kl_scale, kl_preweighted);
 
     // Upload host readout grads cleanly without overwriting cue_* grads in between
     const size_t ro_head1_end = layout_.get("head_value_b").grad_offset + layout_.get("head_value_b").nelem;
@@ -1666,13 +2213,16 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       uint32_t mode, B, n_tr_slots, sens_stride, total_grad_floats, num_norm_wg;
       float lr, grad_clip, inv_bc1, inv_bc2;
     };
+    const uint32_t B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor)
+                               ? static_cast<uint32_t>(2 * B)
+                               : static_cast<uint32_t>(B);
     const uint32_t n_tr = static_cast<uint32_t>(layout_.trainable_slot_indices.size());
     const uint32_t tg = static_cast<uint32_t>(layout_.total_grad_floats);
     const uint32_t n_nwg = std::min(256u, (tg + 255u) / 256u);
     const float inv_bc1 = apply_opt ? (1.0f / (1.0f - std::pow(0.9f, static_cast<float>(adam_step)))) : 1.0f;
     const float inv_bc2 = apply_opt ? (1.0f / (1.0f - std::pow(0.999f, static_cast<float>(adam_step)))) : 1.0f;
 
-    OptPC opc{0u, static_cast<uint32_t>(B), n_tr, sens_stride_, tg, n_nwg, lr, cfg_.grad_clip, inv_bc1, inv_bc2};
+    OptPC opc{0u, B_fov, n_tr, sens_stride_, tg, n_nwg, lr, cfg_.grad_clip, inv_bc1, inv_bc2};
     ctx_.cmd_bind_pipe(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_opt_.pipe);
     ctx_.cmd_bind_dsets(ctx_.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p_opt_.layout, 0u, 1u, &ds_opt_, 0u, nullptr);
     ctx_.cmd_push(ctx_.cmd_buf, p_opt_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(opc), &opc);
@@ -1680,6 +2230,17 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
     if (apply_opt) {
+      bool zeroed_any = false;
+      for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+        if (!layout_.slots[sidx].trainable || slot_frozen_[sidx] == 0) continue;
+        ctx_.cmd_fill(
+            ctx_.cmd_buf, b_grads_.buf,
+            static_cast<VkDeviceSize>(layout_.slots[sidx].grad_offset) * sizeof(float),
+            static_cast<VkDeviceSize>(layout_.slots[sidx].nelem) * sizeof(float), 0u);
+        zeroed_any = true;
+      }
+      if (zeroed_any) vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
+
       opc.mode = 1u;
       ctx_.cmd_push(ctx_.cmd_buf, p_opt_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(opc), &opc);
       ctx_.cmd_dispatch(ctx_.cmd_buf, n_nwg, 1u, 1u);
@@ -1695,7 +2256,6 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_dispatch(ctx_.cmd_buf, (tg + 255u) / 256u, 1u, 1u);
       vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-      // Sync updated readout slice [off_haw .. total_param_floats) back to host
       const size_t ro_p_bytes = (layout_.total_param_floats - off_haw_) * sizeof(float);
       VkBufferCopy cp_ro{static_cast<VkDeviceSize>(off_haw_) * sizeof(float), 0u, ro_p_bytes};
       ctx_.cmd_copy(ctx_.cmd_buf, b_params_.buf, b_ro_stage_.buf, 1u, &cp_ro);
@@ -1727,16 +2287,24 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       const float *images, int B, const int32_t *task_ids, const int32_t *labels,
       const float *scanpaths, int n_fix, const float *eps_conn, float kl_scale,
       bool apply_opt, float lr, int adam_step, float *out_aux5,
-      std::map<std::string, std::vector<float>> *out_grads) {
+      std::map<std::string, std::vector<float>> *out_grads,
+      const float *cort_noise_tbnd = nullptr) {
     const int n_sacc = n_fix - 1;
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
     const int G = cfg_.periph_grid, GG = G * G;
     const int N = cfg_.n_regions, D = cfg_.d_model, K = cfg_.steps_per_token;
     const int max_lag = graph_.max_lag, NN = N * N, T_tot = F * K;
+    const bool has_noise = (cort_noise_tbnd != nullptr);
 
-    ensure_workspace(B, F, /*need_bwd=*/true);
+    ensure_workspace_ext(B, F, K, T_tot, /*need_bwd=*/true, false, has_noise);
     upload_eps_conn(B, NN, eps_conn);
+    if (has_noise) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, cort_noise_tbnd,
+          static_cast<size_t>(T_tot) * B * N * D * sizeof(float),
+          static_cast<size_t>(off_noise_) * sizeof(float));
+    }
 
     std::vector<float> vis_prev(static_cast<size_t>(B) * GG, 0.0f);
     std::vector<float> vis_now(static_cast<size_t>(B) * GG, 0.0f);
@@ -1767,7 +2335,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       dispatch_sensory_fwd(f, B);
       const int t0_ms = max_lag - 1 + f * K;
       for (int ks = 0; ks < K; ++ks) {
-        dispatch_cort_fwd_step(B, f, ks, f * K + ks, /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0));
+        dispatch_cort_fwd_step(B, f, ks, f * K + ks, /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0), has_noise);
       }
       VkBufferCopy cp_y{
           static_cast<VkDeviceSize>(t0_ms + K) * y_bnd * sizeof(float),
@@ -1834,7 +2402,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_copy(ctx_.cmd_buf, h_dy_seed_stage_.buf, b_dy_seed_.buf, 1u, &cp_dy);
       vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-      dispatch_cort_bwd_fixation(B, f, K, T_tot);
+      dispatch_cort_bwd_fixation(B, f, K, T_tot, has_noise);
       dispatch_sensory_bwd(f, B);
     }
     finish_backward_and_opt(B, kl_scale, apply_opt, lr, adam_step, ro_grads, out_grads);
@@ -1851,7 +2419,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       int n_saccades, const float *eps_conn, const float *eps_actions,
       float kl_scale, float min_log_std_val, bool deterministic,
       bool apply_opt, float lr, int adam_step, float *out_aux9,
-      std::map<std::string, std::vector<float>> *out_grads) {
+      std::map<std::string, std::vector<float>> *out_grads,
+      const float *cort_noise_tbnd = nullptr) {
     const int n_fix = n_saccades + 1;
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
@@ -1863,6 +2432,8 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     const size_t patch_elems = static_cast<size_t>(P) * P * 3;
     const float inv_p = 1.0f / static_cast<float>(patch_elems);
     const float cue_search = cfg_.transient_precue ? 0.0f : 1.0f;
+    const bool has_noise = (cort_noise_tbnd != nullptr);
+    const bool use_dorsal_ior = (act_id == 0 && cfg_.ior_suppression > 0.0f);
 
     float grid_xy_buf[256][2];
     if (act_id == 2) {
@@ -1884,8 +2455,14 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     };
     const float std_eff[2] = {std::exp(log_std_eff[0]), std::exp(log_std_eff[1])};
 
-    ensure_workspace(B, F, /*need_bwd=*/true);
+    ensure_workspace_ext(B, F, K, T_tot, /*need_bwd=*/true, false, has_noise);
     upload_eps_conn(B, NN, eps_conn);
+    if (has_noise) {
+      vk_detail::upload_via_staging(
+          ctx_, b_stage_, b_cort_wk_, cort_noise_tbnd,
+          static_cast<size_t>(T_tot) * B * N * D * sizeof(float),
+          static_cast<size_t>(off_noise_) * sizeof(float));
+    }
 
     // Initialize M_cur=0, y_tl=0, conn_fwd=1
     vk_detail::begin_cmd(ctx_);
@@ -1911,6 +2488,9 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
     std::vector<float> all_vals(static_cast<size_t>(B) * n_fix, 0.0f);
     std::vector<float> vis_prev(static_cast<size_t>(B) * GG, 0.0f);
     std::vector<float> vis_now(static_cast<size_t>(B) * GG, 0.0f);
+    std::vector<float> vis16_prev(use_dorsal_ior ? static_cast<size_t>(B) * 256u : 0u, 0.0f);
+    std::vector<float> vis16_now(use_dorsal_ior ? static_cast<size_t>(B) * 256u : 0u, 0.0f);
+    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3;
 
     std::vector<float> cur_pos(static_cast<size_t>(B) * 2, 0.0f);
     for (int f = 0; f < F; ++f) {
@@ -1939,7 +2519,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       copy_fixation_inputs(f, B);
       dispatch_sensory_fwd(f, B);
       for (int ks = 0; ks < K; ++ks) {
-        dispatch_cort_fwd_step(B, f, ks, f * K + ks, /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0));
+        dispatch_cort_fwd_step(B, f, ks, f * K + ks, /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0), has_noise);
       }
       VkBufferCopy cp_y{
           static_cast<VkDeviceSize>(t0_ms + K) * y_bnd * sizeof(float),
@@ -1962,12 +2542,29 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
             const size_t bt = static_cast<size_t>(b) * n_saccades + search_t;
             float nx = cur_pos[b * 2 + 0], ny = cur_pos[b * 2 + 1];
             if (act_id == 0) {
-              float a0 = sp[0] + (deterministic ? 0.0f : (std_eff[0] * eps_actions[bt * 2 + 0]));
-              float a1 = sp[1] + (deterministic ? 0.0f : (std_eff[1] * eps_actions[bt * 2 + 1]));
-              act_const_seq[bt * 2 + 0] = a0; act_const_seq[bt * 2 + 1] = a1;
-              step_cost_seq[bt] = a0 * a0 + a1 * a1;
-              nx = std::max(-0.75f, std::min(0.75f, nx + a0));
-              ny = std::max(-0.75f, std::min(0.75f, ny + a1));
+              if (use_dorsal_ior) {
+                float pnx = nx, pny = ny;
+                float *v16p = vis16_prev.data() + static_cast<size_t>(b) * 256u;
+                float *v16n = vis16_now.data() + static_cast<size_t>(b) * 256u;
+                vsearch_host::compute_dorsal_ior_step_one(
+                    cfg_.image_size, cfg_.image_size,
+                    images + static_cast<size_t>(b) * img_elems, nx, ny,
+                    sp[0], sp[1], cfg_.ior_suppression, deterministic,
+                    eps_actions[bt * 2 + 0], eps_actions[bt * 2 + 1],
+                    (search_t == 0) ? nullptr : v16p, v16n, pnx, pny);
+                std::copy_n(v16n, 256u, v16p);
+                const float ax = pnx - nx, ay = pny - ny;
+                act_const_seq[bt * 2 + 0] = ax; act_const_seq[bt * 2 + 1] = ay;
+                step_cost_seq[bt] = ax * ax + ay * ay;
+                nx = pnx; ny = pny;
+              } else {
+                float a0 = sp[0] + (deterministic ? 0.0f : (std_eff[0] * eps_actions[bt * 2 + 0]));
+                float a1 = sp[1] + (deterministic ? 0.0f : (std_eff[1] * eps_actions[bt * 2 + 1]));
+                act_const_seq[bt * 2 + 0] = a0; act_const_seq[bt * 2 + 1] = a1;
+                step_cost_seq[bt] = a0 * a0 + a1 * a1;
+                nx = std::max(-0.75f, std::min(0.75f, nx + a0));
+                ny = std::max(-0.75f, std::min(0.75f, ny + a1));
+              }
             } else if (act_id == 1) {
               float u0 = sp[0] + (deterministic ? 0.0f : (std_eff[0] * eps_actions[bt * 2 + 0]));
               float u1 = sp[1] + (deterministic ? 0.0f : (std_eff[1] * eps_actions[bt * 2 + 1]));
@@ -2064,7 +2661,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
       ctx_.cmd_copy(ctx_.cmd_buf, h_dy_seed_stage_.buf, b_dy_seed_.buf, 1u, &cp_dy);
       vk_detail::cmd_barrier_all(ctx_, ctx_.cmd_buf);
 
-      dispatch_cort_bwd_fixation(B, f, K, T_tot);
+      dispatch_cort_bwd_fixation(B, f, K, T_tot, has_noise);
       dispatch_sensory_bwd(f, B);
     }
     finish_backward_and_opt(B, kl_scale, apply_opt, lr, adam_step, ro_grads, out_grads);
@@ -2088,11 +2685,24 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   std::vector<float> h_params_;
   vsearch_host::HostReadoutOffsets ro_off_;
 
-  std::vector<float> h_ep_f_buf_, h_patch_buf_, h_perin_buf_;
+  std::vector<float> h_ep_f_buf_, h_patch_buf_, h_perin_buf_, h_stage_noise_;
+  std::vector<float> lesion_mask_, grad_accum_, last_bwd_grads_;
+  std::vector<uint8_t> slot_frozen_;
+  bool has_lesion_ = false;
   uint32_t per_in_stride_ = 0u, fov_stride_ = 0u, per_work_stride_ = 0u, sens_stride_ = 0u;
   uint32_t nnz_in_ = 0u, nnz_out_ = 0u;
-  int alloc_B_ = 0, alloc_F_ = 0;
-  bool alloc_bwd_ = false;
+  uint32_t off_lesion_ = 0xFFFFFFFFu, off_noise_ = 0xFFFFFFFFu, off_xtr_dxtr_ = 0xFFFFFFFFu, off_dytr_ = 0xFFFFFFFFu;
+  int alloc_B_ = 0, alloc_F_ = 0, alloc_K_ = 0, alloc_T_tot_ = 0;
+  bool alloc_bwd_ = false, alloc_traces_ = false, alloc_noise_ = false;
+
+  struct CachedSegments {
+    bool valid = false;
+    int n_img = 0, B = 0, F = 0, max_K = 0, T_tot = 0;
+    std::vector<float> images_nb, seg_pos_fb2, seg_vis_fbg, seg_cue_scale_f;
+    std::vector<float> eps_conn_bnn, cort_noise_tbnd;
+    std::vector<int32_t> seg_img_idx, seg_task_ids_fb, seg_K_f;
+    std::vector<int> k_offs;
+  } cached_segs_;
 
   uint32_t off_wq_ = 0, off_wk_ = 0, off_wv_ = 0, off_wy_ = 0, off_lng_ = 0, off_lnb_ = 0;
   uint32_t off_cmu_ = 0, off_clv_ = 0;
@@ -2122,7 +2732,7 @@ class VulkanVisualSearchTrainer : public VisualSearchBackendBase {
   vk::VkBuf b_ep_f_all_, b_ep_f_fix_, b_patches_all_, b_per_in_all_, b_per_in_fix_;
   vk::VkBuf b_c1_y_, b_mp_y_, b_mp_win_, b_c2_y_, b_fov_wk_, b_fov_out_, b_per_wk_, b_core_in_;
   vk::VkBuf b_dc2_y_, b_dmp_y_, b_dc1_y_, b_conv_scr_, b_dgain_b_, b_sens_bg_, b_d_core_in_;
-  vk::VkBuf b_dx_tl_, b_dy_seed_, b_dm_cur_, b_m_ckpts_, b_m_fix_, b_ytl_, b_mcur_, b_cort_wk_;
+  vk::VkBuf b_dx_tl_, b_dy_seed_, b_dm_cur_, b_m_ckpts_, b_m_fix_, b_ytl_, b_mcur_, b_cort_wk_, b_ds_s_;
 
   vk::VkPipe p_conn_, p_conv_, p_mp_, p_fov_, p_per_, p_cp1_, p_cmu_, p_cwy_, p_cbwy_, p_cbms_, p_cbqkv_, p_cwg_, p_opt_;
   VkDescriptorSet ds_conn_{nullptr}, ds_conv1_{nullptr}, ds_conv2_{nullptr}, ds_mp_{nullptr};

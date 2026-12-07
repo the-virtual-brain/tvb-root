@@ -21,12 +21,13 @@ inline void validate_vsearch_config(const VisualSearchConfig &cfg, const char *b
   auto fail = [&](const std::string &msg) {
     throw std::invalid_argument(std::string(backend_name) + ": " + msg);
   };
-  if (cfg.n_regions < 1) fail("n_regions must be >= 1");
+  if (cfg.n_regions < 1 || cfg.n_regions > 1024) fail("n_regions must be in [1, 1024]");
   if (cfg.n_heads < 1) fail("n_heads must be >= 1");
   if (cfg.d_k < 1 || cfg.d_k > 64) fail("d_k must be in [1, 64]");
   if (cfg.d_v < 1 || cfg.d_v > 64) fail("d_v must be in [1, 64]");
   if (cfg.d_model < 1 || cfg.d_model > 128) fail("d_model must be in [1, 128]");
   if (cfg.steps_per_token < 1) fail("steps_per_token must be >= 1");
+  if (cfg.n_tasks < 1) fail("n_tasks must be >= 1");
   if (cfg.n_classes < 1 || cfg.n_classes > 32) fail("n_classes must be in [1, 32]");
   if (cfg.periph_grid < 1 || cfg.periph_grid > 16) fail("periph_grid must be in [1, 16]");
   if (cfg.fovea_c1 < 1 || cfg.fovea_c1 > 64) fail("fovea_c1 must be in [1, 64]");
@@ -36,9 +37,20 @@ inline void validate_vsearch_config(const VisualSearchConfig &cfg, const char *b
   if (cfg.image_size < cfg.patch_size || (cfg.image_size % cfg.periph_grid) != 0) {
     fail("image_size must be >= patch_size and divisible by periph_grid");
   }
-  const int min_roi = kRoiRV2 + 1 + (cfg.bilateral_mode ? kRoiLOffset : 0);
-  if (cfg.n_regions < min_roi) {
-    fail("n_regions too small for cortical ROI layout");
+  if (cfg.ior_suppression > 0.0f && cfg.action_mode == "delta" && cfg.image_size < 16) {
+    fail("dorsal IOR in delta mode requires image_size >= 16");
+  }
+  const int r_rois[7] = {cfg.roi_r_v1, cfg.roi_r_v2, cfg.roi_r_fef, cfg.roi_r_pcip,
+                         cfg.roi_r_tci, cfg.roi_r_pfc, cfg.roi_r_cca};
+  for (int r : r_rois) {
+    if (r < 0 || r >= cfg.n_regions) fail("right cortical ROI anchor out of [0, n_regions)");
+  }
+  if (cfg.bilateral_mode) {
+    const int l_rois[7] = {cfg.roi_l_v1, cfg.roi_l_v2, cfg.roi_l_fef, cfg.roi_l_pcip,
+                           cfg.roi_l_tci, cfg.roi_l_pfc, cfg.roi_l_cca};
+    for (int r : l_rois) {
+      if (r < 0 || r >= cfg.n_regions) fail("left cortical ROI anchor out of [0, n_regions)");
+    }
   }
 }
 
@@ -96,6 +108,7 @@ inline void prepare_fixation_inputs(
   const int P = cfg.patch_size, G = cfg.periph_grid, GG = G * G;
   const int cp_in = cfg.use_periph_radial ? 17 : 15;
   const int nb = cfg.bilateral_mode ? 2 : 1;
+  const bool sym_motor = cfg.bilateral_mode && cfg.symmetric_motor;
   const size_t patch_elems = static_cast<size_t>(P) * P * 3;
   const size_t img_elems = static_cast<size_t>(cfg.image_size) * cfg.image_size * 3;
 
@@ -114,6 +127,20 @@ inline void prepare_fixation_inputs(
       detail::extract_patch_one(images + static_cast<size_t>(b) * img_elems,
                                 cfg.image_size, cfg.image_size, 3, px, py, P, pd, fpres);
     }
+    if (sym_motor) {
+      float *pd_l = pat_dst + static_cast<size_t>(B + b) * patch_elems;
+      if (blank_img) {
+        std::fill_n(pd_l, patch_elems, 0.0f);
+      } else {
+        for (int yy = 0; yy < P; ++yy) {
+          for (int xx = 0; xx < P; ++xx) {
+            const float *src_px = pd + (static_cast<size_t>(yy) * P + (P - 1 - xx)) * 3u;
+            float *dst_px = pd_l + (static_cast<size_t>(yy) * P + xx) * 3u;
+            dst_px[0] = src_px[0]; dst_px[1] = src_px[1]; dst_px[2] = src_px[2];
+          }
+        }
+      }
+    }
 
     float *vp = vis_prev.data() + static_cast<size_t>(b) * GG;
     float *vn = vis_now.data() + static_cast<size_t>(b) * GG;
@@ -128,6 +155,7 @@ inline void prepare_fixation_inputs(
     float per_pres[2] = {0.0f, 0.0f}, per_isum[2] = {1.0f / 1e-5f, 1.0f / 1e-5f};
     for (int bi = 0; bi < nb; ++bi) {
       const int hemi = cfg.bilateral_mode ? (bi == 0 ? -1 : +1) : 0;
+      const bool mir = sym_motor && (bi == 1);
       float *pin = per_dst + (static_cast<size_t>(b) * per_in_stride) + static_cast<size_t>(bi) * GG * (cp_in + 1);
       float *pmsk = pin + static_cast<size_t>(GG) * cp_in;
       if (blank_img) {
@@ -136,7 +164,8 @@ inline void prepare_fixation_inputs(
       } else {
         detail::compute_periph_features_one(
             images + static_cast<size_t>(b) * img_elems, cfg.image_size, cfg.image_size,
-            3, G, px, py, vn, cfg.use_periph_radial, hemi, pin, pmsk, per_isum[bi], per_pres[bi]);
+            3, G, px, py, vn, cfg.use_periph_radial, hemi, pin, pmsk,
+            per_isum[bi], per_pres[bi], mir, cfg.ior_suppression);
       }
     }
 
@@ -151,6 +180,143 @@ inline void prepare_fixation_inputs(
     ef[7] = per_isum[0];
     ef[8] = per_isum[1];
     ef[9] = 0.0f; ef[10] = 0.0f; ef[11] = 0.0f;
+    if (sym_motor) {
+      std::copy_n(ef, 12u, ep_dst + static_cast<size_t>(B + b) * 12u);
+    }
+  }
+}
+
+inline void prepare_segment_inputs(
+    const VisualSearchConfig &cfg, uint32_t per_in_stride,
+    const float *images_nimg, const int32_t *img_idx_b, int B, const int32_t *task_ids_b,
+    const float *pos_b2, const float *vis_bg, float cue_scale,
+    float *ep_dst, float *pat_dst, float *per_dst) {
+  const int P = cfg.patch_size, G = cfg.periph_grid, GG = G * G;
+  const int cp_in = cfg.use_periph_radial ? 17 : 15;
+  const int nb = cfg.bilateral_mode ? 2 : 1;
+  const bool sym_motor = cfg.bilateral_mode && cfg.symmetric_motor;
+  const size_t patch_elems = static_cast<size_t>(P) * P * 3;
+  const size_t img_elems = static_cast<size_t>(cfg.image_size) * cfg.image_size * 3;
+
+  std::vector<float> zero_vis;
+  if (!vis_bg) zero_vis.assign(GG, 0.0f);
+
+  for (int b = 0; b < B; ++b) {
+    const int idx = img_idx_b ? img_idx_b[b] : -1;
+    const bool blank_img = (idx < 0) || (images_nimg == nullptr);
+    const float *img_b = blank_img ? nullptr : (images_nimg + static_cast<size_t>(idx) * img_elems);
+    const float px = pos_b2 ? pos_b2[static_cast<size_t>(b) * 2 + 0] : 0.0f;
+    const float py = pos_b2 ? pos_b2[static_cast<size_t>(b) * 2 + 1] : 0.0f;
+    float fpres = 0.0f;
+    float *pd = pat_dst + static_cast<size_t>(b) * patch_elems;
+    if (blank_img) {
+      std::fill_n(pd, patch_elems, 0.0f);
+    } else {
+      detail::extract_patch_one(img_b, cfg.image_size, cfg.image_size, 3, px, py, P, pd, fpres);
+    }
+    if (sym_motor) {
+      float *pd_l = pat_dst + static_cast<size_t>(B + b) * patch_elems;
+      if (blank_img) {
+        std::fill_n(pd_l, patch_elems, 0.0f);
+      } else {
+        for (int yy = 0; yy < P; ++yy) {
+          for (int xx = 0; xx < P; ++xx) {
+            const float *src_px = pd + (static_cast<size_t>(yy) * P + (P - 1 - xx)) * 3u;
+            float *dst_px = pd_l + (static_cast<size_t>(yy) * P + xx) * 3u;
+            dst_px[0] = src_px[0]; dst_px[1] = src_px[1]; dst_px[2] = src_px[2];
+          }
+        }
+      }
+    }
+
+    const float *vn = vis_bg ? (vis_bg + static_cast<size_t>(b) * GG) : zero_vis.data();
+    float per_pres[2] = {0.0f, 0.0f}, per_isum[2] = {1.0f / 1e-5f, 1.0f / 1e-5f};
+    for (int bi = 0; bi < nb; ++bi) {
+      const int hemi = cfg.bilateral_mode ? (bi == 0 ? -1 : +1) : 0;
+      const bool mir = sym_motor && (bi == 1);
+      float *pin = per_dst + (static_cast<size_t>(b) * per_in_stride) + static_cast<size_t>(bi) * GG * (cp_in + 1);
+      float *pmsk = pin + static_cast<size_t>(GG) * cp_in;
+      if (blank_img) {
+        std::fill_n(pin, static_cast<size_t>(GG) * cp_in, 0.0f);
+        std::fill_n(pmsk, GG, 0.0f);
+      } else {
+        detail::compute_periph_features_one(
+            img_b, cfg.image_size, cfg.image_size,
+            3, G, px, py, vn, cfg.use_periph_radial, hemi, pin, pmsk,
+            per_isum[bi], per_pres[bi], mir, cfg.ior_suppression);
+      }
+    }
+
+    float *ef = ep_dst + static_cast<size_t>(b) * 12u;
+    ef[0] = static_cast<float>(task_ids_b[b]);
+    ef[1] = px;
+    ef[2] = py;
+    ef[3] = cue_scale;
+    ef[4] = fpres;
+    ef[5] = per_pres[0];
+    ef[6] = per_pres[1];
+    ef[7] = per_isum[0];
+    ef[8] = per_isum[1];
+    ef[9] = 0.0f; ef[10] = 0.0f; ef[11] = 0.0f;
+    if (sym_motor) {
+      std::copy_n(ef, 12u, ep_dst + static_cast<size_t>(B + b) * 12u);
+    }
+  }
+}
+
+inline void compute_dorsal_ior_step_one(
+    int H, int W, const float *img_b, float px, float py,
+    float mu0, float mu1, float ior_supp, bool deterministic, float eps0, float eps1,
+    const float *vis16_prev, float *vis16_out, float &nx_out, float &ny_out) {
+  const int ch16 = H / 16, cw16 = W / 16;
+  const float inv_cell = 1.0f / static_cast<float>(ch16 * cw16);
+  float pri[256], gx_arr[256], gy_arr[256];
+  float p_max = -1e30f;
+  for (int y16 = 0; y16 < 16; ++y16) {
+    const float gy = ((static_cast<float>(y16 * ch16) + static_cast<float>(ch16) * 0.5f) / static_cast<float>(H)) * 2.0f - 1.0f;
+    for (int x16 = 0; x16 < 16; ++x16) {
+      const float gx = ((static_cast<float>(x16 * cw16) + static_cast<float>(cw16) * 0.5f) / static_cast<float>(W)) * 2.0f - 1.0f;
+      double csum = 0.0;
+      for (int ty = 0; ty < ch16; ++ty) {
+        const float *row = img_b + (static_cast<size_t>(y16 * ch16 + ty) * W + x16 * cw16) * 3u;
+        for (int tx = 0; tx < cw16; ++tx) {
+          csum += row[tx * 3 + 0] + row[tx * 3 + 1] + row[tx * 3 + 2];
+        }
+      }
+      const float sal = static_cast<float>(csum) * inv_cell;
+      const float dx = gx - px, dy = gy - py;
+      const float foot16 = std::exp(-10.0f * (dx * dx + dy * dy));
+      const int idx = y16 * 16 + x16;
+      const float v16 = vis16_prev ? std::max(vis16_prev[idx], foot16) : foot16;
+      if (vis16_out) vis16_out[idx] = v16;
+      const float fef_bias = 1.0f + 0.25f * std::tanh(mu0 * gx + mu1 * gy);
+      const float pm = sal * std::max(1.0f - ior_supp * v16, 0.02f) * fef_bias;
+      pri[idx] = pm;
+      gx_arr[idx] = gx;
+      gy_arr[idx] = gy;
+      if (pm > p_max) p_max = pm;
+    }
+  }
+  double w_sum = 0.0, sx = 0.0, sy = 0.0;
+  for (int idx = 0; idx < 256; ++idx) {
+    if (pri[idx] > 1e-4f) {
+      const double w = std::exp(static_cast<double>((pri[idx] - p_max) / 0.008f));
+      w_sum += w;
+      sx += w * gx_arr[idx];
+      sy += w * gy_arr[idx];
+    }
+  }
+  float peak_x = px, peak_y = py;
+  if (w_sum > 1e-6) {
+    peak_x = static_cast<float>(sx / (w_sum + 1e-8));
+    peak_y = static_cast<float>(sy / (w_sum + 1e-8));
+  }
+  if (deterministic) {
+    nx_out = std::max(-0.75f, std::min(0.75f, peak_x));
+    ny_out = std::max(-0.75f, std::min(0.75f, peak_y));
+  } else {
+    nx_out = std::max(-0.75f, std::min(0.75f, peak_x + 0.03f * eps0));
+    ny_out = std::max(-0.75f, std::min(0.75f, peak_y + 0.03f * eps1));
   }
 }
 
@@ -159,14 +325,15 @@ inline void readouts_fwd(
     const float *y_fin, float *logits_out, float *sacc_out, float *val_out,
     bool need_lo, bool need_act, bool need_val) {
   const int D = cfg.d_model, hm = cfg.bilateral_mode ? 2 : 1;
-  // Order: [0]=Tci, [1]=Pfc, [2]=Fef, [3]=Pcip, [4]=Cca (matches CpuOmpVisualSearchTrainer)
-  const int rois[5] = {kRoiRTci, kRoiRPfc, kRoiRFef, kRoiRPcip, kRoiRCca};
+  // Order: [0]=Tci, [1]=Pfc, [2]=Fef, [3]=Pcip, [4]=Cca
+  const int r_rois[5] = {cfg.roi_r_tci, cfg.roi_r_pfc, cfg.roi_r_fef, cfg.roi_r_pcip, cfg.roi_r_cca};
+  const int l_rois[5] = {cfg.roi_l_tci, cfg.roi_l_pfc, cfg.roi_l_fef, cfg.roi_l_pcip, cfg.roi_l_cca};
   float feat[10 * 128];
   for (int k = 0; k < 5; ++k) {
-    ln_fwd(y_fin + static_cast<size_t>(rois[k]) * D, nullptr, nullptr,
+    ln_fwd(y_fin + static_cast<size_t>(r_rois[k]) * D, nullptr, nullptr,
            feat + static_cast<size_t>(k) * D, nullptr, nullptr, D, 1e-5f);
     if (cfg.bilateral_mode) {
-      ln_fwd(y_fin + static_cast<size_t>(kRoiLOffset + rois[k]) * D, nullptr, nullptr,
+      ln_fwd(y_fin + static_cast<size_t>(l_rois[k]) * D, nullptr, nullptr,
              feat + static_cast<size_t>(5 + k) * D, nullptr, nullptr, D, 1e-5f);
     }
   }
@@ -204,13 +371,25 @@ inline void readouts_fwd(
       get_pair(2, fef);
       const float *w = params_ptr + ro.off_hsw;
       const float *b = params_ptr + ro.off_hsb;
+      float raw[2] = {b[0], b[1]};
+      for (int i = 0; i < hm * D; ++i) {
+        raw[0] += fef[i] * w[static_cast<size_t>(i) * 2 + 0];
+        raw[1] += fef[i] * w[static_cast<size_t>(i) * 2 + 1];
+      }
+      if (cfg.bilateral_mode && cfg.symmetric_motor) {
+        const float *yr = y_fin + static_cast<size_t>(cfg.roi_r_fef) * D;
+        const float *yl = y_fin + static_cast<size_t>(cfg.roi_l_fef) * D;
+        double sr = 0.0, sl = 0.0;
+        for (int d = 0; d < D; ++d) { sr += yr[d] * yr[d]; sl += yl[d] * yl[d]; }
+        const float er = std::sqrt(static_cast<float>(sr / D) + 1e-8f);
+        const float el = std::sqrt(static_cast<float>(sl / D) + 1e-8f);
+        raw[0] += 0.35f * (el - er);
+      }
       for (int a = 0; a < 2; ++a) {
-        float acc = b[a];
-        for (int i = 0; i < hm * D; ++i) acc += fef[i] * w[static_cast<size_t>(i) * 2 + a];
         if (cfg.action_mode == "delta") {
-          sacc_out[a] = cfg.saccade_max_step * std::tanh(acc);
+          sacc_out[a] = cfg.saccade_max_step * std::tanh(raw[a]);
         } else {
-          sacc_out[a] = std::max(-3.0f, std::min(3.0f, acc));
+          sacc_out[a] = std::max(-3.0f, std::min(3.0f, raw[a]));
         }
       }
     }
@@ -231,27 +410,28 @@ inline void readouts_bwd_acc(
     bool need_lo, bool need_act, bool need_val,
     float *ro_grads_ptr, float *dy_fin_out) {
   const int D = cfg.d_model, hm = cfg.bilateral_mode ? 2 : 1;
-  const int rois[5] = {kRoiRTci, kRoiRPfc, kRoiRFef, kRoiRPcip, kRoiRCca};
+  const int r_rois[5] = {cfg.roi_r_tci, cfg.roi_r_pfc, cfg.roi_r_fef, cfg.roi_r_pcip, cfg.roi_r_cca};
+  const int l_rois[5] = {cfg.roi_l_tci, cfg.roi_l_pfc, cfg.roi_l_fef, cfg.roi_l_pcip, cfg.roi_l_cca};
   std::array<std::vector<float>, 10> xn;
   std::array<float, 10> is{};
   float feat[10 * 128];
   for (int k = 0; k < 5; ++k) {
     xn[k].resize(D);
-    ln_fwd(y_fin + static_cast<size_t>(rois[k]) * D, nullptr, nullptr,
+    ln_fwd(y_fin + static_cast<size_t>(r_rois[k]) * D, nullptr, nullptr,
            feat + static_cast<size_t>(k) * D, xn[k].data(), &is[k], D, 1e-5f);
     if (cfg.bilateral_mode) {
       xn[5 + k].resize(D);
-      ln_fwd(y_fin + static_cast<size_t>(kRoiLOffset + rois[k]) * D, nullptr, nullptr,
+      ln_fwd(y_fin + static_cast<size_t>(l_rois[k]) * D, nullptr, nullptr,
              feat + static_cast<size_t>(5 + k) * D, xn[5 + k].data(), &is[5 + k], D, 1e-5f);
     }
   }
   std::fill_n(dy_fin_out, static_cast<size_t>(cfg.n_regions) * D, 0.0f);
   auto bwd_slot = [&](int slot, const float *d_pair) {
     ln_bwd_acc(d_pair, xn[slot].data(), is[slot],
-               dy_fin_out + static_cast<size_t>(rois[slot]) * D, D);
+               dy_fin_out + static_cast<size_t>(r_rois[slot]) * D, D);
     if (cfg.bilateral_mode) {
       ln_bwd_acc(d_pair + D, xn[5 + slot].data(), is[5 + slot],
-                 dy_fin_out + static_cast<size_t>(kRoiLOffset + rois[slot]) * D, D);
+                 dy_fin_out + static_cast<size_t>(l_rois[slot]) * D, D);
     }
   };
   auto get_pair = [&](int slot, float *dst) {
@@ -310,6 +490,16 @@ inline void readouts_bwd_acc(
         raw[0] += fef[i] * w[static_cast<size_t>(i) * 2 + 0];
         raw[1] += fef[i] * w[static_cast<size_t>(i) * 2 + 1];
       }
+      float er_fef = 1.0f, el_fef = 1.0f;
+      if (cfg.bilateral_mode && cfg.symmetric_motor) {
+        const float *yr = y_fin + static_cast<size_t>(cfg.roi_r_fef) * D;
+        const float *yl = y_fin + static_cast<size_t>(cfg.roi_l_fef) * D;
+        double sr = 0.0, sl = 0.0;
+        for (int d = 0; d < D; ++d) { sr += yr[d] * yr[d]; sl += yl[d] * yl[d]; }
+        er_fef = std::sqrt(static_cast<float>(sr / D) + 1e-8f);
+        el_fef = std::sqrt(static_cast<float>(sl / D) + 1e-8f);
+        raw[0] += 0.35f * (el_fef - er_fef);
+      }
       float d_raw[2];
       if (cfg.action_mode == "delta") {
         for (int a = 0; a < 2; ++a) {
@@ -326,6 +516,18 @@ inline void readouts_bwd_acc(
         d_fef[i] = w[static_cast<size_t>(i) * 2 + 0] * d_raw[0] + w[static_cast<size_t>(i) * 2 + 1] * d_raw[1];
       }
       bwd_slot(2, d_fef);
+      if (cfg.bilateral_mode && cfg.symmetric_motor) {
+        const float *yr = y_fin + static_cast<size_t>(cfg.roi_r_fef) * D;
+        const float *yl = y_fin + static_cast<size_t>(cfg.roi_l_fef) * D;
+        float *dyr = dy_fin_out + static_cast<size_t>(cfg.roi_r_fef) * D;
+        float *dyl = dy_fin_out + static_cast<size_t>(cfg.roi_l_fef) * D;
+        const float sr = -0.35f * d_raw[0] / (static_cast<float>(D) * er_fef);
+        const float sl = +0.35f * d_raw[0] / (static_cast<float>(D) * el_fef);
+        for (int d = 0; d < D; ++d) {
+          dyr[d] += sr * yr[d];
+          dyl[d] += sl * yl[d];
+        }
+      }
     }
   }
 
@@ -662,6 +864,11 @@ inline std::vector<std::array<float, 5>> run_passive_stage_loop(
     StepFn &&step_fn) {
   if (steps < 0) throw std::invalid_argument("run_passive_stage: steps must be >= 0");
   if (batch_size < 1) throw std::invalid_argument("run_passive_stage: batch_size must be >= 1");
+  if (cfg.image_size != 128) throw std::invalid_argument("run_passive_stage: synthetic stage requires image_size == 128");
+  if (cfg.n_tasks < 6) throw std::invalid_argument("run_passive_stage: synthetic stage requires n_tasks >= 6");
+  if (cfg.target_present_prob < 1.0f && cfg.n_classes < 3) {
+    throw std::invalid_argument("run_passive_stage: target_present_prob < 1 requires n_classes >= 3");
+  }
   std::mt19937_64 rng(seed);
   std::uniform_real_distribution<float> u_pos(-0.68f, 0.68f);
   std::normal_distribution<float> n01(0.0f, 1.0f);
@@ -672,7 +879,7 @@ inline std::vector<std::array<float, 5>> run_passive_stage_loop(
   std::vector<std::array<float, 5>> history;
 
   for (int step = 0; step < steps; ++step) {
-    detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_objects, search_mode);
+    detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_objects, search_mode, cfg.target_present_prob);
     for (int b = 0; b < batch_size; ++b) {
       scanpaths[static_cast<size_t>(b) * n_fix * 2 + 0] = 0.0f;
       scanpaths[static_cast<size_t>(b) * n_fix * 2 + 1] = 0.0f;
@@ -706,6 +913,11 @@ inline std::vector<std::array<float, 11>> run_active_stage_loop(
   if (batch_size < 1) throw std::invalid_argument("run_active_stage: batch_size must be >= 1");
   if (n_saccades < 1) throw std::invalid_argument("run_active_stage: n_saccades must be >= 1");
   if (curriculum.empty()) throw std::invalid_argument("run_active_stage: curriculum must be non-empty");
+  if (cfg.image_size != 128) throw std::invalid_argument("run_active_stage: synthetic stage requires image_size == 128");
+  if (cfg.n_tasks < 6) throw std::invalid_argument("run_active_stage: synthetic stage requires n_tasks >= 6");
+  if (cfg.target_present_prob < 1.0f && cfg.n_classes < 3) {
+    throw std::invalid_argument("run_active_stage: target_present_prob < 1 requires n_classes >= 3");
+  }
   std::mt19937_64 rng(seed);
   std::normal_distribution<float> n01(0.0f, 1.0f);
   std::uniform_real_distribution<float> u01(0.0f, 1.0f);
@@ -721,7 +933,7 @@ inline std::vector<std::array<float, 11>> run_active_stage_loop(
   for (int step = 0; step < steps; ++step) {
     const int stage_idx = std::min(step / steps_per_stage, static_cast<int>(curriculum.size()) - 1);
     const int n_obj = curriculum[stage_idx];
-    detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_obj, search_mode);
+    detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_obj, search_mode, cfg.target_present_prob);
     if (!cfg.freeze_conn) {
       for (float &e : eps_conn) e = n01(rng);
     }

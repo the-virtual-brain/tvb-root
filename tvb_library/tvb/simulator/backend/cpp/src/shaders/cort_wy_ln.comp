@@ -31,6 +31,8 @@ void main() {
   bool use_block_res = (pc.flags & 2u) != 0u;
   bool use_ln        = (pc.flags & 4u) != 0u;
   bool save_bwd      = (pc.flags & 16u) != 0u;
+  bool has_lesion    = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0;
 
   uint off_wy     = cort_u[3];
   uint off_lng    = cort_u[4];
@@ -74,8 +76,8 @@ void main() {
 
   uint y_dst_base = ((pc.write_slot * pc.B + b) * pc.N + i) * pc.D;
   if (!use_ln) {
-    if (lid < pc.D) y_tl[y_dst_base + lid] = y0;
-    if (lid + 64u < pc.D) y_tl[y_dst_base + lid + 64u] = y1;
+    if (lid < pc.D) y_tl[y_dst_base + lid] = y0 * lm;
+    if (lid + 64u < pc.D) y_tl[y_dst_base + lid + 64u] = y1 * lm;
     return;
   }
 
@@ -104,12 +106,12 @@ void main() {
   if (lid < pc.D) {
     float xn = (y0 - mean) * inv_s;
     if (save_bwd) cort_work[off_yln_xn + base_bi * pc.D + lid] = xn;
-    y_tl[y_dst_base + lid] = xn * params[off_lng + lid] + params[off_lnb + lid];
+    y_tl[y_dst_base + lid] = (xn * params[off_lng + lid] + params[off_lnb + lid]) * lm;
   }
   if (lid + 64u < pc.D) {
     uint d = lid + 64u;
     float xn = (y1 - mean) * inv_s;
     if (save_bwd) cort_work[off_yln_xn + base_bi * pc.D + d] = xn;
-    y_tl[y_dst_base + d] = xn * params[off_lng + d] + params[off_lnb + d];
+    y_tl[y_dst_base + d] = (xn * params[off_lng + d] + params[off_lnb + d]) * lm;
   }
 }

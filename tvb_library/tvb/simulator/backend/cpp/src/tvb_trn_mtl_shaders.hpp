@@ -167,12 +167,12 @@ kernel void conn_kl(
 
     if (b == 0u) {
       float act = graph_f[2u * pc.NN + idx];
-      if (act >= 0.5f) {
+      if (act > 0.0f) {
         float mu0 = graph_f[3u * pc.NN + idx];
         float iv0 = graph_f[4u * pc.NN + idx];
         float lv0 = graph_f[5u * pc.NN + idx];
         float diff = mu - mu0;
-        kl_vec[idx] = 0.5f * ((exp(lv) + diff * diff) * iv0 - 1.0f - lv + lv0);
+        kl_vec[idx] = act * 0.5f * ((exp(lv) + diff * diff) * iv0 - 1.0f - lv + lv0);
       } else {
         kl_vec[idx] = 0.0f;
       }
@@ -183,7 +183,7 @@ kernel void conn_kl(
   uint idx = gid;
   if (idx >= pc.NN || pc.freeze_conn != 0u) return;
   float act = graph_f[2u * pc.NN + idx];
-  if (act < 0.5f) return;
+  if (act <= 0.0f) return;
 
   float c_anat = graph_f[idx];
   float m_new = graph_f[pc.NN + idx];
@@ -195,8 +195,9 @@ kernel void conn_kl(
   float st = exp(0.5f * lv);
   float v = exp(lv);
 
-  float g_mu_acc = pc.kl_w * (mu - mu0) * iv0;
-  float g_lv_acc = (lv_raw >= -12.0f && lv_raw <= 2.0f) ? (pc.kl_w * 0.5f * (v * iv0 - 1.0f)) : 0.0f;
+  float kl_w_eff = pc.kl_w * act;
+  float g_mu_acc = kl_w_eff * (mu - mu0) * iv0;
+  float g_lv_acc = (lv_raw >= -12.0f && lv_raw <= 2.0f) ? (kl_w_eff * 0.5f * (v * iv0 - 1.0f)) : 0.0f;
 
   for (uint b = 0u; b < pc.B; ++b) {
     uint b_idx = b * pc.NN + idx;
@@ -490,9 +491,9 @@ struct FovPC {
 
 kernel void fovea_pool_ln(
     device const float *params [[buffer(0)]],
-    device const float *ep_f [[buffer(1)]],
 )TVB_MSL"
-R"TVB_MSL(    device const float *c2_y [[buffer(2)]],
+R"TVB_MSL(    device const float *ep_f [[buffer(1)]],
+    device const float *c2_y [[buffer(2)]],
     device float *fov_work [[buffer(3)]],
     device float *fov_out [[buffer(4)]],
     device float *dc2_y [[buffer(5)]],
@@ -509,6 +510,7 @@ R"TVB_MSL(    device const float *c2_y [[buffer(2)]],
   if (b >= pc.B) return;
 
   uint tid_b = uint(ep_f[b * 12u + 0u] + 0.5f);
+  bool valid_tid = (tid_b < pc.n_tasks);
   float cue_scale = ep_f[b * 12u + 3u];
   float fpres = ep_f[b * 12u + 4u];
   uint fbase = b * pc.fov_stride;
@@ -517,7 +519,7 @@ R"TVB_MSL(    device const float *c2_y [[buffer(2)]],
   if (pc.mode == 2u) {
     if (pc.use_td == 0u) return;
     for (uint d = lid; d < pc.D; d += 64u) {
-      sh_d[d] = cue_scale * params[pc.off_te + tid_b * pc.D + d];
+      sh_d[d] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + d]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lid < pc.C2) {
@@ -542,14 +544,16 @@ R"TVB_MSL(    device const float *c2_y [[buffer(2)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint d = lid; d < pc.D; d += 64u) {
-      float tf_d = cue_scale * params[pc.off_te + tid_b * pc.D + d];
+      float tf_d = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + d]) : 0.0f;
       float d_tf = 0.0f;
       for (uint c = 0u; c < pc.C2; ++c) {
         float g = sh_ff[c];
         sens_b_grads[sbase + pc.sgoff_cfw + d * pc.C2 + c] += tf_d * g;
         d_tf += g * params[pc.off_cfw + d * pc.C2 + c];
       }
-      sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + d] += d_tf * cue_scale;
+      if (valid_tid) {
+        sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + d] += d_tf * cue_scale;
+      }
     }
     return;
   }
@@ -775,7 +779,7 @@ struct PerPC {
   uint GG;
   uint cp_in;
   uint pc_ch;
-  uint f_idx;
+  uint n_tasks;
   uint per_in_stride;
   uint per_work_stride;
   uint sens_stride;
@@ -796,6 +800,8 @@ struct PerPC {
   uint sgoff_plng;
   uint sgoff_cpw;
   uint sgoff_te;
+  uint roi_pack_r;
+  uint roi_pack_l;
 };
 
 static inline float sigmoid_f(float x) {
@@ -818,17 +824,20 @@ kernel void periph_scatter(
   threadgroup float sh_r2[64];
   threadgroup float sh_tf[128];
   threadgroup float sh_d[128];
+  threadgroup float sh_dl[128];
   threadgroup float sh_pool[128];
   threadgroup float sh_gain[64];
 
   if (b >= pc.B) return;
 
-  bool is_bwd = (pc.flags & 1u) != 0u;
-  bool use_td = (pc.flags & 2u) != 0u;
-  bool bilat  = (pc.flags & 4u) != 0u;
+  bool is_bwd    = (pc.flags & 1u) != 0u;
+  bool use_td    = (pc.flags & 2u) != 0u;
+  bool bilat     = (pc.flags & 4u) != 0u;
+  bool sym_motor = (pc.flags & 8u) != 0u;
   uint nb = bilat ? 2u : 1u;
 
   uint tid_b = uint(ep_f[b * 12u + 0u] + 0.5f);
+  bool valid_tid = (tid_b < pc.n_tasks);
   float px = ep_f[b * 12u + 1u];
   float cue_scale = ep_f[b * 12u + 3u];
 
@@ -838,24 +847,34 @@ kernel void periph_scatter(
   uint bi_in_stride = pc.GG * (pc.cp_in + 1u);
   uint bi_wk_stride = pc.GG * pc.pc_ch + 4u * pc.pc_ch + 2u * pc.D + 1u;
 
-  if (lid < pc.D) sh_tf[lid] = cue_scale * params[pc.off_te + tid_b * pc.D + lid];
-  if (lid + 64u < pc.D) sh_tf[lid + 64u] = cue_scale * params[pc.off_te + tid_b * pc.D + lid + 64u];
+  if (lid < pc.D) sh_tf[lid] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + lid]) : 0.0f;
+  if (lid + 64u < pc.D) sh_tf[lid + 64u] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + lid + 64u]) : 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint ROI_RV1 = 35u, ROI_RPC = 14u, ROI_RPF = 18u, ROI_LOFF = 38u;
+  uint r_v1 = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? (pc.roi_pack_r & 0x3FFu) : 35u;
+  uint r_pc = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? ((pc.roi_pack_r >> 10u) & 0x3FFu) : 14u;
+  uint r_pf = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? ((pc.roi_pack_r >> 20u) & 0x3FFu) : 18u;
+  uint l_v1 = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? (pc.roi_pack_l & 0x3FFu) : 73u;
+  uint l_pc = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? ((pc.roi_pack_l >> 10u) & 0x3FFu) : 52u;
+  uint l_pf = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? ((pc.roi_pack_l >> 20u) & 0x3FFu) : 56u;
 
   if (!is_bwd) {
     float py = ep_f[b * 12u + 2u];
-    if (lid < pc.D) {
-      float pr = px * params[pc.off_pew + lid] + py * params[pc.off_pew + pc.D + lid] + params[pc.off_peb + lid];
-      per_work[pwb + lid] = pr;
-      sh_d[lid] = 0.35f * tanh(pr);
-    }
-    if (lid + 64u < pc.D) {
-      uint d = lid + 64u;
-      float pr = px * params[pc.off_pew + d] + py * params[pc.off_pew + pc.D + d] + params[pc.off_peb + d];
-      per_work[pwb + d] = pr;
-      sh_d[d] = 0.35f * tanh(pr);
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      uint d = lid + pass * 64u;
+      if (d < pc.D) {
+        float w0 = params[pc.off_pew + d];
+        float w1 = params[pc.off_pew + pc.D + d];
+        float pb = params[pc.off_peb + d];
+        float pr = px * w0 + py * w1 + pb;
+        per_work[pwb + d] = pr;
+        sh_d[d] = 0.35f * tanh(pr);
+        if (bilat && sym_motor) {
+          float pr_l = (-px) * w0 + py * w1 + pb;
+          per_work[pwb + pc.D + d] = pr_l;
+          sh_dl[d] = 0.35f * tanh(pr_l);
+        }
+      }
     }
 
     uint cbase = b * pc.N * pc.D;
@@ -866,7 +885,7 @@ kernel void periph_scatter(
     float per_o[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
     for (uint bi = 0u; bi < nb; ++bi) {
       uint ibase = pib + bi * bi_in_stride;
-      uint wbase = pwb + pc.D + bi * bi_wk_stride;
+      uint wbase = pwb + 2u * pc.D + bi * bi_wk_stride;
       float per_pres = ep_f[b * 12u + 5u + bi];
       float inv_sum = ep_f[b * 12u + 7u + bi];
 
@@ -894,7 +913,8 @@ kernel void periph_scatter(
         uint pmid = 0u;
         float gn = use_td ? sh_gain[lid] : 1.0f;
         for (uint g = 0u; g < pc.GG; ++g) {
-          float acc = params[pc.off_pcb + lid];
+)TVB_MSL"
+R"TVB_MSL(          float acc = params[pc.off_pcb + lid];
           uint xin_off = ibase + g * pc.cp_in;
           for (uint i = 0u; i < pc.cp_in; ++i) {
             acc += per_in_mask[xin_off + i] * params[pc.off_pcw + i * pc.pc_ch + lid];
@@ -918,8 +938,7 @@ kernel void periph_scatter(
       float td0 = 0.0f, td1 = 0.0f;
       if (lid < pc.D) {
         float acc = params[pc.off_pob + lid];
-)TVB_MSL"
-R"TVB_MSL(        for (uint k = 0u; k < n_p2; ++k) acc += sh_pool[k] * params[pc.off_pow + k * pc.D + lid];
+        for (uint k = 0u; k < n_p2; ++k) acc += sh_pool[k] * params[pc.off_pow + k * pc.D + lid];
         td0 = acc;
         sh_r[lid] = acc;
       } else {
@@ -974,14 +993,15 @@ R"TVB_MSL(        for (uint k = 0u; k < n_p2; ++k) acc += sh_pool[k] * params[pc
     for (uint pass = 0u; pass < 2u; ++pass) {
       uint d = lid + pass * 64u;
       if (d < pc.D) {
-        float fv = fov_out[b * pc.D + d];
-        core_in[cbase + ROI_RV1 * pc.D + d] = wfr * fv + per_o[0][pass];
-        core_in[cbase + ROI_RPC * pc.D + d] = sh_d[d];
-        core_in[cbase + ROI_RPF * pc.D + d] = sh_tf[d];
+        float fv_r = fov_out[b * pc.D + d];
+        core_in[cbase + r_v1 * pc.D + d] = wfr * fv_r + per_o[0][pass];
+        core_in[cbase + r_pc * pc.D + d] = sh_d[d];
+        core_in[cbase + r_pf * pc.D + d] = sh_tf[d];
         if (bilat) {
-          core_in[cbase + (ROI_LOFF + ROI_RV1) * pc.D + d] = wfl * fv + per_o[1][pass];
-          core_in[cbase + (ROI_LOFF + ROI_RPC) * pc.D + d] = sh_d[d];
-          core_in[cbase + (ROI_LOFF + ROI_RPF) * pc.D + d] = sh_tf[d];
+          float fv_l = sym_motor ? fov_out[(pc.B + b) * pc.D + d] : fv_r;
+          core_in[cbase + l_v1 * pc.D + d] = wfl * fv_l + per_o[1][pass];
+          core_in[cbase + l_pc * pc.D + d] = sym_motor ? sh_dl[d] : sh_d[d];
+          core_in[cbase + l_pf * pc.D + d] = sh_tf[d];
         }
       }
     }
@@ -1003,32 +1023,43 @@ R"TVB_MSL(        for (uint k = 0u; k < n_p2; ++k) acc += sh_pool[k] * params[pc
   for (uint pass = 0u; pass < 2u; ++pass) {
     uint d = lid + pass * 64u;
     if (d < pc.D) {
-      float drv1 = d_core_in[dc_base + ROI_RV1 * pc.D + d];
-      float drpc = d_core_in[dc_base + ROI_RPC * pc.D + d];
-      float drpf = d_core_in[dc_base + ROI_RPF * pc.D + d];
-      float dlv1 = bilat ? d_core_in[dc_base + (ROI_LOFF + ROI_RV1) * pc.D + d] : 0.0f;
-      float dlpc = bilat ? d_core_in[dc_base + (ROI_LOFF + ROI_RPC) * pc.D + d] : 0.0f;
-      float dlpf = bilat ? d_core_in[dc_base + (ROI_LOFF + ROI_RPF) * pc.D + d] : 0.0f;
+      float drv1 = d_core_in[dc_base + r_v1 * pc.D + d];
+      float drpc = d_core_in[dc_base + r_pc * pc.D + d];
+      float drpf = d_core_in[dc_base + r_pf * pc.D + d];
+      float dlv1 = bilat ? d_core_in[dc_base + l_v1 * pc.D + d] : 0.0f;
+      float dlpc = bilat ? d_core_in[dc_base + l_pc * pc.D + d] : 0.0f;
+      float dlpf = bilat ? d_core_in[dc_base + l_pf * pc.D + d] : 0.0f;
 
-      fov_out[b * pc.D + d] = bilat ? (wfr * drv1 + wfl * dlv1) : drv1;
-      float th = tanh(per_work[pwb + d]);
-      float dp_raw = (drpc + dlpc) * 0.35f * (1.0f - th * th);
+      if (bilat && sym_motor) {
+        fov_out[b * pc.D + d] = wfr * drv1;
+        fov_out[(pc.B + b) * pc.D + d] = wfl * dlv1;
+        float thr = tanh(per_work[pwb + d]);
+        float thl = tanh(per_work[pwb + pc.D + d]);
+        float dpr = drpc * 0.35f * (1.0f - thr * thr);
+        float dpl = dlpc * 0.35f * (1.0f - thl * thl);
+        sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * (dpr - dpl);
+        sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * (dpr + dpl);
+        sens_b_grads[sb + sgoff_peb + d] += dpr + dpl;
+      } else {
+        fov_out[b * pc.D + d] = bilat ? (wfr * drv1 + wfl * dlv1) : drv1;
+        float th = tanh(per_work[pwb + d]);
+        float dp_raw = (drpc + dlpc) * 0.35f * (1.0f - th * th);
+        sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * dp_raw;
+        sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * dp_raw;
+        sens_b_grads[sb + sgoff_peb + d] += dp_raw;
+      }
       if (pass == 0u) d_tf0 = drpf + dlpf;
       else d_tf1 = drpf + dlpf;
-
-      sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * dp_raw;
-      sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * dp_raw;
-      sens_b_grads[sb + sgoff_peb + d] += dp_raw;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint bi = 0u; bi < nb; ++bi) {
     uint ibase = pib + bi * bi_in_stride;
-    uint wbase = pwb + pc.D + bi * bi_wk_stride;
+    uint wbase = pwb + 2u * pc.D + bi * bi_wk_stride;
     float per_pres = ep_f[b * 12u + 5u + bi];
     float inv_sum = ep_f[b * 12u + 7u + bi];
-    uint roi_v1 = (bi == 0u) ? ROI_RV1 : (ROI_LOFF + ROI_RV1);
+    uint roi_v1 = (bi == 0u) ? r_v1 : l_v1;
 
     uint o_h1 = wbase;
     uint o_mid = o_h1 + pc.GG * pc.pc_ch;
@@ -1156,8 +1187,10 @@ R"TVB_MSL(        for (uint k = 0u; k < n_p2; ++k) acc += sh_pool[k] * params[pc
     }
   }
 
-  if (lid < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid] += d_tf0 * cue_scale;
-  if (lid + 64u < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid + 64u] += d_tf1 * cue_scale;
+  if (valid_tid) {
+    if (lid < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid] += d_tf0 * cue_scale;
+    if (lid + 64u < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid + 64u] += d_tf1 * cue_scale;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1273,7 +1306,8 @@ kernel void cort_step_part1(
         }
         cort_work[off_Aq + q_off + lid] = aq;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+)TVB_MSL"
+R"TVB_MSL(      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     return;
   }
@@ -1282,15 +1316,22 @@ kernel void cort_step_part1(
   uint i = wg - b * pc.N;
   if (b >= pc.B || i >= pc.N) return;
 
-  bool per_reg_w = (pc.flags & 1u) != 0u;
-  bool use_csr   = (pc.flags & 4u) != 0u;
-  bool ring_mode = (pc.flags & 8u) != 0u;
+  bool per_reg_w  = (pc.flags & 1u) != 0u;
+  bool use_csr    = (pc.flags & 4u) != 0u;
+  bool ring_mode  = (pc.flags & 8u) != 0u;
+  bool has_lesion = (pc.flags & 256u) != 0u;
+  bool has_noise  = (pc.flags & 512u) != 0u;
+  bool save_xtr   = (pc.flags & 1024u) != 0u;
 
   uint off_wq = cort_u[0];
   uint off_wk = cort_u[1];
   uint off_wv = cort_u[2];
   uint off_xin = cort_u[10];
   uint in_meta_base = cort_u[32];
+  uint off_lesion = cort_u[34];
+  uint off_noise  = cort_u[35];
+  uint off_xtr    = cort_u[36];
+  float lm = has_lesion ? cort_work[off_lesion + i] : 1.0f;
 
   uint e0 = cort_u[in_meta_base + i];
   uint e1 = cort_u[in_meta_base + i + 1u];
@@ -1299,10 +1340,11 @@ kernel void cort_step_part1(
   uint NN = pc.N * pc.N;
 
   uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_bi = (pc.gstep * pc.B + b) * pc.N + i;
   for (uint pass = 0u; pass < 2u; ++pass) {
     uint d = lid + pass * 64u;
     if (d < pc.D) {
-      float xr = core_in[(b * pc.N + i) * pc.D + d];
+      float xr = core_in[(b * pc.N + i) * pc.D + d] * lm;
       for (uint ei = e0; ei < e1; ++ei) {
         uint src = cort_u[in_srcs_off + ei];
         uint lag = cort_u[in_lags_off + ei];
@@ -1310,15 +1352,16 @@ kernel void cort_step_part1(
         uint r_slot = ring_mode ? ((pc.gstep + pc.max_lag - lag) % pc.max_lag) : (pc.gstep + pc.max_lag - lag);
         xr += c_ij * y_tl[((r_slot * pc.B + b) * pc.N + src) * pc.D + d];
       }
-      float xin = (pc.input_sat > 0.0f) ? (pc.input_sat * tanh(xr / pc.input_sat)) : xr;
+      if (has_noise) xr += cort_work[off_noise + step_bi * pc.D + d];
+      float xin = ((pc.input_sat > 0.0f) ? (pc.input_sat * tanh(xr / pc.input_sat)) : xr) * lm;
       sh_x[d] = xin;
       cort_work[off_xin + base_bi * pc.D + d] = xin;
+      if (save_xtr) cort_work[off_xtr + step_bi * pc.D + d] = xin;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-)TVB_MSL"
-R"TVB_MSL(  for (uint h = 0u; h < pc.H; ++h) {
+  for (uint h = 0u; h < pc.H; ++h) {
     uint w_slot = per_reg_w ? (i * pc.H + h) : h;
     uint nh_step = base_bi * pc.H + h;
     uint q_off = nh_step * pc.dk;
@@ -1585,6 +1628,8 @@ kernel void cort_wy_ln(
   bool use_block_res = (pc.flags & 2u) != 0u;
   bool use_ln        = (pc.flags & 4u) != 0u;
   bool save_bwd      = (pc.flags & 16u) != 0u;
+  bool has_lesion    = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0f;
 
   uint off_wy     = cort_u[3];
   uint off_lng    = cort_u[4];
@@ -1628,8 +1673,8 @@ kernel void cort_wy_ln(
 
   uint y_dst_base = ((pc.write_slot * pc.B + b) * pc.N + i) * pc.D;
   if (!use_ln) {
-    if (lid < pc.D) y_tl[y_dst_base + lid] = y0;
-    if (lid + 64u < pc.D) y_tl[y_dst_base + lid + 64u] = y1;
+    if (lid < pc.D) y_tl[y_dst_base + lid] = y0 * lm;
+    if (lid + 64u < pc.D) y_tl[y_dst_base + lid + 64u] = y1 * lm;
     return;
   }
 
@@ -1658,13 +1703,13 @@ kernel void cort_wy_ln(
   if (lid < pc.D) {
     float xn = (y0 - mean) * inv_s;
     if (save_bwd) cort_work[off_yln_xn + base_bi * pc.D + lid] = xn;
-    y_tl[y_dst_base + lid] = xn * params[off_lng + lid] + params[off_lnb + lid];
+    y_tl[y_dst_base + lid] = (xn * params[off_lng + lid] + params[off_lnb + lid]) * lm;
   }
   if (lid + 64u < pc.D) {
     uint d = lid + 64u;
     float xn = (y1 - mean) * inv_s;
     if (save_bwd) cort_work[off_yln_xn + base_bi * pc.D + d] = xn;
-    y_tl[y_dst_base + d] = xn * params[off_lng + d] + params[off_lnb + d];
+    y_tl[y_dst_base + d] = (xn * params[off_lng + d] + params[off_lnb + d]) * lm;
   }
 }
 
@@ -1692,7 +1737,8 @@ kernel void cort_bwd_wy_ln(
     device const float *dy_seed [[buffer(4)]],
     device float *cort_work [[buffer(5)]],
     constant BWYPC &pc [[buffer(15)]],
-    uint wg [[threadgroup_position_in_grid]],
+)TVB_MSL"
+R"TVB_MSL(    uint wg [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]]) {
   threadgroup float sh_dy[128];
   threadgroup float sh_r[64];
@@ -1706,6 +1752,9 @@ kernel void cort_bwd_wy_ln(
   bool use_block_res = (pc.flags & 2u) != 0u;
   bool use_ln        = (pc.flags & 4u) != 0u;
   bool add_dy_seed   = (pc.flags & 8u) != 0u;
+  bool add_dy_tr     = (pc.flags & 16u) != 0u;
+  bool has_lesion    = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0f;
 
   uint off_wy     = cort_u[3];
   uint off_lng    = cort_u[4];
@@ -1714,6 +1763,7 @@ kernel void cort_bwd_wy_ln(
   uint off_do     = cort_u[24];
   uint off_dyp    = cort_u[25];
   uint off_dy_res = cort_u[26];
+  uint off_dy_tr  = cort_u[37];
 
   uint out_meta_base = cort_u[33];
   uint e0 = cort_u[out_meta_base + i];
@@ -1724,11 +1774,16 @@ kernel void cort_bwd_wy_ln(
 
   uint bi_off = (b * pc.N + i) * pc.D;
   uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_off = ((pc.gstep * pc.B + b) * pc.N + i) * pc.D;
 
   float dyt0 = 0.0f, dyt1 = 0.0f;
   if (add_dy_seed) {
     if (lid < pc.D) dyt0 = dy_seed[bi_off + lid];
     if (lid + 64u < pc.D) dyt1 = dy_seed[bi_off + lid + 64u];
+  }
+  if (add_dy_tr) {
+    if (lid < pc.D) dyt0 += cort_work[off_dy_tr + step_off + lid];
+    if (lid + 64u < pc.D) dyt1 += cort_work[off_dy_tr + step_off + lid + 64u];
   }
 
   for (uint ei = e0; ei < e1; ++ei) {
@@ -1742,6 +1797,9 @@ kernel void cort_bwd_wy_ln(
       if (lid + 64u < pc.D) dyt1 += c_di * dx_drive_tl[src_off + lid + 64u];
     }
   }
+
+  dyt0 *= lm;
+  dyt1 *= lm;
 
   if (use_ln) {
     float inv_s = cort_work[off_yln_is + base_bi];
@@ -1757,8 +1815,7 @@ kernel void cort_bwd_wy_ln(
       uint d = lid + 64u;
       xn1 = cort_work[off_yln_xn + base_bi * pc.D + d];
       g1 = dyt1 * params[off_lng + d];
-)TVB_MSL"
-R"TVB_MSL(      sg += g1;
+      sg += g1;
       sgxn += g1 * xn1;
     }
     sh_r[lid] = sg;
@@ -1817,6 +1874,7 @@ struct BMSPC {
   uint dv;
   uint ks_or_K;
   uint flags;
+  uint s_K;
 };
 
 kernel void cort_bwd_m_step(
@@ -1863,7 +1921,7 @@ kernel void cort_bwd_m_step(
 
   uint ks_start = (pc.mode == 0u) ? pc.ks_or_K : (pc.ks_or_K - 1u);
   uint ks_count = (pc.mode == 0u) ? 1u : pc.ks_or_K;
-  uint s_off_base = pc.ks_or_K * total_bnh;
+  uint s_off_base = ((pc.mode == 0u && pc.s_K > 0u) ? pc.s_K : pc.ks_or_K) * total_bnh;
 
   for (uint iter = 0u; iter < ks_count; ++iter) {
     uint ks = ks_start - iter;
@@ -2060,19 +2118,29 @@ kernel void cort_bwd_qkv_couple(
   uint i = wg - b * pc.N;
   if (b >= pc.B || i >= pc.N) return;
 
-  bool per_reg_w = (pc.flags & 1u) != 0u;
+  bool per_reg_w  = (pc.flags & 1u) != 0u;
+  bool has_dx_tr  = (pc.flags & 4u) != 0u;
+  bool has_lesion = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0f;
+
   uint off_wq     = cort_u[0];
   uint off_wk     = cort_u[1];
   uint off_wv     = cort_u[2];
   uint off_xin    = cort_u[10];
   uint off_dy_res = cort_u[26];
   uint in_meta_base = cort_u[32];
+  uint off_dx_tr  = cort_u[36];
 
   uint bi_off = (b * pc.N + i) * pc.D;
   uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_off = ((pc.gstep * pc.B + b) * pc.N + i) * pc.D;
 
   float dx0 = (lid < pc.D) ? cort_work[off_dy_res + bi_off + lid] : 0.0f;
   float dx1 = (lid + 64u < pc.D) ? cort_work[off_dy_res + bi_off + lid + 64u] : 0.0f;
+  if (has_dx_tr) {
+    if (lid < pc.D) dx0 += cort_work[off_dx_tr + step_off + lid];
+    if (lid + 64u < pc.D) dx1 += cort_work[off_dx_tr + step_off + lid + 64u];
+  }
 
   for (uint h = 0u; h < pc.H; ++h) {
     uint w_slot = per_reg_w ? (i * pc.H + h) : h;
@@ -2095,7 +2163,8 @@ kernel void cort_bwd_qkv_couple(
       qa_l = cort_work[off_qa + q_off + lid];
     }
     if (norm_kq) {
-      sh_r[lid]  = (lid < pc.dk) ? (dkn_l * ka_l) : 0.0f;
+)TVB_MSL"
+R"TVB_MSL(      sh_r[lid]  = (lid < pc.dk) ? (dkn_l * ka_l) : 0.0f;
       sh_r2[lid] = (lid < pc.dk) ? (dqn_l * qa_l) : 0.0f;
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint st = 32u; st > 0u; st >>= 1u) {
@@ -2155,20 +2224,21 @@ kernel void cort_bwd_qkv_couple(
   }
 
   float dr0 = 0.0f, dr1 = 0.0f;
+  float inv_3lm = (abs(lm) > 1e-8f) ? (1.0f / (3.0f * lm)) : 0.0f;
   if (lid < pc.D) {
-    float th = cort_work[off_xin + base_bi * pc.D + lid] * (1.0f / 3.0f);
-    dr0 = dx0 * (1.0f - th * th);
+    float th = cort_work[off_xin + base_bi * pc.D + lid] * inv_3lm;
+    dr0 = dx0 * lm * (1.0f - th * th);
     sh_dx[lid] = dr0;
     dx_drive_tl[(pc.gstep * pc.B + b) * pc.N * pc.D + i * pc.D + lid] = dr0;
-    d_core_in[bi_off + lid] += dr0;
+    d_core_in[bi_off + lid] += dr0 * lm;
   }
   if (lid + 64u < pc.D) {
     uint d = lid + 64u;
-    float th = cort_work[off_xin + base_bi * pc.D + d] * (1.0f / 3.0f);
-    dr1 = dx1 * (1.0f - th * th);
+    float th = cort_work[off_xin + base_bi * pc.D + d] * inv_3lm;
+    dr1 = dx1 * lm * (1.0f - th * th);
     sh_dx[d] = dr1;
     dx_drive_tl[(pc.gstep * pc.B + b) * pc.N * pc.D + i * pc.D + d] = dr1;
-    d_core_in[bi_off + d] += dr1;
+    d_core_in[bi_off + d] += dr1 * lm;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2182,8 +2252,7 @@ kernel void cort_bwd_qkv_couple(
     uint src = cort_u[in_srcs_off + ei];
     uint lag = cort_u[in_lags_off + ei];
     uint r_slot = pc.gstep + pc.max_lag - lag;
-)TVB_MSL"
-R"TVB_MSL(    uint y_base = ((r_slot * pc.B + b) * pc.N + src) * pc.D;
+    uint y_base = ((r_slot * pc.B + b) * pc.N + src) * pc.D;
     float psum = 0.0f;
     if (lid < pc.D) psum += sh_dx[lid] * y_tl[y_base + lid];
     if (lid + 64u < pc.D) psum += sh_dx[lid + 64u] * y_tl[y_base + lid + 64u];
@@ -2352,7 +2421,7 @@ kernel void grad_reduce_adamw(
     }
     if (lid == 0u) {
       float nrm = sqrt(sh_sq[0]);
-      float gs = (nrm > pc.grad_clip) ? (pc.grad_clip / (nrm + 1e-6f)) : 1.0f;
+      float gs = (pc.grad_clip > 0.0f && nrm > pc.grad_clip) ? (pc.grad_clip / (nrm + 1e-6f)) : 1.0f;
       norm_partials[256] = gs;
       norm_partials[257] = nrm;
     }

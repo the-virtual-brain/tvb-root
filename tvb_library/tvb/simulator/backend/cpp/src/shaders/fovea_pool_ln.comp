@@ -61,6 +61,7 @@ void main() {
   if (b >= pc.B) return;
 
   uint tid_b = uint(ep_f[b * 12u + 0u] + 0.5);
+  bool valid_tid = (tid_b < pc.n_tasks);
   float cue_scale = ep_f[b * 12u + 3u];
   float fpres = ep_f[b * 12u + 4u];
   uint fbase = b * pc.fov_stride;
@@ -70,7 +71,7 @@ void main() {
   if (pc.mode == 2u) {
     if (pc.use_td == 0u) return;
     for (uint d = lid; d < pc.D; d += 64u) {
-      sh_d[d] = cue_scale * params[pc.off_te + tid_b * pc.D + d];
+      sh_d[d] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + d]) : 0.0;
     }
     barrier();
     if (lid < pc.C2) {
@@ -96,14 +97,16 @@ void main() {
     }
     barrier();
     for (uint d = lid; d < pc.D; d += 64u) {
-      float tf_d = cue_scale * params[pc.off_te + tid_b * pc.D + d];
+      float tf_d = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + d]) : 0.0;
       float d_tf = 0.0;
       for (uint c = 0u; c < pc.C2; ++c) {
         float g = sh_ff[c];
         sens_b_grads[sbase + pc.sgoff_cfw + d * pc.C2 + c] += tf_d * g;
         d_tf += g * params[pc.off_cfw + d * pc.C2 + c];
       }
-      sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + d] += d_tf * cue_scale;
+      if (valid_tid) {
+        sens_b_grads[sbase + pc.sgoff_te + tid_b * pc.D + d] += d_tf * cue_scale;
+      }
     }
     return;
   }

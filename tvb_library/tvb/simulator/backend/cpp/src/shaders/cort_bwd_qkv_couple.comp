@@ -119,19 +119,29 @@ void main() {
   uint i = gl_WorkGroupID.x - b * pc.N;
   if (b >= pc.B || i >= pc.N) return;
 
-  bool per_reg_w = (pc.flags & 1u) != 0u;
+  bool per_reg_w  = (pc.flags & 1u) != 0u;
+  bool has_dx_tr  = (pc.flags & 4u) != 0u;
+  bool has_lesion = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0;
+
   uint off_wq     = cort_u[0];
   uint off_wk     = cort_u[1];
   uint off_wv     = cort_u[2];
   uint off_xin    = cort_u[10];
   uint off_dy_res = cort_u[26];
   uint in_meta_base = cort_u[32];
+  uint off_dx_tr  = cort_u[36];
 
   uint bi_off = (b * pc.N + i) * pc.D;
   uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_off = ((pc.gstep * pc.B + b) * pc.N + i) * pc.D;
 
   float dx0 = (lid < pc.D) ? cort_work[off_dy_res + bi_off + lid] : 0.0;
   float dx1 = (lid + 64u < pc.D) ? cort_work[off_dy_res + bi_off + lid + 64u] : 0.0;
+  if (has_dx_tr) {
+    if (lid < pc.D) dx0 += cort_work[off_dx_tr + step_off + lid];
+    if (lid + 64u < pc.D) dx1 += cort_work[off_dx_tr + step_off + lid + 64u];
+  }
 
   for (uint h = 0u; h < pc.H; ++h) {
     uint w_slot = per_reg_w ? (i * pc.H + h) : h;
@@ -213,22 +223,23 @@ void main() {
     barrier();
   }
 
-  // Backprop x_in = 3 * tanh(x_raw / 3)
+  // Backprop x_in = 3 * tanh(x_raw / 3) * lm
   float dr0 = 0.0, dr1 = 0.0;
+  float inv_3lm = (abs(lm) > 1e-8) ? (1.0 / (3.0 * lm)) : 0.0;
   if (lid < pc.D) {
-    float th = cort_work[off_xin + base_bi * pc.D + lid] * (1.0 / 3.0);
-    dr0 = dx0 * (1.0 - th * th);
+    float th = cort_work[off_xin + base_bi * pc.D + lid] * inv_3lm;
+    dr0 = dx0 * lm * (1.0 - th * th);
     sh_dx[lid] = dr0;
     dx_drive_tl[(pc.gstep * pc.B + b) * pc.N * pc.D + i * pc.D + lid] = dr0;
-    d_core_in[bi_off + lid] += dr0;
+    d_core_in[bi_off + lid] += dr0 * lm;
   }
   if (lid + 64u < pc.D) {
     uint d = lid + 64u;
-    float th = cort_work[off_xin + base_bi * pc.D + d] * (1.0 / 3.0);
-    dr1 = dx1 * (1.0 - th * th);
+    float th = cort_work[off_xin + base_bi * pc.D + d] * inv_3lm;
+    dr1 = dx1 * lm * (1.0 - th * th);
     sh_dx[d] = dr1;
     dx_drive_tl[(pc.gstep * pc.B + b) * pc.N * pc.D + i * pc.D + d] = dr1;
-    d_core_in[bi_off + d] += dr1;
+    d_core_in[bi_off + d] += dr1 * lm;
   }
   barrier();
 

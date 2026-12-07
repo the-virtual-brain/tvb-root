@@ -55,12 +55,12 @@ void main() {
 
     if (b == 0u) {
       float act = graph_f[2u * pc.NN + idx];
-      if (act >= 0.5) {
+      if (act > 0.0) {
         float mu0 = graph_f[3u * pc.NN + idx];
         float iv0 = graph_f[4u * pc.NN + idx];
         float lv0 = graph_f[5u * pc.NN + idx];
         float diff = mu - mu0;
-        kl_vec[idx] = 0.5 * ((exp(lv) + diff * diff) * iv0 - 1.0 - lv + lv0);
+        kl_vec[idx] = act * 0.5 * ((exp(lv) + diff * diff) * iv0 - 1.0 - lv + lv0);
       } else {
         kl_vec[idx] = 0.0;
       }
@@ -72,7 +72,7 @@ void main() {
   uint idx = gid;
   if (idx >= pc.NN || pc.freeze_conn != 0u) return;
   float act = graph_f[2u * pc.NN + idx];
-  if (act < 0.5) return;
+  if (act <= 0.0) return;
 
   float c_anat = graph_f[idx];
   float m_new = graph_f[pc.NN + idx];
@@ -84,8 +84,9 @@ void main() {
   float st = exp(0.5 * lv);
   float v = exp(lv);
 
-  float g_mu_acc = pc.kl_w * (mu - mu0) * iv0;
-  float g_lv_acc = (lv_raw >= -12.0 && lv_raw <= 2.0) ? (pc.kl_w * 0.5 * (v * iv0 - 1.0)) : 0.0;
+  float kl_w_eff = pc.kl_w * act;
+  float g_mu_acc = kl_w_eff * (mu - mu0) * iv0;
+  float g_lv_acc = (lv_raw >= -12.0 && lv_raw <= 2.0) ? (kl_w_eff * 0.5 * (v * iv0 - 1.0)) : 0.0;
 
   for (uint b = 0u; b < pc.B; ++b) {
     uint b_idx = b * pc.NN + idx;

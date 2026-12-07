@@ -84,7 +84,7 @@ void main() {
     }
     if (lid == 0u) {
       float nrm = sqrt(sh_sq[0]);
-      float gs = (nrm > pc.grad_clip) ? (pc.grad_clip / (nrm + 1e-6)) : 1.0;
+      float gs = (pc.grad_clip > 0.0 && nrm > pc.grad_clip) ? (pc.grad_clip / (nrm + 1e-6)) : 1.0;
       norm_partials[256] = gs;
       norm_partials[257] = nrm;
     }

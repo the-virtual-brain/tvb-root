@@ -19,14 +19,14 @@ layout(std430, set = 0, binding = 6) readonly buffer BufDCoreIn { float d_core_i
 layout(std430, set = 0, binding = 7) buffer BufSensGrads { float sens_b_grads[]; };
 
 layout(push_constant) uniform PC {
-  uint flags;      // bit0: mode (0:fwd, 1:bwd), bit1: use_td, bit2: bilat
+  uint flags;      // bit0: mode (0:fwd, 1:bwd), bit1: use_td, bit2: bilat, bit3: sym_motor
   uint B;
   uint N;
   uint D;
   uint GG;
   uint cp_in;
   uint pc_ch;
-  uint f_idx;
+  uint n_tasks;
   uint per_in_stride;
   uint per_work_stride;
   uint sens_stride;
@@ -47,18 +47,15 @@ layout(push_constant) uniform PC {
   uint sgoff_plng;
   uint sgoff_cpw;
   uint sgoff_te;
-  // Tightly packed within sens_b_grads:
-  // sgoff_peb = sgoff_pew + 2*D
-  // sgoff_pcb = sgoff_pcw + cp_in*pc_ch
-  // sgoff_pob = sgoff_pow + 2*pc_ch*D
-  // sgoff_plnb = sgoff_plng + D
-  // sgoff_cpb = sgoff_cpw + D*pc_ch
+  uint roi_pack_r; // v1 | (pcip << 10) | (pfc << 20)
+  uint roi_pack_l; // v1 | (pcip << 10) | (pfc << 20)
 } pc;
 
 shared float sh_r[64];
 shared float sh_r2[64];
 shared float sh_tf[128];
 shared float sh_d[128];
+shared float sh_dl[128];
 shared float sh_pool[128];
 shared float sh_gain[64];
 
@@ -71,12 +68,14 @@ void main() {
   uint lid = gl_LocalInvocationID.x;
   if (b >= pc.B) return;
 
-  bool is_bwd = (pc.flags & 1u) != 0u;
-  bool use_td = (pc.flags & 2u) != 0u;
-  bool bilat  = (pc.flags & 4u) != 0u;
+  bool is_bwd    = (pc.flags & 1u) != 0u;
+  bool use_td    = (pc.flags & 2u) != 0u;
+  bool bilat     = (pc.flags & 4u) != 0u;
+  bool sym_motor = (pc.flags & 8u) != 0u;
   uint nb = bilat ? 2u : 1u;
 
   uint tid_b = uint(ep_f[b * 12u + 0u] + 0.5);
+  bool valid_tid = (tid_b < pc.n_tasks);
   float px = ep_f[b * 12u + 1u];
   float cue_scale = ep_f[b * 12u + 3u];
 
@@ -87,26 +86,34 @@ void main() {
   uint bi_wk_stride = pc.GG * pc.pc_ch + 4u * pc.pc_ch + 2u * pc.D + 1u;
 
   // tf_b[d]
-  if (lid < pc.D) sh_tf[lid] = cue_scale * params[pc.off_te + tid_b * pc.D + lid];
-  if (lid + 64u < pc.D) sh_tf[lid + 64u] = cue_scale * params[pc.off_te + tid_b * pc.D + lid + 64u];
+  if (lid < pc.D) sh_tf[lid] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + lid]) : 0.0;
+  if (lid + 64u < pc.D) sh_tf[lid + 64u] = valid_tid ? (cue_scale * params[pc.off_te + tid_b * pc.D + lid + 64u]) : 0.0;
   barrier();
 
-  // ROI indices matching tvb_trn_ir.hpp (RV1=35, RPcip=14, RPfc=18, LOffset=38)
-  const uint ROI_RV1 = 35u, ROI_RPC = 14u, ROI_RPF = 18u, ROI_LOFF = 38u;
+  uint r_v1 = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? (pc.roi_pack_r & 0x3FFu) : 35u;
+  uint r_pc = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? ((pc.roi_pack_r >> 10u) & 0x3FFu) : 14u;
+  uint r_pf = ((pc.roi_pack_r & (1u << 30u)) != 0u) ? ((pc.roi_pack_r >> 20u) & 0x3FFu) : 18u;
+  uint l_v1 = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? (pc.roi_pack_l & 0x3FFu) : 73u;
+  uint l_pc = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? ((pc.roi_pack_l >> 10u) & 0x3FFu) : 52u;
+  uint l_pf = ((pc.roi_pack_l & (1u << 30u)) != 0u) ? ((pc.roi_pack_l >> 20u) & 0x3FFu) : 56u;
 
   if (!is_bwd) {
     float py = ep_f[b * 12u + 2u];
-    float pos_raw[2] = {0.0, 0.0};
-    if (lid < pc.D) {
-      float pr = px * params[pc.off_pew + lid] + py * params[pc.off_pew + pc.D + lid] + params[pc.off_peb + lid];
-      per_work[pwb + lid] = pr;
-      sh_d[lid] = 0.35 * tanh(pr);
-    }
-    if (lid + 64u < pc.D) {
-      uint d = lid + 64u;
-      float pr = px * params[pc.off_pew + d] + py * params[pc.off_pew + pc.D + d] + params[pc.off_peb + d];
-      per_work[pwb + d] = pr;
-      sh_d[d] = 0.35 * tanh(pr);
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      uint d = lid + pass * 64u;
+      if (d < pc.D) {
+        float w0 = params[pc.off_pew + d];
+        float w1 = params[pc.off_pew + pc.D + d];
+        float pb = params[pc.off_peb + d];
+        float pr = px * w0 + py * w1 + pb;
+        per_work[pwb + d] = pr;
+        sh_d[d] = 0.35 * tanh(pr);
+        if (bilat && sym_motor) {
+          float pr_l = (-px) * w0 + py * w1 + pb;
+          per_work[pwb + pc.D + d] = pr_l;
+          sh_dl[d] = 0.35 * tanh(pr_l);
+        }
+      }
     }
 
     // Zero core_in[b, N, D]
@@ -118,7 +125,7 @@ void main() {
     float per_o[2][2];  // [bi][d_pass: 0..1 for D<=128]
     for (uint bi = 0u; bi < nb; ++bi) {
       uint ibase = pib + bi * bi_in_stride;
-      uint wbase = pwb + pc.D + bi * bi_wk_stride;
+      uint wbase = pwb + 2u * pc.D + bi * bi_wk_stride;
       float per_pres = ep_f[b * 12u + 5u + bi];
       float inv_sum = ep_f[b * 12u + 7u + bi];
 
@@ -225,14 +232,15 @@ void main() {
     for (uint pass = 0u; pass < 2u; ++pass) {
       uint d = lid + pass * 64u;
       if (d < pc.D) {
-        float fv = fov_out[b * pc.D + d];
-        core_in[cbase + ROI_RV1 * pc.D + d] = wfr * fv + per_o[0][pass];
-        core_in[cbase + ROI_RPC * pc.D + d] = sh_d[d];
-        core_in[cbase + ROI_RPF * pc.D + d] = sh_tf[d];
+        float fv_r = fov_out[b * pc.D + d];
+        core_in[cbase + r_v1 * pc.D + d] = wfr * fv_r + per_o[0][pass];
+        core_in[cbase + r_pc * pc.D + d] = sh_d[d];
+        core_in[cbase + r_pf * pc.D + d] = sh_tf[d];
         if (bilat) {
-          core_in[cbase + (ROI_LOFF + ROI_RV1) * pc.D + d] = wfl * fv + per_o[1][pass];
-          core_in[cbase + (ROI_LOFF + ROI_RPC) * pc.D + d] = sh_d[d];
-          core_in[cbase + (ROI_LOFF + ROI_RPF) * pc.D + d] = sh_tf[d];
+          float fv_l = sym_motor ? fov_out[(pc.B + b) * pc.D + d] : fv_r;
+          core_in[cbase + l_v1 * pc.D + d] = wfl * fv_l + per_o[1][pass];
+          core_in[cbase + l_pc * pc.D + d] = sym_motor ? sh_dl[d] : sh_d[d];
+          core_in[cbase + l_pf * pc.D + d] = sh_tf[d];
         }
       }
     }
@@ -256,32 +264,43 @@ void main() {
   for (uint pass = 0u; pass < 2u; ++pass) {
     uint d = lid + pass * 64u;
     if (d < pc.D) {
-      float drv1 = d_core_in[dc_base + ROI_RV1 * pc.D + d];
-      float drpc = d_core_in[dc_base + ROI_RPC * pc.D + d];
-      float drpf = d_core_in[dc_base + ROI_RPF * pc.D + d];
-      float dlv1 = bilat ? d_core_in[dc_base + (ROI_LOFF + ROI_RV1) * pc.D + d] : 0.0;
-      float dlpc = bilat ? d_core_in[dc_base + (ROI_LOFF + ROI_RPC) * pc.D + d] : 0.0;
-      float dlpf = bilat ? d_core_in[dc_base + (ROI_LOFF + ROI_RPF) * pc.D + d] : 0.0;
+      float drv1 = d_core_in[dc_base + r_v1 * pc.D + d];
+      float drpc = d_core_in[dc_base + r_pc * pc.D + d];
+      float drpf = d_core_in[dc_base + r_pf * pc.D + d];
+      float dlv1 = bilat ? d_core_in[dc_base + l_v1 * pc.D + d] : 0.0;
+      float dlpc = bilat ? d_core_in[dc_base + l_pc * pc.D + d] : 0.0;
+      float dlpf = bilat ? d_core_in[dc_base + l_pf * pc.D + d] : 0.0;
 
-      fov_out[b * pc.D + d] = bilat ? (wfr * drv1 + wfl * dlv1) : drv1;
-      float th = tanh(per_work[pwb + d]);
-      float dp_raw = (drpc + dlpc) * 0.35 * (1.0 - th * th);
-      if (pass == 0u) { d_pos0 = dp_raw; d_tf0 = drpf + dlpf; }
-      else { d_pos1 = dp_raw; d_tf1 = drpf + dlpf; }
-
-      sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * dp_raw;
-      sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * dp_raw;
-      sens_b_grads[sb + sgoff_peb + d] += dp_raw;
+      if (bilat && sym_motor) {
+        fov_out[b * pc.D + d] = wfr * drv1;
+        fov_out[(pc.B + b) * pc.D + d] = wfl * dlv1;
+        float thr = tanh(per_work[pwb + d]);
+        float thl = tanh(per_work[pwb + pc.D + d]);
+        float dpr = drpc * 0.35 * (1.0 - thr * thr);
+        float dpl = dlpc * 0.35 * (1.0 - thl * thl);
+        sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * (dpr - dpl);
+        sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * (dpr + dpl);
+        sens_b_grads[sb + sgoff_peb + d] += dpr + dpl;
+      } else {
+        fov_out[b * pc.D + d] = bilat ? (wfr * drv1 + wfl * dlv1) : drv1;
+        float th = tanh(per_work[pwb + d]);
+        float dp_raw = (drpc + dlpc) * 0.35 * (1.0 - th * th);
+        sens_b_grads[sb + pc.sgoff_pew + 0u * pc.D + d] += px * dp_raw;
+        sens_b_grads[sb + pc.sgoff_pew + 1u * pc.D + d] += py * dp_raw;
+        sens_b_grads[sb + sgoff_peb + d] += dp_raw;
+      }
+      if (pass == 0u) { d_tf0 = drpf + dlpf; }
+      else { d_tf1 = drpf + dlpf; }
     }
   }
   barrier();
 
   for (uint bi = 0u; bi < nb; ++bi) {
     uint ibase = pib + bi * bi_in_stride;
-    uint wbase = pwb + pc.D + bi * bi_wk_stride;
+    uint wbase = pwb + 2u * pc.D + bi * bi_wk_stride;
     float per_pres = ep_f[b * 12u + 5u + bi];
     float inv_sum = ep_f[b * 12u + 7u + bi];
-    uint roi_v1 = (bi == 0u) ? ROI_RV1 : (ROI_LOFF + ROI_RV1);
+    uint roi_v1 = (bi == 0u) ? r_v1 : l_v1;
 
     uint o_h1 = wbase;
     uint o_mid = o_h1 + pc.GG * pc.pc_ch;
@@ -409,6 +428,8 @@ void main() {
     }
   }
 
-  if (lid < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid] += d_tf0 * cue_scale;
-  if (lid + 64u < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid + 64u] += d_tf1 * cue_scale;
+  if (valid_tid) {
+    if (lid < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid] += d_tf0 * cue_scale;
+    if (lid + 64u < pc.D) sens_b_grads[sb + pc.sgoff_te + tid_b * pc.D + lid + 64u] += d_tf1 * cue_scale;
+  }
 }

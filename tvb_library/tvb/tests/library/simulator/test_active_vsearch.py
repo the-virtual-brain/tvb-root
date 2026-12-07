@@ -33,13 +33,25 @@ import pytest
 from tvb.simulator.active import vsearch as vs
 
 
-_FEATURE_CKPT = "/home/marmaduke@lnn.timone.univ-mrs.fr/.gemini/antigravity-cli/worktrees/vbjax/review_mhsa_vsearch/runs/ablation_suite/vsearch_feature_v2/checkpoint.pkl"
-_CONJ_CKPT = "/home/marmaduke@lnn.timone.univ-mrs.fr/.gemini/antigravity-cli/worktrees/vbjax/review_mhsa_vsearch/runs/ablation_suite/vsearch_conjunction_v2/checkpoint.pkl"
+_CKPT_DIR = os.environ.get("TVB_VSEARCH_TEST_CKPT_DIR", "")
+_FEATURE_CKPT = os.path.join(_CKPT_DIR, "feature.pkl") if _CKPT_DIR else ""
+_CONJ_CKPT = os.path.join(_CKPT_DIR, "conjunction.pkl") if _CKPT_DIR else ""
 
 
-def test_zero_top_level_jax_import_and_checkpoint_load():
+def test_zero_top_level_jax_import_and_checkpoint_load(tmp_path):
+    from tvb.simulator.backend.cpp import train_backend
+
+    ckpt_npz = tmp_path / "ckpt_f16.npz"
+    ckpt_pkl = tmp_path / "ckpt.pkl"
+    if train_backend.is_available():
+        c38, l38, _ = vs.load_right_connectome(38)
+        hp = vs.default_visual_search_hp(steps_per_token=3, d_k=4, d_v=4, d_model=8, n_heads=2)
+        prm, _, lags = train_backend.init_visual_search_np(hp, seed=3, connectome_weights=c38, connectome_lengths=l38)
+        vs.save_checkpoint(str(ckpt_npz), prm, hp, lags, extra={"k": "v"}, dtype="float16")
+        vs.save_checkpoint(str(ckpt_pkl), prm, hp, lags, extra={"k": "v"})
+
     code = """
-import sys
+import os, sys
 import tvb.simulator.active.vsearch as vs
 assert "jax" not in sys.modules, "jax loaded on vsearch import!"
 assert "optax" not in sys.modules, "optax loaded on vsearch import!"
@@ -47,12 +59,12 @@ b = vs.generate_batch_np(1, batch_size=4, n_objects=4, search_mode="feature")
 assert b.images.shape == (4, 128, 128, 3)
 p0 = vs.probe_0_zero_leakage(batch_size=16)
 assert p0["max_fovea0"] == 0.0 and p0["max_periph_diff"] == 0.0
-import os
-ckpt = %r
-if os.path.exists(ckpt):
-    vs.load_checkpoint(ckpt)
-    assert "jax" not in sys.modules, "jax loaded during checkpoint load!"
-""" % _FEATURE_CKPT
+for ckpt in (%r, %r):
+    if ckpt and os.path.exists(ckpt):
+        _, _, _, ex = vs.load_checkpoint(ckpt)
+        assert ex.get("k") == "v"
+        assert "jax" not in sys.modules, "jax loaded during checkpoint load!"
+""" % (str(ckpt_npz), str(ckpt_pkl))
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
@@ -129,8 +141,8 @@ def test_cpp_vs_jax_multi_saccade_rollout_parity(action_mode, timescale_mode):
 
 
 @pytest.mark.skipif(
-    not (os.path.exists(_FEATURE_CKPT) and os.path.exists(_CONJ_CKPT)),
-    reason="Pretrained vbjax Feature/Conjunction checkpoints not found on disk",
+    not (_FEATURE_CKPT and _CONJ_CKPT and os.path.exists(_FEATURE_CKPT) and os.path.exists(_CONJ_CKPT)),
+    reason="Optional TVB_VSEARCH_TEST_CKPT_DIR checkpoints not set or missing",
 )
 def test_trained_vbjax_checkpoints_cpp_evaluation():
     jax = pytest.importorskip("jax")
@@ -175,9 +187,17 @@ def test_trained_vbjax_checkpoints_cpp_evaluation():
 
 
 def test_live_bw_and_eeg_during_closed_loop_vsearch():
-    ckpt = _FEATURE_CKPT if os.path.exists(_FEATURE_CKPT) else None
+    from tvb.simulator.backend.cpp import train_backend
+
+    ckpt = _FEATURE_CKPT if (_FEATURE_CKPT and os.path.exists(_FEATURE_CKPT)) else None
     if ckpt is not None:
         params, hp, _, _ = vs.load_checkpoint(ckpt)
+    elif train_backend.is_available():
+        c_anat, lengths, _ = vs.load_right_connectome(38)
+        hp = vs.default_visual_search_hp(steps_per_token=6)
+        params, _, _ = train_backend.init_visual_search_np(
+            hp, seed=1, connectome_weights=c_anat, connectome_lengths=lengths
+        )
     else:
         jax = pytest.importorskip("jax")
         c_anat, lengths, _ = vs.load_right_connectome(38)

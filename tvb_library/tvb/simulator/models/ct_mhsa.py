@@ -269,22 +269,36 @@ class CorticoThalamicMHSA(Model):
         per_reg = bool(self.per_region_weights)
 
         prefix = (n_nodes, H) if (per_reg and n_nodes is not None) else (H,)
-        if self.W_Q is None or self.W_Q.size == 0:
-            self.W_Q = _lecun_normal(rng, prefix + (D, dk), D)
-        else:
-            self.W_Q = np.asarray(self.W_Q, dtype=np.float32)
-        if self.W_K is None or self.W_K.size == 0:
-            self.W_K = _lecun_normal(rng, prefix + (D, dk), D)
-        else:
-            self.W_K = np.asarray(self.W_K, dtype=np.float32)
-        if self.W_V is None or self.W_V.size == 0:
-            self.W_V = _lecun_normal(rng, prefix + (D, dv), D)
-        else:
-            self.W_V = np.asarray(self.W_V, dtype=np.float32)
-        if self.W_Y is None or self.W_Y.size == 0:
-            self.W_Y = _lecun_normal(rng, prefix + (dv, D), H * dv)
-        else:
-            self.W_Y = np.asarray(self.W_Y, dtype=np.float32)
+        need_per_reg_reinit = per_reg and n_nodes is not None
+        auto_ids = getattr(self, "_auto_init_weight_ids", None)
+        if auto_ids is None:
+            auto_ids = {}
+            self._auto_init_weight_ids = auto_ids
+
+        for attr, tail, fan_in in (
+            ("W_Q", (D, dk), D),
+            ("W_K", (D, dk), D),
+            ("W_V", (D, dv), D),
+            ("W_Y", (dv, D), H * dv),
+        ):
+            cur = getattr(self, attr)
+            cur_arr = None if cur is None else np.asarray(cur)
+            is_unset = cur_arr is None or cur_arr.size == 0
+            is_auto_3d_upgrade = (
+                need_per_reg_reinit
+                and not is_unset
+                and cur_arr.ndim == 3
+                and id(cur) == auto_ids.get(attr)
+            )
+            if is_unset or is_auto_3d_upgrade:
+                arr = _lecun_normal(rng, prefix + tail, fan_in)
+                setattr(self, attr, arr)
+                if per_reg and n_nodes is None:
+                    auto_ids[attr] = id(getattr(self, attr))
+                else:
+                    auto_ids.pop(attr, None)
+            elif id(cur) != auto_ids.get(attr):
+                auto_ids.pop(attr, None)
 
         if self.A is None or self.A.size == 0:
             self.A = make_apical_matrix(float(self.sigma_a), dk, H)
@@ -494,7 +508,6 @@ class CorticoThalamicMHSA(Model):
         ``tau <= 0`` / ``tau_y <= 0`` (discrete map for ``Identity``), or the
         continuous derivative when ``tau > 0`` / ``tau_y > 0`` (for ``Euler``/``Heun``).
         """
-        self._ensure_weights()
         x_sv = np.asarray(state_variables, dtype=np.float64)
         c_arr = np.asarray(coupling, dtype=np.float64)
         was_2d = x_sv.ndim == 2
@@ -509,6 +522,7 @@ class CorticoThalamicMHSA(Model):
         D = int(self.d_model)
         n_nodes = int(x_sv.shape[1])
         n_modes = int(x_sv.shape[2])
+        self._ensure_weights(n_nodes=n_nodes)
 
         lam = _as_scalar_array(self.lam, n_nodes)[:, None]
         leak = _as_scalar_array(self.leak, n_nodes)[:, None]
@@ -541,8 +555,11 @@ class CorticoThalamicMHSA(Model):
                 W_Y = self.W_Y.astype(np.float64)
                 if W_Q.ndim == 3:
                     W_Q = np.broadcast_to(W_Q[None], (n_nodes, H, D, dk))
+                if W_K.ndim == 3:
                     W_K = np.broadcast_to(W_K[None], (n_nodes, H, D, dk))
+                if W_V.ndim == 3:
                     W_V = np.broadcast_to(W_V[None], (n_nodes, H, D, dv))
+                if W_Y.ndim == 3:
                     W_Y = np.broadcast_to(W_Y[None], (n_nodes, H, dv, D))
                 q = np.einsum("nd,nhdk->nhk", x_in, W_Q)
                 k = np.einsum("nd,nhdk->nhk", x_in, W_K)
@@ -684,7 +701,15 @@ class CorticoThalamicMHSA(Model):
 
     def to_vbjax(self, weights: np.ndarray) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
         """Export model weights and hyperparams as plain dicts matching ``vbjax`` layouts."""
-        self._ensure_weights()
+        N_w = int(np.asarray(weights).shape[0])
+        self._ensure_weights(n_nodes=N_w)
+
+        def _exp_w(w: np.ndarray) -> np.ndarray:
+            arr = np.asarray(w, dtype=np.float32)
+            if self.per_region_weights and arr.ndim == 3:
+                return np.broadcast_to(arr[None, ...], (N_w,) + arr.shape).copy()
+            return arr.copy()
+
         hp_dict = dict(
             n_heads=int(self.n_heads),
             d_k=int(self.d_k),
@@ -702,16 +727,32 @@ class CorticoThalamicMHSA(Model):
             norm_kq=bool(np.asarray(self.norm_kq).flat[0] != 0.0),
         )
         params_dict = {
-            "W_Q": self.W_Q.copy(),
-            "W_K": self.W_K.copy(),
-            "W_V": self.W_V.copy(),
-            "W_Y": self.W_Y.copy(),
+            "W_Q": _exp_w(self.W_Q),
+            "W_K": _exp_w(self.W_K),
+            "W_V": _exp_w(self.W_V),
+            "W_Y": _exp_w(self.W_Y),
             "C": np.asarray(weights, dtype=np.float32).copy(),
             "A": self.A.copy(),
             "ln_gamma": self.ln_gamma.copy(),
             "ln_beta": self.ln_beta.copy(),
         }
         return hp_dict, params_dict
+
+    @staticmethod
+    def compute_laminar_dipole(x_trace: np.ndarray, y_trace: np.ndarray, surprise_trace: np.ndarray) -> np.ndarray:
+        """Compute L2/3-basal vs L5-apical cortical dipole proxy (delegates to ``vsearch.forward_monitors``)."""
+        from tvb.simulator.active.vsearch.forward_monitors import compute_laminar_dipole
+
+        return compute_laminar_dipole(x_trace, y_trace, surprise_trace)
+
+    @staticmethod
+    def compute_bold_drive(
+        x_seq: np.ndarray, y_seq: np.ndarray, surprise_seq: np.ndarray, mode: str = "metabolic"
+    ) -> np.ndarray:
+        """Compute bounded Balloon-Windkessel drive proxy (delegates to ``vsearch.forward_monitors``)."""
+        from tvb.simulator.active.vsearch.forward_monitors import compute_bold_drive
+
+        return compute_bold_drive(x_seq, y_seq, surprise_seq, mode=mode)
 
 
 class VariationalConnectivity(Connectivity):
@@ -772,7 +813,9 @@ class VariationalConnectivity(Connectivity):
 
     def _kl_and_masks(
         self,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        prior_new_mean_override: Optional[float] = None,
+        new_edge_scale_override: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray, np.ndarray, float]:
         c_anat = np.asarray(self.weights, dtype=np.float32)
         N = int(c_anat.shape[0])
         m_anat = (c_anat > 0).astype(np.float32)
@@ -780,33 +823,45 @@ class VariationalConnectivity(Connectivity):
             m_new = (1.0 - np.eye(N, dtype=np.float32)) * (1.0 - m_anat)
         else:
             m_new = np.zeros((N, N), dtype=np.float32)
-        active = m_anat + m_new
+        scale_new = 1.0 if new_edge_scale_override is None else float(new_edge_scale_override)
+        active = m_anat + m_new * np.float32(scale_new)
+        prior_mask = m_anat + m_new
 
         logvar = np.clip(np.asarray(self.conn_logvar, dtype=np.float32), -12.0, 2.0)
         var = np.exp(logvar)
         std = np.sqrt(var)
         mu = np.asarray(self.conn_mu, dtype=np.float32)
 
-        mu_0 = m_new * float(self.prior_new_mean)
+        prior_new_m = (
+            float(self.prior_new_mean)
+            if prior_new_mean_override is None
+            else float(prior_new_mean_override)
+        )
+        mu_0 = m_new * np.float32(prior_new_m)
         var_0 = (
             m_anat * (float(self.prior_anat_std) ** 2)
             + m_new * (float(self.prior_new_std) ** 2)
-            + (1.0 - active) * 1.0
+            + (1.0 - prior_mask) * 1.0
         )
         kl_edge = 0.5 * ((var + (mu - mu_0) ** 2) / var_0 - 1.0 - logvar + np.log(var_0))
         kl_total = float(np.sum(kl_edge * active))
-        return c_anat, m_anat, m_new, std, mu, kl_total
+        return c_anat, m_anat, m_new, scale_new, std, mu, kl_total
 
     def sample_weights(
         self,
         rng: Optional[np.random.RandomState] = None,
         batch_size: int = 1,
         deterministic: bool = False,
+        prior_new_mean_override: Optional[float] = None,
+        new_edge_scale_override: Optional[float] = None,
     ) -> Tuple[np.ndarray, float]:
         """Sample ``(B, N, N)`` positive effective connectivity matrices and scalar KL."""
         if self.conn_mu is None or self.conn_logvar is None:
             self.configure()
-        c_anat, m_anat, m_new, std, mu, kl_total = self._kl_and_masks()
+        c_anat, m_anat, m_new, scale_new, std, mu, kl_total = self._kl_and_masks(
+            prior_new_mean_override=prior_new_mean_override,
+            new_edge_scale_override=new_edge_scale_override,
+        )
         B = int(batch_size)
         N = int(c_anat.shape[0])
         if deterministic or rng is None:
@@ -816,7 +871,7 @@ class VariationalConnectivity(Connectivity):
             z = mu[None, :, :] + std[None, :, :] * eps
         c_batch = float(self.coupling_g) * (
             c_anat[None, :, :] * np.exp(np.clip(z, -10.0, 4.0)) * m_anat[None, :, :]
-            + np.exp(np.clip(z, -12.0, 2.0)) * m_new[None, :, :]
+            + np.float32(scale_new) * np.exp(np.clip(z, -12.0, 2.0)) * m_new[None, :, :]
         )
         return c_batch.astype(np.float32, copy=False), kl_total
 
@@ -827,18 +882,30 @@ class VariationalConnectivity(Connectivity):
         rng: Optional[np.random.RandomState] = None,
         batch_size: int = 1,
         deterministic: bool = False,
+        prior_new_mean_override: Optional[float] = None,
+        new_edge_scale_override: Optional[float] = None,
     ) -> Tuple[np.ndarray, float]:
         """Sample batched CSR edge weights ``(B, nnz)`` matching compiled IR topology."""
         c_batch, kl = self.sample_weights(
-            rng=rng, batch_size=batch_size, deterministic=deterministic
+            rng=rng,
+            batch_size=batch_size,
+            deterministic=deterministic,
+            prior_new_mean_override=prior_new_mean_override,
+            new_edge_scale_override=new_edge_scale_override,
         )
         ind = np.asarray(indptr, dtype=np.int32)
         col = np.asarray(indices, dtype=np.int32)
         row = np.repeat(np.arange(ind.size - 1, dtype=np.int32), np.diff(ind))
         return np.ascontiguousarray(c_batch[:, row, col], dtype=np.float32), kl
 
-    def summarize_posterior(self, top_k: int = 10) -> Dict[str, Any]:
+    def summarize_posterior(
+        self,
+        top_k: int = 10,
+        prior_new_mean_override: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Return posterior edge modification SNR & 95% credible intervals."""
+        if self.conn_mu is None or self.conn_logvar is None:
+            self.configure()
         c_anat = np.asarray(self.weights, dtype=np.float32)
         mu = np.asarray(self.conn_mu, dtype=np.float32)
         logvar = np.clip(np.asarray(self.conn_logvar, dtype=np.float32), -12.0, 2.0)
@@ -848,6 +915,7 @@ class VariationalConnectivity(Connectivity):
         m_anat = c_anat > 0
         m_new = (~np.eye(N, dtype=bool)) & (~m_anat)
         g = float(self.coupling_g)
+        eff_pnm = float(self.prior_new_mean if prior_new_mean_override is None else prior_new_mean_override)
 
         anat_rows: PyList[Dict[str, Any]] = []
         for i in range(N):
@@ -877,7 +945,7 @@ class VariationalConnectivity(Connectivity):
             for i in range(N):
                 for j in range(N):
                     if m_new[i, j]:
-                        snr = float(abs(mu[i, j] - float(self.prior_new_mean)) / (std[i, j] + 1e-8))
+                        snr = float(abs(mu[i, j] - eff_pnm) / (std[i, j] + 1e-8))
                         new_rows.append(
                             {
                                 "src": labels[j],

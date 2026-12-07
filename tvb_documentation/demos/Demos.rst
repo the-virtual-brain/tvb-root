@@ -151,6 +151,7 @@ examples.
 .. _C++ Multi-Rate Balloon-Windkessel Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_multirate_bw_sweep.ipynb
 .. _Simulate Gast-Solla-Kennedy Resting State: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_gast_solla_kennedy_resting_state.ipynb
 .. _C++ CT-MHSA Active Visual Search: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_ct_mhsa_visual_search.ipynb
+.. _C++ CT-MHSA Active Visual Search Training: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_ct_mhsa_visual_search_training.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -481,12 +482,20 @@ Mosaic Simulation
       `Simulate Gast-Solla-Kennedy Resting State`_
 
 
-.. figure:: figures/exploring_the_bold_monitor.png
+.. figure:: figures/cpp_ct_mhsa_visual_search.png
       :width: 200px
       :figclass: demo-figure
       :target: `C++ CT-MHSA Active Visual Search`_
 
       `C++ CT-MHSA Active Visual Search`_
+
+
+.. figure:: figures/cpp_ct_mhsa_visual_search.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `C++ CT-MHSA Active Visual Search Training`_
+
+      `C++ CT-MHSA Active Visual Search Training`_
 
 
 

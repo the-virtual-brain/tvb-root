@@ -350,6 +350,49 @@ struct CtMhsaIrConfig {
   std::vector<float> leak;
 };
 
+inline void validate_ct_mhsa_session_config_and_csr(
+    const CtMhsaIrConfig &cfg,
+    const std::vector<float> &csr_weights,
+    const std::vector<int32_t> &csr_indices,
+    const std::vector<int32_t> &csr_indptr,
+    const std::vector<int32_t> &csr_idelays,
+    const char *backend_name) {
+  auto fail = [&](const std::string &msg) {
+    throw std::invalid_argument(std::string(backend_name) + ": " + msg);
+  };
+  if (cfg.batch_size < 1 || cfg.n_nodes < 1 || cfg.n_heads < 1 || cfg.horizon < 1) {
+    fail("batch_size, n_nodes, n_heads, horizon must be >= 1");
+  }
+  if (cfg.d_k < 1 || cfg.d_k > 64 || cfg.d_v < 1 || cfg.d_v > 64 ||
+      cfg.d_model < 1 || cfg.d_model > 128) {
+    fail("requires 1 <= d_k <= 64, 1 <= d_v <= 64, 1 <= d_model <= 128");
+  }
+  if (static_cast<int>(cfg.lam.size()) < cfg.n_nodes ||
+      static_cast<int>(cfg.leak.size()) < cfg.n_nodes) {
+    fail("lam and leak must have length >= n_nodes");
+  }
+  if (csr_indices.size() != csr_weights.size() || csr_idelays.size() != csr_weights.size()) {
+    fail("CSR weights, indices, idelays length mismatch");
+  }
+  if (csr_indptr.size() != static_cast<size_t>(cfg.n_nodes + 1) || csr_indptr[0] != 0 ||
+      csr_indptr.back() != static_cast<int32_t>(csr_weights.size())) {
+    fail("invalid csr_indptr");
+  }
+  for (int i = 0; i < cfg.n_nodes; ++i) {
+    if (csr_indptr[i] > csr_indptr[i + 1]) {
+      fail("csr_indptr must be non-decreasing");
+    }
+  }
+  for (size_t k = 0; k < csr_weights.size(); ++k) {
+    if (csr_indices[k] < 0 || csr_indices[k] >= cfg.n_nodes) {
+      fail("csr_indices out of bounds [0, n_nodes)");
+    }
+    if (csr_idelays[k] < 0 || csr_idelays[k] >= cfg.horizon) {
+      fail("csr_idelays out of bounds [0, horizon)");
+    }
+  }
+}
+
 struct VisualSearchConfig {
   int n_regions = 38;
   int n_heads = 2;
@@ -385,6 +428,39 @@ struct VisualSearchConfig {
   bool freeze_conn = false;
   bool transient_precue = false;
   bool bilateral_mode = false;
+  bool symmetric_motor = false;
+  float ior_suppression = 0.0f;
+  float cortical_noise_std = 0.0f;
+  float target_present_prob = 1.0f;
+
+  // Configurable cortical ROI anchors (default CoCoMac-38 / -76 layout)
+  int roi_r_v1 = kRoiRV1;
+  int roi_r_v2 = kRoiRV2;
+  int roi_r_fef = kRoiRFef;
+  int roi_r_pcip = kRoiRPcip;
+  int roi_r_tci = kRoiRTci;
+  int roi_r_pfc = kRoiRPfc;
+  int roi_r_cca = kRoiRCca;
+  int roi_l_v1 = kRoiLOffset + kRoiRV1;
+  int roi_l_v2 = kRoiLOffset + kRoiRV2;
+  int roi_l_fef = kRoiLOffset + kRoiRFef;
+  int roi_l_pcip = kRoiLOffset + kRoiRPcip;
+  int roi_l_tci = kRoiLOffset + kRoiRTci;
+  int roi_l_pfc = kRoiLOffset + kRoiRPfc;
+  int roi_l_cca = kRoiLOffset + kRoiRCca;
+
+  uint32_t pack_sensory_rois_r() const {
+    return (1u << 30u) |
+           static_cast<uint32_t>(roi_r_v1 & 0x3FF) |
+           (static_cast<uint32_t>(roi_r_pcip & 0x3FF) << 10u) |
+           (static_cast<uint32_t>(roi_r_pfc & 0x3FF) << 20u);
+  }
+  uint32_t pack_sensory_rois_l() const {
+    return (1u << 30u) |
+           static_cast<uint32_t>(roi_l_v1 & 0x3FF) |
+           (static_cast<uint32_t>(roi_l_pcip & 0x3FF) << 10u) |
+           (static_cast<uint32_t>(roi_l_pfc & 0x3FF) << 20u);
+  }
 
   float kl_beta = 1e-4f;
   float info_reward = 2.0f;
@@ -541,7 +617,14 @@ struct HostBatch {
 };
 
 inline HostBatch generate_batch_cpp(std::mt19937_64 &rng, int batch_size, int n_objects,
-                                    const std::string &search_mode) {
+                                    const std::string &search_mode,
+                                    float target_present_prob = 1.0f) {
+  if (batch_size < 0) {
+    throw std::invalid_argument("generate_batch_cpp: batch_size must be >= 0");
+  }
+  if (n_objects < 0 || n_objects > 32) {
+    throw std::invalid_argument("generate_batch_cpp: n_objects must be in [0, 32]");
+  }
   constexpr int kImg = 128;
   constexpr int kCell = 16;
   static constexpr int kOuterCells[32][2] = {
@@ -570,6 +653,7 @@ inline HostBatch generate_batch_cpp(std::mt19937_64 &rng, int batch_size, int n_
   std::uniform_int_distribution<int> d_bin(0, 1);
   std::uniform_int_distribution<int> d_jit(-1, 1);
   std::uniform_int_distribution<int> d_col(1, 2);
+  std::uniform_real_distribution<float> u01(0.0f, 1.0f);
 
   for (int b = 0; b < batch_size; ++b) {
     for (int i = 0; i < n_objects; ++i) {
@@ -577,7 +661,8 @@ inline HostBatch generate_batch_cpp(std::mt19937_64 &rng, int batch_size, int n_
       std::swap(perm[i], perm[d_idx(rng)]);
     }
     const int task_id = d_task(rng);
-    const int label = d_bin(rng);
+    const bool present = (target_present_prob >= 1.0f) ? true : (u01(rng) < target_present_prob);
+    const int label = present ? d_bin(rng) : 2;
     const int target_color = task_id / 2;
     const int target_shape = task_id % 2;
     out.task_ids[b] = task_id;
@@ -590,8 +675,8 @@ inline HostBatch generate_batch_cpp(std::mt19937_64 &rng, int batch_size, int n_
       const int jx = d_jit(rng);
       const int jy = d_jit(rng);
 
-      int c_id = target_color, s_id = target_shape, b_id = label;
-      if (o > 0) {
+      int c_id = target_color, s_id = target_shape, b_id = present ? label : 0;
+      if (!present || o > 0) {
         const int other_col = (target_color + d_col(rng)) % 3;
         const int rand_sh = d_bin(rng);
         b_id = d_bin(rng);
@@ -674,7 +759,8 @@ inline void update_visited_foot_one(int G, int W, float px, float py,
 inline void compute_periph_features_one(
     const float *img_b, int H, int W, int C, int G,
     float px, float py, const float *vis_b, bool use_radial, int hemifield_filter,
-    float *pin_out, float *mask_out, float &inv_mask_sum_out, float &pres_out) {
+    float *pin_out, float *mask_out, float &inv_mask_sum_out, float &pres_out,
+    bool mirror_x = false, float ior_suppression = 0.0f) {
   const int ch = H / G;
   const int cw = W / G;
   const int cp_in = use_radial ? 17 : 15;
@@ -687,6 +773,8 @@ inline void compute_periph_features_one(
     for (int gx_i = 0; gx_i < G; ++gx_i) {
       const float gx = ((static_cast<float>(gx_i * cw) + cw * 0.5f + 0.5f) / static_cast<float>(W)) * 2.0f - 1.0f;
       const float rx = gx - px;
+      const float gx_feat = mirror_x ? -gx : gx;
+      const float rx_feat = mirror_x ? -rx : rx;
       float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
       float mx = 0.0f, my = 0.0f, msum = 0.0f;
       for (int ty = 0; ty < ch; ++ty) {
@@ -719,10 +807,10 @@ inline void compute_periph_features_one(
 
       float *fp = pin_out + static_cast<size_t>(cell_i) * cp_in;
       fp[0] = u0;  fp[1] = u1;  fp[2] = u2;  fp[3] = energy;
-      fp[4] = rx;  fp[5] = ry;  fp[6] = ior;
-      fp[7] = u0 * rx; fp[8] = u1 * rx; fp[9] = u2 * rx;
+      fp[4] = rx_feat;  fp[5] = ry;  fp[6] = ior;
+      fp[7] = u0 * rx_feat; fp[8] = u1 * rx_feat; fp[9] = u2 * rx_feat;
       fp[10] = u0 * ry; fp[11] = u1 * ry; fp[12] = u2 * ry;
-      fp[13] = gx; fp[14] = gy;
+      fp[13] = gx_feat; fp[14] = gy;
       if (use_radial) {
         const float msafe = std::max(msum, 1.0f);
         const float xb = mx / msafe, yb = my / msafe;
@@ -741,7 +829,12 @@ inline void compute_periph_features_one(
         fp[15] = (mr2 / msafe / 40.0f) * mask;
         fp[16] = (mr4 / msafe / 2000.0f) * mask;
       }
-      mask_out[cell_i] = mask;
+      float eff_mask = mask;
+      if (ior_suppression > 0.0f && vis_b) {
+        const float vcl = std::max(0.0f, std::min(1.0f, vis_b[cell_i]));
+        eff_mask *= std::max(1.0f - ior_suppression * vcl, 0.0f);
+      }
+      mask_out[cell_i] = eff_mask;
       mask_sum += mask;
     }
   }
@@ -791,6 +884,8 @@ struct PrecomputedGraph {
   int N = 0;
   int max_lag = 1;
   std::vector<float> c_anat_masked;  // [N, N]
+  std::vector<float> m_anat;         // [N, N]
+  std::vector<float> m_new_raw;      // [N, N]
   std::vector<float> m_new;          // [N, N]
   std::vector<float> active_mask;    // [N, N]
   std::vector<float> mu0;            // [N, N]
@@ -810,12 +905,19 @@ struct PrecomputedGraph {
     N = cfg.n_regions;
     const int NN = N * N;
     c_anat_masked.assign(NN, 0.0f);
+    m_anat.assign(NN, 0.0f);
+    m_new_raw.assign(NN, 0.0f);
     m_new.assign(NN, 0.0f);
     active_mask.assign(NN, 0.0f);
     mu0.assign(NN, 0.0f);
     inv_var0.assign(NN, 1.0f);
     log_var0.assign(NN, 0.0f);
     lags.assign(lags_nn, lags_nn + NN);
+    for (int idx = 0; idx < NN; ++idx) {
+      if (lags[idx] < 1) {
+        throw std::invalid_argument("PrecomputedGraph::build: lags entries must be >= 1");
+      }
+    }
     max_lag = lags.empty() ? 1 : (*std::max_element(lags.begin(), lags.end()) + 1);
 
     in_offsets.assign(N + 1, 0);
@@ -831,6 +933,8 @@ struct PrecomputedGraph {
         const float ma = (ca > 0.0f) ? 1.0f : 0.0f;
         const float mn = (!cfg.freeze_conn && cfg.allow_new_pos_edges && i != j && ma < 0.5f) ? 1.0f : 0.0f;
         const float act = ma + mn;
+        m_anat[idx] = ma;
+        m_new_raw[idx] = mn;
         m_new[idx] = mn;
         active_mask[idx] = cfg.freeze_conn ? ma : act;
         c_anat_masked[idx] = ca * ma;
@@ -842,7 +946,7 @@ struct PrecomputedGraph {
         log_var0[idx] = std::log(v0);
 
         if (active_mask[idx] > 0.5f) {
-          const int32_t lg = std::max(1, lags[idx]);
+          const int32_t lg = lags[idx];
           in_srcs.push_back(j);
           in_lags.push_back(lg);
           out_tmp[j].push_back({i, lg});
@@ -863,12 +967,23 @@ struct PrecomputedGraph {
     }
     out_offsets[N] = static_cast<int32_t>(out_dsts.size());
   }
+
+  void update_schedule(bool freeze_conn, float prior_new_mean, float new_edge_scale) {
+    const int NN = N * N;
+    for (int idx = 0; idx < NN; ++idx) {
+      const float mn_r = m_new_raw[idx];
+      m_new[idx] = mn_r * new_edge_scale;
+      active_mask[idx] = freeze_conn ? m_anat[idx] : (m_anat[idx] + mn_r * new_edge_scale);
+      mu0[idx] = mn_r * prior_new_mean;
+    }
+  }
 };
 
 }  // namespace detail
 
 // Result of standalone IR elementwise/LayerNorm/MatMul numerical check
 struct IrOpsVerifyResult {
+  std::string dev_name;
   float max_add_err = 0.0f;
   float max_mul_err = 0.0f;
   float max_tanh_err = 0.0f;
@@ -894,6 +1009,17 @@ class CtMhsaSessionBase {
                     std::vector<float> &y_out_bnd, std::vector<float> &s_out_bnh) = 0;
 };
 
+// Outputs of multi-segment differentiable forward rollout
+struct SegmentOutputs {
+  std::vector<float> logits;   // [F, B, n_classes]
+  std::vector<float> sacc;     // [F, B, sacc_dim]
+  std::vector<float> values;   // [F, B]
+  float kl = 0.0f;
+  std::vector<float> x_tr;     // [T_tot, B, N, D] when want_traces
+  std::vector<float> y_tr;     // [T_tot, B, N, D] when want_traces
+  std::vector<float> surp_tr;  // [T_tot, B, N, H] when want_traces
+};
+
 // Base polymorphic trainer interface shared across CPU-OpenMP, Vulkan, and Metal backends.
 class VisualSearchBackendBase {
  public:
@@ -903,6 +1029,30 @@ class VisualSearchBackendBase {
   virtual void zero_moments() = 0;
   virtual void set_params(const std::map<std::string, std::vector<float>> &pdict) = 0;
   virtual std::map<std::string, std::vector<float>> get_params() const = 0;
+
+  virtual void set_connectome_schedule(float prior_new_mean, float new_edge_scale) = 0;
+  virtual void set_lesion_mask(const float *mask_n) = 0;
+  virtual void set_frozen_slots(const std::vector<std::string> &names) = 0;
+
+  virtual void zero_grad_accum() = 0;
+  virtual void add_param_grad(const std::string &name, const float *grad_data,
+                              size_t nelem, float scale) = 0;
+  virtual float scale_and_commit_last_bwd(float scale, float max_norm) = 0;
+  virtual float step_adam_from_accum(float lr, int adam_step) = 0;
+  virtual std::map<std::string, std::vector<float>> get_accum_grads() const = 0;
+
+  virtual SegmentOutputs forward_segments(
+      const float *images_nb, int n_img, int B, int F,
+      const int32_t *seg_img_idx, const float *seg_pos_fb2,
+      const int32_t *seg_task_ids_fb, const float *seg_vis_fbg,
+      const float *seg_cue_scale_f, const int32_t *seg_K_f,
+      const float *eps_conn_bnn, const float *cort_noise_tbnd,
+      bool want_traces) = 0;
+
+  virtual void backward_segments(
+      const float *d_logits_fbc, const float *d_sacc_fba, const float *d_values_fb,
+      const float *dx_tr_tbnd, const float *dy_tr_tbnd, const float *dsurp_tr_tbnh,
+      float kl_weight, std::map<std::string, std::vector<float>> *out_grads) = 0;
 
   virtual std::pair<std::vector<float>, float> forward_passive(
       const float *images, int B, const int32_t *task_ids,

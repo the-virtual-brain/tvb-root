@@ -35,6 +35,9 @@ void main() {
   bool use_block_res = (pc.flags & 2u) != 0u;
   bool use_ln        = (pc.flags & 4u) != 0u;
   bool add_dy_seed   = (pc.flags & 8u) != 0u;
+  bool add_dy_tr     = (pc.flags & 16u) != 0u;
+  bool has_lesion    = (pc.flags & 256u) != 0u;
+  float lm = has_lesion ? cort_work[cort_u[34] + i] : 1.0;
 
   uint off_wy     = cort_u[3];
   uint off_lng    = cort_u[4];
@@ -43,6 +46,7 @@ void main() {
   uint off_do     = cort_u[24];
   uint off_dyp    = cort_u[25];
   uint off_dy_res = cort_u[26];
+  uint off_dy_tr  = cort_u[37];
 
   uint out_meta_base = cort_u[33];
   uint e0 = cort_u[out_meta_base + i];
@@ -53,11 +57,16 @@ void main() {
 
   uint bi_off = (b * pc.N + i) * pc.D;
   uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_off = ((pc.gstep * pc.B + b) * pc.N + i) * pc.D;
 
   float dyt0 = 0.0, dyt1 = 0.0;
   if (add_dy_seed) {
     if (lid < pc.D) dyt0 = dy_seed[bi_off + lid];
     if (lid + 64u < pc.D) dyt1 = dy_seed[bi_off + lid + 64u];
+  }
+  if (add_dy_tr) {
+    if (lid < pc.D) dyt0 += cort_work[off_dy_tr + step_off + lid];
+    if (lid + 64u < pc.D) dyt1 += cort_work[off_dy_tr + step_off + lid + 64u];
   }
 
   for (uint ei = e0; ei < e1; ++ei) {
@@ -71,6 +80,9 @@ void main() {
       if (lid + 64u < pc.D) dyt1 += c_di * dx_drive_tl[src_off + lid + 64u];
     }
   }
+
+  dyt0 *= lm;
+  dyt1 *= lm;
 
   if (use_ln) {
     float inv_s = cort_work[off_yln_is + base_bi];

@@ -7,6 +7,7 @@
 //   - Full two-stage zero-JAX Visual Search trainer (`CpuOmpVisualSearchTrainer`)
 
 #include "tvb_trn_ir.hpp"
+#include "tvb_trn_vsearch_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -449,6 +450,7 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
     const int B = cfg_.batch_size, N = cfg_.n_nodes, D = cfg_.d_model;
     const int H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, L = cfg_.horizon;
     const size_t nnz = csr_indices_.size();
+    const int rp0 = ring_pos_;
 
     y_out_bnd.resize(static_cast<size_t>(B) * N * D);
     s_out_bnh.resize(static_cast<size_t>(B) * N * H);
@@ -463,7 +465,7 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
 
       AlignedVec<float> y_next(static_cast<size_t>(N) * D);
       AlignedVec<float> x_in(D), k_v(dk), q_v(dk), v_v(dv), Aq(dk), pred(dv), o_v(dv), y_acc(D);
-      int rp = ring_pos_;
+      int rp = rp0;
 
       for (int st = 0; st < n_steps; ++st) {
         for (int i = 0; i < N; ++i) {
@@ -573,10 +575,10 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
         std::copy_n(y_next.data(), static_cast<size_t>(N) * D, hb + static_cast<size_t>(rp) * N * D);
         rp = (rp + 1) % L;
       }
-      if (b == 0) ring_pos_ = rp;
       std::copy_n(yb, static_cast<size_t>(N) * D, y_out_bnd.data() + static_cast<size_t>(b) * N * D);
       std::copy_n(sb, static_cast<size_t>(N) * H, s_out_bnh.data() + static_cast<size_t>(b) * N * H);
     });
+    ring_pos_ = (rp0 + n_steps) % L;
   }
 
  private:
@@ -585,6 +587,8 @@ class CpuOmpCtMhsaSession : public CtMhsaSessionBase {
                            const std::vector<int32_t> &csr_indices,
                            const std::vector<int32_t> &csr_indptr,
                            const std::vector<int32_t> &csr_idelays) {
+    validate_ct_mhsa_session_config_and_csr(
+        cfg_, csr_weights, csr_indices, csr_indptr, csr_idelays, "CpuOmpCtMhsaSession");
     const int N = cfg_.n_nodes, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
     const bool per_reg = derived.size() > 0 && derived[0] >= 0.5f;
     cfg_.per_region_weights = per_reg;
@@ -638,6 +642,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         n_threads_(resolve_num_threads(n_threads)),
         family_("cpu-openmp"),
         dev_name_("CPU") {
+    vsearch_host::validate_vsearch_config(cfg_, "CpuOmpVisualSearchTrainer");
     layout_.build(cfg_);
     graph_.build(cfg_, c_anat_nn, lags_nn);
     lam_.assign(lam_n, lam_n + cfg_.n_regions);
@@ -742,6 +747,10 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     goff_hpw_ = goff_if("head_priority_w"); goff_hpb_ = goff_if("head_priority_b");
 
     thread_ws_.resize(static_cast<size_t>(n_threads_));
+    lesion_mask_.assign(static_cast<size_t>(cfg_.n_regions), 1.0f);
+    slot_frozen_.assign(layout_.slots.size(), 0);
+    grad_accum_.assign(layout_.total_grad_floats, 0.0f);
+    last_bwd_grads_.assign(layout_.total_grad_floats, 0.0f);
   }
 
   const std::string &backend_family() const override { return family_; }
@@ -750,6 +759,134 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
   void zero_moments() override {
     std::fill(m_adam_.begin(), m_adam_.end(), 0.0f);
     std::fill(v_adam_.begin(), v_adam_.end(), 0.0f);
+  }
+
+  void set_connectome_schedule(float prior_new_mean, float new_edge_scale) override {
+    graph_.update_schedule(cfg_.freeze_conn, prior_new_mean, new_edge_scale);
+  }
+
+  void set_lesion_mask(const float *mask_n) override {
+    if (!mask_n) {
+      std::fill(lesion_mask_.begin(), lesion_mask_.end(), 1.0f);
+    } else {
+      std::copy_n(mask_n, static_cast<size_t>(cfg_.n_regions), lesion_mask_.data());
+    }
+  }
+
+  void set_frozen_slots(const std::vector<std::string> &names) override {
+    std::fill(slot_frozen_.begin(), slot_frozen_.end(), 0);
+    for (const auto &nm : names) {
+      auto it = layout_.index_by_name.find(nm);
+      if (it == layout_.index_by_name.end()) {
+        throw std::invalid_argument("CpuOmpVisualSearchTrainer::set_frozen_slots unknown slot '" + nm + "'");
+      }
+      slot_frozen_[it->second] = 1;
+    }
+  }
+
+  void zero_grad_accum() override {
+    std::fill(grad_accum_.begin(), grad_accum_.end(), 0.0f);
+  }
+
+  void add_param_grad(const std::string &name, const float *grad_data, size_t nelem, float scale) override {
+    if (!grad_data || nelem == 0) return;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (s.name != name) continue;
+      if (!s.trainable || slot_frozen_[sidx] != 0) return;
+      if (nelem != s.nelem) {
+        throw std::invalid_argument("CpuOmpVisualSearchTrainer::add_param_grad size mismatch for " + name);
+      }
+      float *dst = grad_accum_.data() + s.grad_offset;
+      TVB_OMP_SIMD
+      for (size_t i = 0; i < nelem; ++i) dst[i] += grad_data[i] * scale;
+      return;
+    }
+    throw std::invalid_argument("CpuOmpVisualSearchTrainer::add_param_grad unknown slot " + name);
+  }
+
+  float scale_and_commit_last_bwd(float scale, float max_norm) override {
+    double sq = 0.0;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *gp = last_bwd_grads_.data() + s.grad_offset;
+      double lsq = 0.0;
+      TVB_OMP_SIMD_RED(lsq)
+      for (size_t i = 0; i < s.nelem; ++i) {
+        const float gi = gp[i] * scale;
+        lsq += static_cast<double>(gi) * gi;
+      }
+      sq += lsq;
+    }
+    const float norm = static_cast<float>(std::sqrt(sq));
+    const float gscale = (max_norm > 0.0f && norm > max_norm) ? (max_norm / (norm + 1e-6f)) : 1.0f;
+    const float tot_scale = scale * gscale;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *src = last_bwd_grads_.data() + s.grad_offset;
+      float *dst = grad_accum_.data() + s.grad_offset;
+      TVB_OMP_SIMD
+      for (size_t i = 0; i < s.nelem; ++i) dst[i] += src[i] * tot_scale;
+    }
+    return norm;
+  }
+
+  float step_adam_from_accum(float lr, int adam_step) override {
+    double sq = 0.0;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *gp = grad_accum_.data() + s.grad_offset;
+      double lsq = 0.0;
+      TVB_OMP_SIMD_RED(lsq)
+      for (size_t i = 0; i < s.nelem; ++i) lsq += static_cast<double>(gp[i]) * gp[i];
+      sq += lsq;
+    }
+    const float norm = static_cast<float>(std::sqrt(sq));
+    const float gscale = (cfg_.grad_clip > 0.0f && norm > cfg_.grad_clip) ? (cfg_.grad_clip / (norm + 1e-6f)) : 1.0f;
+
+    const float b1 = 0.9f, b2 = 0.999f, eps_a = 1e-8f;
+    const float inv_bc1 = 1.0f / (1.0f - std::pow(b1, static_cast<float>(adam_step)));
+    const float inv_bc2 = 1.0f / (1.0f - std::pow(b2, static_cast<float>(adam_step)));
+
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      float *p = params_.data() + s.offset;
+      float *m = m_adam_.data() + s.grad_offset;
+      float *v = v_adam_.data() + s.grad_offset;
+      const float *g = grad_accum_.data() + s.grad_offset;
+      TVB_OMP_SIMD
+      for (size_t i = 0; i < s.nelem; ++i) {
+        const float gi = g[i] * gscale;
+        const float mi = b1 * m[i] + (1.0f - b1) * gi;
+        const float vi = b2 * v[i] + (1.0f - b2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        const float mh = mi * inv_bc1;
+        const float vh = vi * inv_bc2;
+        p[i] -= lr * mh / (std::sqrt(vh) + eps_a);
+      }
+    }
+    sync_transposed_weights();
+    return norm;
+  }
+
+  std::map<std::string, std::vector<float>> get_accum_grads() const override {
+    std::map<std::string, std::vector<float>> out;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (!s.trainable || slot_frozen_[sidx] != 0) {
+        out[s.name] = std::vector<float>(s.nelem, 0.0f);
+      } else {
+        std::vector<float> g(s.nelem);
+        std::copy_n(grad_accum_.data() + s.grad_offset, s.nelem, g.data());
+        out[s.name] = std::move(g);
+      }
+    }
+    return out;
   }
 
   void set_params(const std::map<std::string, std::vector<float>> &pdict) override {
@@ -822,7 +959,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
         // Advance K cortical micro-steps in ring buffer
         for (int ks = 0; ks < K; ++ks) {
-          cortical_microstep_fwd(ws, ring_pos, /*save_bwd=*/false, 0, nullptr);
+          cortical_microstep_fwd(ws, ring_pos, /*full_timeline_mode=*/false, 0, nullptr, nullptr);
           ring_pos = (ring_pos + 1) % max_lag;
         }
         const int last_slot = (ring_pos - 1 + max_lag) % max_lag;
@@ -837,6 +974,286 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     });
 
     return {logits, kl_val};
+  }
+
+  SegmentOutputs forward_segments(
+      const float *images_nb, int n_img, int B, int F,
+      const int32_t *seg_img_idx, const float *seg_pos_fb2,
+      const int32_t *seg_task_ids_fb, const float *seg_vis_fbg,
+      const float *seg_cue_scale_f, const int32_t *seg_K_f,
+      const float *eps_conn_bnn, const float *cort_noise_tbnd,
+      bool want_traces) override {
+    const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
+    const int G = cfg_.periph_grid, GG = G * G;
+    const int max_lag = graph_.max_lag;
+    const int sacc_out_dim = (cfg_.action_mode == "grid64") ? GG : 2;
+    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3;
+
+    std::vector<int> k_offs(static_cast<size_t>(F) + 1u, 0);
+    int max_K = 1;
+    for (int f = 0; f < F; ++f) {
+      const int kf = seg_K_f ? seg_K_f[f] : cfg_.steps_per_token;
+      k_offs[f + 1] = k_offs[f] + kf;
+      if (kf > max_K) max_K = kf;
+    }
+    const int T_tot = k_offs[F];
+
+    // Cache all rollout inputs so backward_segments() runs deterministic reverse-mode pass.
+    cached_segs_.n_img = n_img;
+    cached_segs_.B = B;
+    cached_segs_.F = F;
+    cached_segs_.max_K = max_K;
+    cached_segs_.T_tot = T_tot;
+    if (n_img > 0 && images_nb) {
+      cached_segs_.images_nb.assign(images_nb, images_nb + static_cast<size_t>(n_img) * img_elems);
+    } else {
+      cached_segs_.images_nb.clear();
+    }
+    cached_segs_.seg_img_idx.assign(seg_img_idx, seg_img_idx + static_cast<size_t>(F) * B);
+    cached_segs_.seg_pos_fb2.assign(seg_pos_fb2, seg_pos_fb2 + static_cast<size_t>(F) * B * 2u);
+    cached_segs_.seg_task_ids_fb.assign(seg_task_ids_fb, seg_task_ids_fb + static_cast<size_t>(F) * B);
+    cached_segs_.seg_vis_fbg.assign(seg_vis_fbg, seg_vis_fbg + static_cast<size_t>(F) * B * GG);
+    cached_segs_.seg_cue_scale_f.assign(seg_cue_scale_f, seg_cue_scale_f + F);
+    cached_segs_.seg_K_f.resize(F);
+    for (int f = 0; f < F; ++f) cached_segs_.seg_K_f[f] = seg_K_f ? seg_K_f[f] : cfg_.steps_per_token;
+    cached_segs_.k_offs = std::move(k_offs);
+    if (eps_conn_bnn) {
+      cached_segs_.eps_conn_bnn.assign(eps_conn_bnn, eps_conn_bnn + static_cast<size_t>(B) * N * N);
+    } else {
+      cached_segs_.eps_conn_bnn.clear();
+    }
+    if (cort_noise_tbnd) {
+      cached_segs_.cort_noise_tbnd.assign(
+          cort_noise_tbnd, cort_noise_tbnd + static_cast<size_t>(T_tot) * B * N * D);
+    } else {
+      cached_segs_.cort_noise_tbnd.clear();
+    }
+    cached_segs_.valid = true;
+
+    SegmentOutputs out;
+    out.logits.assign(static_cast<size_t>(F) * B * cfg_.n_classes, 0.0f);
+    out.sacc.assign(static_cast<size_t>(F) * B * sacc_out_dim, 0.0f);
+    out.values.assign(static_cast<size_t>(F) * B, 0.0f);
+    out.kl = compute_kl_only();
+    if (want_traces) {
+      out.x_tr.assign(static_cast<size_t>(T_tot) * B * N * D, 0.0f);
+      out.y_tr.assign(static_cast<size_t>(T_tot) * B * N * D, 0.0f);
+      out.surp_tr.assign(static_cast<size_t>(T_tot) * B * N * H, 0.0f);
+    }
+
+    parallel_for_episodes(0, B, n_threads_, /*deterministic_static=*/false, [&](int b, int tid) {
+      ThreadWorkspace &ws = get_ws(tid);
+      ws.ensure(cfg_, max_lag, F, /*need_bwd=*/false, layout_.total_grad_floats, max_K, T_tot);
+      const float *ec = eps_conn_bnn ? (eps_conn_bnn + static_cast<size_t>(b) * N * N) : nullptr;
+      sample_connectome_one(ec, ws);
+      std::fill(ws.M_cur.begin(), ws.M_cur.end(), 0.0f);
+      std::fill(ws.y_hist_ring.begin(), ws.y_hist_ring.end(), 0.0f);
+      int ring_pos = 0;
+
+      for (int f = 0; f < F; ++f) {
+        const size_t fb = static_cast<size_t>(f) * B + b;
+        const int img_idx = seg_img_idx[fb];
+        const bool is_blank = (img_idx < 0) || cached_segs_.images_nb.empty();
+        const float *img_b = is_blank ? nullptr : (cached_segs_.images_nb.data() + static_cast<size_t>(img_idx) * img_elems);
+        const float px = seg_pos_fb2[fb * 2u + 0u];
+        const float py = seg_pos_fb2[fb * 2u + 1u];
+        const int tid_b = seg_task_ids_fb[fb];
+        const float cue = seg_cue_scale_f[f];
+        const int Kf = cached_segs_.seg_K_f[f];
+        const int t0_step = cached_segs_.k_offs[f];
+
+        if (is_blank) {
+          std::fill(ws.vis_now.begin(), ws.vis_now.end(), 0.0f);
+        } else {
+          std::copy_n(seg_vis_fbg + fb * GG, GG, ws.vis_now.data());
+        }
+        compute_sensory_drive_one(ws, img_b, px, py, tid_b, cue, is_blank, false, f);
+
+        for (int ks = 0; ks < Kf; ++ks) {
+          const int g_step = t0_step + ks;
+          const float *noise_nd = cort_noise_tbnd
+                                      ? (cort_noise_tbnd + (static_cast<size_t>(g_step) * B + b) * N * D)
+                                      : nullptr;
+          float *s_dst = want_traces ? (out.surp_tr.data() + (static_cast<size_t>(g_step) * B + b) * N * H) : nullptr;
+          float *x_dst = want_traces ? (out.x_tr.data() + (static_cast<size_t>(g_step) * B + b) * N * D) : nullptr;
+          cortical_microstep_fwd(ws, ring_pos, /*full_timeline_mode=*/false, 0,
+                                 noise_nd, s_dst, x_dst);
+          if (want_traces) {
+            const float *y_cur = ws.y_hist_ring.data() + static_cast<size_t>(ring_pos) * N * D;
+            std::copy_n(y_cur, static_cast<size_t>(N) * D,
+                        out.y_tr.data() + (static_cast<size_t>(g_step) * B + b) * N * D);
+          }
+          ring_pos = (ring_pos + 1) % max_lag;
+        }
+        const int last_slot = (ring_pos - 1 + max_lag) % max_lag;
+        const float *y_fin = ws.y_hist_ring.data() + static_cast<size_t>(last_slot) * N * D;
+        compute_readouts_fwd(
+            y_fin,
+            out.logits.data() + fb * cfg_.n_classes,
+            out.sacc.data() + fb * sacc_out_dim,
+            out.values.data() + fb,
+            true, true, true, ws, false, f);
+      }
+    });
+    return out;
+  }
+
+  void backward_segments(
+      const float *d_logits_fbc, const float *d_sacc_fba, const float *d_values_fb,
+      const float *dx_tr_tbnd, const float *dy_tr_tbnd, const float *dsurp_tr_tbnh,
+      float kl_weight, std::map<std::string, std::vector<float>> *out_grads) override {
+    if (!cached_segs_.valid) {
+      throw std::runtime_error("CpuOmpVisualSearchTrainer::backward_segments called before forward_segments");
+    }
+    const int B = cached_segs_.B, F = cached_segs_.F, max_K = cached_segs_.max_K, T_tot = cached_segs_.T_tot;
+    const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
+    const int G = cfg_.periph_grid, GG = G * G, max_lag = graph_.max_lag;
+    const int sacc_out_dim = (cfg_.action_mode == "grid64") ? GG : 2;
+    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3;
+    const bool has_noise = !cached_segs_.cort_noise_tbnd.empty();
+    const bool has_ec = !cached_segs_.eps_conn_bnn.empty();
+
+    for (auto &ws : thread_ws_) {
+      ws.ensure(cfg_, max_lag, F, /*need_bwd=*/true, layout_.total_grad_floats, max_K, T_tot);
+      std::fill(ws.grads.begin(), ws.grads.end(), 0.0f);
+    }
+
+    parallel_for_episodes(0, B, n_threads_, /*deterministic_static=*/true, [&](int b, int tid) {
+      ThreadWorkspace &ws = get_ws(tid);
+      ws.ensure(cfg_, max_lag, F, /*need_bwd=*/true, layout_.total_grad_floats, max_K, T_tot);
+      const float *ec = has_ec ? (cached_segs_.eps_conn_bnn.data() + static_cast<size_t>(b) * N * N) : nullptr;
+      sample_connectome_one(ec, ws);
+      std::fill(ws.M_cur.begin(), ws.M_cur.end(), 0.0f);
+      std::fill(ws.y_timeline.begin(), ws.y_timeline.end(), 0.0f);
+      std::fill(ws.dy_timeline.begin(), ws.dy_timeline.end(), 0.0f);
+      std::fill(ws.dM_head.begin(), ws.dM_head.end(), 0.0f);
+      std::fill(ws.dc_ep.begin(), ws.dc_ep.end(), 0.0f);
+
+      const size_t m_sz = static_cast<size_t>(N) * H * dk * dv;
+      for (int f = 0; f < F; ++f) {
+        if (f > 0) {
+          std::copy_n(ws.M_cur.data(), m_sz, ws.M_ckpts.data() + static_cast<size_t>(f - 1) * m_sz);
+        }
+        const size_t fb = static_cast<size_t>(f) * B + b;
+        const int img_idx = cached_segs_.seg_img_idx[fb];
+        const bool is_blank = (img_idx < 0) || cached_segs_.images_nb.empty();
+        const float *img_b = is_blank ? nullptr : (cached_segs_.images_nb.data() + static_cast<size_t>(img_idx) * img_elems);
+        const float px = cached_segs_.seg_pos_fb2[fb * 2u + 0u];
+        const float py = cached_segs_.seg_pos_fb2[fb * 2u + 1u];
+        const int tid_b = cached_segs_.seg_task_ids_fb[fb];
+        const float cue = cached_segs_.seg_cue_scale_f[f];
+        const int Kf = cached_segs_.seg_K_f[f];
+        const int t0_step = cached_segs_.k_offs[f];
+        const int t0_ms = max_lag - 1 + t0_step;
+
+        if (is_blank) {
+          std::fill(ws.vis_now.begin(), ws.vis_now.end(), 0.0f);
+        } else {
+          std::copy_n(cached_segs_.seg_vis_fbg.data() + fb * GG, GG, ws.vis_now.data());
+        }
+        compute_sensory_drive_one(ws, img_b, px, py, tid_b, cue, is_blank, false, f);
+        for (int ks = 0; ks < Kf; ++ks) {
+          const int g_step = t0_step + ks;
+          const float *noise_nd = has_noise
+                                      ? (cached_segs_.cort_noise_tbnd.data() + (static_cast<size_t>(g_step) * B + b) * N * D)
+                                      : nullptr;
+          cortical_microstep_fwd(ws, t0_ms + ks, /*full_timeline_mode=*/true, ks, noise_nd, nullptr, nullptr);
+        }
+      }
+
+      std::vector<float> dy_ro(static_cast<size_t>(N) * D, 0.0f);
+      std::vector<float> dx_tr_ep, dy_tr_ep, ds_tr_ep;
+      for (int f = F - 1; f >= 0; --f) {
+        const size_t fb = static_cast<size_t>(f) * B + b;
+        const int img_idx = cached_segs_.seg_img_idx[fb];
+        const bool is_blank = (img_idx < 0) || cached_segs_.images_nb.empty();
+        const float *img_b = is_blank ? nullptr : (cached_segs_.images_nb.data() + static_cast<size_t>(img_idx) * img_elems);
+        const float px = cached_segs_.seg_pos_fb2[fb * 2u + 0u];
+        const float py = cached_segs_.seg_pos_fb2[fb * 2u + 1u];
+        const int tid_b = cached_segs_.seg_task_ids_fb[fb];
+        const float cue = cached_segs_.seg_cue_scale_f[f];
+        const int Kf = cached_segs_.seg_K_f[f];
+        const int t0_step = cached_segs_.k_offs[f];
+        const int t0_ms = max_lag - 1 + t0_step;
+
+        if (is_blank) {
+          std::fill(ws.vis_now.begin(), ws.vis_now.end(), 0.0f);
+        } else {
+          std::copy_n(cached_segs_.seg_vis_fbg.data() + fb * GG, GG, ws.vis_now.data());
+        }
+
+        const bool has_lo = (d_logits_fbc != nullptr);
+        const bool has_so = (d_sacc_fba != nullptr);
+        const bool has_vo = (d_values_fb != nullptr);
+        if (has_lo || has_so || has_vo) {
+          const float *y_fin = ws.y_timeline.data() + static_cast<size_t>(t0_ms + Kf) * N * D;
+          readouts_bwd_acc(
+              y_fin,
+              has_lo ? (d_logits_fbc + fb * cfg_.n_classes) : nullptr,
+              has_so ? (d_sacc_fba + fb * sacc_out_dim) : nullptr,
+              has_vo ? (d_values_fb + fb) : nullptr,
+              has_lo, has_so, has_vo, ws, dy_ro.data());
+        } else {
+          std::fill(dy_ro.begin(), dy_ro.end(), 0.0f);
+        }
+
+        const float *dx_ptr = nullptr, *dy_ptr = nullptr, *ds_ptr = nullptr;
+        if (dx_tr_tbnd) {
+          dx_tr_ep.resize(static_cast<size_t>(Kf) * N * D);
+          for (int ks = 0; ks < Kf; ++ks) {
+            std::copy_n(dx_tr_tbnd + (static_cast<size_t>(t0_step + ks) * B + b) * N * D,
+                        static_cast<size_t>(N) * D, dx_tr_ep.data() + static_cast<size_t>(ks) * N * D);
+          }
+          dx_ptr = dx_tr_ep.data();
+        }
+        if (dy_tr_tbnd) {
+          dy_tr_ep.resize(static_cast<size_t>(Kf) * N * D);
+          for (int ks = 0; ks < Kf; ++ks) {
+            std::copy_n(dy_tr_tbnd + (static_cast<size_t>(t0_step + ks) * B + b) * N * D,
+                        static_cast<size_t>(N) * D, dy_tr_ep.data() + static_cast<size_t>(ks) * N * D);
+          }
+          dy_ptr = dy_tr_ep.data();
+        }
+        if (dsurp_tr_tbnh) {
+          ds_tr_ep.resize(static_cast<size_t>(Kf) * N * H);
+          for (int ks = 0; ks < Kf; ++ks) {
+            std::copy_n(dsurp_tr_tbnh + (static_cast<size_t>(t0_step + ks) * B + b) * N * H,
+                        static_cast<size_t>(N) * H, ds_tr_ep.data() + static_cast<size_t>(ks) * N * H);
+          }
+          ds_ptr = ds_tr_ep.data();
+        }
+
+        compute_sensory_drive_one(ws, img_b, px, py, tid_b, cue, is_blank, false, f);
+        cortical_segment_bwd(
+            ws, f, t0_ms, Kf,
+            has_noise ? (cached_segs_.cort_noise_tbnd.data() + static_cast<size_t>(t0_step) * B * N * D) : nullptr,
+            b, B,
+            (has_lo || has_so || has_vo) ? dy_ro.data() : nullptr,
+            dx_ptr, dy_ptr, ds_ptr, ws.tmp_core_in.data());
+        sensory_bwd_acc(ws, ws.tmp_core_in.data(), tid_b, px, py, cue, is_blank, img_b);
+      }
+      connectome_bwd_acc(ws, ec, kl_weight, B, /*kl_preweighted=*/true);
+    });
+
+    const size_t G_tot = layout_.total_grad_floats;
+    std::fill(last_bwd_grads_.begin(), last_bwd_grads_.end(), 0.0f);
+    for (int t = 0; t < static_cast<int>(thread_ws_.size()); ++t) {
+      if (thread_ws_[t].grads.size() < G_tot) continue;
+      const float *tg = thread_ws_[t].grads.data();
+      TVB_OMP_SIMD
+      for (size_t i = 0; i < G_tot; ++i) last_bwd_grads_[i] += tg[i];
+    }
+    if (out_grads) {
+      for (const auto &s : layout_.slots) {
+        if (!s.trainable) {
+          (*out_grads)[s.name] = std::vector<float>(s.nelem, 0.0f);
+        } else {
+          std::vector<float> g(s.nelem);
+          std::copy_n(last_bwd_grads_.data() + s.grad_offset, s.nelem, g.data());
+          (*out_grads)[s.name] = std::move(g);
+        }
+      }
+    }
   }
 
   void passive_loss_and_grads(
@@ -861,18 +1278,30 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       int steps, int batch_size, int n_objects, const std::string &search_mode,
       float peak_lr, float end_lr, int warmup_steps, int decay_steps,
       int log_every, uint64_t seed) override {
+    if (steps < 0) throw std::invalid_argument("run_passive_stage: steps must be >= 0");
+    if (batch_size < 1) throw std::invalid_argument("run_passive_stage: batch_size must be >= 1");
+    if (cfg_.image_size != 128) throw std::invalid_argument("run_passive_stage: synthetic stage requires image_size == 128");
+    if (cfg_.n_tasks < 6) throw std::invalid_argument("run_passive_stage: synthetic stage requires n_tasks >= 6");
+    if (cfg_.target_present_prob < 1.0f && cfg_.n_classes < 3) {
+      throw std::invalid_argument("run_passive_stage: target_present_prob < 1 requires n_classes >= 3");
+    }
     std::mt19937_64 rng(seed);
     std::uniform_real_distribution<float> u_pos(-0.68f, 0.68f);
     std::normal_distribution<float> n01(0.0f, 1.0f);
     const int n_sacc = 8, n_fix = n_sacc + 1, NN = cfg_.n_regions * cfg_.n_regions;
+    const int T_tot = (n_fix + (cfg_.transient_precue ? 1 : 0)) * cfg_.steps_per_token;
 
     zero_moments();
     std::vector<float> scanpaths(static_cast<size_t>(batch_size) * n_fix * 2, 0.0f);
     std::vector<float> eps_conn(static_cast<size_t>(batch_size) * NN, 0.0f);
+    std::vector<float> cort_noise;
+    if (cfg_.cortical_noise_std > 0.0f) {
+      cort_noise.resize(static_cast<size_t>(T_tot) * batch_size * cfg_.n_regions * cfg_.d_model, 0.0f);
+    }
     std::vector<std::array<float, 5>> history;
 
     for (int step = 0; step < steps; ++step) {
-      detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_objects, search_mode);
+      detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, n_objects, search_mode, cfg_.target_present_prob);
       for (int b = 0; b < batch_size; ++b) {
         scanpaths[static_cast<size_t>(b) * n_fix * 2 + 0] = 0.0f;
         scanpaths[static_cast<size_t>(b) * n_fix * 2 + 1] = 0.0f;
@@ -884,12 +1313,16 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       if (!cfg_.freeze_conn) {
         for (float &e : eps_conn) e = n01(rng);
       }
+      if (!cort_noise.empty()) {
+        for (float &x : cort_noise) x = cfg_.cortical_noise_std * n01(rng);
+      }
       const float kl_scale = std::min(1.0f, static_cast<float>(step + 1) / 300.0f);
       const float lr = detail::optax_warmup_cosine_lr(step, peak_lr, warmup_steps, decay_steps, end_lr);
       float aux[5] = {};
       run_passive_step_impl(batch.images.data(), batch_size, batch.task_ids.data(), batch.labels.data(),
                             scanpaths.data(), n_fix, eps_conn.data(), kl_scale,
-                            /*apply_opt=*/true, lr, step + 1, aux, nullptr);
+                            /*apply_opt=*/true, lr, step + 1, aux, nullptr,
+                            cort_noise.empty() ? nullptr : cort_noise.data());
       if (log_every > 0 && (step % log_every == 0 || step == steps - 1)) {
         history.push_back({static_cast<float>(step), aux[1], aux[2], aux[3], aux[4]});
       }
@@ -902,6 +1335,15 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       const std::vector<int> &curriculum, const std::string &search_mode,
       float peak_lr, float end_lr, int warmup_steps, int decay_steps,
       int log_every, uint64_t seed) override {
+    if (steps < 0) throw std::invalid_argument("run_active_stage: steps must be >= 0");
+    if (batch_size < 1) throw std::invalid_argument("run_active_stage: batch_size must be >= 1");
+    if (n_saccades < 1) throw std::invalid_argument("run_active_stage: n_saccades must be >= 1");
+    if (curriculum.empty()) throw std::invalid_argument("run_active_stage: curriculum must be non-empty");
+    if (cfg_.image_size != 128) throw std::invalid_argument("run_active_stage: synthetic stage requires image_size == 128");
+    if (cfg_.n_tasks < 6) throw std::invalid_argument("run_active_stage: synthetic stage requires n_tasks >= 6");
+    if (cfg_.target_present_prob < 1.0f && cfg_.n_classes < 3) {
+      throw std::invalid_argument("run_active_stage: target_present_prob < 1 requires n_classes >= 3");
+    }
     std::mt19937_64 rng(seed);
     std::normal_distribution<float> n01(0.0f, 1.0f);
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
@@ -909,16 +1351,22 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     const int NN = cfg_.n_regions * cfg_.n_regions;
     const int steps_per_stage = std::max(1, steps / static_cast<int>(curriculum.size()));
     const int act_per_step = (cfg_.action_mode == "grid64") ? 1 : 2;
+    const int n_fix = n_saccades + 1;
+    const int T_tot = (n_fix + (cfg_.transient_precue ? 1 : 0)) * cfg_.steps_per_token;
 
     zero_moments();
     std::vector<float> eps_conn(static_cast<size_t>(batch_size) * NN, 0.0f);
     std::vector<float> eps_act(static_cast<size_t>(batch_size) * n_saccades * act_per_step, 0.0f);
+    std::vector<float> cort_noise;
+    if (cfg_.cortical_noise_std > 0.0f) {
+      cort_noise.resize(static_cast<size_t>(T_tot) * batch_size * cfg_.n_regions * cfg_.d_model, 0.0f);
+    }
     std::vector<std::array<float, 11>> history;
 
     for (int step = 0; step < steps; ++step) {
       const int stage_idx = std::min(step / steps_per_stage, static_cast<int>(curriculum.size()) - 1);
       const int curr_n = curriculum[stage_idx];
-      detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, curr_n, search_mode);
+      detail::HostBatch batch = detail::generate_batch_cpp(rng, batch_size, curr_n, search_mode, cfg_.target_present_prob);
       if (!cfg_.freeze_conn) {
         for (float &e : eps_conn) e = n01(rng);
       }
@@ -926,6 +1374,9 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         for (float &e : eps_act) e = u01(rng);
       } else {
         for (float &e : eps_act) e = n01(rng);
+      }
+      if (!cort_noise.empty()) {
+        for (float &x : cort_noise) x = cfg_.cortical_noise_std * n01(rng);
       }
       const float kl_scale = std::min(1.0f, static_cast<float>(step + 1) / 300.0f);
       const float progress = static_cast<float>(step) / static_cast<float>(std::max(1, steps - 1));
@@ -937,7 +1388,8 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       run_active_step_impl(batch.images.data(), batch_size, batch.task_ids.data(), batch.labels.data(),
                            n_saccades, eps_conn.data(), eps_act.data(), kl_scale, min_log_std,
                            /*deterministic=*/false, /*apply_opt=*/true, lr, step + 1,
-                           aux, nullptr);
+                           aux, nullptr,
+                           cort_noise.empty() ? nullptr : cort_noise.data());
       if (log_every > 0 && (step % log_every == 0 || step == steps - 1)) {
         history.push_back({
             static_cast<float>(step), static_cast<float>(curr_n),
@@ -957,34 +1409,35 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     // Cortical forward-only ring / rolling M (Pass 1)
     AlignedVec<float> M_cur, y_hist_ring;
 
-    // Cortical checkpointed BPTT buffers (Pass 2: bounded to F-1 checkpoints & K steps of active fixation)
+    // Cortical checkpointed BPTT buffers (Pass 2: bounded to F-1 checkpoints & max_K steps of active segment)
     AlignedVec<float> M_ckpts;       // [(F-1) * N * H * dk * dv] (~1.78 MiB)
-    AlignedVec<float> y_timeline;    // [(max_lag + F*K + 1) * N * D] (~0.95 MiB)
-    AlignedVec<float> x_in_fix;      // [K * N * D] (~95 KiB)
-    AlignedVec<float> k_raw_fix;     // [K * N * H * dk]
-    AlignedVec<float> q_raw_fix;     // [K * N * H * dk]
-    AlignedVec<float> k_act_fix;     // [K * N * H * dk]
-    AlignedVec<float> q_act_fix;     // [K * N * H * dk]
-    AlignedVec<float> k_norm_fix;    // [K * N * H * dk]
-    AlignedVec<float> q_norm_fix;    // [K * N * H * dk]
-    AlignedVec<float> Aq_fix;        // [K * N * H * dk]
-    AlignedVec<float> v_fix;         // [K * N * H * dv]
-    AlignedVec<float> err_fix;       // [K * N * H * dv]
-    AlignedVec<float> invk_fix;      // [K * N * H]
-    AlignedVec<float> invq_fix;      // [K * N * H]
-    AlignedVec<float> o_fix;         // [K * N * H * dv]
-    AlignedVec<float> y_acc_fix;     // [K * N * D]
-    AlignedVec<float> y_ln_xn_fix;   // [K * N * D]
-    AlignedVec<float> y_ln_is_fix;   // [K * N]
+    AlignedVec<float> y_timeline;    // [(max_lag + T_tot + 1) * N * D] (~0.95 MiB)
+    AlignedVec<float> x_in_fix;      // [max_K * N * D] (~95 KiB)
+    AlignedVec<float> k_raw_fix;     // [max_K * N * H * dk]
+    AlignedVec<float> q_raw_fix;     // [max_K * N * H * dk]
+    AlignedVec<float> k_act_fix;     // [max_K * N * H * dk]
+    AlignedVec<float> q_act_fix;     // [max_K * N * H * dk]
+    AlignedVec<float> k_norm_fix;    // [max_K * N * H * dk]
+    AlignedVec<float> q_norm_fix;    // [max_K * N * H * dk]
+    AlignedVec<float> Aq_fix;        // [max_K * N * H * dk]
+    AlignedVec<float> v_fix;         // [max_K * N * H * dv]
+    AlignedVec<float> err_fix;       // [max_K * N * H * dv]
+    AlignedVec<float> invk_fix;      // [max_K * N * H]
+    AlignedVec<float> invq_fix;      // [max_K * N * H]
+    AlignedVec<float> s_fix;         // [max_K * N * H]
+    AlignedVec<float> o_fix;         // [max_K * N * H * dv]
+    AlignedVec<float> y_acc_fix;     // [max_K * N * D]
+    AlignedVec<float> y_ln_xn_fix;   // [max_K * N * D]
+    AlignedVec<float> y_ln_is_fix;   // [max_K * N]
 
     // Per-head L1-resident backward buffers (~40 KiB)
-    AlignedVec<float> M_head_hist;   // [(K + 1) * dk * dv]
-    AlignedVec<float> dM_head;       // [dk * dv]
-    AlignedVec<float> dy_timeline;   // [(max_lag + F*K + 1) * N * D]
+    AlignedVec<float> M_head_hist;   // [(max_K + 1) * dk * dv]
+    AlignedVec<float> dM_head;       // [N * H * dk * dv]
+    AlignedVec<float> dy_timeline;   // [(max_lag + T_tot + 1) * N * D]
     AlignedVec<float> dy_cur_fix;    // [N * D]
 
     // Sensory scratch (forward of 1 fixation + saved for backward of active fixation)
-    AlignedVec<float> patch;         // [P * P * 3]
+    AlignedVec<float> patch, patch_l; // [P * P * 3]
     AlignedVec<float> c1_y;          // [P * P * c1]
     AlignedVec<float> mp_y;          // [P2 * P2 * c1]
     AlignedVec<uint8_t> mp_win;      // [P2 * P2 * c1]
@@ -994,18 +1447,18 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     AlignedVec<float> fov_ln_xn;     // [D]
     AlignedVec<float> fov_ln_is;     // [1]
     AlignedVec<float> fov_td_g;      // [c2]
-    AlignedVec<float> fov_out;       // [D]
+    AlignedVec<float> fov_out, fov_out_l; // [D]
 
     // 2 peripheral banks (0=right/unilateral, 1=left if bilateral)
     AlignedVec<float> per_in[2], per_mask[2], per_h1[2], per_pooled[2];
     AlignedVec<float> per_ln_xn[2], per_td_g[2], per_out[2];
-    AlignedVec<uint8_t> per_max_idx[2];
+    AlignedVec<uint32_t> per_max_idx[2];
     float per_inv_sum[2] = {0.0f, 0.0f}, per_pres[2] = {0.0f, 0.0f};
     float fpres = 0.0f, wfr = 1.0f, wfl = 0.0f;
 
     // Sensory backward temporaries
     AlignedVec<float> dc2_buf, dmp_buf, dc1_buf, bwd_scr;
-    AlignedVec<float> tf_b, pos_feat, pos_raw;
+    AlignedVec<float> tf_b, pos_feat, pos_raw, pos_feat_l, pos_raw_l;
     AlignedVec<float> ro_xn[10];  // unilateral <= 5, bilateral <= 10
     float ro_is[10] = {};
     AlignedVec<float> vis_prev, vis_now;
@@ -1015,13 +1468,16 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     AlignedVec<float> tmp_d, tmp_dk, tmp_dv, tmp_dM, tmp_core_in;
 
     void ensure(const VisualSearchConfig &cfg, int max_lag, int F,
-                bool need_bwd, size_t total_grad_floats) {
+                bool need_bwd, size_t total_grad_floats,
+                int max_K_arg = -1, int T_tot_arg = -1) {
       const int N = cfg.n_regions, H = cfg.n_heads, dk = cfg.d_k, dv = cfg.d_v, D = cfg.d_model;
       const int P = cfg.patch_size, P2 = P / 2, HW2 = P2 * P2;
       const int c1 = cfg.fovea_c1, c2 = cfg.fovea_c2;
       const int GG = cfg.periph_grid * cfg.periph_grid;
       const int cp_in = cfg.use_periph_radial ? 17 : 15;
-      const int pc = cfg.periph_channels, K = cfg.steps_per_token;
+      const int pc = cfg.periph_channels;
+      const int K = (max_K_arg > 0) ? max_K_arg : cfg.steps_per_token;
+      const int T_tot = (T_tot_arg >= 0) ? T_tot_arg : (F * K);
 
       z_conn.resize(static_cast<size_t>(N) * N);
       c_ep.resize(static_cast<size_t>(N) * N);
@@ -1031,6 +1487,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       vis_now.resize(GG);
 
       patch.resize(static_cast<size_t>(P) * P * 3);
+      patch_l.resize(static_cast<size_t>(P) * P * 3);
       c1_y.resize(static_cast<size_t>(P) * P * c1);
       mp_y.resize(static_cast<size_t>(HW2) * c1);
       mp_win.resize(static_cast<size_t>(HW2) * c1);
@@ -1041,6 +1498,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       fov_ln_is.resize(1);
       fov_td_g.resize(c2);
       fov_out.resize(D);
+      fov_out_l.resize(D);
 
       const int nb = cfg.bilateral_mode ? 2 : 1;
       for (int b = 0; b < 2; ++b) {
@@ -1058,6 +1516,8 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       tf_b.resize(D);
       pos_feat.resize(D);
       pos_raw.resize(D);
+      pos_feat_l.resize(D);
+      pos_raw_l.resize(D);
       for (int i = 0; i < (cfg.bilateral_mode ? 10 : 5); ++i) ro_xn[i].resize(D);
       tmp_d.resize(D);
       tmp_dk.resize(dk);
@@ -1067,7 +1527,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       if (need_bwd) {
         dc_ep.resize(static_cast<size_t>(N) * N);
         M_ckpts.resize(static_cast<size_t>(std::max(1, F - 1)) * N * H * dk * dv);
-        const size_t tlen = static_cast<size_t>(max_lag) + static_cast<size_t>(F) * K + 1u;
+        const size_t tlen = static_cast<size_t>(max_lag) + static_cast<size_t>(T_tot) + 1u;
         y_timeline.resize(tlen * N * D);
         dy_timeline.resize(tlen * N * D);
         dy_cur_fix.resize(static_cast<size_t>(N) * D);
@@ -1084,6 +1544,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         err_fix.resize(static_cast<size_t>(K) * N * H * dv);
         invk_fix.resize(static_cast<size_t>(K) * N * H);
         invq_fix.resize(static_cast<size_t>(K) * N * H);
+        s_fix.resize(static_cast<size_t>(K) * N * H);
         o_fix.resize(static_cast<size_t>(K) * N * H * dv);
         y_acc_fix.resize(static_cast<size_t>(K) * N * D);
         y_ln_xn_fix.resize(static_cast<size_t>(K) * N * D);
@@ -1129,11 +1590,12 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     const float *clv = params_.data() + off_clv_;
     double kl = 0.0;
     for (int idx = 0; idx < NN; ++idx) {
-      if (graph_.active_mask[idx] < 0.5f) continue;
+      const float act = graph_.active_mask[idx];
+      if (act <= 0.0f) continue;
       const float lv = std::max(-12.0f, std::min(2.0f, clv[idx]));
       const float var = std::exp(lv);
       const float diff = mu[idx] - graph_.mu0[idx];
-      kl += 0.5 * ((var + diff * diff) * graph_.inv_var0[idx] - 1.0 - lv + graph_.log_var0[idx]);
+      kl += act * 0.5 * ((var + diff * diff) * graph_.inv_var0[idx] - 1.0 - lv + graph_.log_var0[idx]);
     }
     return static_cast<float>(kl);
   }
@@ -1159,58 +1621,33 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     }
   }
 
-  // Sensory forward for one episode -> populates ws.tmp_core_in[N, D]
-  void compute_sensory_drive_one(ThreadWorkspace &ws, const float *img_b,
-                                 float px, float py, int task_id, float cue_scale,
-                                 bool blank_img, bool /*save_bwd*/, int /*f_idx*/) const {
-    const int P = cfg_.patch_size, P2 = P / 2, HW2 = P2 * P2;
-    const int c1 = cfg_.fovea_c1, c2 = cfg_.fovea_c2;
-    const int G = cfg_.periph_grid, GG = G * G, pc = cfg_.periph_channels;
-    const int cp_in = cfg_.use_periph_radial ? 17 : 15;
-    const int N = cfg_.n_regions, D = cfg_.d_model;
-
-    // 1. Task embed & pos embed
-    const float *te = params_.data() + off_te_ + static_cast<size_t>(task_id) * D;
-    TVB_OMP_SIMD
-    for (int d = 0; d < D; ++d) ws.tf_b[d] = te[d] * cue_scale;
-
-    const float pos2[2] = {px, py};
-    cpu_kernels::vec_mat_simd(pos2, params_.data() + off_pew_, params_.data() + off_peb_, ws.pos_raw.data(), 2, D);
-    for (int d = 0; d < D; ++d) ws.pos_feat[d] = 0.35f * std::tanh(ws.pos_raw[d]);
-
-    // 2. Extract patch + foveal stem
-    if (blank_img) {
-      std::fill(ws.patch.begin(), ws.patch.end(), 0.0f);
-      ws.fpres = 0.0f;
-    } else {
-      detail::extract_patch_one(img_b, cfg_.image_size, cfg_.image_size, 3,
-                                px, py, P, ws.patch.data(), ws.fpres);
+  static void flip_patch_h(const float *src, int P, float *dst) {
+    for (int yy = 0; yy < P; ++yy) {
+      for (int xx = 0; xx < P; ++xx) {
+        const float *sp = src + (static_cast<size_t>(yy) * P + (P - 1 - xx)) * 3u;
+        float *dp = dst + (static_cast<size_t>(yy) * P + xx) * 3u;
+        dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+      }
     }
+  }
+
+  void fovea_fwd_one(ThreadWorkspace &ws, const float *patch_data, float fpres,
+                     const float *fov_gain, float *fov_out_dst) const {
+    const int P = cfg_.patch_size, P2 = P / 2, HW2 = P2 * P2;
+    const int c1 = cfg_.fovea_c1, c2 = cfg_.fovea_c2, D = cfg_.d_model;
     cpu_kernels::conv2d_same_3x3_relu_fwd(
-        ws.patch.data(), P, P, 3,
+        patch_data, P, P, 3,
         params_.data() + off_fc1w_, params_.data() + off_fc1b_,
         nullptr, ws.c1_y.data(), c1);
     cpu_kernels::max_pool_2x2_fwd(ws.c1_y.data(), P, P, c1, ws.mp_y.data(), ws.mp_win.data());
-
-    const float *fov_gain = nullptr;
-    if (cfg_.use_topdown_gain) {
-      cpu_kernels::vec_mat_simd(ws.tf_b.data(), params_.data() + off_cfw_, params_.data() + off_cfb_, ws.fov_td_g.data(), D, c2);
-      for (int c = 0; c < c2; ++c) ws.fov_td_g[c] = 1.0f + std::tanh(ws.fov_td_g[c]);
-      fov_gain = ws.fov_td_g.data();
-    }
     cpu_kernels::conv2d_same_3x3_relu_fwd(
         ws.mp_y.data(), P2, P2, c1,
         params_.data() + off_fc2w_, params_.data() + off_fc2b_,
         fov_gain, ws.c2_y.data(), c2);
 
-    // Spatial softmax [HW2, c2], cmax, cmean
     float mx_c[64], sum_e[64], mean_c[64], ex_c[64], ey_c[64];
     for (int c = 0; c < c2; ++c) {
-      mx_c[c] = -1e30f;
-      sum_e[c] = 0.0f;
-      mean_c[c] = 0.0f;
-      ex_c[c] = 0.0f;
-      ey_c[c] = 0.0f;
+      mx_c[c] = -1e30f; sum_e[c] = 0.0f; mean_c[c] = 0.0f; ex_c[c] = 0.0f; ey_c[c] = 0.0f;
     }
     for (int p = 0; p < HW2; ++p) {
       const float *c2p = ws.c2_y.data() + static_cast<size_t>(p) * c2;
@@ -1249,185 +1686,29 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     }
     cpu_kernels::vec_mat_simd(ws.fov_feat.data(), params_.data() + off_fow_, params_.data() + off_fob_, ws.tmp_d.data(), 4 * c2, D);
     cpu_kernels::layer_norm_fwd(ws.tmp_d.data(), params_.data() + off_flng_, params_.data() + off_flnb_,
-                                ws.fov_out.data(), ws.fov_ln_xn.data(), ws.fov_ln_is.data(), D, 1e-5f);
-    for (int d = 0; d < D; ++d) ws.fov_out[d] = std::tanh(ws.fov_out[d]) * ws.fpres;
-
-    // 3. Peripheral stem(s)
-    const int nb = cfg_.bilateral_mode ? 2 : 1;
-    for (int bi = 0; bi < nb; ++bi) {
-      const int hemi = cfg_.bilateral_mode ? (bi == 0 ? -1 : +1) : 0;
-      if (blank_img) {
-        std::fill(ws.per_in[bi].begin(), ws.per_in[bi].end(), 0.0f);
-        std::fill(ws.per_mask[bi].begin(), ws.per_mask[bi].end(), 0.0f);
-        ws.per_inv_sum[bi] = 1.0f / 1e-5f;
-        ws.per_pres[bi] = 0.0f;
-      } else {
-        detail::compute_periph_features_one(
-            img_b, cfg_.image_size, cfg_.image_size, 3, G, px, py, ws.vis_now.data(),
-            cfg_.use_periph_radial, hemi, ws.per_in[bi].data(), ws.per_mask[bi].data(),
-            ws.per_inv_sum[bi], ws.per_pres[bi]);
-      }
-
-      const float *per_gain = nullptr;
-      if (cfg_.use_topdown_gain) {
-        cpu_kernels::vec_mat_simd(ws.tf_b.data(), params_.data() + off_cpw_, params_.data() + off_cpb_, ws.per_td_g[bi].data(), D, pc);
-        for (int c = 0; c < pc; ++c) ws.per_td_g[bi][c] = 1.0f + std::tanh(ws.per_td_g[bi][c]);
-        per_gain = ws.per_td_g[bi].data();
-      }
-
-      float p_sum[64], p_max[64];
-      uint8_t p_mid[64];
-      for (int c = 0; c < pc; ++c) {
-        p_sum[c] = 0.0f;
-        p_max[c] = -1e30f;
-        p_mid[c] = 0;
-      }
-      for (int g = 0; g < GG; ++g) {
-        const float *xin = ws.per_in[bi].data() + static_cast<size_t>(g) * cp_in;
-        float *yh = ws.per_h1[bi].data() + static_cast<size_t>(g) * pc;
-        cpu_kernels::vec_mat_simd(xin, params_.data() + off_pcw_, params_.data() + off_pcb_, yh, cp_in, pc);
-        const float msk = ws.per_mask[bi][g];
-        for (int c = 0; c < pc; ++c) {
-          float v = yh[c] > 0.0f ? yh[c] : 0.0f;
-          if (per_gain) v *= per_gain[c];
-          v *= msk;
-          yh[c] = v;
-          p_sum[c] += v;
-          if (v > p_max[c]) { p_max[c] = v; p_mid[c] = static_cast<uint8_t>(g); }
-        }
-      }
-      for (int c = 0; c < pc; ++c) {
-        ws.per_pooled[bi][c] = p_sum[c] * ws.per_inv_sum[bi];
-        ws.per_pooled[bi][pc + c] = p_max[c];
-        ws.per_max_idx[bi][c] = p_mid[c];
-      }
-      cpu_kernels::vec_mat_simd(ws.per_pooled[bi].data(), params_.data() + off_pow_, params_.data() + off_pob_, ws.tmp_d.data(), 2 * pc, D);
-      cpu_kernels::layer_norm_fwd(ws.tmp_d.data(), params_.data() + off_plng_, params_.data() + off_plnb_,
-                                  ws.per_out[bi].data(), nullptr, nullptr, D, 1e-5f);
-      for (int d = 0; d < D; ++d) ws.per_out[bi][d] = std::tanh(ws.per_out[bi][d]) * ws.per_pres[bi];
-    }
-
-    // 4. Scatter to cortical core_in[N, D]
-    std::fill(ws.tmp_core_in.begin(), ws.tmp_core_in.end(), 0.0f);
-    if (cfg_.bilateral_mode) {
-      ws.wfr = detail::sigmoid_f(-px / 0.15f);
-      ws.wfl = detail::sigmoid_f(+px / 0.15f);
-      float *rv1 = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRV1) * D;
-      float *lv1 = ws.tmp_core_in.data() + static_cast<size_t>(kRoiLOffset + kRoiRV1) * D;
-      float *rpc = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPcip) * D;
-      float *lpc = ws.tmp_core_in.data() + static_cast<size_t>(kRoiLOffset + kRoiRPcip) * D;
-      float *rpf = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPfc) * D;
-      float *lpf = ws.tmp_core_in.data() + static_cast<size_t>(kRoiLOffset + kRoiRPfc) * D;
-      TVB_OMP_SIMD
-      for (int d = 0; d < D; ++d) {
-        rv1[d] = ws.wfr * ws.fov_out[d] + ws.per_out[0][d];
-        lv1[d] = ws.wfl * ws.fov_out[d] + ws.per_out[1][d];
-        rpc[d] = ws.pos_feat[d];
-        lpc[d] = ws.pos_feat[d];
-        rpf[d] = ws.tf_b[d];
-        lpf[d] = ws.tf_b[d];
-      }
-    } else {
-      float *rv1 = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRV1) * D;
-      float *rpc = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPcip) * D;
-      float *rpf = ws.tmp_core_in.data() + static_cast<size_t>(kRoiRPfc) * D;
-      TVB_OMP_SIMD
-      for (int d = 0; d < D; ++d) {
-        rv1[d] = ws.fov_out[d] + ws.per_out[0][d];
-        rpc[d] = ws.pos_feat[d];
-        rpf[d] = ws.tf_b[d];
-      }
-    }
+                                fov_out_dst, ws.fov_ln_xn.data(), ws.fov_ln_is.data(), D, 1e-5f);
+    for (int d = 0; d < D; ++d) fov_out_dst[d] = std::tanh(fov_out_dst[d]) * fpres;
   }
 
-  // Sensory backward: given d_core_in[N, D] and task_id, px, py, cue_scale, accumulates into ws.grads
-  void sensory_bwd_acc(ThreadWorkspace &ws, const float *d_core_in,
-                       int task_id, float px, float py, float cue_scale,
-                       bool blank_img, const float *img_b) const {
+  void fovea_bwd_one(ThreadWorkspace &ws, const float *patch_data, float fpres,
+                     const float *fov_gain, const float *d_fov, float *d_tf) const {
     const int P = cfg_.patch_size, P2 = P / 2, HW2 = P2 * P2;
-    const int c1 = cfg_.fovea_c1, c2 = cfg_.fovea_c2;
-    const int G = cfg_.periph_grid, GG = G * G, pc = cfg_.periph_channels;
-    const int cp_in = cfg_.use_periph_radial ? 17 : 15;
-    const int D = cfg_.d_model;
-
-    // 1. Recompute minimal forward sensory intermediates into ws (100% deterministic, zero per-fixation DRAM checkpointing!)
-    const float *te = params_.data() + off_te_ + static_cast<size_t>(task_id) * D;
-    TVB_OMP_SIMD
-    for (int d = 0; d < D; ++d) ws.tf_b[d] = te[d] * cue_scale;
-
-    const float pos2[2] = {px, py};
-    cpu_kernels::vec_mat_simd(pos2, params_.data() + off_pew_, params_.data() + off_peb_, ws.pos_raw.data(), 2, D);
-    for (int d = 0; d < D; ++d) ws.pos_feat[d] = 0.35f * std::tanh(ws.pos_raw[d]);
-
-    // Extract d_fov, d_per[2], d_pos_feat, d_task_feat from d_core_in
-    float d_fov[128], d_per[2][128], d_pos[128], d_tf[128];
-    const float *drv1 = d_core_in + static_cast<size_t>(kRoiRV1) * D;
-    const float *drpc = d_core_in + static_cast<size_t>(kRoiRPcip) * D;
-    const float *drpf = d_core_in + static_cast<size_t>(kRoiRPfc) * D;
-    if (cfg_.bilateral_mode) {
-      ws.wfr = detail::sigmoid_f(-px / 0.15f);
-      ws.wfl = detail::sigmoid_f(+px / 0.15f);
-      const float *dlv1 = d_core_in + static_cast<size_t>(kRoiLOffset + kRoiRV1) * D;
-      const float *dlpc = d_core_in + static_cast<size_t>(kRoiLOffset + kRoiRPcip) * D;
-      const float *dlpf = d_core_in + static_cast<size_t>(kRoiLOffset + kRoiRPfc) * D;
-      TVB_OMP_SIMD
-      for (int d = 0; d < D; ++d) {
-        d_fov[d] = ws.wfr * drv1[d] + ws.wfl * dlv1[d];
-        d_per[0][d] = drv1[d];
-        d_per[1][d] = dlv1[d];
-        d_pos[d] = drpc[d] + dlpc[d];
-        d_tf[d] = drpf[d] + dlpf[d];
-      }
-    } else {
-      TVB_OMP_SIMD
-      for (int d = 0; d < D; ++d) {
-        d_fov[d] = drv1[d];
-        d_per[0][d] = drv1[d];
-        d_pos[d] = drpc[d];
-        d_tf[d] = drpf[d];
-      }
-    }
-
-    // Position embed backward
-    float d_pos_raw[128];
-    for (int d = 0; d < D; ++d) {
-      const float th = std::tanh(ws.pos_raw[d]);
-      d_pos_raw[d] = d_pos[d] * 0.35f * (1.0f - th * th);
-    }
-    cpu_kernels::outer_acc_simd(pos2, d_pos_raw, ws.grads.data() + goff_pew_, 2, D);
-    float *g_peb = ws.grads.data() + goff_peb_;
-    TVB_OMP_SIMD
-    for (int d = 0; d < D; ++d) g_peb[d] += d_pos_raw[d];
-
-    // 2. Foveal stem forward & backward
-    if (blank_img) {
-      std::fill(ws.patch.begin(), ws.patch.end(), 0.0f);
-      ws.fpres = 0.0f;
-    } else {
-      detail::extract_patch_one(img_b, cfg_.image_size, cfg_.image_size, 3,
-                                px, py, P, ws.patch.data(), ws.fpres);
-    }
+    const int c1 = cfg_.fovea_c1, c2 = cfg_.fovea_c2, D = cfg_.d_model;
     cpu_kernels::conv2d_same_3x3_relu_fwd(
-        ws.patch.data(), P, P, 3, params_.data() + off_fc1w_, params_.data() + off_fc1b_, nullptr, ws.c1_y.data(), c1);
+        patch_data, P, P, 3, params_.data() + off_fc1w_, params_.data() + off_fc1b_, nullptr, ws.c1_y.data(), c1);
     cpu_kernels::max_pool_2x2_fwd(ws.c1_y.data(), P, P, c1, ws.mp_y.data(), ws.mp_win.data());
-    const float *fov_gain = nullptr;
-    if (cfg_.use_topdown_gain) {
-      cpu_kernels::vec_mat_simd(ws.tf_b.data(), params_.data() + off_cfw_, params_.data() + off_cfb_, ws.fov_td_g.data(), D, c2);
-      for (int c = 0; c < c2; ++c) ws.fov_td_g[c] = 1.0f + std::tanh(ws.fov_td_g[c]);
-      fov_gain = ws.fov_td_g.data();
-    }
     cpu_kernels::conv2d_same_3x3_relu_fwd(
         ws.mp_y.data(), P2, P2, c1, params_.data() + off_fc2w_, params_.data() + off_fc2b_, fov_gain, ws.c2_y.data(), c2);
 
     float mx_c[64], sum_e[64], mean_c[64], ex_c[64], ey_c[64];
-    uint8_t cmax_idx[64];
+    uint32_t cmax_idx[64];
     for (int c = 0; c < c2; ++c) {
       mx_c[c] = -1e30f; sum_e[c] = 0.0f; mean_c[c] = 0.0f; ex_c[c] = 0.0f; ey_c[c] = 0.0f; cmax_idx[c] = 0;
     }
     for (int p = 0; p < HW2; ++p) {
       const float *c2p = ws.c2_y.data() + static_cast<size_t>(p) * c2;
       for (int c = 0; c < c2; ++c) {
-        if (c2p[c] > mx_c[c]) { mx_c[c] = c2p[c]; cmax_idx[c] = static_cast<uint8_t>(p); }
+        if (c2p[c] > mx_c[c]) { mx_c[c] = c2p[c]; cmax_idx[c] = static_cast<uint32_t>(p); }
         mean_c[c] += c2p[c];
       }
     }
@@ -1467,15 +1748,21 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     float d_fov_pre[128], d_fov_lin[128];
     for (int d = 0; d < D; ++d) {
       const float th = std::tanh(fov_pre[d]);
-      d_fov_pre[d] = d_fov[d] * ws.fpres * (1.0f - th * th);
+      d_fov_pre[d] = d_fov[d] * fpres * (1.0f - th * th);
       d_fov_lin[d] = 0.0f;
     }
     cpu_kernels::layer_norm_bwd_acc(d_fov_pre, ws.fov_ln_xn.data(), fov_is, params_.data() + off_flng_,
-                                    d_fov_lin, ws.grads.data() + goff_flng_, ws.grads.data() + goff_flnb_, D);
-    cpu_kernels::outer_acc_simd(ws.fov_feat.data(), d_fov_lin, ws.grads.data() + goff_fow_, 4 * c2, D);
-    float *g_fob = ws.grads.data() + goff_fob_;
-    TVB_OMP_SIMD
-    for (int d = 0; d < D; ++d) g_fob[d] += d_fov_lin[d];
+                                    d_fov_lin,
+                                    (goff_flng_ != SIZE_MAX) ? (ws.grads.data() + goff_flng_) : nullptr,
+                                    (goff_flnb_ != SIZE_MAX) ? (ws.grads.data() + goff_flnb_) : nullptr, D);
+    if (goff_fow_ != SIZE_MAX) {
+      cpu_kernels::outer_acc_simd(ws.fov_feat.data(), d_fov_lin, ws.grads.data() + goff_fow_, 4 * c2, D);
+    }
+    if (goff_fob_ != SIZE_MAX) {
+      float *g_fob = ws.grads.data() + goff_fob_;
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) g_fob[d] += d_fov_lin[d];
+    }
 
     float d_ff[256] = {};
     cpu_kernels::vec_mat_simd(d_fov_lin, fo_w_T_.data(), nullptr, d_ff, D, 4 * c2);
@@ -1505,10 +1792,17 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     }
 
     float d_fov_gain[64] = {};
+    static thread_local std::vector<float> dummy_g;
+    auto dummy_or = [&](size_t goff, size_t n) -> float * {
+      if (goff != SIZE_MAX) return ws.grads.data() + goff;
+      if (dummy_g.size() < n) dummy_g.resize(n);
+      return dummy_g.data();
+    };
     cpu_kernels::conv2d_same_3x3_relu_bwd(
         ws.mp_y.data(), P2, P2, c1, params_.data() + off_fc2w_, fov_gain,
         ws.c2_y.data(), ws.dc2_buf.data(), ws.dmp_buf.data(),
-        ws.grads.data() + goff_fc2w_, ws.grads.data() + goff_fc2b_,
+        dummy_or(goff_fc2w_, static_cast<size_t>(9) * c1 * c2),
+        dummy_or(goff_fc2b_, static_cast<size_t>(c2)),
         cfg_.use_topdown_gain ? d_fov_gain : nullptr, ws.bwd_scr.data(), c2);
 
     if (cfg_.use_topdown_gain) {
@@ -1517,24 +1811,80 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         const float th = ws.fov_td_g[c] - 1.0f;
         d_fg_pre[c] = d_fov_gain[c] * (1.0f - th * th);
       }
-      cpu_kernels::outer_acc_simd(ws.tf_b.data(), d_fg_pre, ws.grads.data() + goff_cfw_, D, c2);
-      float *g_cfb = ws.grads.data() + goff_cfb_;
-      TVB_OMP_SIMD
-      for (int c = 0; c < c2; ++c) g_cfb[c] += d_fg_pre[c];
+      if (goff_cfw_ != SIZE_MAX) {
+        cpu_kernels::outer_acc_simd(ws.tf_b.data(), d_fg_pre, ws.grads.data() + goff_cfw_, D, c2);
+      }
+      if (goff_cfb_ != SIZE_MAX) {
+        float *g_cfb = ws.grads.data() + goff_cfb_;
+        TVB_OMP_SIMD
+        for (int c = 0; c < c2; ++c) g_cfb[c] += d_fg_pre[c];
+      }
       cpu_kernels::vec_mat_acc_simd(d_fg_pre, cf_w_T_.data(), d_tf, c2, D);
     }
 
     cpu_kernels::max_pool_2x2_bwd(ws.dmp_buf.data(), ws.mp_win.data(), P, P, c1, ws.dc1_buf.data());
     cpu_kernels::conv2d_same_3x3_relu_bwd(
-        ws.patch.data(), P, P, 3, params_.data() + off_fc1w_, nullptr,
+        patch_data, P, P, 3, params_.data() + off_fc1w_, nullptr,
         ws.c1_y.data(), ws.dc1_buf.data(), nullptr,
-        ws.grads.data() + goff_fc1w_, ws.grads.data() + goff_fc1b_,
+        dummy_or(goff_fc1w_, static_cast<size_t>(9) * 3 * c1),
+        dummy_or(goff_fc1b_, static_cast<size_t>(c1)),
         nullptr, ws.bwd_scr.data(), c1);
+  }
 
-    // 3. Peripheral stem(s) backward
+  // Sensory forward for one episode -> populates ws.tmp_core_in[N, D]
+  void compute_sensory_drive_one(ThreadWorkspace &ws, const float *img_b,
+                                 float px, float py, int task_id, float cue_scale,
+                                 bool blank_img, bool /*save_bwd*/, int /*f_idx*/) const {
+    const int P = cfg_.patch_size;
+    const int c2 = cfg_.fovea_c2;
+    const int G = cfg_.periph_grid, GG = G * G, pc = cfg_.periph_channels;
+    const int cp_in = cfg_.use_periph_radial ? 17 : 15;
+    const int N = cfg_.n_regions, D = cfg_.d_model;
+    const bool sym_motor = (cfg_.bilateral_mode && cfg_.symmetric_motor);
+
+    // 1. Task embed & pos embed
+    const float *te = params_.data() + off_te_ + static_cast<size_t>(task_id) * D;
+    TVB_OMP_SIMD
+    for (int d = 0; d < D; ++d) ws.tf_b[d] = te[d] * cue_scale;
+
+    const float pos2[2] = {px, py};
+    cpu_kernels::vec_mat_simd(pos2, params_.data() + off_pew_, params_.data() + off_peb_, ws.pos_raw.data(), 2, D);
+    for (int d = 0; d < D; ++d) ws.pos_feat[d] = 0.35f * std::tanh(ws.pos_raw[d]);
+    if (sym_motor) {
+      const float pos2_l[2] = {-px, py};
+      cpu_kernels::vec_mat_simd(pos2_l, params_.data() + off_pew_, params_.data() + off_peb_, ws.pos_raw_l.data(), 2, D);
+      for (int d = 0; d < D; ++d) ws.pos_feat_l[d] = 0.35f * std::tanh(ws.pos_raw_l[d]);
+    }
+
+    // 2. Extract patch + foveal stem
+    if (blank_img) {
+      std::fill(ws.patch.begin(), ws.patch.end(), 0.0f);
+      ws.fpres = 0.0f;
+    } else {
+      detail::extract_patch_one(img_b, cfg_.image_size, cfg_.image_size, 3,
+                                px, py, P, ws.patch.data(), ws.fpres);
+    }
+    const float *fov_gain = nullptr;
+    if (cfg_.use_topdown_gain) {
+      cpu_kernels::vec_mat_simd(ws.tf_b.data(), params_.data() + off_cfw_, params_.data() + off_cfb_, ws.fov_td_g.data(), D, c2);
+      for (int c = 0; c < c2; ++c) ws.fov_td_g[c] = 1.0f + std::tanh(ws.fov_td_g[c]);
+      fov_gain = ws.fov_td_g.data();
+    }
+    fovea_fwd_one(ws, ws.patch.data(), ws.fpres, fov_gain, ws.fov_out.data());
+    if (sym_motor) {
+      if (blank_img) {
+        std::fill(ws.patch_l.begin(), ws.patch_l.end(), 0.0f);
+      } else {
+        flip_patch_h(ws.patch.data(), P, ws.patch_l.data());
+      }
+      fovea_fwd_one(ws, ws.patch_l.data(), ws.fpres, fov_gain, ws.fov_out_l.data());
+    }
+
+    // 3. Peripheral stem(s)
     const int nb = cfg_.bilateral_mode ? 2 : 1;
     for (int bi = 0; bi < nb; ++bi) {
       const int hemi = cfg_.bilateral_mode ? (bi == 0 ? -1 : +1) : 0;
+      const bool mir = sym_motor && (bi == 1);
       if (blank_img) {
         std::fill(ws.per_in[bi].begin(), ws.per_in[bi].end(), 0.0f);
         std::fill(ws.per_mask[bi].begin(), ws.per_mask[bi].end(), 0.0f);
@@ -1544,7 +1894,206 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         detail::compute_periph_features_one(
             img_b, cfg_.image_size, cfg_.image_size, 3, G, px, py, ws.vis_now.data(),
             cfg_.use_periph_radial, hemi, ws.per_in[bi].data(), ws.per_mask[bi].data(),
-            ws.per_inv_sum[bi], ws.per_pres[bi]);
+            ws.per_inv_sum[bi], ws.per_pres[bi], mir, cfg_.ior_suppression);
+      }
+
+      const float *per_gain = nullptr;
+      if (cfg_.use_topdown_gain) {
+        cpu_kernels::vec_mat_simd(ws.tf_b.data(), params_.data() + off_cpw_, params_.data() + off_cpb_, ws.per_td_g[bi].data(), D, pc);
+        for (int c = 0; c < pc; ++c) ws.per_td_g[bi][c] = 1.0f + std::tanh(ws.per_td_g[bi][c]);
+        per_gain = ws.per_td_g[bi].data();
+      }
+
+      float p_sum[64], p_max[64];
+      uint32_t p_mid[64];
+      for (int c = 0; c < pc; ++c) {
+        p_sum[c] = 0.0f;
+        p_max[c] = -1e30f;
+        p_mid[c] = 0;
+      }
+      for (int g = 0; g < GG; ++g) {
+        const float *xin = ws.per_in[bi].data() + static_cast<size_t>(g) * cp_in;
+        float *yh = ws.per_h1[bi].data() + static_cast<size_t>(g) * pc;
+        cpu_kernels::vec_mat_simd(xin, params_.data() + off_pcw_, params_.data() + off_pcb_, yh, cp_in, pc);
+        const float msk = ws.per_mask[bi][g];
+        for (int c = 0; c < pc; ++c) {
+          float v = yh[c] > 0.0f ? yh[c] : 0.0f;
+          if (per_gain) v *= per_gain[c];
+          v *= msk;
+          yh[c] = v;
+          p_sum[c] += v;
+          if (v > p_max[c]) { p_max[c] = v; p_mid[c] = static_cast<uint32_t>(g); }
+        }
+      }
+      for (int c = 0; c < pc; ++c) {
+        ws.per_pooled[bi][c] = p_sum[c] * ws.per_inv_sum[bi];
+        ws.per_pooled[bi][pc + c] = p_max[c];
+        ws.per_max_idx[bi][c] = p_mid[c];
+      }
+      cpu_kernels::vec_mat_simd(ws.per_pooled[bi].data(), params_.data() + off_pow_, params_.data() + off_pob_, ws.tmp_d.data(), 2 * pc, D);
+      cpu_kernels::layer_norm_fwd(ws.tmp_d.data(), params_.data() + off_plng_, params_.data() + off_plnb_,
+                                  ws.per_out[bi].data(), nullptr, nullptr, D, 1e-5f);
+      for (int d = 0; d < D; ++d) ws.per_out[bi][d] = std::tanh(ws.per_out[bi][d]) * ws.per_pres[bi];
+    }
+
+    // 4. Scatter to cortical core_in[N, D]
+    std::fill(ws.tmp_core_in.begin(), ws.tmp_core_in.end(), 0.0f);
+    if (cfg_.bilateral_mode) {
+      ws.wfr = detail::sigmoid_f(-px / 0.15f);
+      ws.wfl = detail::sigmoid_f(+px / 0.15f);
+      float *rv1 = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_r_v1) * D;
+      float *lv1 = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_l_v1) * D;
+      float *rpc = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_r_pcip) * D;
+      float *lpc = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_l_pcip) * D;
+      float *rpf = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_r_pfc) * D;
+      float *lpf = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_l_pfc) * D;
+      const float *fov_l = sym_motor ? ws.fov_out_l.data() : ws.fov_out.data();
+      const float *pos_l = sym_motor ? ws.pos_feat_l.data() : ws.pos_feat.data();
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) {
+        rv1[d] = ws.wfr * ws.fov_out[d] + ws.per_out[0][d];
+        lv1[d] = ws.wfl * fov_l[d] + ws.per_out[1][d];
+        rpc[d] = ws.pos_feat[d];
+        lpc[d] = pos_l[d];
+        rpf[d] = ws.tf_b[d];
+        lpf[d] = ws.tf_b[d];
+      }
+    } else {
+      float *rv1 = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_r_v1) * D;
+      float *rpc = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_r_pcip) * D;
+      float *rpf = ws.tmp_core_in.data() + static_cast<size_t>(cfg_.roi_r_pfc) * D;
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) {
+        rv1[d] = ws.fov_out[d] + ws.per_out[0][d];
+        rpc[d] = ws.pos_feat[d];
+        rpf[d] = ws.tf_b[d];
+      }
+    }
+  }
+
+  // Sensory backward: given d_core_in[N, D] and task_id, px, py, cue_scale, accumulates into ws.grads
+  void sensory_bwd_acc(ThreadWorkspace &ws, const float *d_core_in,
+                       int task_id, float px, float py, float cue_scale,
+                       bool blank_img, const float *img_b) const {
+    const int P = cfg_.patch_size;
+    const int c2 = cfg_.fovea_c2;
+    const int G = cfg_.periph_grid, GG = G * G, pc = cfg_.periph_channels;
+    const int cp_in = cfg_.use_periph_radial ? 17 : 15;
+    const int D = cfg_.d_model;
+    const bool sym_motor = (cfg_.bilateral_mode && cfg_.symmetric_motor);
+
+    // 1. Recompute minimal forward sensory intermediates into ws
+    const float *te = params_.data() + off_te_ + static_cast<size_t>(task_id) * D;
+    TVB_OMP_SIMD
+    for (int d = 0; d < D; ++d) ws.tf_b[d] = te[d] * cue_scale;
+
+    const float pos2[2] = {px, py};
+    cpu_kernels::vec_mat_simd(pos2, params_.data() + off_pew_, params_.data() + off_peb_, ws.pos_raw.data(), 2, D);
+    for (int d = 0; d < D; ++d) ws.pos_feat[d] = 0.35f * std::tanh(ws.pos_raw[d]);
+
+    // Extract d_fov_r, d_fov_l, d_per[2], d_pos, d_pos_l, d_tf from d_core_in
+    float d_fov[128], d_fov_l[128], d_per[2][128], d_pos[128], d_pos_l[128], d_tf[128];
+    const float *drv1 = d_core_in + static_cast<size_t>(cfg_.roi_r_v1) * D;
+    const float *drpc = d_core_in + static_cast<size_t>(cfg_.roi_r_pcip) * D;
+    const float *drpf = d_core_in + static_cast<size_t>(cfg_.roi_r_pfc) * D;
+    if (cfg_.bilateral_mode) {
+      ws.wfr = detail::sigmoid_f(-px / 0.15f);
+      ws.wfl = detail::sigmoid_f(+px / 0.15f);
+      const float *dlv1 = d_core_in + static_cast<size_t>(cfg_.roi_l_v1) * D;
+      const float *dlpc = d_core_in + static_cast<size_t>(cfg_.roi_l_pcip) * D;
+      const float *dlpf = d_core_in + static_cast<size_t>(cfg_.roi_l_pfc) * D;
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) {
+        if (sym_motor) {
+          d_fov[d] = ws.wfr * drv1[d];
+          d_fov_l[d] = ws.wfl * dlv1[d];
+          d_pos[d] = drpc[d];
+          d_pos_l[d] = dlpc[d];
+        } else {
+          d_fov[d] = ws.wfr * drv1[d] + ws.wfl * dlv1[d];
+          d_pos[d] = drpc[d] + dlpc[d];
+        }
+        d_per[0][d] = drv1[d];
+        d_per[1][d] = dlv1[d];
+        d_tf[d] = drpf[d] + dlpf[d];
+      }
+    } else {
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) {
+        d_fov[d] = drv1[d];
+        d_per[0][d] = drv1[d];
+        d_pos[d] = drpc[d];
+        d_tf[d] = drpf[d];
+      }
+    }
+
+    // Position embed backward
+    float d_pos_raw[128];
+    for (int d = 0; d < D; ++d) {
+      const float th = std::tanh(ws.pos_raw[d]);
+      d_pos_raw[d] = d_pos[d] * 0.35f * (1.0f - th * th);
+    }
+    if (goff_pew_ != SIZE_MAX) cpu_kernels::outer_acc_simd(pos2, d_pos_raw, ws.grads.data() + goff_pew_, 2, D);
+    if (goff_peb_ != SIZE_MAX) {
+      float *g_peb = ws.grads.data() + goff_peb_;
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) g_peb[d] += d_pos_raw[d];
+    }
+    if (sym_motor) {
+      const float pos2_l[2] = {-px, py};
+      cpu_kernels::vec_mat_simd(pos2_l, params_.data() + off_pew_, params_.data() + off_peb_, ws.pos_raw_l.data(), 2, D);
+      float d_pos_raw_l[128];
+      for (int d = 0; d < D; ++d) {
+        const float th = std::tanh(ws.pos_raw_l[d]);
+        d_pos_raw_l[d] = d_pos_l[d] * 0.35f * (1.0f - th * th);
+      }
+      if (goff_pew_ != SIZE_MAX) cpu_kernels::outer_acc_simd(pos2_l, d_pos_raw_l, ws.grads.data() + goff_pew_, 2, D);
+      if (goff_peb_ != SIZE_MAX) {
+        float *g_peb = ws.grads.data() + goff_peb_;
+        TVB_OMP_SIMD
+        for (int d = 0; d < D; ++d) g_peb[d] += d_pos_raw_l[d];
+      }
+    }
+
+    // 2. Foveal stem backward
+    if (blank_img) {
+      std::fill(ws.patch.begin(), ws.patch.end(), 0.0f);
+      ws.fpres = 0.0f;
+    } else {
+      detail::extract_patch_one(img_b, cfg_.image_size, cfg_.image_size, 3,
+                                px, py, P, ws.patch.data(), ws.fpres);
+    }
+    const float *fov_gain = nullptr;
+    if (cfg_.use_topdown_gain) {
+      cpu_kernels::vec_mat_simd(ws.tf_b.data(), params_.data() + off_cfw_, params_.data() + off_cfb_, ws.fov_td_g.data(), D, c2);
+      for (int c = 0; c < c2; ++c) ws.fov_td_g[c] = 1.0f + std::tanh(ws.fov_td_g[c]);
+      fov_gain = ws.fov_td_g.data();
+    }
+    fovea_bwd_one(ws, ws.patch.data(), ws.fpres, fov_gain, d_fov, d_tf);
+    if (sym_motor) {
+      if (blank_img) {
+        std::fill(ws.patch_l.begin(), ws.patch_l.end(), 0.0f);
+      } else {
+        flip_patch_h(ws.patch.data(), P, ws.patch_l.data());
+      }
+      fovea_bwd_one(ws, ws.patch_l.data(), ws.fpres, fov_gain, d_fov_l, d_tf);
+    }
+
+    // 3. Peripheral stem(s) backward
+    const int nb = cfg_.bilateral_mode ? 2 : 1;
+    for (int bi = 0; bi < nb; ++bi) {
+      const int hemi = cfg_.bilateral_mode ? (bi == 0 ? -1 : +1) : 0;
+      const bool mir = sym_motor && (bi == 1);
+      if (blank_img) {
+        std::fill(ws.per_in[bi].begin(), ws.per_in[bi].end(), 0.0f);
+        std::fill(ws.per_mask[bi].begin(), ws.per_mask[bi].end(), 0.0f);
+        ws.per_inv_sum[bi] = 1.0f / 1e-5f;
+        ws.per_pres[bi] = 0.0f;
+      } else {
+        detail::compute_periph_features_one(
+            img_b, cfg_.image_size, cfg_.image_size, 3, G, px, py, ws.vis_now.data(),
+            cfg_.use_periph_radial, hemi, ws.per_in[bi].data(), ws.per_mask[bi].data(),
+            ws.per_inv_sum[bi], ws.per_pres[bi], mir, cfg_.ior_suppression);
       }
 
       const float *per_gain = nullptr;
@@ -1554,7 +2103,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         per_gain = ws.per_td_g[bi].data();
       }
       float p_sum[64], p_max[64];
-      uint8_t p_mid[64];
+      uint32_t p_mid[64];
       for (int c = 0; c < pc; ++c) { p_sum[c] = 0.0f; p_max[c] = -1e30f; p_mid[c] = 0; }
       for (int g = 0; g < GG; ++g) {
         const float *xin = ws.per_in[bi].data() + static_cast<size_t>(g) * cp_in;
@@ -1567,7 +2116,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           v *= msk;
           yh[c] = v;
           p_sum[c] += v;
-          if (v > p_max[c]) { p_max[c] = v; p_mid[c] = static_cast<uint8_t>(g); }
+          if (v > p_max[c]) { p_max[c] = v; p_mid[c] = static_cast<uint32_t>(g); }
         }
       }
       for (int c = 0; c < pc; ++c) {
@@ -1586,18 +2135,24 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         d_per_lin[d] = 0.0f;
       }
       cpu_kernels::layer_norm_bwd_acc(d_per_pre, per_xn, per_is, params_.data() + off_plng_,
-                                      d_per_lin, ws.grads.data() + goff_plng_, ws.grads.data() + goff_plnb_, D);
-      cpu_kernels::outer_acc_simd(ws.per_pooled[bi].data(), d_per_lin, ws.grads.data() + goff_pow_, 2 * pc, D);
-      float *g_pob = ws.grads.data() + goff_pob_;
-      TVB_OMP_SIMD
-      for (int d = 0; d < D; ++d) g_pob[d] += d_per_lin[d];
+                                      d_per_lin,
+                                      (goff_plng_ != SIZE_MAX) ? (ws.grads.data() + goff_plng_) : nullptr,
+                                      (goff_plnb_ != SIZE_MAX) ? (ws.grads.data() + goff_plnb_) : nullptr, D);
+      if (goff_pow_ != SIZE_MAX) {
+        cpu_kernels::outer_acc_simd(ws.per_pooled[bi].data(), d_per_lin, ws.grads.data() + goff_pow_, 2 * pc, D);
+      }
+      if (goff_pob_ != SIZE_MAX) {
+        float *g_pob = ws.grads.data() + goff_pob_;
+        TVB_OMP_SIMD
+        for (int d = 0; d < D; ++d) g_pob[d] += d_per_lin[d];
+      }
 
       float d_pool[128] = {};
       cpu_kernels::vec_mat_simd(d_per_lin, po_w_T_.data(), nullptr, d_pool, D, 2 * pc);
       const float invs = ws.per_inv_sum[bi];
       float d_per_gain[64] = {};
-      float *g_pcw = ws.grads.data() + goff_pcw_;
-      float *g_pcb = ws.grads.data() + goff_pcb_;
+      float *g_pcw = (goff_pcw_ != SIZE_MAX) ? (ws.grads.data() + goff_pcw_) : nullptr;
+      float *g_pcb = (goff_pcb_ != SIZE_MAX) ? (ws.grads.data() + goff_pcb_) : nullptr;
 
       for (int g = 0; g < GG; ++g) {
         const float msk = ws.per_mask[bi][g];
@@ -1620,9 +2175,11 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           }
         }
         if (any_active) {
-          cpu_kernels::outer_acc_simd(xin, dh, g_pcw, cp_in, pc);
-          TVB_OMP_SIMD
-          for (int c = 0; c < pc; ++c) g_pcb[c] += dh[c];
+          if (g_pcw) cpu_kernels::outer_acc_simd(xin, dh, g_pcw, cp_in, pc);
+          if (g_pcb) {
+            TVB_OMP_SIMD
+            for (int c = 0; c < pc; ++c) g_pcb[c] += dh[c];
+          }
         }
       }
 
@@ -1632,34 +2189,42 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           const float th = ws.per_td_g[bi][c] - 1.0f;
           d_pg_pre[c] = d_per_gain[c] * (1.0f - th * th);
         }
-        cpu_kernels::outer_acc_simd(ws.tf_b.data(), d_pg_pre, ws.grads.data() + goff_cpw_, D, pc);
-        float *g_cpb = ws.grads.data() + goff_cpb_;
-        TVB_OMP_SIMD
-        for (int c = 0; c < pc; ++c) g_cpb[c] += d_pg_pre[c];
+        if (goff_cpw_ != SIZE_MAX) {
+          cpu_kernels::outer_acc_simd(ws.tf_b.data(), d_pg_pre, ws.grads.data() + goff_cpw_, D, pc);
+        }
+        if (goff_cpb_ != SIZE_MAX) {
+          float *g_cpb = ws.grads.data() + goff_cpb_;
+          TVB_OMP_SIMD
+          for (int c = 0; c < pc; ++c) g_cpb[c] += d_pg_pre[c];
+        }
         cpu_kernels::vec_mat_acc_simd(d_pg_pre, cp_w_T_.data(), d_tf, pc, D);
       }
     }
 
     // 4. Task embedding gradient
-    float *g_te = ws.grads.data() + goff_te_ + static_cast<size_t>(task_id) * D;
-    TVB_OMP_SIMD
-    for (int d = 0; d < D; ++d) g_te[d] += d_tf[d] * cue_scale;
+    if (goff_te_ != SIZE_MAX) {
+      float *g_te = ws.grads.data() + goff_te_ + static_cast<size_t>(task_id) * D;
+      TVB_OMP_SIMD
+      for (int d = 0; d < D; ++d) g_te[d] += d_tf[d] * cue_scale;
+    }
   }
 
   // Forward one cortical micro-step inside Pass 1 (ring buffer) or Pass 2 (full timeline)
   void cortical_microstep_fwd(ThreadWorkspace &ws, int slot_or_ms,
                               bool full_timeline_mode, int ks,
-                              float *s_out_nh) const {
+                              const float *cort_noise_nd,
+                              float *s_out_nh, float *x_out_nd = nullptr) const {
     const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
     const int K = cfg_.steps_per_token, max_lag = graph_.max_lag;
     const float *y_src = full_timeline_mode ? ws.y_timeline.data() : ws.y_hist_ring.data();
     const int write_idx = full_timeline_mode ? (slot_or_ms + 1) : slot_or_ms;
 
     for (int i = 0; i < N; ++i) {
+      const float lm = lesion_mask_[i];
       float x_raw[128], x_in[128], y_acc[128];
       const float *ci = ws.tmp_core_in.data() + static_cast<size_t>(i) * D;
       TVB_OMP_SIMD
-      for (int d = 0; d < D; ++d) x_raw[d] = ci[d];
+      for (int d = 0; d < D; ++d) x_raw[d] = ci[d] * lm;
 
       const int e0 = graph_.in_offsets[i], e1 = graph_.in_offsets[i + 1];
       for (int ei = e0; ei < e1; ++ei) {
@@ -1673,9 +2238,17 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) x_raw[d] += c_ij * y_del[d];
       }
+      if (cort_noise_nd) {
+        const float *ni = cort_noise_nd + static_cast<size_t>(i) * D;
+        TVB_OMP_SIMD
+        for (int d = 0; d < D; ++d) x_raw[d] += ni[d];
+      }
       for (int d = 0; d < D; ++d) {
-        x_in[d] = 3.0f * std::tanh(x_raw[d] * (1.0f / 3.0f));
+        x_in[d] = 3.0f * std::tanh(x_raw[d] * (1.0f / 3.0f)) * lm;
         y_acc[d] = cfg_.use_block_residual ? x_in[d] : 0.0f;
+      }
+      if (x_out_nd) {
+        std::copy_n(x_in, D, x_out_nd + static_cast<size_t>(i) * D);
       }
       if (full_timeline_mode) {
         std::copy_n(x_in, D, ws.x_in_fix.data() + (static_cast<size_t>(ks) * N + i) * D);
@@ -1746,15 +2319,11 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
         if (s_out_nh) s_out_nh[i * H + h] = std::sqrt(dmsq + 1e-12f);
         cpu_kernels::vec_mat_acc_simd(ov, wy, y_acc, dv, D);
-        (void)K;
       }
 
-      float *y_dst = ws.y_hist_ring.data();
-      if (full_timeline_mode) {
-        y_dst = ws.y_timeline.data() + (static_cast<size_t>(write_idx) * N + i) * D;
-      } else {
-        y_dst = ws.y_hist_ring.data() + (static_cast<size_t>(write_idx) * N + i) * D;
-      }
+      float *y_dst = full_timeline_mode
+                         ? (ws.y_timeline.data() + (static_cast<size_t>(write_idx) * N + i) * D)
+                         : (ws.y_hist_ring.data() + (static_cast<size_t>(write_idx) * N + i) * D);
       if (cfg_.use_ln) {
         cpu_kernels::layer_norm_fwd(y_acc, params_.data() + off_lng_, params_.data() + off_lnb_,
                                     y_dst, nullptr, nullptr, D, 1e-5f);
@@ -1762,16 +2331,28 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) y_dst[d] = y_acc[d];
       }
+      if (lm != 1.0f) {
+        TVB_OMP_SIMD
+        for (int d = 0; d < D; ++d) y_dst[d] *= lm;
+      }
     }
   }
 
-  // Forward + backward of 1 fixation in Pass 2:
-  // Updates ws.grads, ws.dc_ep, ws.dy_timeline, ws.dM_head across micro-steps ks = K-1..0
   void cortical_fixation_bwd(ThreadWorkspace &ws, int f_idx,
                              const float *d_y_fin, float *d_core_in) const {
-    const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
     const int K = cfg_.steps_per_token, max_lag = graph_.max_lag;
-    const int t0_ms = max_lag - 1 + f_idx * K;  // first micro-step index in timeline
+    cortical_segment_bwd(ws, f_idx, max_lag - 1 + f_idx * K, K, nullptr, 0, 1,
+                         d_y_fin, nullptr, nullptr, nullptr, d_core_in);
+  }
+
+  // Forward + backward of 1 segment of length K_seg in Pass 2:
+  // Updates ws.grads, ws.dc_ep, ws.dy_timeline, ws.dM_head across micro-steps ks = K_seg-1..0
+  void cortical_segment_bwd(ThreadWorkspace &ws, int f_idx, int t0_ms, int K_seg,
+                            const float *cort_noise_seg_tbnd, int b_noise, int B_noise,
+                            const float *d_y_fin,
+                            const float *dx_tr_knd, const float *dy_tr_knd, const float *ds_tr_knh,
+                            float *d_core_in) const {
+    const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
 
     // 1. Load M_ckpt[f] into ws.M_cur (if f == 0 -> zeros)
     if (f_idx == 0) {
@@ -1781,14 +2362,18 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       std::copy_n(ws.M_ckpts.data() + static_cast<size_t>(f_idx - 1) * m_sz, m_sz, ws.M_cur.data());
     }
 
-    // 2. Recompute x_in[ks, N, D] and optional LN xn/inv_std cleanly into small fixation buffers (~95 KiB)
-    for (int ks = 0; ks < K; ++ks) {
+    // 2. Recompute x_in[ks, N, D]
+    for (int ks = 0; ks < K_seg; ++ks) {
       const int ms = t0_ms + ks;
+      const float *n_step = cort_noise_seg_tbnd
+                                ? (cort_noise_seg_tbnd + (static_cast<size_t>(ks) * B_noise + b_noise) * N * D)
+                                : nullptr;
       for (int i = 0; i < N; ++i) {
+        const float lm = lesion_mask_[i];
         float x_raw[128], x_in[128];
         const float *ci = ws.tmp_core_in.data() + static_cast<size_t>(i) * D;
         TVB_OMP_SIMD
-        for (int d = 0; d < D; ++d) x_raw[d] = ci[d];
+        for (int d = 0; d < D; ++d) x_raw[d] = ci[d] * lm;
         const int e0 = graph_.in_offsets[i], e1 = graph_.in_offsets[i + 1];
         for (int ei = e0; ei < e1; ++ei) {
           const int src = graph_.in_srcs[ei];
@@ -1798,25 +2383,27 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           TVB_OMP_SIMD
           for (int d = 0; d < D; ++d) x_raw[d] += c_ij * y_del[d];
         }
-        for (int d = 0; d < D; ++d) x_in[d] = 3.0f * std::tanh(x_raw[d] * (1.0f / 3.0f));
+        if (n_step) {
+          const float *ni = n_step + static_cast<size_t>(i) * D;
+          TVB_OMP_SIMD
+          for (int d = 0; d < D; ++d) x_raw[d] += ni[d];
+        }
+        for (int d = 0; d < D; ++d) x_in[d] = 3.0f * std::tanh(x_raw[d] * (1.0f / 3.0f)) * lm;
         std::copy_n(x_in, D, ws.x_in_fix.data() + (static_cast<size_t>(ks) * N + i) * D);
       }
     }
 
-    // Add d_y_fin into dy_timeline[t0_ms + K]
+    // Add d_y_fin into dy_timeline[t0_ms + K_seg]
     if (d_y_fin) {
-      float *dy_end = ws.dy_timeline.data() + static_cast<size_t>(t0_ms + K) * N * D;
+      float *dy_end = ws.dy_timeline.data() + static_cast<size_t>(t0_ms + K_seg) * N * D;
       TVB_OMP_SIMD
       for (size_t i = 0; i < static_cast<size_t>(N) * D; ++i) dy_end[i] += d_y_fin[i];
     }
 
-    // 3. Zero d_core_in[N, D] and allocate scratch dy_ln[N, H]
     std::fill_n(d_core_in, static_cast<size_t>(N) * D, 0.0f);
 
-    // Recover M_old = (M_new - u*err*k^T) / (1 - u*leak) over K micro-steps without O(K) DRAM checkpoints.
-
-    // Forward across ks = 0..K-1 to populate ws.{q,k,v,o,err,invk,invq,Aq,y_acc}_fix + advance M_cur -> M_end
-    for (int ks = 0; ks < K; ++ks) {
+    // 3. Forward across ks = 0..K_seg-1 to populate step caches + advance M_cur -> M_end
+    for (int ks = 0; ks < K_seg; ++ks) {
       for (int i = 0; i < N; ++i) {
         const float *x_in = ws.x_in_fix.data() + (static_cast<size_t>(ks) * N + i) * D;
         const float u = lam_[i], leak = leak_[i];
@@ -1889,16 +2476,20 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
           TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) ov[vi] = 0.0f;
+          float dmsq = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
             const float uk = u * kn[ki], aqk = Aq[ki];
             float *mr = M + static_cast<size_t>(ki) * dv;
-            TVB_OMP_SIMD
+            TVB_OMP_SIMD_RED(dmsq)
             for (int vi = 0; vi < dv; ++vi) {
-              const float m_new = mr[vi] + uk * er[vi] - u * leak * mr[vi];
+              const float dm_s = uk * er[vi] - u * leak * mr[vi];
+              const float m_new = mr[vi] + dm_s;
               mr[vi] = m_new;
+              dmsq += dm_s * dm_s;
               ov[vi] += aqk * m_new;
             }
           }
+          ws.s_fix[nh_step] = std::sqrt(dmsq + 1e-12f);
           cpu_kernels::vec_mat_acc_simd(ov, wy, y_acc, dv, D);
         }
         if (cfg_.use_ln) {
@@ -1911,13 +2502,20 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       }
     }
 
-    // 4. Reverse scan across ks = K-1..0
+    // 4. Reverse scan across ks = K_seg-1..0
     const float *dy_out_tl = ws.dy_timeline.data();
     float *dy_tl_mut = ws.dy_timeline.data();
-    for (int ks = K - 1; ks >= 0; --ks) {
+    for (int ks = K_seg - 1; ks >= 0; --ks) {
       const int ms = t0_ms + ks;
       for (int i = 0; i < N; ++i) {
-        const float *dy_top = dy_out_tl + (static_cast<size_t>(ms + 1) * N + i) * D;
+        const float lm = lesion_mask_[i];
+        const float *dy_top_ptr = dy_out_tl + (static_cast<size_t>(ms + 1) * N + i) * D;
+        const float *dy_tr_step = dy_tr_knd ? (dy_tr_knd + (static_cast<size_t>(ks) * N + i) * D) : nullptr;
+        float dy_top[128];
+        TVB_OMP_SIMD
+        for (int d = 0; d < D; ++d) {
+          dy_top[d] = (dy_top_ptr[d] + (dy_tr_step ? dy_tr_step[d] : 0.0f)) * lm;
+        }
         float dy_acc[128];
         if (cfg_.use_ln) {
           TVB_OMP_SIMD
@@ -1932,9 +2530,12 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
 
         const float *x_in = ws.x_in_fix.data() + (static_cast<size_t>(ks) * N + i) * D;
+        const float *dx_tr_step = dx_tr_knd ? (dx_tr_knd + (static_cast<size_t>(ks) * N + i) * D) : nullptr;
         float dx_in[128];
         TVB_OMP_SIMD
-        for (int d = 0; d < D; ++d) dx_in[d] = cfg_.use_block_residual ? dy_acc[d] : 0.0f;
+        for (int d = 0; d < D; ++d) {
+          dx_in[d] = (cfg_.use_block_residual ? dy_acc[d] : 0.0f) + (dx_tr_step ? dx_tr_step[d] : 0.0f);
+        }
 
         const float u = lam_[i], leak = leak_[i];
         const float inv_decay = 1.0f / (1.0f - u * leak);
@@ -1965,12 +2566,12 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           const float ik = cfg_.norm_kq ? (1.0f / (ws.invk_fix[nh_step] + 1e-3f)) : 1.0f;
           const float iq = cfg_.norm_kq ? (1.0f / (ws.invq_fix[nh_step] + 1e-3f)) : 1.0f;
 
-          // dW_Y += o_v * dy_acc^T, d_ov = dy_acc @ W_Y^T
-          cpu_kernels::outer_acc_simd(ov, dy_acc, ws.grads.data() + goff_wy_ + static_cast<size_t>(wg_slot) * dv * D, dv, D);
+          if (goff_wy_ != SIZE_MAX) {
+            cpu_kernels::outer_acc_simd(ov, dy_acc, ws.grads.data() + goff_wy_ + static_cast<size_t>(wg_slot) * dv * D, dv, D);
+          }
           float d_ov[64];
           cpu_kernels::vec_mat_simd(dy_acc, wy_T, nullptr, d_ov, D, dv);
 
-          // dAq = M_new @ d_ov ; dM += Aq * d_ov^T
           float dAq[64];
           for (int ki = 0; ki < dk; ++ki) {
             const float aqk = Aq[ki];
@@ -1985,42 +2586,46 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
             dAq[ki] = acc;
           }
           float dqn[64];
-          cpu_kernels::vec_mat_simd(dAq, Ah, nullptr, dqn, dk, dk);  // Ah is A, A^T^T = A: dqn = A^T @ dAq
+          cpu_kernels::vec_mat_simd(dAq, Ah, nullptr, dqn, dk, dk);
 
-          // Recover M_old in M, compute derr[vi] = sum_ki u * dM[ki,vi] * kn[ki]
+          const float dss = ds_tr_knh ? (ds_tr_knh[nh_step] / (ws.s_fix[nh_step] + 1e-12f)) : 0.0f;
           float derr[64];
           TVB_OMP_SIMD
           for (int vi = 0; vi < dv; ++vi) derr[vi] = 0.0f;
           for (int ki = 0; ki < dk; ++ki) {
-            const float kv = kn[ki];
-            const float uk = u * kv;
+            const float uk = u * kn[ki];
             float *mr = M + static_cast<size_t>(ki) * dv;
             const float *dr = dM + static_cast<size_t>(ki) * dv;
             TVB_OMP_SIMD
             for (int vi = 0; vi < dv; ++vi) {
-              mr[vi] = (mr[vi] - uk * er[vi]) * inv_decay;
-              derr[vi] += uk * dr[vi];
+              const float mn = mr[vi];
+              const float mo = (mn - uk * er[vi]) * inv_decay;
+              const float dm_step = mn - mo;
+              mr[vi] = mo;
+              const float gdm = dr[vi] + dss * dm_step;
+              derr[vi] += uk * gdm;
             }
           }
 
-          // Compute dkn and update dM -> dM_old
           float dkn[64];
           for (int ki = 0; ki < dk; ++ki) {
             const float kv = kn[ki];
+            const float uk = u * kv;
             const float *mr = M + static_cast<size_t>(ki) * dv;
             float *dr = dM + static_cast<size_t>(ki) * dv;
             float acc_k = 0.0f;
             TVB_OMP_SIMD_RED(acc_k)
             for (int vi = 0; vi < dv; ++vi) {
-              const float dm_v = dr[vi];
-              acc_k += u * dm_v * er[vi];
-              if (cfg_.delta_rule) acc_k -= mr[vi] * derr[vi];
-              dr[vi] = dm_v * (1.0f - u * leak) - (cfg_.delta_rule ? kv * derr[vi] : 0.0f);
+              const float mo = mr[vi];
+              const float dm_step = uk * er[vi] - u * leak * mo;
+              const float gdm = dr[vi] + dss * dm_step;
+              acc_k += u * gdm * er[vi];
+              if (cfg_.delta_rule) acc_k -= mo * derr[vi];
+              dr[vi] = dr[vi] - u * leak * gdm - (cfg_.delta_rule ? kv * derr[vi] : 0.0f);
             }
             dkn[ki] = acc_k;
           }
 
-          // Backprop norm_kq and activation -> d_kr, d_qr
           float d_kr[64], d_qr[64];
           if (cfg_.norm_kq) {
             float dot_k = 0.0f, dot_q = 0.0f;
@@ -2042,8 +2647,9 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
             }
           }
 
-          // Backprop Q, K, V projections
-          cpu_kernels::outer_acc_simd(x_in, d_qr, ws.grads.data() + goff_wq_ + static_cast<size_t>(wg_slot) * D * dk, D, dk);
+          if (goff_wq_ != SIZE_MAX) {
+            cpu_kernels::outer_acc_simd(x_in, d_qr, ws.grads.data() + goff_wq_ + static_cast<size_t>(wg_slot) * D * dk, D, dk);
+          }
           cpu_kernels::vec_mat_acc_simd(d_qr, wq_T, dx_in, dk, D);
           if (goff_wk_ != SIZE_MAX) {
             cpu_kernels::outer_acc_simd(x_in, d_kr, ws.grads.data() + goff_wk_ + static_cast<size_t>(wg_slot) * D * dk, D, dk);
@@ -2055,16 +2661,17 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           cpu_kernels::vec_mat_acc_simd(derr, wv_T, dx_in, dv, D);
         }
 
-        // Backprop x_in = 3 * tanh(x_raw / 3)
+        // Backprop x_in = 3 * tanh(x_raw / 3) * lm
         float dx_raw[128];
+        const float inv_3lm = (std::abs(lm) > 1e-8f) ? (1.0f / (3.0f * lm)) : 0.0f;
         TVB_OMP_SIMD
         for (int d = 0; d < D; ++d) {
-          const float th = x_in[d] * (1.0f / 3.0f);
-          dx_raw[d] = dx_in[d] * (1.0f - th * th);
+          const float th = x_in[d] * inv_3lm;
+          dx_raw[d] = dx_in[d] * lm * (1.0f - th * th);
         }
         float *dc_i = d_core_in + static_cast<size_t>(i) * D;
         TVB_OMP_SIMD
-        for (int d = 0; d < D; ++d) dc_i[d] += dx_raw[d];
+        for (int d = 0; d < D; ++d) dc_i[d] += dx_raw[d] * lm;
 
         // Distribute dx_raw across incoming delayed edges (c_ep, y_timeline)
         const int e0 = graph_.in_offsets[i], e1 = graph_.in_offsets[i + 1];
@@ -2106,17 +2713,17 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     float fef[256], pcip[256], tci[256], pfc[256], cca[256];
     float ans_in[512], pri_in[512];
     if (need_lo) {
-      norm_roi(kRoiRTci, kRoiLOffset + kRoiRTci, tci, 0);
-      norm_roi(kRoiRPfc, kRoiLOffset + kRoiRPfc, pfc, 1);
+      norm_roi(cfg_.roi_r_tci, cfg_.roi_l_tci, tci, 0);
+      norm_roi(cfg_.roi_r_pfc, cfg_.roi_l_pfc, pfc, 1);
       std::copy_n(tci, hm * D, ans_in);
       std::copy_n(pfc, hm * D, ans_in + hm * D);
       cpu_kernels::vec_mat_simd(ans_in, params_.data() + off_haw_, params_.data() + off_hab_,
                                 logits_out, 2 * hm * D, cfg_.n_classes);
     }
     if (need_so) {
-      norm_roi(kRoiRFef, kRoiLOffset + kRoiRFef, fef, 2);
+      norm_roi(cfg_.roi_r_fef, cfg_.roi_l_fef, fef, 2);
       if (cfg_.action_mode == "grid64") {
-        norm_roi(kRoiRPcip, kRoiLOffset + kRoiRPcip, pcip, 3);
+        norm_roi(cfg_.roi_r_pcip, cfg_.roi_l_pcip, pcip, 3);
         std::copy_n(fef, hm * D, pri_in);
         std::copy_n(pcip, hm * D, pri_in + hm * D);
         cpu_kernels::vec_mat_simd(pri_in, params_.data() + off_hpw_, params_.data() + off_hpb_,
@@ -2124,6 +2731,15 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       } else {
         float raw[2];
         cpu_kernels::vec_mat_simd(fef, params_.data() + off_hsw_, params_.data() + off_hsb_, raw, hm * D, 2);
+        if (cfg_.bilateral_mode && cfg_.symmetric_motor) {
+          const float *yr = y_fin + static_cast<size_t>(cfg_.roi_r_fef) * D;
+          const float *yl = y_fin + static_cast<size_t>(cfg_.roi_l_fef) * D;
+          double sr = 0.0, sl = 0.0;
+          for (int d = 0; d < D; ++d) { sr += yr[d] * yr[d]; sl += yl[d] * yl[d]; }
+          const float er = std::sqrt(static_cast<float>(sr / D) + 1e-8f);
+          const float el = std::sqrt(static_cast<float>(sl / D) + 1e-8f);
+          raw[0] += 0.35f * (el - er);
+        }
         if (cfg_.action_mode == "delta") {
           sacc_out[0] = cfg_.saccade_max_step * std::tanh(raw[0]);
           sacc_out[1] = cfg_.saccade_max_step * std::tanh(raw[1]);
@@ -2134,7 +2750,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       }
     }
     if (need_vo) {
-      norm_roi(kRoiRCca, kRoiLOffset + kRoiRCca, cca, 4);
+      norm_roi(cfg_.roi_r_cca, cfg_.roi_l_cca, cca, 4);
       cpu_kernels::vec_mat_simd(cca, params_.data() + off_hvw_, params_.data() + off_hvb_, val_out, hm * D, 1);
     }
   }
@@ -2163,14 +2779,18 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     float tci[256], pfc[256], fef[256], pcip[256], cca[256];
     float ans_in[512], pri_in[512];
 
-    if (need_lo) {
-      norm_roi_bwd(kRoiRTci, kRoiLOffset + kRoiRTci, xr[0], isr[0], xl[0], isl[0], tci);
-      norm_roi_bwd(kRoiRPfc, kRoiLOffset + kRoiRPfc, xr[1], isr[1], xl[1], isl[1], pfc);
+    if (need_lo && d_lo) {
+      norm_roi_bwd(cfg_.roi_r_tci, cfg_.roi_l_tci, xr[0], isr[0], xl[0], isl[0], tci);
+      norm_roi_bwd(cfg_.roi_r_pfc, cfg_.roi_l_pfc, xr[1], isr[1], xl[1], isl[1], pfc);
       std::copy_n(tci, hm * D, ans_in);
       std::copy_n(pfc, hm * D, ans_in + hm * D);
-      cpu_kernels::outer_acc_simd(ans_in, d_lo, ws.grads.data() + goff_haw_, 2 * hm * D, cfg_.n_classes);
-      float *g_hab = ws.grads.data() + goff_hab_;
-      for (int c = 0; c < cfg_.n_classes; ++c) g_hab[c] += d_lo[c];
+      if (goff_haw_ != SIZE_MAX) {
+        cpu_kernels::outer_acc_simd(ans_in, d_lo, ws.grads.data() + goff_haw_, 2 * hm * D, cfg_.n_classes);
+      }
+      if (goff_hab_ != SIZE_MAX) {
+        float *g_hab = ws.grads.data() + goff_hab_;
+        for (int c = 0; c < cfg_.n_classes; ++c) g_hab[c] += d_lo[c];
+      }
       float d_ans[512] = {};
       const float *haw = params_.data() + off_haw_;
       for (int i = 0; i < 2 * hm * D; ++i) {
@@ -2178,21 +2798,25 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         for (int c = 0; c < cfg_.n_classes; ++c) s += haw[static_cast<size_t>(i) * cfg_.n_classes + c] * d_lo[c];
         d_ans[i] = s;
       }
-      bwd_roi(kRoiRTci, kRoiLOffset + kRoiRTci, d_ans, xr[0], isr[0], xl[0], isl[0]);
-      bwd_roi(kRoiRPfc, kRoiLOffset + kRoiRPfc, d_ans + hm * D, xr[1], isr[1], xl[1], isl[1]);
+      bwd_roi(cfg_.roi_r_tci, cfg_.roi_l_tci, d_ans, xr[0], isr[0], xl[0], isl[0]);
+      bwd_roi(cfg_.roi_r_pfc, cfg_.roi_l_pfc, d_ans + hm * D, xr[1], isr[1], xl[1], isl[1]);
     }
 
-    if (need_so) {
-      norm_roi_bwd(kRoiRFef, kRoiLOffset + kRoiRFef, xr[2], isr[2], xl[2], isl[2], fef);
+    if (need_so && d_so) {
+      norm_roi_bwd(cfg_.roi_r_fef, cfg_.roi_l_fef, xr[2], isr[2], xl[2], isl[2], fef);
       if (cfg_.action_mode == "grid64") {
         const int GG = cfg_.periph_grid * cfg_.periph_grid;
-        norm_roi_bwd(kRoiRPcip, kRoiLOffset + kRoiRPcip, xr[3], isr[3], xl[3], isl[3], pcip);
+        norm_roi_bwd(cfg_.roi_r_pcip, cfg_.roi_l_pcip, xr[3], isr[3], xl[3], isl[3], pcip);
         std::copy_n(fef, hm * D, pri_in);
         std::copy_n(pcip, hm * D, pri_in + hm * D);
-        cpu_kernels::outer_acc_simd(pri_in, d_so, ws.grads.data() + goff_hpw_, 2 * hm * D, GG);
-        float *g_hpb = ws.grads.data() + goff_hpb_;
-        TVB_OMP_SIMD
-        for (int g = 0; g < GG; ++g) g_hpb[g] += d_so[g];
+        if (goff_hpw_ != SIZE_MAX) {
+          cpu_kernels::outer_acc_simd(pri_in, d_so, ws.grads.data() + goff_hpw_, 2 * hm * D, GG);
+        }
+        if (goff_hpb_ != SIZE_MAX) {
+          float *g_hpb = ws.grads.data() + goff_hpb_;
+          TVB_OMP_SIMD
+          for (int g = 0; g < GG; ++g) g_hpb[g] += d_so[g];
+        }
         float d_pri[512] = {};
         const float *hpw = params_.data() + off_hpw_;
         for (int i = 0; i < 2 * hm * D; ++i) {
@@ -2201,11 +2825,21 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           for (int g = 0; g < GG; ++g) s += hpw[static_cast<size_t>(i) * GG + g] * d_so[g];
           d_pri[i] = s;
         }
-        bwd_roi(kRoiRFef, kRoiLOffset + kRoiRFef, d_pri, xr[2], isr[2], xl[2], isl[2]);
-        bwd_roi(kRoiRPcip, kRoiLOffset + kRoiRPcip, d_pri + hm * D, xr[3], isr[3], xl[3], isl[3]);
+        bwd_roi(cfg_.roi_r_fef, cfg_.roi_l_fef, d_pri, xr[2], isr[2], xl[2], isl[2]);
+        bwd_roi(cfg_.roi_r_pcip, cfg_.roi_l_pcip, d_pri + hm * D, xr[3], isr[3], xl[3], isl[3]);
       } else {
         float raw[2];
         cpu_kernels::vec_mat_simd(fef, params_.data() + off_hsw_, params_.data() + off_hsb_, raw, hm * D, 2);
+        float er_fef = 1.0f, el_fef = 1.0f;
+        if (cfg_.bilateral_mode && cfg_.symmetric_motor) {
+          const float *yr = y_fin + static_cast<size_t>(cfg_.roi_r_fef) * D;
+          const float *yl = y_fin + static_cast<size_t>(cfg_.roi_l_fef) * D;
+          double sr = 0.0, sl = 0.0;
+          for (int d = 0; d < D; ++d) { sr += yr[d] * yr[d]; sl += yl[d] * yl[d]; }
+          er_fef = std::sqrt(static_cast<float>(sr / D) + 1e-8f);
+          el_fef = std::sqrt(static_cast<float>(sl / D) + 1e-8f);
+          raw[0] += 0.35f * (el_fef - er_fef);
+        }
         float d_raw[2];
         if (cfg_.action_mode == "delta") {
           for (int k = 0; k < 2; ++k) {
@@ -2215,43 +2849,66 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         } else {
           for (int k = 0; k < 2; ++k) d_raw[k] = (raw[k] >= -3.0f && raw[k] <= 3.0f) ? d_so[k] : 0.0f;
         }
-        cpu_kernels::outer_acc_simd(fef, d_raw, ws.grads.data() + goff_hsw_, hm * D, 2);
-        float *g_hsb = ws.grads.data() + goff_hsb_;
-        g_hsb[0] += d_raw[0]; g_hsb[1] += d_raw[1];
+        if (goff_hsw_ != SIZE_MAX) {
+          cpu_kernels::outer_acc_simd(fef, d_raw, ws.grads.data() + goff_hsw_, hm * D, 2);
+        }
+        if (goff_hsb_ != SIZE_MAX) {
+          float *g_hsb = ws.grads.data() + goff_hsb_;
+          g_hsb[0] += d_raw[0]; g_hsb[1] += d_raw[1];
+        }
         float d_fef[256] = {};
         const float *hsw = params_.data() + off_hsw_;
         for (int i = 0; i < hm * D; ++i) d_fef[i] = hsw[i * 2 + 0] * d_raw[0] + hsw[i * 2 + 1] * d_raw[1];
-        bwd_roi(kRoiRFef, kRoiLOffset + kRoiRFef, d_fef, xr[2], isr[2], xl[2], isl[2]);
+        bwd_roi(cfg_.roi_r_fef, cfg_.roi_l_fef, d_fef, xr[2], isr[2], xl[2], isl[2]);
+        if (cfg_.bilateral_mode && cfg_.symmetric_motor) {
+          const float *yr = y_fin + static_cast<size_t>(cfg_.roi_r_fef) * D;
+          const float *yl = y_fin + static_cast<size_t>(cfg_.roi_l_fef) * D;
+          float *dyr = dy_fin_out + static_cast<size_t>(cfg_.roi_r_fef) * D;
+          float *dyl = dy_fin_out + static_cast<size_t>(cfg_.roi_l_fef) * D;
+          const float sr = -0.35f * d_raw[0] / (static_cast<float>(D) * er_fef);
+          const float sl = +0.35f * d_raw[0] / (static_cast<float>(D) * el_fef);
+          TVB_OMP_SIMD
+          for (int d = 0; d < D; ++d) {
+            dyr[d] += sr * yr[d];
+            dyl[d] += sl * yl[d];
+          }
+        }
       }
     }
 
-    if (need_vo) {
-      norm_roi_bwd(kRoiRCca, kRoiLOffset + kRoiRCca, xr[4], isr[4], xl[4], isl[4], cca);
+    if (need_vo && d_vo) {
+      norm_roi_bwd(cfg_.roi_r_cca, cfg_.roi_l_cca, xr[4], isr[4], xl[4], isl[4], cca);
       const float dv = d_vo[0];
-      float *g_hvw = ws.grads.data() + goff_hvw_;
-      TVB_OMP_SIMD
-      for (int i = 0; i < hm * D; ++i) g_hvw[i] += cca[i] * dv;
-      ws.grads[goff_hvb_] += dv;
+      if (goff_hvw_ != SIZE_MAX) {
+        float *g_hvw = ws.grads.data() + goff_hvw_;
+        TVB_OMP_SIMD
+        for (int i = 0; i < hm * D; ++i) g_hvw[i] += cca[i] * dv;
+      }
+      if (goff_hvb_ != SIZE_MAX) ws.grads[goff_hvb_] += dv;
       float d_cca[256] = {};
       const float *hvw = params_.data() + off_hvw_;
       TVB_OMP_SIMD
       for (int i = 0; i < hm * D; ++i) d_cca[i] = hvw[i] * dv;
-      bwd_roi(kRoiRCca, kRoiLOffset + kRoiRCca, d_cca, xr[4], isr[4], xl[4], isl[4]);
+      bwd_roi(cfg_.roi_r_cca, cfg_.roi_l_cca, d_cca, xr[4], isr[4], xl[4], isl[4]);
     }
   }
 
   void connectome_bwd_acc(ThreadWorkspace &ws, const float *eps_nn,
-                          float kl_scale, int B_for_kl_scale) const {
+                          float kl_scale, int B_for_kl_scale,
+                          bool kl_preweighted = false) const {
     if (cfg_.freeze_conn) return;
     const int NN = cfg_.n_regions * cfg_.n_regions;
     const float *mu = params_.data() + off_cmu_;
     const float *clv = params_.data() + off_clv_;
-    float *g_mu = ws.grads.data() + goff_cmu_;
-    float *g_lv = ws.grads.data() + goff_clv_;
-    const float kl_w = kl_scale * cfg_.kl_beta / static_cast<float>(std::max(1, B_for_kl_scale));
+    float *g_mu = (goff_cmu_ != SIZE_MAX) ? (ws.grads.data() + goff_cmu_) : nullptr;
+    float *g_lv = (goff_clv_ != SIZE_MAX) ? (ws.grads.data() + goff_clv_) : nullptr;
+    if (!g_mu || !g_lv) return;
+    const float kl_w = (kl_preweighted ? kl_scale : (kl_scale * cfg_.kl_beta)) /
+                       static_cast<float>(std::max(1, B_for_kl_scale));
 
     for (int idx = 0; idx < NN; ++idx) {
-      if (graph_.active_mask[idx] < 0.5f) continue;
+      const float act = graph_.active_mask[idx];
+      if (act <= 0.0f) continue;
       const float lv_raw = clv[idx];
       const float lv = std::max(-12.0f, std::min(2.0f, lv_raw));
       const float st = std::exp(0.5f * lv);
@@ -2267,9 +2924,9 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       if (z >= -12.0f && z <= 2.0f) {
         dz += dc * graph_.m_new[idx] * std::exp(z);
       }
-      g_mu[idx] += dz + kl_w * (mu[idx] - graph_.mu0[idx]) * graph_.inv_var0[idx];
+      g_mu[idx] += dz + kl_w * act * (mu[idx] - graph_.mu0[idx]) * graph_.inv_var0[idx];
       if (lv_raw >= -12.0f && lv_raw <= 2.0f) {
-        g_lv[idx] += dz * 0.5f * st * eps + kl_w * 0.5f * (var * graph_.inv_var0[idx] - 1.0f);
+        g_lv[idx] += dz * 0.5f * st * eps + kl_w * act * 0.5f * (var * graph_.inv_var0[idx] - 1.0f);
       }
     }
   }
@@ -2301,6 +2958,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
     if (apply_opt) {
       double sq = 0.0;
       for (size_t sidx : layout_.trainable_slot_indices) {
+        if (slot_frozen_[sidx] != 0) continue;
         const auto &s = layout_.slots[sidx];
         const float *gp = grad_total_.data() + s.grad_offset;
         double lsq = 0.0;
@@ -2309,13 +2967,14 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         sq += lsq;
       }
       const float norm = static_cast<float>(std::sqrt(sq));
-      const float gscale = (norm > cfg_.grad_clip) ? (cfg_.grad_clip / (norm + 1e-6f)) : 1.0f;
+      const float gscale = (cfg_.grad_clip > 0.0f && norm > cfg_.grad_clip) ? (cfg_.grad_clip / (norm + 1e-6f)) : 1.0f;
 
       const float b1 = 0.9f, b2 = 0.999f, eps_a = 1e-8f;
       const float inv_bc1 = 1.0f / (1.0f - std::pow(b1, static_cast<float>(adam_step)));
       const float inv_bc2 = 1.0f / (1.0f - std::pow(b2, static_cast<float>(adam_step)));
 
       for (size_t sidx : layout_.trainable_slot_indices) {
+        if (slot_frozen_[sidx] != 0) continue;
         const auto &s = layout_.slots[sidx];
         float *p = params_.data() + s.offset;
         float *m = m_adam_.data() + s.grad_offset;
@@ -2341,7 +3000,8 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       const float *images, int B, const int32_t *task_ids, const int32_t *labels,
       const float *scanpaths, int n_fix, const float *eps_conn, float kl_scale,
       bool apply_opt, float lr, int adam_step, float *out_aux5,
-      std::map<std::string, std::vector<float>> *out_grads) {
+      std::map<std::string, std::vector<float>> *out_grads,
+      const float *cort_noise_tbnd = nullptr) {
     const int n_sacc = n_fix - 1;
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
@@ -2432,7 +3092,11 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
         const int t0_ms = max_lag - 1 + f * K;
         for (int ks = 0; ks < K; ++ks) {
-          cortical_microstep_fwd(ws, t0_ms + ks, /*full_timeline_mode=*/true, ks, nullptr);
+          const int g_step = f * K + ks;
+          const float *n_nd = cort_noise_tbnd
+                                  ? (cort_noise_tbnd + (static_cast<size_t>(g_step) * B + b) * N * D)
+                                  : nullptr;
+          cortical_microstep_fwd(ws, t0_ms + ks, /*full_timeline_mode=*/true, ks, n_nd, nullptr);
         }
         if (search_t >= 0) {
           const float *y_fin = ws.y_timeline.data() + static_cast<size_t>(t0_ms + K) * N * D;
@@ -2506,7 +3170,10 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
 
         compute_sensory_drive_one(ws, is_blank ? nullptr : img_b, px, py, tid_b, cue, is_blank, false, f);
-        cortical_fixation_bwd(ws, f, (search_t >= 0) ? dy_ro.data() : nullptr, ws.tmp_core_in.data());
+        cortical_segment_bwd(
+            ws, f, t0_ms, K,
+            cort_noise_tbnd ? (cort_noise_tbnd + static_cast<size_t>(f * K) * B * N * D) : nullptr,
+            b, B, (search_t >= 0) ? dy_ro.data() : nullptr, nullptr, nullptr, nullptr, ws.tmp_core_in.data());
         sensory_bwd_acc(ws, ws.tmp_core_in.data(), tid_b, px, py, cue, is_blank, is_blank ? nullptr : img_b);
       }
       connectome_bwd_acc(ws, ec, kl_scale, B);
@@ -2533,7 +3200,8 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       int n_saccades, const float *eps_conn, const float *eps_actions,
       float kl_scale, float min_log_std_val, bool deterministic,
       bool apply_opt, float lr, int adam_step, float *out_aux9,
-      std::map<std::string, std::vector<float>> *out_grads) {
+      std::map<std::string, std::vector<float>> *out_grads,
+      const float *cort_noise_tbnd = nullptr) {
     const int n_fix = n_saccades + 1;
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
@@ -2594,7 +3262,10 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         std::fill(ws.vis_now.begin(), ws.vis_now.end(), 0.0f);
         compute_sensory_drive_one(ws, nullptr, 0.0f, 0.0f, tid_b, 1.0f, /*blank_img=*/true, false, 0);
         for (int ks = 0; ks < K; ++ks) {
-          cortical_microstep_fwd(ws, ring_pos, false, ks, nullptr);
+          const float *n_nd = cort_noise_tbnd
+                                  ? (cort_noise_tbnd + (static_cast<size_t>(ks) * B + b) * N * D)
+                                  : nullptr;
+          cortical_microstep_fwd(ws, ring_pos, false, ks, n_nd, nullptr);
           ring_pos = (ring_pos + 1) % max_lag;
         }
       }
@@ -2602,6 +3273,8 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
       float px = 0.0f, py = 0.0f;
       std::vector<float> probs_true_t(n_fix, 0.0f);
       std::vector<float> patch_energies(n_fix, 0.0f);
+      float vis16_prev[256] = {}, vis16_now[256] = {};
+      const bool use_dorsal_ior = (act_id == 0 && cfg_.ior_suppression > 0.0f);
 
       for (int t = 0; t < n_fix; ++t) {
         pos_all[(static_cast<size_t>(b) * n_fix + t) * 2 + 0] = px;
@@ -2636,7 +3309,11 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
 
         for (int ks = 0; ks < K; ++ks) {
-          cortical_microstep_fwd(ws, ring_pos, false, ks, nullptr);
+          const int g_step = (pc_off + t) * K + ks;
+          const float *n_nd = cort_noise_tbnd
+                                  ? (cort_noise_tbnd + (static_cast<size_t>(g_step) * B + b) * N * D)
+                                  : nullptr;
+          cortical_microstep_fwd(ws, ring_pos, false, ks, n_nd, nullptr);
           ring_pos = (ring_pos + 1) % max_lag;
         }
         const int last_slot = (ring_pos - 1 + max_lag) % max_lag;
@@ -2644,7 +3321,7 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
 
         float *lo_dst = all_logits.data() + (static_cast<size_t>(b) * n_fix + t) * cfg_.n_classes;
         float *vo_dst = all_vals.data() + static_cast<size_t>(b) * n_fix + t;
-        float so_tmp[64] = {};
+        float so_tmp[256] = {};
         const bool need_act = (t < n_saccades);
         compute_readouts_fwd(y_fin, lo_dst, so_tmp, vo_dst, true, need_act, true, ws, false, t);
         if (need_act) {
@@ -2665,12 +3342,28 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         if (need_act) {
           const size_t tb = static_cast<size_t>(b) * n_saccades + t;
           if (act_id == 0) {
-            const float ax = deterministic ? so_tmp[0] : (so_tmp[0] + std0 * eps_actions[tb * 2 + 0]);
-            const float ay = deterministic ? so_tmp[1] : (so_tmp[1] + std1 * eps_actions[tb * 2 + 1]);
-            actions_seq[tb * 2 + 0] = ax; actions_seq[tb * 2 + 1] = ay;
-            act_const_seq[tb * 2 + 0] = ax; act_const_seq[tb * 2 + 1] = ay;
-            px = std::max(-0.75f, std::min(0.75f, px + ax));
-            py = std::max(-0.75f, std::min(0.75f, py + ay));
+            if (use_dorsal_ior) {
+              float nx = px, ny = py;
+              vsearch_host::compute_dorsal_ior_step_one(
+                  cfg_.image_size, cfg_.image_size, img_b, px, py,
+                  so_tmp[0], so_tmp[1], cfg_.ior_suppression, deterministic,
+                  eps_actions[tb * 2 + 0], eps_actions[tb * 2 + 1],
+                  (t == 0) ? nullptr : vis16_prev, vis16_now, nx, ny);
+              std::copy_n(vis16_now, 256, vis16_prev);
+              nx = std::max(-0.75f, std::min(0.75f, nx));
+              ny = std::max(-0.75f, std::min(0.75f, ny));
+              const float ax = nx - px, ay = ny - py;
+              actions_seq[tb * 2 + 0] = ax; actions_seq[tb * 2 + 1] = ay;
+              act_const_seq[tb * 2 + 0] = ax; act_const_seq[tb * 2 + 1] = ay;
+              px = nx; py = ny;
+            } else {
+              const float ax = deterministic ? so_tmp[0] : (so_tmp[0] + std0 * eps_actions[tb * 2 + 0]);
+              const float ay = deterministic ? so_tmp[1] : (so_tmp[1] + std1 * eps_actions[tb * 2 + 1]);
+              actions_seq[tb * 2 + 0] = ax; actions_seq[tb * 2 + 1] = ay;
+              act_const_seq[tb * 2 + 0] = ax; act_const_seq[tb * 2 + 1] = ay;
+              px = std::max(-0.75f, std::min(0.75f, px + ax));
+              py = std::max(-0.75f, std::min(0.75f, py + ay));
+            }
           } else if (act_id == 1) {
             const float ux = deterministic ? so_tmp[0] : (so_tmp[0] + std0 * eps_actions[tb * 2 + 0]);
             const float uy = deterministic ? so_tmp[1] : (so_tmp[1] + std1 * eps_actions[tb * 2 + 1]);
@@ -2929,7 +3622,13 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
           compute_sensory_drive_one(ws, img_b, px, py, tid_b, cue_search, false, false, f);
         }
         const int t0_ms = max_lag - 1 + f * K;
-        for (int ks = 0; ks < K; ++ks) cortical_microstep_fwd(ws, t0_ms + ks, true, ks, nullptr);
+        for (int ks = 0; ks < K; ++ks) {
+          const int g_step = f * K + ks;
+          const float *n_nd = cort_noise_tbnd
+                                  ? (cort_noise_tbnd + (static_cast<size_t>(g_step) * B + b) * N * D)
+                                  : nullptr;
+          cortical_microstep_fwd(ws, t0_ms + ks, true, ks, n_nd, nullptr);
+        }
       }
 
       // Reverse fixations f = F-1..0
@@ -2960,7 +3659,10 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
         }
 
         compute_sensory_drive_one(ws, is_blank ? nullptr : img_b, px, py, tid_b, cue, is_blank, false, f);
-        cortical_fixation_bwd(ws, f, (search_t >= 0) ? dy_ro.data() : nullptr, ws.tmp_core_in.data());
+        cortical_segment_bwd(
+            ws, f, t0_ms, K,
+            cort_noise_tbnd ? (cort_noise_tbnd + static_cast<size_t>(f * K) * B * N * D) : nullptr,
+            b, B, (search_t >= 0) ? dy_ro.data() : nullptr, nullptr, nullptr, nullptr, ws.tmp_core_in.data());
         sensory_bwd_acc(ws, ws.tmp_core_in.data(), tid_b, px, py, cue, is_blank, is_blank ? nullptr : img_b);
       }
       connectome_bwd_acc(ws, ec, kl_scale, B);
@@ -2997,6 +3699,18 @@ class CpuOmpVisualSearchTrainer : public VisualSearchBackendBase {
   AlignedVec<float> wq_T_, wk_T_, wv_T_, wy_T_;
   AlignedVec<float> fc1_w_T_, fc2_w_T_, fo_w_T_, pc_w_T_, po_w_T_, cf_w_T_, cp_w_T_;
   mutable std::vector<ThreadWorkspace> thread_ws_;
+  std::vector<float> lesion_mask_;
+  std::vector<uint8_t> slot_frozen_;
+  AlignedVec<float> grad_accum_, last_bwd_grads_;
+
+  struct CachedSegments {
+    bool valid = false;
+    int n_img = 0, B = 0, F = 0, max_K = 0, T_tot = 0;
+    std::vector<float> images_nb, seg_pos_fb2, seg_vis_fbg, seg_cue_scale_f;
+    std::vector<float> eps_conn_bnn, cort_noise_tbnd;
+    std::vector<int32_t> seg_img_idx, seg_task_ids_fb, seg_K_f;
+    std::vector<int> k_offs;
+  } cached_segs_;
 
   size_t off_wq_ = 0, off_wk_ = 0, off_wv_ = 0, off_wy_ = 0, off_lng_ = 0, off_lnb_ = 0;
   size_t off_cmu_ = 0, off_clv_ = 0;
@@ -3030,6 +3744,16 @@ inline void benchmark_scan_cpu_omp(
     float *dk_in, float *dq_in, float *dv_in, float *dM0,
     double *out_fwd_ms, double *out_bwd_ms,
     int warmup, int iters, int n_threads) {
+  if (K < 1 || B < 1 || N < 1 || H < 1 || dk < 1 || dk > 64 || dv < 1 || dv > 64 ||
+      act_kind < 0 || act_kind > 3 || warmup < 0 || iters < 0) {
+    throw std::invalid_argument(
+        "benchmark_scan_cpu_omp: invalid dimensions/parameters (require K,B,N,H >= 1, 1 <= dk,dv <= 64, 0 <= act_kind <= 3, warmup,iters >= 0)");
+  }
+  if (!k_in || !q_in || !v_in || !A_hdk || !lam_n || !leak_n || !M0 || !do_all ||
+      !o_out || !s_out || !M_last || !dk_in || !dq_in || !dv_in || !dM0 ||
+      !out_fwd_ms || !out_bwd_ms) {
+    throw std::invalid_argument("benchmark_scan_cpu_omp: null pointer argument");
+  }
   const int total_bnh = B * N * H;
   const int mat_sz = dk * dv;
   const int nt = resolve_num_threads(n_threads);
@@ -3204,15 +3928,16 @@ inline void benchmark_scan_cpu_omp(
   };
 
   double dummy1, dummy2;
-  for (int i = 0; i < warmup; ++i) run_once(dummy1, dummy2);
+  const int eff_warmup = (warmup == 0 && iters == 0) ? 1 : warmup;
+  for (int i = 0; i < eff_warmup; ++i) run_once(dummy1, dummy2);
   double sf = 0.0, sb = 0.0;
   for (int i = 0; i < iters; ++i) {
     double f, b;
     run_once(f, b);
     sf += f; sb += b;
   }
-  *out_fwd_ms = sf / std::max(1, iters);
-  *out_bwd_ms = sb / std::max(1, iters);
+  *out_fwd_ms = (iters > 0) ? (sf / iters) : 0.0;
+  *out_bwd_ms = (iters > 0) ? (sb / iters) : 0.0;
 }
 
 // Standalone IR ops verification on CPU OpenMP + SIMD (`verify_ir_ops("cpu-openmp")`)
@@ -3253,6 +3978,7 @@ inline IrOpsVerifyResult verify_ir_ops_cpu_omp(int n_threads = 0) {
   });
 
   IrOpsVerifyResult res;
+  res.dev_name = detect_cpu_brand();
   for (int i = 0; i < M * D; ++i) {
     res.max_add_err = std::max(res.max_add_err, std::abs(add_out[i] - static_cast<float>(double(a[i]) + double(b[i]))));
     res.max_mul_err = std::max(res.max_mul_err, std::abs(mul_out[i] - static_cast<float>(double(a[i]) * double(b[i]))));

@@ -17,6 +17,10 @@
     * Make numba/llvmlite an optional dependency (tvb-library[numba]): remove
       ModelNumbaDfun and load Numba kernels lazily on demand with pure-NumPy
       fallbacks when numba is not installed.
+    * Add CorticoThalamicMHSA neural mass model, VariationalConnectivity, persistent
+      multi-fixation CppSession (IrBatchRunner) with live EEG and Balloon-Windkessel
+      monitors, standalone zero-JAX _cpp_train extension (cpu-openmp/vulkan/metal),
+      and active visual search demos (tvb.simulator.active.vsearch).
     * Rename the multi-subnetwork simulator package, demo notebooks, and
       tvb-framework web interface/services from hybrid to mosaic
       (tvb.simulator.mosaic), add multi-rate (multi-dt) subnetwork stepping

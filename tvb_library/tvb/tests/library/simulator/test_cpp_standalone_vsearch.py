@@ -541,3 +541,110 @@ def test_gpu_trainer_workspace_transitions_partial_set_params_and_d128(gpu_backe
         train_backend._params_to_flat_dict(gg128).values(),
     ):
         np.testing.assert_allclose(kc, kg, rtol=5e-4, atol=5e-4)
+
+
+@pytest.mark.parametrize("backend", TEST_BACKENDS)
+def test_segments_blank_only_validation_and_unclipped_step_parity(backend: str) -> None:
+    rng = np.random.RandomState(612)
+    params_np, hp, _, lags = _make_vsearch_case(
+        action_mode="delta", freeze_kv=False, use_topdown_gain=True, use_periph_radial=True
+    )
+    tr = train_backend.CppVisualSearchTrainer(
+        params_np, hp, lags, backend=backend, n_threads=2 if backend == "cpu-openmp" else 0, grad_clip=0.0
+    )
+    tr.set_connectome_schedule(float(hp.prior_new_mean), 0.20)
+
+    B, F, K = 2, 2, int(hp.mhsa.steps_per_token)
+    GG = int(hp.periph_grid) ** 2
+    imgs_empty = np.zeros((0, 128, 128, 3), dtype=np.float32)
+    seg_idx = np.full((F, B), -1, dtype=np.int32)
+    seg_pos = np.zeros((F, B, 2), dtype=np.float32)
+    seg_tid = np.zeros((F, B), dtype=np.int32)
+    seg_vis = np.zeros((F, B, GG), dtype=np.float32)
+    seg_cue = np.ones((F,), dtype=np.float32)
+
+    lo, sa, va, kl, _, _, _ = tr.forward_segments(
+        imgs_empty, seg_idx, seg_pos, seg_tid, seg_vis, seg_cue, want_traces=False
+    )
+    assert lo.shape == (F, B, hp.n_classes)
+    assert np.isfinite(lo).all() and np.isfinite(sa).all() and np.isfinite(va).all() and np.isfinite(kl)
+
+    d_lo = rng.randn(*lo.shape).astype(np.float32) * 0.1
+    g_blank = tr.backward_segments(d_logits=d_lo, kl_weight=1e-4)
+    assert np.isfinite(g_blank.fovea_conv1_w).all() and np.isfinite(g_blank.core.W_Q).all()
+
+    # Input validation checks
+    bad_tid = seg_tid.copy()
+    bad_tid[0, 0] = hp.n_tasks
+    with pytest.raises((ValueError, RuntimeError)):
+        tr.forward_segments(imgs_empty, seg_idx, seg_pos, bad_tid, seg_vis, seg_cue)
+    with pytest.raises((ValueError, RuntimeError)):
+        tr.forward_segments(imgs_empty, seg_idx, seg_pos, seg_tid, seg_vis, seg_cue, seg_K=np.array([0, K], np.int32))
+    with pytest.raises((ValueError, RuntimeError)):
+        tr.backward_segments(d_logits=np.zeros((F + 1, B, hp.n_classes), dtype=np.float32))
+
+    # grad_clip=0.0 unclipped gradient step parity against cpu-openmp
+    if backend != "cpu-openmp":
+        tr_ref = train_backend.CppVisualSearchTrainer(
+            params_np, hp, lags, backend="cpu-openmp", n_threads=2, grad_clip=0.0
+        )
+        tr_ref.set_connectome_schedule(float(hp.prior_new_mean), 0.20)
+        imgs_nb = rng.uniform(0.0, 1.0, size=(B, 128, 128, 3)).astype(np.float32)
+        seg_idx_nb = np.broadcast_to(np.arange(B, dtype=np.int32)[None, :], (F, B)).copy()
+        lo_g, _, _, _ = tr.forward_segments(imgs_nb, seg_idx_nb, seg_pos, seg_tid, seg_vis, seg_cue)[:4]
+        lo_c, _, _, _ = tr_ref.forward_segments(imgs_nb, seg_idx_nb, seg_pos, seg_tid, seg_vis, seg_cue)[:4]
+        np.testing.assert_allclose(lo_g, lo_c, atol=2e-4, rtol=2e-4)
+
+        d_lo_nb = np.ones_like(lo_g, dtype=np.float32) * 0.5
+        tr.zero_grad_accum()
+        tr.backward_segments(d_logits=d_lo_nb, kl_weight=1e-4)
+        tr.scale_and_commit_last_bwd(1.0, 0.0)
+        tr.step_adam_from_accum(1e-3, 1)
+
+        tr_ref.zero_grad_accum()
+        tr_ref.backward_segments(d_logits=d_lo_nb, kl_weight=1e-4)
+        tr_ref.scale_and_commit_last_bwd(1.0, 0.0)
+        tr_ref.step_adam_from_accum(1e-3, 1)
+
+        p_g = train_backend._params_to_flat_dict(tr.get_params())
+        p_c = train_backend._params_to_flat_dict(tr_ref.get_params())
+        p_0 = train_backend._params_to_flat_dict(params_np)
+        assert np.max(np.abs(p_c["head_answer_w"] - p_0["head_answer_w"])) > 1e-6
+        for slot in ("head_answer_w", "core.W_Q", "fovea_conv1_w"):
+            np.testing.assert_allclose(p_g[slot], p_c[slot], atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.parametrize("backend", TEST_BACKENDS)
+def test_external_grad_step_before_forward_frozen_validation_and_failed_seg_clear(backend: str) -> None:
+    params_np, hp, _, lags = _make_vsearch_case(action_mode="delta")
+    tr = train_backend.CppVisualSearchTrainer(
+        params_np, hp, lags, backend=backend, n_threads=2 if backend == "cpu-openmp" else 0
+    )
+
+    tr.zero_grad_accum()
+    tr.add_param_grad("head_answer_b", np.ones_like(params_np.head_answer_b, dtype=np.float32) * 0.25, scale=1.0)
+    norm = tr.step_adam_from_accum(lr=1e-2, adam_step=1)
+    assert np.isfinite(norm) and norm > 0.0
+    p_after = tr.get_params()
+    assert np.isfinite(p_after.head_answer_b).all()
+    assert np.max(np.abs(p_after.head_answer_b - params_np.head_answer_b)) > 1e-4
+
+    with pytest.raises((ValueError, RuntimeError)):
+        tr.set_frozen_slots(["nonexistent_slot"])
+
+    B, F = 2, 3
+    GG = int(hp.periph_grid) ** 2
+    imgs_empty = np.zeros((0, 128, 128, 3), dtype=np.float32)
+    seg_idx = np.full((F, B), -1, dtype=np.int32)
+    seg_pos = np.zeros((F, B, 2), dtype=np.float32)
+    seg_tid = np.zeros((F, B), dtype=np.int32)
+    seg_vis = np.zeros((F, B, GG), dtype=np.float32)
+    seg_cue = np.ones((F,), dtype=np.float32)
+
+    tr.forward_segments(imgs_empty, seg_idx, seg_pos, seg_tid, seg_vis, seg_cue, want_traces=False)
+    with pytest.raises((ValueError, RuntimeError)):
+        tr.forward_segments(
+            imgs_empty, seg_idx, np.zeros((B, F, 2), dtype=np.float32), seg_tid, seg_vis, seg_cue
+        )
+    with pytest.raises(RuntimeError):
+        tr.backward_segments(d_logits=np.zeros((F, B, hp.n_classes), dtype=np.float32))

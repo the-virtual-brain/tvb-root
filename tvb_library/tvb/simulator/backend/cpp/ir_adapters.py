@@ -7956,13 +7956,20 @@ def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
             f"state_variables must be 3D (n_svar, n_node, n_modes), got {sv_f64.shape}"
         )
     n_svar, n_node, n_modes = sv_f64.shape
-    if n_svar != int(model_info.n_svar):
+    if model_info.name == "CorticoThalamicMHSA":
+        _validate_ct_mhsa_config(model, n_nodes=n_node, require_ready_weights=False)
+        expected_svar = int(len(model.state_variables))
+        expected_cvar = int(len(model.cvar))
+    else:
+        expected_svar = int(model_info.n_svar)
+        expected_cvar = int(model_info.n_cvar)
+
+    if n_svar != expected_svar:
         raise ValueError(
-            f"{model_info.name}: expected {int(model_info.n_svar)} state variables, got {n_svar}"
+            f"{model_info.name}: expected {expected_svar} state variables, got {n_svar}"
         )
 
     c_f64 = np.asarray(coupling, dtype=np.float64)
-    expected_cvar = int(model_info.n_cvar)
     if c_f64.ndim != 3 or c_f64.shape[1] != n_node or c_f64.shape[2] != n_modes:
         raise ValueError(
             f"{model_info.name}: coupling must have shape ({expected_cvar}, {n_node}, {n_modes}), "
@@ -7984,9 +7991,11 @@ def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
         _pack_model_params(model, n_node, model_info), dtype=np.float32
     )
 
-    expected_derived = _expected_derived_size(model_info, n_modes)
+    expected_derived = _expected_derived_size(
+        model_info, n_modes, model=model, n_nodes=n_node
+    )
     derived_f32 = (
-        np.ascontiguousarray(dfungen.pack_derived_data(model), dtype=np.float32)
+        np.ascontiguousarray(dfungen.pack_derived_data(model, n_nodes=n_node), dtype=np.float32)
         if expected_derived > 0
         else None
     )

@@ -121,15 +121,22 @@ void main() {
   uint i = gl_WorkGroupID.x - b * pc.N;
   if (b >= pc.B || i >= pc.N) return;
 
-  bool per_reg_w = (pc.flags & 1u) != 0u;
-  bool use_csr   = (pc.flags & 4u) != 0u;
-  bool ring_mode = (pc.flags & 8u) != 0u;
+  bool per_reg_w  = (pc.flags & 1u) != 0u;
+  bool use_csr    = (pc.flags & 4u) != 0u;
+  bool ring_mode  = (pc.flags & 8u) != 0u;
+  bool has_lesion = (pc.flags & 256u) != 0u;
+  bool has_noise  = (pc.flags & 512u) != 0u;
+  bool save_xtr   = (pc.flags & 1024u) != 0u;
 
   uint off_wq = cort_u[0];
   uint off_wk = cort_u[1];
   uint off_wv = cort_u[2];
   uint off_xin = cort_u[10];
   uint in_meta_base = cort_u[32];
+  uint off_lesion = cort_u[34];
+  uint off_noise  = cort_u[35];
+  uint off_xtr    = cort_u[36];
+  float lm = has_lesion ? cort_work[off_lesion + i] : 1.0;
 
   uint e0 = cort_u[in_meta_base + i];
   uint e1 = cort_u[in_meta_base + i + 1u];
@@ -138,10 +145,11 @@ void main() {
   uint NN = pc.N * pc.N;
 
   uint base_bi = (pc.ks * pc.B + b) * pc.N + i;
+  uint step_bi = (pc.gstep * pc.B + b) * pc.N + i;
   for (uint pass = 0u; pass < 2u; ++pass) {
     uint d = lid + pass * 64u;
     if (d < pc.D) {
-      float xr = core_in[(b * pc.N + i) * pc.D + d];
+      float xr = core_in[(b * pc.N + i) * pc.D + d] * lm;
       for (uint ei = e0; ei < e1; ++ei) {
         uint src = cort_u[in_srcs_off + ei];
         uint lag = cort_u[in_lags_off + ei];
@@ -149,9 +157,11 @@ void main() {
         uint r_slot = ring_mode ? ((pc.gstep + pc.max_lag - lag) % pc.max_lag) : (pc.gstep + pc.max_lag - lag);
         xr += c_ij * y_tl[((r_slot * pc.B + b) * pc.N + src) * pc.D + d];
       }
-      float xin = (pc.input_sat > 0.0) ? (pc.input_sat * tanh(xr / pc.input_sat)) : xr;
+      if (has_noise) xr += cort_work[off_noise + step_bi * pc.D + d];
+      float xin = ((pc.input_sat > 0.0) ? (pc.input_sat * tanh(xr / pc.input_sat)) : xr) * lm;
       sh_x[d] = xin;
       cort_work[off_xin + base_bi * pc.D + d] = xin;
+      if (save_xtr) cort_work[off_xtr + step_bi * pc.D + d] = xin;
     }
   }
   barrier();

@@ -391,6 +391,7 @@ IrOpsVerifyResult verify_ir_ops_metal(int ordinal) {
   mtl_detail::with_arp([&]() {
     mtl_detail::MtlCtx ctx;
     ctx.init(ordinal);
+    res.dev_name = ctx.dev_name;
 
     const uint32_t M = 8, K = 32, N = 16;
     std::mt19937 rng(2026);
@@ -589,12 +590,12 @@ void benchmark_scan_metal(
         0u, (delta_rule ? 1u : 0u) | 2u | 4u, 0u};
 
     struct MBPC {
-      uint32_t mode, B, N, H, dk, dv, ks_or_K, flags;
+      uint32_t mode, B, N, H, dk, dv, ks_or_K, flags, s_K;
     } mb_pc{
         1u,
         static_cast<uint32_t>(B), static_cast<uint32_t>(N), static_cast<uint32_t>(H),
         static_cast<uint32_t>(dk), static_cast<uint32_t>(dv), static_cast<uint32_t>(K),
-        (delta_rule ? 1u : 0u) | (ds_all ? 2u : 0u)};
+        (delta_rule ? 1u : 0u) | (ds_all ? 2u : 0u), 0u};
 
     struct QBPC {
       uint32_t mode, flags, B, N, H, dk, dv, D, max_lag, gstep, ks, nnz;
@@ -705,18 +706,8 @@ class MetalCtMhsaSession final : public CtMhsaSessionBase {
                      const std::vector<int32_t> &csr_idelays,
                      int ordinal = -1)
       : cfg_(cfg) {
-    if (cfg_.batch_size < 1 || cfg_.n_nodes < 1 || cfg_.n_heads < 1 || cfg_.horizon < 1) {
-      throw std::invalid_argument("MetalCtMhsaSession: batch_size, n_nodes, n_heads, horizon must be >= 1");
-    }
-    if (cfg_.d_k < 1 || cfg_.d_k > 64 || cfg_.d_v < 1 || cfg_.d_v > 64 ||
-        cfg_.d_model < 1 || cfg_.d_model > 128) {
-      throw std::invalid_argument(
-          "MetalCtMhsaSession: requires 1 <= d_k <= 64, 1 <= d_v <= 64, 1 <= d_model <= 128");
-    }
-    if (static_cast<int>(cfg_.lam.size()) < cfg_.n_nodes ||
-        static_cast<int>(cfg_.leak.size()) < cfg_.n_nodes) {
-      throw std::invalid_argument("MetalCtMhsaSession: lam and leak must have length >= n_nodes");
-    }
+    validate_ct_mhsa_session_config_and_csr(
+        cfg_, csr_weights, csr_indices, csr_indptr, csr_idelays, "MetalCtMhsaSession");
     ctx_.init(ordinal);
     dev_name_ = "Metal" + std::to_string(ctx_.dev_ordinal);
     dev_desc_ = ctx_.dev_name;
@@ -879,26 +870,6 @@ class MetalCtMhsaSession final : public CtMhsaSessionBase {
                          const std::vector<int32_t> &csr_idelays) {
     const int N = cfg_.n_nodes, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
     const int B = cfg_.batch_size, L = cfg_.horizon;
-    if (csr_indices.size() != csr_weights.size() || csr_idelays.size() != csr_weights.size()) {
-      throw std::invalid_argument("MetalCtMhsaSession: CSR weights, indices, idelays length mismatch");
-    }
-    if (csr_indptr.size() != static_cast<size_t>(N + 1) || csr_indptr[0] != 0 ||
-        csr_indptr.back() != static_cast<int32_t>(csr_weights.size())) {
-      throw std::invalid_argument("MetalCtMhsaSession: invalid csr_indptr");
-    }
-    for (int i = 0; i < N; ++i) {
-      if (csr_indptr[i] > csr_indptr[i + 1]) {
-        throw std::invalid_argument("MetalCtMhsaSession: csr_indptr must be non-decreasing");
-      }
-    }
-    for (size_t k = 0; k < csr_weights.size(); ++k) {
-      if (csr_indices[k] < 0 || csr_indices[k] >= N) {
-        throw std::invalid_argument("MetalCtMhsaSession: csr_indices out of bounds [0, n_nodes)");
-      }
-      if (csr_idelays[k] < 0 || csr_idelays[k] >= L) {
-        throw std::invalid_argument("MetalCtMhsaSession: csr_idelays out of bounds [0, horizon)");
-      }
-    }
     const bool per_reg = derived.size() > 0 && derived[0] >= 0.5f;
     cfg_.per_region_weights = per_reg;
     const int nw = per_reg ? N : 1;
@@ -1021,6 +992,10 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
 
     layout_.build(cfg_);
     graph_.build(cfg_, c_anat_nn, lags_nn);
+    lesion_mask_.assign(static_cast<size_t>(cfg_.n_regions), 1.0f);
+    slot_frozen_.assign(layout_.slots.size(), 0);
+    grad_accum_.assign(layout_.total_grad_floats, 0.0f);
+    last_bwd_grads_.assign(layout_.total_grad_floats, 0.0f);
 
     init_static_offsets();
     init_gpu_static_buffers(A_hdk, lam_n, leak_n);
@@ -1032,6 +1007,152 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
   void zero_moments() override {
     b_madam_.zero_host();
     b_vadam_.zero_host();
+  }
+
+  void set_connectome_schedule(float prior_new_mean, float new_edge_scale) override {
+    graph_.update_schedule(cfg_.freeze_conn, prior_new_mean, new_edge_scale);
+    upload_graph_f();
+  }
+
+  void set_lesion_mask(const float *mask_n) override {
+    if (!mask_n) {
+      std::fill(lesion_mask_.begin(), lesion_mask_.end(), 1.0f);
+      has_lesion_ = false;
+    } else {
+      std::copy_n(mask_n, static_cast<size_t>(cfg_.n_regions), lesion_mask_.data());
+      has_lesion_ = false;
+      for (float v : lesion_mask_) {
+        if (v != 1.0f) { has_lesion_ = true; break; }
+      }
+    }
+    if (b_cort_wk_.buf && off_lesion_ != 0xFFFFFFFFu) {
+      std::copy_n(lesion_mask_.data(), lesion_mask_.size(), b_cort_wk_.f32() + off_lesion_);
+    }
+  }
+
+  void set_frozen_slots(const std::vector<std::string> &names) override {
+    std::fill(slot_frozen_.begin(), slot_frozen_.end(), 0);
+    for (const auto &nm : names) {
+      auto it = layout_.index_by_name.find(nm);
+      if (it == layout_.index_by_name.end()) {
+        throw std::invalid_argument("MetalVisualSearchTrainer::set_frozen_slots unknown slot '" + nm + "'");
+      }
+      slot_frozen_[it->second] = 1;
+    }
+  }
+
+  void zero_grad_accum() override {
+    std::fill(grad_accum_.begin(), grad_accum_.end(), 0.0f);
+  }
+
+  void add_param_grad(const std::string &name, const float *grad_data, size_t nelem, float scale) override {
+    if (!grad_data || nelem == 0) return;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (s.name != name) continue;
+      if (!s.trainable || slot_frozen_[sidx] != 0) return;
+      if (nelem != s.nelem) {
+        throw std::invalid_argument("MetalVisualSearchTrainer::add_param_grad size mismatch for " + name);
+      }
+      float *dst = grad_accum_.data() + s.grad_offset;
+      for (size_t i = 0; i < nelem; ++i) dst[i] += grad_data[i] * scale;
+      return;
+    }
+    throw std::invalid_argument("MetalVisualSearchTrainer::add_param_grad unknown slot " + name);
+  }
+
+  float scale_and_commit_last_bwd(float scale, float max_norm) override {
+    double sq = 0.0;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *gp = last_bwd_grads_.data() + s.grad_offset;
+      double lsq = 0.0;
+      for (size_t i = 0; i < s.nelem; ++i) {
+        const double gi = static_cast<double>(gp[i]) * scale;
+        lsq += gi * gi;
+      }
+      sq += lsq;
+    }
+    const float norm = static_cast<float>(std::sqrt(sq));
+    const float gscale = (max_norm > 0.0f && norm > max_norm) ? (max_norm / (norm + 1e-6f)) : 1.0f;
+    const float tot_scale = scale * gscale;
+    for (size_t sidx : layout_.trainable_slot_indices) {
+      if (slot_frozen_[sidx] != 0) continue;
+      const auto &s = layout_.slots[sidx];
+      const float *src = last_bwd_grads_.data() + s.grad_offset;
+      float *dst = grad_accum_.data() + s.grad_offset;
+      for (size_t i = 0; i < s.nelem; ++i) dst[i] += src[i] * tot_scale;
+    }
+    return norm;
+  }
+
+  float step_adam_from_accum(float lr, int adam_step) override {
+    float *gdst = b_grads_.f32();
+    std::copy_n(grad_accum_.data(), layout_.total_grad_floats, gdst);
+    double sq = 0.0;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (!s.trainable) continue;
+      if (slot_frozen_[sidx] != 0) {
+        std::fill_n(gdst + s.grad_offset, s.nelem, 0.0f);
+      } else {
+        for (size_t i = 0; i < s.nelem; ++i) {
+          const double g = gdst[s.grad_offset + i];
+          sq += g * g;
+        }
+      }
+    }
+    const float norm = static_cast<float>(std::sqrt(sq));
+
+    struct OptPC {
+      uint32_t mode, B, n_tr_slots, sens_stride, total_grad_floats, num_norm_wg;
+      float lr, grad_clip, inv_bc1, inv_bc2;
+    };
+    const uint32_t n_tr = static_cast<uint32_t>(layout_.trainable_slot_indices.size());
+    const uint32_t tg = static_cast<uint32_t>(layout_.total_grad_floats);
+    const uint32_t n_nwg = std::min(256u, (tg + 255u) / 256u);
+    const float inv_bc1 = 1.0f / (1.0f - std::pow(0.9f, static_cast<float>(adam_step)));
+    const float inv_bc2 = 1.0f / (1.0f - std::pow(0.999f, static_cast<float>(adam_step)));
+    OptPC opc{1u, 1u, n_tr, sens_stride_, tg, n_nwg, lr, cfg_.grad_clip, inv_bc1, inv_bc2};
+
+    mtl_detail::with_arp([&]() {
+      auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::step_adam_from_accum");
+      mtl_detail::encode_dispatch<7>(
+          enc, ctx_.pipes->p_opt,
+          {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+          opc, n_nwg, 256u);
+      opc.mode = 2u;
+      mtl_detail::encode_dispatch<7>(
+          enc, ctx_.pipes->p_opt,
+          {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+          opc, 1u, 256u);
+      opc.mode = 3u;
+      mtl_detail::encode_dispatch<7>(
+          enc, ctx_.pipes->p_opt,
+          {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+          opc, (tg + 255u) / 256u, 256u);
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::step_adam_from_accum");
+    });
+    return norm;
+  }
+
+  std::map<std::string, std::vector<float>> get_accum_grads() const override {
+    std::map<std::string, std::vector<float>> out;
+    for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+      const auto &s = layout_.slots[sidx];
+      if (!s.trainable || slot_frozen_[sidx] != 0) {
+        out[s.name] = std::vector<float>(s.nelem, 0.0f);
+      } else {
+        std::vector<float> g(s.nelem);
+        std::copy_n(grad_accum_.data() + s.grad_offset, s.nelem, g.data());
+        out[s.name] = std::move(g);
+      }
+    }
+    return out;
   }
 
   void set_params(const std::map<std::string, std::vector<float>> &pdict) override {
@@ -1074,6 +1195,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     upload_eps_conn(B, NN, eps_conn);
 
     const size_t patch_elems = static_cast<size_t>(cfg_.patch_size) * cfg_.patch_size * 3u;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
     std::vector<float> vis_prev(static_cast<size_t>(B) * GG, 0.0f);
     std::vector<float> vis_now(static_cast<size_t>(B) * GG, 0.0f);
     for (int f = 0; f < F; ++f) {
@@ -1084,8 +1206,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
           cfg_, per_in_stride_, images, B, task_ids,
           is_blank ? nullptr : scanpaths, search_t, n_fix, cue, is_blank,
           vis_prev, vis_now,
-          b_ep_f_all_.f32() + static_cast<size_t>(f) * B * 12u,
-          b_patches_all_.f32() + static_cast<size_t>(f) * B * patch_elems,
+          b_ep_f_all_.f32() + static_cast<size_t>(f) * B_fov * 12u,
+          b_patches_all_.f32() + static_cast<size_t>(f) * B_fov * patch_elems,
           b_per_in_all_.f32() + static_cast<size_t>(f) * B * per_in_stride_);
     }
 
@@ -1127,6 +1249,317 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     return {logits, kl_val};
   }
 
+  SegmentOutputs forward_segments(
+      const float *images_nb, int n_img, int B, int F,
+      const int32_t *seg_img_idx, const float *seg_pos_fb2,
+      const int32_t *seg_task_ids_fb, const float *seg_vis_fbg,
+      const float *seg_cue_scale_f, const int32_t *seg_K_f,
+      const float *eps_conn_bnn, const float *cort_noise_tbnd,
+      bool want_traces) override {
+    const int N = cfg_.n_regions, H = cfg_.n_heads, D = cfg_.d_model;
+    const int max_lag = graph_.max_lag, NN = N * N;
+    const int GG = cfg_.periph_grid * cfg_.periph_grid;
+    const int act_id = cfg_.action_mode_id();
+    const int sacc_out_dim = (act_id == 2) ? GG : 2;
+    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3;
+    const size_t patch_elems = static_cast<size_t>(cfg_.patch_size) * cfg_.patch_size * 3u;
+    const size_t y_bnd = static_cast<size_t>(N) * D;
+
+    std::vector<int> k_offs(static_cast<size_t>(F) + 1u, 0);
+    int max_K = 1;
+    for (int f = 0; f < F; ++f) {
+      const int kf = seg_K_f ? seg_K_f[f] : cfg_.steps_per_token;
+      k_offs[f + 1] = k_offs[f] + kf;
+      if (kf > max_K) max_K = kf;
+    }
+    const int T_tot = k_offs[F];
+
+    cached_segs_.n_img = n_img;
+    cached_segs_.B = B;
+    cached_segs_.F = F;
+    cached_segs_.max_K = max_K;
+    cached_segs_.T_tot = T_tot;
+    if (n_img > 0 && images_nb) {
+      cached_segs_.images_nb.assign(images_nb, images_nb + static_cast<size_t>(n_img) * img_elems);
+    } else {
+      cached_segs_.images_nb.clear();
+    }
+    cached_segs_.seg_img_idx.assign(seg_img_idx, seg_img_idx + static_cast<size_t>(F) * B);
+    cached_segs_.seg_pos_fb2.assign(seg_pos_fb2, seg_pos_fb2 + static_cast<size_t>(F) * B * 2u);
+    cached_segs_.seg_task_ids_fb.assign(seg_task_ids_fb, seg_task_ids_fb + static_cast<size_t>(F) * B);
+    cached_segs_.seg_vis_fbg.assign(seg_vis_fbg, seg_vis_fbg + static_cast<size_t>(F) * B * GG);
+    cached_segs_.seg_cue_scale_f.assign(seg_cue_scale_f, seg_cue_scale_f + F);
+    cached_segs_.seg_K_f.resize(F);
+    for (int f = 0; f < F; ++f) cached_segs_.seg_K_f[f] = seg_K_f ? seg_K_f[f] : cfg_.steps_per_token;
+    cached_segs_.k_offs = std::move(k_offs);
+    if (eps_conn_bnn) {
+      cached_segs_.eps_conn_bnn.assign(eps_conn_bnn, eps_conn_bnn + static_cast<size_t>(B) * NN);
+    } else {
+      cached_segs_.eps_conn_bnn.clear();
+    }
+    const bool has_noise = (cort_noise_tbnd != nullptr);
+    if (has_noise) {
+      cached_segs_.cort_noise_tbnd.assign(
+          cort_noise_tbnd, cort_noise_tbnd + static_cast<size_t>(T_tot) * B * y_bnd);
+    } else {
+      cached_segs_.cort_noise_tbnd.clear();
+    }
+    cached_segs_.valid = true;
+
+    ensure_workspace_ext(B, F, max_K, T_tot, /*need_bwd=*/false, want_traces, has_noise);
+    upload_eps_conn(B, NN, eps_conn_bnn);
+    if (has_noise && T_tot > 0) {
+      std::copy_n(cached_segs_.cort_noise_tbnd.data(), cached_segs_.cort_noise_tbnd.size(),
+                  b_cort_wk_.f32() + off_noise_);
+    }
+
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const float *imgs_ptr = cached_segs_.images_nb.empty() ? nullptr : cached_segs_.images_nb.data();
+    for (int f = 0; f < F; ++f) {
+      vsearch_host::prepare_segment_inputs(
+          cfg_, per_in_stride_, imgs_ptr, seg_img_idx + static_cast<size_t>(f) * B, B,
+          seg_task_ids_fb + static_cast<size_t>(f) * B,
+          seg_pos_fb2 + static_cast<size_t>(f) * B * 2u,
+          seg_vis_fbg + static_cast<size_t>(f) * B * GG,
+          seg_cue_scale_f[f],
+          b_ep_f_all_.f32() + static_cast<size_t>(f) * B_fov * 12u,
+          b_patches_all_.f32() + static_cast<size_t>(f) * B_fov * patch_elems,
+          b_per_in_all_.f32() + static_cast<size_t>(f) * B * per_in_stride_);
+    }
+
+    const uint32_t mcur_words = static_cast<uint32_t>(static_cast<size_t>(B) * N * H * cfg_.d_k * cfg_.d_v);
+    const uint32_t ytl_words = static_cast<uint32_t>((static_cast<size_t>(max_lag) + T_tot) * B * y_bnd);
+    mtl_detail::with_arp([&]() {
+      auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::forward_segments");
+      dispatch_conn_fwd(enc, B);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_mcur_, mcur_words);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_ytl_, ytl_words);
+      for (int f = 0; f < F; ++f) {
+        dispatch_sensory_fwd(enc, f, B);
+        const int Kf = cached_segs_.seg_K_f[f];
+        const int t0_step = cached_segs_.k_offs[f];
+        for (int ks = 0; ks < Kf; ++ks) {
+          const uint32_t s_base = static_cast<uint32_t>(t0_step + ks) * static_cast<uint32_t>(B) * N * H;
+          dispatch_cort_fwd_step(
+              enc, B, f, ks, t0_step + ks, false, false,
+              has_noise, want_traces, want_traces, s_base);
+        }
+      }
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::forward_segments");
+    });
+
+    SegmentOutputs out;
+    out.logits.assign(static_cast<size_t>(F) * B * cfg_.n_classes, 0.0f);
+    out.sacc.assign(static_cast<size_t>(F) * B * sacc_out_dim, 0.0f);
+    out.values.assign(static_cast<size_t>(F) * B, 0.0f);
+    out.kl = compute_kl_readback(NN);
+
+    const float *ytl_ptr = b_ytl_.f32();
+    const float *params_ptr = b_params_.f32();
+    for (int f = 0; f < F; ++f) {
+      const int t_end = max_lag + cached_segs_.k_offs[f + 1] - 1;
+      const float *yf = ytl_ptr + static_cast<size_t>(t_end) * B * y_bnd;
+      for (int b = 0; b < B; ++b) {
+        const size_t fb = static_cast<size_t>(f) * B + b;
+        vsearch_host::readouts_fwd(
+            cfg_, params_ptr, ro_off_, yf + static_cast<size_t>(b) * y_bnd,
+            out.logits.data() + fb * cfg_.n_classes,
+            out.sacc.data() + fb * sacc_out_dim,
+            out.values.data() + fb, true, true, true);
+      }
+    }
+
+    if (want_traces && T_tot > 0) {
+      const size_t tr_cnt = static_cast<size_t>(T_tot) * B * y_bnd;
+      out.x_tr.assign(b_cort_wk_.f32() + off_xtr_dxtr_, b_cort_wk_.f32() + off_xtr_dxtr_ + tr_cnt);
+      out.y_tr.assign(
+          ytl_ptr + static_cast<size_t>(max_lag) * B * y_bnd,
+          ytl_ptr + (static_cast<size_t>(max_lag) + T_tot) * B * y_bnd);
+      out.surp_tr.assign(b_ds_s_.f32(), b_ds_s_.f32() + static_cast<size_t>(T_tot) * B * N * H);
+    }
+    return out;
+  }
+
+  void backward_segments(
+      const float *d_logits_fbc, const float *d_sacc_fba, const float *d_values_fb,
+      const float *dx_tr_tbnd, const float *dy_tr_tbnd, const float *dsurp_tr_tbnh,
+      float kl_weight, std::map<std::string, std::vector<float>> *out_grads) override {
+    if (!cached_segs_.valid) {
+      throw std::runtime_error("MetalVisualSearchTrainer::backward_segments called before forward_segments");
+    }
+    const int B = cached_segs_.B, F = cached_segs_.F, max_K = cached_segs_.max_K, T_tot = cached_segs_.T_tot;
+    const int N = cfg_.n_regions, H = cfg_.n_heads, D = cfg_.d_model;
+    const int max_lag = graph_.max_lag, NN = N * N;
+    const int GG = cfg_.periph_grid * cfg_.periph_grid;
+    const int sacc_out_dim = (cfg_.action_mode == "grid64") ? GG : 2;
+    const size_t patch_elems = static_cast<size_t>(cfg_.patch_size) * cfg_.patch_size * 3u;
+    const size_t y_bnd = static_cast<size_t>(B) * N * D;
+    const bool has_noise = !cached_segs_.cort_noise_tbnd.empty();
+    const bool has_dx_tr = (dx_tr_tbnd != nullptr);
+    const bool has_dy_tr = (dy_tr_tbnd != nullptr);
+    const bool has_ds_tr = (dsurp_tr_tbnh != nullptr);
+
+    ensure_workspace_ext(B, F, max_K, T_tot, /*need_bwd=*/true, has_dx_tr || has_dy_tr, has_noise);
+    upload_eps_conn(B, NN, cached_segs_.eps_conn_bnn.empty() ? nullptr : cached_segs_.eps_conn_bnn.data());
+    if (has_noise && T_tot > 0) {
+      std::copy_n(cached_segs_.cort_noise_tbnd.data(), cached_segs_.cort_noise_tbnd.size(),
+                  b_cort_wk_.f32() + off_noise_);
+    }
+    if (has_dx_tr && T_tot > 0) {
+      std::copy_n(dx_tr_tbnd, static_cast<size_t>(T_tot) * y_bnd, b_cort_wk_.f32() + off_xtr_dxtr_);
+    }
+    if (has_dy_tr && T_tot > 0) {
+      std::copy_n(dy_tr_tbnd, static_cast<size_t>(T_tot) * y_bnd, b_cort_wk_.f32() + off_dytr_);
+    }
+
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
+    const float *imgs_ptr = cached_segs_.images_nb.empty() ? nullptr : cached_segs_.images_nb.data();
+    for (int f = 0; f < F; ++f) {
+      vsearch_host::prepare_segment_inputs(
+          cfg_, per_in_stride_, imgs_ptr,
+          cached_segs_.seg_img_idx.data() + static_cast<size_t>(f) * B, B,
+          cached_segs_.seg_task_ids_fb.data() + static_cast<size_t>(f) * B,
+          cached_segs_.seg_pos_fb2.data() + static_cast<size_t>(f) * B * 2u,
+          cached_segs_.seg_vis_fbg.data() + static_cast<size_t>(f) * B * GG,
+          cached_segs_.seg_cue_scale_f[f],
+          b_ep_f_all_.f32() + static_cast<size_t>(f) * B_fov * 12u,
+          b_patches_all_.f32() + static_cast<size_t>(f) * B_fov * patch_elems,
+          b_per_in_all_.f32() + static_cast<size_t>(f) * B * per_in_stride_);
+    }
+
+    const uint32_t mcur_words = static_cast<uint32_t>(static_cast<size_t>(B) * N * H * cfg_.d_k * cfg_.d_v);
+    const uint32_t ytl_words = static_cast<uint32_t>((static_cast<size_t>(max_lag) + T_tot) * y_bnd);
+    mtl_detail::with_arp([&]() {
+      auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::backward_segments(fwd)");
+      dispatch_conn_fwd(enc, B);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_mcur_, mcur_words);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_ytl_, ytl_words);
+      for (int f = 0; f < F; ++f) {
+        dispatch_sensory_fwd(enc, f, B);
+        const int Kf = cached_segs_.seg_K_f[f];
+        const int t0_step = cached_segs_.k_offs[f];
+        for (int ks = 0; ks < Kf; ++ks) {
+          dispatch_cort_fwd_step(
+              enc, B, f, ks, t0_step + ks, false, (f > 0 && ks == 0),
+              has_noise, false, false, 0u);
+        }
+      }
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::backward_segments(fwd)");
+    });
+
+    const float *ytl_ptr = b_ytl_.f32();
+    const float *params_ptr = b_params_.f32();
+    float *dy_seeds_ptr = b_dy_seeds_.f32();
+    std::fill_n(dy_seeds_ptr, static_cast<size_t>(F) * y_bnd, 0.0f);
+    float *ro_grads_ptr = b_ro_grads_.f32();
+    std::fill_n(ro_grads_ptr, layout_.total_grad_floats - ro_off_.goff_haw, 0.0f);
+
+    const bool has_lo = (d_logits_fbc != nullptr);
+    const bool has_so = (d_sacc_fba != nullptr);
+    const bool has_vo = (d_values_fb != nullptr);
+    if (has_lo || has_so || has_vo) {
+      for (int f = F - 1; f >= 0; --f) {
+        const int t_end = max_lag + cached_segs_.k_offs[f + 1] - 1;
+        const float *yf = ytl_ptr + static_cast<size_t>(t_end) * y_bnd;
+        float *dy_b = dy_seeds_ptr + static_cast<size_t>(f) * y_bnd;
+        for (int b = 0; b < B; ++b) {
+          const size_t fb = static_cast<size_t>(f) * B + b;
+          vsearch_host::readouts_bwd_acc(
+              cfg_, params_ptr, ro_off_, yf + static_cast<size_t>(b) * N * D,
+              has_lo ? (d_logits_fbc + fb * cfg_.n_classes) : nullptr,
+              has_so ? (d_sacc_fba + fb * sacc_out_dim) : nullptr,
+              has_vo ? (d_values_fb + fb) : nullptr,
+              has_lo, has_so, has_vo, ro_grads_ptr,
+              dy_b + static_cast<size_t>(b) * N * D);
+        }
+      }
+    }
+
+    mtl_detail::with_arp([&]() {
+      auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::backward_segments(bwd)");
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_grads_, static_cast<uint32_t>(layout_.total_grad_floats));
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_sens_bg_, static_cast<uint32_t>(B_fov) * sens_stride_);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_dcep_, static_cast<uint32_t>(B) * N * N);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_dx_tl_, static_cast<uint32_t>(T_tot) * B * N * D);
+      mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_dm_cur_, static_cast<uint32_t>(B) * N * H * cfg_.d_k * cfg_.d_v);
+
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+    });
+
+    for (int f = F - 1; f >= 0; --f) {
+      const int Kf = cached_segs_.seg_K_f[f];
+      const int t0_step = cached_segs_.k_offs[f];
+      if (has_ds_tr && Kf > 0) {
+        std::copy_n(dsurp_tr_tbnh + static_cast<size_t>(t0_step) * B * N * H,
+                    static_cast<size_t>(Kf) * B * N * H, b_ds_s_.f32());
+      }
+      mtl_detail::with_arp([&]() {
+        auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::backward_segments(seg)");
+        dispatch_sensory_fwd(enc, f, B);
+        dispatch_cort_bwd_segment(
+            enc, B, f, Kf, t0_step, T_tot, has_noise, has_dx_tr, has_dy_tr, has_ds_tr);
+        dispatch_sensory_bwd(enc, f, B);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::backward_segments(seg)");
+      });
+    }
+
+    mtl_detail::with_arp([&]() {
+      auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::backward_segments(opt)");
+      dispatch_conn_bwd(enc, B, kl_weight, /*kl_preweighted=*/true);
+
+      const size_t ro_head1_end = layout_.get("head_value_b").grad_offset + layout_.get("head_value_b").nelem;
+      const uint32_t ro_head1_cnt = static_cast<uint32_t>(ro_head1_end - ro_off_.goff_haw);
+      mtl_detail::encode_copy_words(enc, *ctx_.pipes, b_ro_grads_, 0u, b_grads_, ro_off_.goff_haw, ro_head1_cnt);
+      if (ro_off_.goff_hpw != 0xFFFFFFFFu) {
+        const uint32_t pr_cnt = static_cast<uint32_t>(layout_.total_grad_floats - ro_off_.goff_hpw);
+        mtl_detail::encode_copy_words(enc, *ctx_.pipes, b_ro_grads_, ro_off_.goff_hpw - ro_off_.goff_haw,
+                                      b_grads_, ro_off_.goff_hpw, pr_cnt);
+      }
+
+      struct OptPC {
+        uint32_t mode, B, n_tr_slots, sens_stride, total_grad_floats, num_norm_wg;
+        float lr, grad_clip, inv_bc1, inv_bc2;
+      };
+      const uint32_t n_tr = static_cast<uint32_t>(layout_.trainable_slot_indices.size());
+      const uint32_t tg = static_cast<uint32_t>(layout_.total_grad_floats);
+      const uint32_t n_nwg = std::min(256u, (tg + 255u) / 256u);
+      OptPC opc{0u, static_cast<uint32_t>(B_fov), n_tr, sens_stride_, tg, n_nwg, 0.0f, cfg_.grad_clip, 1.0f, 1.0f};
+      mtl_detail::encode_dispatch<7>(
+          enc, ctx_.pipes->p_opt,
+          {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+          opc, (sens_stride_ + 255u) / 256u, 256u);
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::backward_segments(opt)");
+    });
+
+    const float *gflat = b_grads_.f32();
+    std::copy_n(gflat, layout_.total_grad_floats, last_bwd_grads_.data());
+    if (out_grads) {
+      for (const auto &s : layout_.slots) {
+        if (!s.trainable) {
+          (*out_grads)[s.name] = std::vector<float>(s.nelem, 0.0f);
+        } else {
+          std::vector<float> gv(s.nelem);
+          std::copy_n(gflat + s.grad_offset, s.nelem, gv.data());
+          (*out_grads)[s.name] = std::move(gv);
+        }
+      }
+    }
+  }
+
   void passive_loss_and_grads(
       const float *images, int B, const int32_t *task_ids, const int32_t *labels,
       const float *scanpaths, int n_fix, const float *eps_conn, float kl_scale,
@@ -1159,11 +1592,21 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     return vsearch_host::run_passive_stage_loop(
         cfg_, steps, batch_size, n_objects, search_mode, peak_lr, end_lr,
         warmup_steps, decay_steps, log_every, seed,
-        [&](const float *images, const int32_t *task_ids, const int32_t *labels,
+        [&, noise_rng = std::mt19937_64(seed ^ 0x9E3779B97F4A7C15ULL)](
+            const float *images, const int32_t *task_ids, const int32_t *labels,
             const float *scanpaths, int n_fix, const float *eps_conn,
-            float kl_scale, float lr, int adam_step, float *aux) {
+            float kl_scale, float lr, int adam_step, float *aux) mutable {
+          const float *noise_ptr = nullptr;
+          if (cfg_.cortical_noise_std > 0.0f) {
+            const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
+            const size_t n_cnt = static_cast<size_t>(F) * cfg_.steps_per_token * batch_size * cfg_.n_regions * cfg_.d_model;
+            h_stage_noise_.resize(n_cnt);
+            std::normal_distribution<float> n01(0.0f, cfg_.cortical_noise_std);
+            for (size_t i = 0; i < n_cnt; ++i) h_stage_noise_[i] = n01(noise_rng);
+            noise_ptr = h_stage_noise_.data();
+          }
           run_passive_step_impl(images, batch_size, task_ids, labels, scanpaths, n_fix,
-                                eps_conn, kl_scale, true, lr, adam_step, aux, nullptr);
+                                eps_conn, kl_scale, true, lr, adam_step, aux, nullptr, noise_ptr);
         });
   }
 
@@ -1176,12 +1619,22 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     return vsearch_host::run_active_stage_loop(
         cfg_, steps, batch_size, n_saccades, curriculum, search_mode, peak_lr, end_lr,
         warmup_steps, decay_steps, log_every, seed,
-        [&](const float *images, const int32_t *task_ids, const int32_t *labels,
+        [&, noise_rng = std::mt19937_64(seed ^ 0xBF58476D1CE4E5B9ULL)](
+            const float *images, const int32_t *task_ids, const int32_t *labels,
             const float *eps_conn, const float *eps_act, float kl_scale,
-            float min_lstd, float lr, int adam_step, float *aux) {
+            float min_lstd, float lr, int adam_step, float *aux) mutable {
+          const float *noise_ptr = nullptr;
+          if (cfg_.cortical_noise_std > 0.0f) {
+            const int F = (n_saccades + 1) + (cfg_.transient_precue ? 1 : 0);
+            const size_t n_cnt = static_cast<size_t>(F) * cfg_.steps_per_token * batch_size * cfg_.n_regions * cfg_.d_model;
+            h_stage_noise_.resize(n_cnt);
+            std::normal_distribution<float> n01(0.0f, cfg_.cortical_noise_std);
+            for (size_t i = 0; i < n_cnt; ++i) h_stage_noise_[i] = n01(noise_rng);
+            noise_ptr = h_stage_noise_.data();
+          }
           run_active_step_impl(images, batch_size, task_ids, labels, n_saccades,
                                eps_conn, eps_act, kl_scale, min_lstd, false,
-                               true, lr, adam_step, aux, nullptr);
+                               true, lr, adam_step, aux, nullptr, noise_ptr);
         });
   }
 
@@ -1268,12 +1721,29 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     sens_stride_ = sb_cur;
   }
 
+  void upload_graph_f() {
+    const int N = cfg_.n_regions, NN = N * N;
+    std::vector<float> gf(static_cast<size_t>(6) * NN);
+    std::copy_n(graph_.c_anat_masked.data(), NN, gf.data() + 0u * NN);
+    std::copy_n(graph_.m_new.data(),         NN, gf.data() + 1u * NN);
+    std::copy_n(graph_.active_mask.data(),   NN, gf.data() + 2u * NN);
+    std::copy_n(graph_.mu0.data(),           NN, gf.data() + 3u * NN);
+    std::copy_n(graph_.inv_var0.data(),      NN, gf.data() + 4u * NN);
+    std::copy_n(graph_.log_var0.data(),      NN, gf.data() + 5u * NN);
+    if (!b_graph_f_.buf) {
+      mtl_detail::with_arp([&]() { b_graph_f_.create(ctx_.dev, gf.size() * sizeof(float)); });
+    }
+    b_graph_f_.upload(gf.data(), gf.size() * sizeof(float));
+  }
+
   void init_gpu_static_buffers(const float *A_hdk, const float *lam_n, const float *leak_n) {
     const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k;
     const int NN = N * N;
 
     mtl_detail::with_arp([&]() {
       b_dummy_.create(ctx_.dev, 64u, true);
+      b_ds_s_.create(ctx_.dev, 64u, true);
+      b_sens_bg_.create(ctx_.dev, 64u, true);
       b_params_.create(ctx_.dev, layout_.total_param_floats * sizeof(float), true);
       b_grads_.create(ctx_.dev, layout_.total_grad_floats * sizeof(float), true);
       b_madam_.create(ctx_.dev, layout_.total_grad_floats * sizeof(float), true);
@@ -1281,15 +1751,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       b_norm_part_.create(ctx_.dev, 260u * sizeof(float), true);
       b_ro_grads_.create(ctx_.dev, std::max<size_t>(16u, layout_.total_grad_floats - ro_off_.goff_haw) * sizeof(float), true);
 
-      std::vector<float> gf(static_cast<size_t>(6) * NN);
-      std::copy_n(graph_.c_anat_masked.data(), NN, gf.data() + 0u * NN);
-      std::copy_n(graph_.m_new.data(),         NN, gf.data() + 1u * NN);
-      std::copy_n(graph_.active_mask.data(),   NN, gf.data() + 2u * NN);
-      std::copy_n(graph_.mu0.data(),           NN, gf.data() + 3u * NN);
-      std::copy_n(graph_.inv_var0.data(),      NN, gf.data() + 4u * NN);
-      std::copy_n(graph_.log_var0.data(),      NN, gf.data() + 5u * NN);
-      b_graph_f_.create(ctx_.dev, gf.size() * sizeof(float));
-      b_graph_f_.upload(gf.data(), gf.size() * sizeof(float));
+      upload_graph_f();
 
       b_kl_vec_.create(ctx_.dev, NN * sizeof(float), true);
       b_ah_.create(ctx_.dev, static_cast<size_t>(H) * dk * dk * sizeof(float));
@@ -1317,28 +1779,44 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
   }
 
   void ensure_workspace(int B, int F, bool need_bwd) {
-    if (B == alloc_B_ && F <= alloc_F_ && (!need_bwd || alloc_bwd_)) return;
+    ensure_workspace_ext(B, F, cfg_.steps_per_token, F * cfg_.steps_per_token,
+                         need_bwd, false, cfg_.cortical_noise_std > 0.0f);
+  }
+
+  void ensure_workspace_ext(int B, int F, int K, int T_tot_in, bool need_bwd,
+                            bool need_traces, bool need_noise) {
+    const int eff_T = std::max(1, T_tot_in);
+    const int eff_K = std::max(1, K);
+    if (B == alloc_B_ && F <= alloc_F_ && eff_K <= alloc_K_ && eff_T <= alloc_T_tot_ &&
+        (!need_bwd || alloc_bwd_) && (!need_traces || alloc_traces_) && (!need_noise || alloc_noise_)) {
+      return;
+    }
     alloc_B_ = B;
     alloc_F_ = std::max(alloc_F_, F);
+    alloc_K_ = std::max(alloc_K_, eff_K);
+    alloc_T_tot_ = std::max(alloc_T_tot_, eff_T);
     alloc_bwd_ = alloc_bwd_ || need_bwd;
+    alloc_traces_ = alloc_traces_ || need_traces;
+    alloc_noise_ = alloc_noise_ || need_noise;
 
     const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v, D = cfg_.d_model;
-    const int NN = N * N, K = cfg_.steps_per_token, max_lag = graph_.max_lag;
+    const int NN = N * N, K_max = alloc_K_, max_lag = graph_.max_lag;
     const int P = cfg_.patch_size, P2 = P / 2, HW2 = P2 * P2;
     const int c1 = cfg_.fovea_c1, c2 = cfg_.fovea_c2;
     const int G = cfg_.periph_grid, GG = G * G;
     const int cp_in = cfg_.use_periph_radial ? 17 : 15;
     const int pc = cfg_.periph_channels, nb = cfg_.bilateral_mode ? 2 : 1;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
 
     per_in_stride_ = static_cast<uint32_t>(nb * GG * (cp_in + 1));
     fov_stride_ = static_cast<uint32_t>(6 * c2 + HW2 * c2 + 2 * D + 1);
-    per_work_stride_ = static_cast<uint32_t>(D + nb * (GG * pc + 4 * pc + 2 * D + 1));
+    per_work_stride_ = static_cast<uint32_t>(2 * D + nb * (GG * pc + 4 * pc + 2 * D + 1));
 
-    const size_t T_tot = static_cast<size_t>(alloc_F_) * K;
-    const size_t patch_fix = static_cast<size_t>(B) * P * P * 3;
-    const size_t c1_cnt = static_cast<size_t>(B) * P * P * c1;
-    const size_t mp_cnt = static_cast<size_t>(B) * HW2 * c1;
-    const size_t c2_cnt = static_cast<size_t>(B) * HW2 * c2;
+    const size_t T_tot = static_cast<size_t>(alloc_T_tot_);
+    const size_t patch_fix = static_cast<size_t>(B_fov) * P * P * 3;
+    const size_t c1_cnt = static_cast<size_t>(B_fov) * P * P * c1;
+    const size_t mp_cnt = static_cast<size_t>(B_fov) * HW2 * c1;
+    const size_t c2_cnt = static_cast<size_t>(B_fov) * HW2 * c2;
 
     mtl_detail::with_arp([&]() {
       b_eps_conn_.create(ctx_.dev, static_cast<size_t>(B) * NN * sizeof(float));
@@ -1346,7 +1824,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       b_zconn_.create(ctx_.dev, static_cast<size_t>(B) * NN * sizeof(float));
       b_dcep_.create(ctx_.dev, static_cast<size_t>(B) * NN * sizeof(float));
 
-      b_ep_f_all_.create(ctx_.dev, static_cast<size_t>(alloc_F_) * B * 12u * sizeof(float));
+      b_ep_f_all_.create(ctx_.dev, static_cast<size_t>(alloc_F_) * B_fov * 12u * sizeof(float));
       b_patches_all_.create(ctx_.dev, static_cast<size_t>(alloc_F_) * patch_fix * sizeof(float));
       b_per_in_all_.create(ctx_.dev, static_cast<size_t>(alloc_F_) * B * per_in_stride_ * sizeof(float));
 
@@ -1354,24 +1832,28 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       b_mp_y_.create(ctx_.dev, mp_cnt * sizeof(float));
       b_mp_win_.create(ctx_.dev, mp_cnt * sizeof(uint32_t));
       b_c2_y_.create(ctx_.dev, c2_cnt * sizeof(float));
-      b_fov_wk_.create(ctx_.dev, static_cast<size_t>(B) * fov_stride_ * sizeof(float));
-      b_fov_out_.create(ctx_.dev, static_cast<size_t>(B) * D * sizeof(float));
+      b_fov_wk_.create(ctx_.dev, static_cast<size_t>(B_fov) * fov_stride_ * sizeof(float));
+      b_fov_out_.create(ctx_.dev, static_cast<size_t>(B_fov) * D * sizeof(float));
       b_per_wk_.create(ctx_.dev, static_cast<size_t>(B) * per_work_stride_ * sizeof(float));
       b_core_in_.create(ctx_.dev, static_cast<size_t>(B) * N * D * sizeof(float));
+
+      const size_t ds_s_cnt = std::max<size_t>(
+          16u, std::max(static_cast<size_t>(2 * K_max), T_tot) * static_cast<size_t>(B) * N * H);
+      b_ds_s_.create(ctx_.dev, ds_s_cnt * sizeof(float));
 
       if (alloc_bwd_) {
         b_dc2_y_.create(ctx_.dev, c2_cnt * sizeof(float));
         b_dmp_y_.create(ctx_.dev, mp_cnt * sizeof(float));
         b_dc1_y_.create(ctx_.dev, c1_cnt * sizeof(float));
         b_conv_scr_.create(ctx_.dev, std::max(c1_cnt, c2_cnt) * sizeof(float));
-        b_dgain_b_.create(ctx_.dev, static_cast<size_t>(B) * c2 * sizeof(float));
-        b_sens_bg_.create(ctx_.dev, static_cast<size_t>(B) * sens_stride_ * sizeof(float));
+        b_dgain_b_.create(ctx_.dev, static_cast<size_t>(B_fov) * c2 * sizeof(float));
+        b_sens_bg_.create(ctx_.dev, static_cast<size_t>(B_fov) * sens_stride_ * sizeof(float));
         b_d_core_in_.create(ctx_.dev, static_cast<size_t>(B) * N * D * sizeof(float));
         b_dx_tl_.create(ctx_.dev, T_tot * B * N * D * sizeof(float));
         b_dy_seeds_.create(ctx_.dev, static_cast<size_t>(alloc_F_) * B * N * D * sizeof(float));
         b_dm_cur_.create(ctx_.dev, static_cast<size_t>(B) * N * H * dk * dv * sizeof(float));
         b_m_ckpts_.create(ctx_.dev, static_cast<size_t>(std::max(1, alloc_F_ - 1)) * B * N * H * dk * dv * sizeof(float));
-        b_m_fix_.create(ctx_.dev, static_cast<size_t>(K + 1) * B * N * H * dk * dv * sizeof(float));
+        b_m_fix_.create(ctx_.dev, static_cast<size_t>(K_max + 1) * B * N * H * dk * dv * sizeof(float));
       } else {
         b_dc2_y_.create(ctx_.dev, 64u);
         b_dmp_y_.create(ctx_.dev, 64u);
@@ -1391,15 +1873,16 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       b_mcur_.create(ctx_.dev, static_cast<size_t>(B) * N * H * dk * dv * sizeof(float));
     });
 
-    const size_t kbn_d = static_cast<size_t>(alloc_bwd_ ? K : 1) * B * N * D;
-    const size_t kbnh_dk = static_cast<size_t>(alloc_bwd_ ? K : 1) * B * N * H * dk;
-    const size_t kbnh_dv = static_cast<size_t>(alloc_bwd_ ? K : 1) * B * N * H * dv;
-    const size_t kbnh = static_cast<size_t>(alloc_bwd_ ? K : 1) * B * N * H;
+    const size_t kbn_d = static_cast<size_t>(alloc_bwd_ ? K_max : 1) * B * N * D;
+    const size_t kbnh_dk = static_cast<size_t>(alloc_bwd_ ? K_max : 1) * B * N * H * dk;
+    const size_t kbnh_dv = static_cast<size_t>(alloc_bwd_ ? K_max : 1) * B * N * H * dv;
+    const size_t kbnh = static_cast<size_t>(alloc_bwd_ ? K_max : 1) * B * N * H;
     const size_t bn = static_cast<size_t>(B) * N;
+    const size_t tr_tbnd = T_tot * static_cast<size_t>(B) * N * D;
 
     nnz_in_ = static_cast<uint32_t>(graph_.in_srcs.size());
     nnz_out_ = static_cast<uint32_t>(graph_.out_dsts.size());
-    std::vector<uint32_t> cu(36u + (N + 1u + 2u * nnz_in_) + (N + 1u + 2u * nnz_out_), 0u);
+    std::vector<uint32_t> cu(38u + (N + 1u + 2u * nnz_in_) + (N + 1u + 2u * nnz_out_), 0u);
     cu[0] = off_wq_;  cu[1] = off_wk_;  cu[2] = off_wv_;  cu[3] = off_wy_;
     cu[4] = off_lng_; cu[5] = off_lnb_;
     cu[6] = goff_wq_; cu[7] = goff_wk_; cu[8] = goff_wv_; cu[9] = goff_wy_;
@@ -1433,8 +1916,16 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       cw(30, kbnh_dk);
       cw(31, kbnh_dv);
     }
-    cu[32] = 36u;
-    const uint32_t out_base = 36u + static_cast<uint32_t>(N + 1u + 2u * nnz_in_);
+    cw(34, N);
+    cw(35, alloc_noise_ ? tr_tbnd : 16u);
+    cw(36, alloc_traces_ ? tr_tbnd : 16u);
+    cw(37, (alloc_traces_ && alloc_bwd_) ? tr_tbnd : 16u);
+    off_lesion_ = cu[34];
+    off_noise_ = cu[35];
+    off_xtr_dxtr_ = cu[36];
+    off_dytr_ = cu[37];
+    cu[32] = 38u;
+    const uint32_t out_base = 38u + static_cast<uint32_t>(N + 1u + 2u * nnz_in_);
     cu[33] = out_base;
     for (int i = 0; i <= N; ++i) cu[cu[32] + i] = static_cast<uint32_t>(graph_.in_offsets[i]);
     for (uint32_t k = 0; k < nnz_in_; ++k) {
@@ -1451,6 +1942,9 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       b_cort_u_.upload(cu.data(), cu.size() * sizeof(uint32_t));
       b_cort_wk_.create(ctx_.dev, cur * sizeof(float));
     });
+    if (lesion_mask_.size() == static_cast<size_t>(N)) {
+      std::copy_n(lesion_mask_.data(), lesion_mask_.size(), b_cort_wk_.f32() + off_lesion_);
+    }
   }
 
   void upload_eps_conn(int B, int NN, const float *eps_conn) {
@@ -1474,14 +1968,16 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
         pc, (static_cast<uint32_t>(B) * NN + 63u) / 64u, 64u);
   }
 
-  void dispatch_conn_bwd(id<MTLComputeCommandEncoder> enc, int B, float kl_scale) {
+  void dispatch_conn_bwd(id<MTLComputeCommandEncoder> enc, int B, float kl_scale,
+                         bool kl_preweighted = false) {
     if (cfg_.freeze_conn) return;
     const uint32_t NN = static_cast<uint32_t>(cfg_.n_regions * cfg_.n_regions);
     struct PC {
       uint32_t mode, B, NN, freeze_conn, off_cmu, off_clv, goff_cmu, goff_clv;
       float coupling_g, kl_w;
     } pc{1u, static_cast<uint32_t>(B), NN, 0u,
-         off_cmu_, off_clv_, goff_cmu_, goff_clv_, cfg_.coupling_g, kl_scale * cfg_.kl_beta};
+         off_cmu_, off_clv_, goff_cmu_, goff_clv_, cfg_.coupling_g,
+         kl_preweighted ? kl_scale : (kl_scale * cfg_.kl_beta)};
     mtl_detail::encode_dispatch<8>(
         enc, ctx_.pipes->p_conn,
         {&b_params_, &b_graph_f_, &b_eps_conn_, &b_cep_, &b_zconn_, &b_dcep_, &b_grads_, &b_kl_vec_},
@@ -1496,30 +1992,32 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     const uint32_t GG = static_cast<uint32_t>(cfg_.periph_grid * cfg_.periph_grid);
     const uint32_t cp_in = cfg_.use_periph_radial ? 17u : 15u;
     const uint32_t pc_ch = static_cast<uint32_t>(cfg_.periph_channels);
-    const uint32_t pat_base = static_cast<uint32_t>(f * B) * P * P * 3u;
-    const size_t ep_byte_off = static_cast<size_t>(f) * B * 12u * sizeof(float);
+    const bool sym_motor = (cfg_.bilateral_mode && cfg_.symmetric_motor);
+    const uint32_t B_fov = sym_motor ? static_cast<uint32_t>(2 * B) : static_cast<uint32_t>(B);
+    const uint32_t pat_base = static_cast<uint32_t>(f) * B_fov * P * P * 3u;
+    const size_t ep_byte_off = static_cast<size_t>(f) * B_fov * 12u * sizeof(float);
     const size_t per_byte_off = static_cast<size_t>(f) * B * per_in_stride_ * sizeof(float);
 
     struct ConvPC {
       uint32_t mode, B, H, W, Ci, Co, has_gain, off_w, off_b, goff_w, goff_b, x_base, y_base, gain_base;
     };
-    ConvPC pc1{0u, static_cast<uint32_t>(B), P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
+    ConvPC pc1{0u, B_fov, P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
     mtl_detail::encode_dispatch<9>(
         enc, ctx_.pipes->p_conv,
         {&b_params_, &b_patches_all_, &b_c1_y_, &b_dummy_, &b_dc1_y_, &b_conv_scr_, &b_dummy_, &b_dummy_, &b_grads_},
-        pc1, (static_cast<uint32_t>(B) * P * P * c1 + 63u) / 64u, 64u);
+        pc1, (B_fov * P * P * c1 + 63u) / 64u, 64u);
 
-    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{0u, static_cast<uint32_t>(B), P, P, c1, 0u, 0u, 0u};
+    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{0u, B_fov, P, P, c1, 0u, 0u, 0u};
     mtl_detail::encode_dispatch<5>(
         enc, ctx_.pipes->p_mp,
         {&b_c1_y_, &b_mp_y_, &b_mp_win_, &b_dmp_y_, &b_dc1_y_},
-        mp, (static_cast<uint32_t>(B) * HW2 * c1 + 63u) / 64u, 64u);
+        mp, (B_fov * HW2 * c1 + 63u) / 64u, 64u);
 
     struct FovPC {
       uint32_t mode, B, HW2, P2, C2, D, use_td, fov_stride, sens_stride, n_tasks;
       uint32_t off_te, off_cfw, off_cfb, off_fow, off_fob, off_flng, off_flnb;
       uint32_t sgoff_fow, sgoff_fob, sgoff_flng, sgoff_flnb, sgoff_cfw, sgoff_cfb, sgoff_te;
-    } fpc{2u, static_cast<uint32_t>(B), HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
+    } fpc{2u, B_fov, HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
           fov_stride_, sens_stride_, static_cast<uint32_t>(cfg_.n_tasks),
           off_te_, off_cfw_, off_cfb_, off_fow_, off_fob_, off_flng_, off_flnb_,
           sgoff_fow_, sgoff_fob_, sgoff_flng_, sgoff_flnb_, sgoff_cfw_, sgoff_cfb_, sgoff_te_};
@@ -1528,32 +2026,34 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
           enc, ctx_.pipes->p_fov,
           {&b_params_, &b_ep_f_all_, &b_c2_y_, &b_fov_wk_, &b_fov_out_, &b_dc2_y_, &b_dummy_, &b_sens_bg_},
           {0u, ep_byte_off, 0u, 0u, 0u, 0u, 0u, 0u},
-          fpc, static_cast<uint32_t>(B), 64u);
+          fpc, B_fov, 64u);
     }
 
-    ConvPC pc2{0u, static_cast<uint32_t>(B), P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
+    ConvPC pc2{0u, B_fov, P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
                off_fc2w_, off_fc2b_, goff_fc2w_, goff_fc2b_, 0u, 0u, fov_stride_};
     mtl_detail::encode_dispatch<9>(
         enc, ctx_.pipes->p_conv,
         {&b_params_, &b_mp_y_, &b_c2_y_, &b_fov_wk_, &b_dc2_y_, &b_conv_scr_, &b_dmp_y_, &b_dgain_b_, &b_grads_},
-        pc2, (static_cast<uint32_t>(B) * HW2 * c2 + 63u) / 64u, 64u);
+        pc2, (B_fov * HW2 * c2 + 63u) / 64u, 64u);
 
     fpc.mode = 0u;
     mtl_detail::encode_dispatch<8>(
         enc, ctx_.pipes->p_fov,
         {&b_params_, &b_ep_f_all_, &b_c2_y_, &b_fov_wk_, &b_fov_out_, &b_dc2_y_, &b_dummy_, &b_sens_bg_},
         {0u, ep_byte_off, 0u, 0u, 0u, 0u, 0u, 0u},
-        fpc, static_cast<uint32_t>(B), 64u);
+        fpc, B_fov, 64u);
 
     struct PerPC {
-      uint32_t flags, B, N, D, GG, cp_in, pc_ch, f_idx, per_in_stride, per_work_stride, sens_stride;
+      uint32_t flags, B, N, D, GG, cp_in, pc_ch, n_tasks, per_in_stride, per_work_stride, sens_stride;
       uint32_t off_te, off_pew, off_peb, off_pcw, off_pcb, off_pow, off_pob, off_plng, off_plnb, off_cpw, off_cpb;
       uint32_t sgoff_pew, sgoff_pcw, sgoff_pow, sgoff_plng, sgoff_cpw, sgoff_te;
-    } ppc{(cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u),
-          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(f),
+      uint32_t roi_pack_r, roi_pack_l;
+    } ppc{(cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u) | (sym_motor ? 8u : 0u),
+          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(cfg_.n_tasks),
           per_in_stride_, per_work_stride_, sens_stride_,
           off_te_, off_pew_, off_peb_, off_pcw_, off_pcb_, off_pow_, off_pob_, off_plng_, off_plnb_, off_cpw_, off_cpb_,
-          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_};
+          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_,
+          cfg_.pack_sensory_rois_r(), cfg_.pack_sensory_rois_l()};
     mtl_detail::encode_dispatch<8>(
         enc, ctx_.pipes->p_per,
         {&b_params_, &b_ep_f_all_, &b_per_in_all_, &b_per_wk_, &b_fov_out_, &b_core_in_, &b_dummy_, &b_sens_bg_},
@@ -1569,19 +2069,23 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     const uint32_t GG = static_cast<uint32_t>(cfg_.periph_grid * cfg_.periph_grid);
     const uint32_t cp_in = cfg_.use_periph_radial ? 17u : 15u;
     const uint32_t pc_ch = static_cast<uint32_t>(cfg_.periph_channels);
-    const uint32_t pat_base = static_cast<uint32_t>(f * B) * P * P * 3u;
-    const size_t ep_byte_off = static_cast<size_t>(f) * B * 12u * sizeof(float);
+    const bool sym_motor = (cfg_.bilateral_mode && cfg_.symmetric_motor);
+    const uint32_t B_fov = sym_motor ? static_cast<uint32_t>(2 * B) : static_cast<uint32_t>(B);
+    const uint32_t pat_base = static_cast<uint32_t>(f) * B_fov * P * P * 3u;
+    const size_t ep_byte_off = static_cast<size_t>(f) * B_fov * 12u * sizeof(float);
     const size_t per_byte_off = static_cast<size_t>(f) * B * per_in_stride_ * sizeof(float);
 
     struct PerPC {
-      uint32_t flags, B, N, D, GG, cp_in, pc_ch, f_idx, per_in_stride, per_work_stride, sens_stride;
+      uint32_t flags, B, N, D, GG, cp_in, pc_ch, n_tasks, per_in_stride, per_work_stride, sens_stride;
       uint32_t off_te, off_pew, off_peb, off_pcw, off_pcb, off_pow, off_pob, off_plng, off_plnb, off_cpw, off_cpb;
       uint32_t sgoff_pew, sgoff_pcw, sgoff_pow, sgoff_plng, sgoff_cpw, sgoff_te;
-    } ppc{1u | (cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u),
-          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(f),
+      uint32_t roi_pack_r, roi_pack_l;
+    } ppc{1u | (cfg_.use_topdown_gain ? 2u : 0u) | (cfg_.bilateral_mode ? 4u : 0u) | (sym_motor ? 8u : 0u),
+          static_cast<uint32_t>(B), N, D, GG, cp_in, pc_ch, static_cast<uint32_t>(cfg_.n_tasks),
           per_in_stride_, per_work_stride_, sens_stride_,
           off_te_, off_pew_, off_peb_, off_pcw_, off_pcb_, off_pow_, off_pob_, off_plng_, off_plnb_, off_cpw_, off_cpb_,
-          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_};
+          sgoff_pew_, sgoff_pcw_, sgoff_pow_, sgoff_plng_, sgoff_cpw_, sgoff_te_,
+          cfg_.pack_sensory_rois_r(), cfg_.pack_sensory_rois_l()};
     mtl_detail::encode_dispatch<8>(
         enc, ctx_.pipes->p_per,
         {&b_params_, &b_ep_f_all_, &b_per_in_all_, &b_per_wk_, &b_fov_out_, &b_core_in_, &b_d_core_in_, &b_sens_bg_},
@@ -1592,7 +2096,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       uint32_t mode, B, HW2, P2, C2, D, use_td, fov_stride, sens_stride, n_tasks;
       uint32_t off_te, off_cfw, off_cfb, off_fow, off_fob, off_flng, off_flnb;
       uint32_t sgoff_fow, sgoff_fob, sgoff_flng, sgoff_flnb, sgoff_cfw, sgoff_cfb, sgoff_te;
-    } fpc{1u, static_cast<uint32_t>(B), HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
+    } fpc{1u, B_fov, HW2, P2, c2, D, cfg_.use_topdown_gain ? 1u : 0u,
           fov_stride_, sens_stride_, static_cast<uint32_t>(cfg_.n_tasks),
           off_te_, off_cfw_, off_cfb_, off_fow_, off_fob_, off_flng_, off_flnb_,
           sgoff_fow_, sgoff_fob_, sgoff_flng_, sgoff_flnb_, sgoff_cfw_, sgoff_cfb_, sgoff_te_};
@@ -1600,23 +2104,23 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
         enc, ctx_.pipes->p_fov,
         {&b_params_, &b_ep_f_all_, &b_c2_y_, &b_fov_wk_, &b_fov_out_, &b_dc2_y_, &b_fov_out_, &b_sens_bg_},
         {0u, ep_byte_off, 0u, 0u, 0u, 0u, 0u, 0u},
-        fpc, static_cast<uint32_t>(B), 64u);
+        fpc, B_fov, 64u);
 
     struct ConvPC {
       uint32_t mode, B, H, W, Ci, Co, has_gain, off_w, off_b, goff_w, goff_b, x_base, y_base, gain_base;
     };
-    ConvPC pc2{1u, static_cast<uint32_t>(B), P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
+    ConvPC pc2{1u, B_fov, P2, P2, c1, c2, cfg_.use_topdown_gain ? 1u : 0u,
                off_fc2w_, off_fc2b_, goff_fc2w_, goff_fc2b_, 0u, 0u, fov_stride_};
     mtl_detail::encode_dispatch<9>(
         enc, ctx_.pipes->p_conv,
         {&b_params_, &b_mp_y_, &b_c2_y_, &b_fov_wk_, &b_dc2_y_, &b_conv_scr_, &b_dmp_y_, &b_dgain_b_, &b_grads_},
-        pc2, static_cast<uint32_t>(B) * c2, 64u);
+        pc2, B_fov * c2, 64u);
 
     pc2.mode = 2u;
     mtl_detail::encode_dispatch<9>(
         enc, ctx_.pipes->p_conv,
         {&b_params_, &b_mp_y_, &b_c2_y_, &b_fov_wk_, &b_dc2_y_, &b_conv_scr_, &b_dmp_y_, &b_dgain_b_, &b_grads_},
-        pc2, (static_cast<uint32_t>(B) * HW2 * c1 + 63u) / 64u, 64u);
+        pc2, (B_fov * HW2 * c1 + 63u) / 64u, 64u);
 
     pc2.mode = 3u;
     mtl_detail::encode_dispatch<9>(
@@ -1630,20 +2134,20 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
           enc, ctx_.pipes->p_fov,
           {&b_params_, &b_ep_f_all_, &b_c2_y_, &b_fov_wk_, &b_fov_out_, &b_dc2_y_, &b_dgain_b_, &b_sens_bg_},
           {0u, ep_byte_off, 0u, 0u, 0u, 0u, 0u, 0u},
-          fpc, static_cast<uint32_t>(B), 64u);
+          fpc, B_fov, 64u);
     }
 
-    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{1u, static_cast<uint32_t>(B), P, P, c1, 0u, 0u, 0u};
+    struct MpPC { uint32_t mode, B, H, W, C, x_base, y_base, win_base; } mp{1u, B_fov, P, P, c1, 0u, 0u, 0u};
     mtl_detail::encode_dispatch<5>(
         enc, ctx_.pipes->p_mp,
         {&b_c1_y_, &b_mp_y_, &b_mp_win_, &b_dmp_y_, &b_dc1_y_},
-        mp, (static_cast<uint32_t>(B) * HW2 * c1 + 63u) / 64u, 64u);
+        mp, (B_fov * HW2 * c1 + 63u) / 64u, 64u);
 
-    ConvPC pc1{1u, static_cast<uint32_t>(B), P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
+    ConvPC pc1{1u, B_fov, P, P, 3u, c1, 0u, off_fc1w_, off_fc1b_, goff_fc1w_, goff_fc1b_, pat_base, 0u, 0u};
     mtl_detail::encode_dispatch<9>(
         enc, ctx_.pipes->p_conv,
         {&b_params_, &b_patches_all_, &b_c1_y_, &b_dummy_, &b_dc1_y_, &b_conv_scr_, &b_dummy_, &b_dummy_, &b_grads_},
-        pc1, static_cast<uint32_t>(B) * c1, 64u);
+        pc1, B_fov * c1, 64u);
 
     pc1.mode = 3u;
     mtl_detail::encode_dispatch<9>(
@@ -1653,12 +2157,16 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
   }
 
   void dispatch_cort_fwd_step(id<MTLComputeCommandEncoder> enc, int B, int f, int ks, int gstep,
-                              bool save_bwd, bool save_ckpt) {
+                              bool save_bwd, bool save_ckpt,
+                              bool has_noise = false, bool save_xtr = false,
+                              bool save_s = false, uint32_t s_base = 0u) {
     const uint32_t N = static_cast<uint32_t>(cfg_.n_regions), H = static_cast<uint32_t>(cfg_.n_heads);
     const uint32_t dk = static_cast<uint32_t>(cfg_.d_k), dv = static_cast<uint32_t>(cfg_.d_v), D = static_cast<uint32_t>(cfg_.d_model);
     const uint32_t bn = static_cast<uint32_t>(B) * N, bnh = bn * H;
     const uint32_t f_p1 = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.norm_kq ? 2u : 0u) |
-                          (save_bwd ? 16u : 0u) | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u);
+                          (save_bwd ? 16u : 0u) | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u) |
+                          (has_lesion_ ? 256u : 0u) | (has_noise ? 512u : 0u) |
+                          (save_xtr ? 1024u : 0u);
     const uint32_t ks_use = save_bwd ? static_cast<uint32_t>(ks) : 0u;
 
     struct P1PC {
@@ -1675,16 +2183,17 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       uint32_t mode, B, N, H, dk, dv, ks_or_K, ckpt_idx, flags, s_base;
     } mu_pc{0u, static_cast<uint32_t>(B), N, H, dk, dv, ks_use,
             static_cast<uint32_t>(std::max(0, f - 1)),
-            (cfg_.delta_rule ? 1u : 0u) | (save_ckpt ? 2u : 0u), 0u};
+            (cfg_.delta_rule ? 1u : 0u) | (save_ckpt ? 2u : 0u) | (save_s ? 4u : 0u),
+            s_base};
     mtl_detail::encode_dispatch<7>(
         enc, ctx_.pipes->p_cmu,
-        {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_dummy_},
+        {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_ds_s_},
         mu_pc, bnh, 64u);
 
     struct WYPC {
       uint32_t flags, B, N, H, dv, D, max_lag, write_slot, ks;
     } wy_pc{(cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) |
-                (cfg_.use_ln ? 4u : 0u) | (save_bwd ? 16u : 0u),
+                (cfg_.use_ln ? 4u : 0u) | (save_bwd ? 16u : 0u) | (has_lesion_ ? 256u : 0u),
             static_cast<uint32_t>(B), N, H, dv, D, static_cast<uint32_t>(graph_.max_lag),
             static_cast<uint32_t>(gstep + graph_.max_lag), ks_use};
     mtl_detail::encode_dispatch<4>(
@@ -1693,7 +2202,10 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
         wy_pc, bn, 64u);
   }
 
-  void dispatch_cort_bwd_fixation(id<MTLComputeCommandEncoder> enc, int B, int f, int K, int T_tot) {
+  void dispatch_cort_bwd_segment(id<MTLComputeCommandEncoder> enc, int B, int f, int K,
+                                 int t0_step, int T_tot,
+                                 bool has_noise, bool has_dx_tr, bool add_dy_tr, bool has_ds_tr) {
+    if (K <= 0) return;
     const uint32_t N = static_cast<uint32_t>(cfg_.n_regions), H = static_cast<uint32_t>(cfg_.n_heads);
     const uint32_t dk = static_cast<uint32_t>(cfg_.d_k), dv = static_cast<uint32_t>(cfg_.d_v), D = static_cast<uint32_t>(cfg_.d_model);
     const uint32_t bn = static_cast<uint32_t>(B) * N, bnh = bn * H;
@@ -1706,18 +2218,19 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
               static_cast<uint32_t>(std::max(0, f - 1)), (f == 0) ? 2u : 0u, 0u};
     mtl_detail::encode_dispatch<7>(
         enc, ctx_.pipes->p_cmu,
-        {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_dummy_},
+        {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_ds_s_},
         mu_load, bnh, 64u);
 
     const uint32_t f_p1 = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.norm_kq ? 2u : 0u) |
-                          16u | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u);
+                          16u | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u) |
+                          (has_lesion_ ? 256u : 0u) | (has_noise ? 512u : 0u);
     struct P1PC {
       uint32_t mode, flags, B, N, H, dk, dv, D, max_lag, gstep, ks, nnz;
       float input_sat;
     };
     for (int ks = 0; ks < K; ++ks) {
       P1PC p1_pc{0u, f_p1, static_cast<uint32_t>(B), N, H, dk, dv, D,
-                 max_lag, static_cast<uint32_t>(f * K + ks), static_cast<uint32_t>(ks), nnz_in_, 3.0f};
+                 max_lag, static_cast<uint32_t>(t0_step + ks), static_cast<uint32_t>(ks), nnz_in_, 3.0f};
       mtl_detail::encode_dispatch<7>(
           enc, ctx_.pipes->p_cp1,
           {&b_params_, &b_ah_, &b_cort_u_, &b_cep_, &b_core_in_, &b_ytl_, &b_cort_wk_},
@@ -1725,10 +2238,11 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     }
 
     MUPC mu_scan{2u, static_cast<uint32_t>(B), N, H, dk, dv, static_cast<uint32_t>(K), 0u,
-                 (cfg_.delta_rule ? 1u : 0u), 0u};
+                 (cfg_.delta_rule ? 1u : 0u) | (has_ds_tr ? 4u : 0u),
+                 has_ds_tr ? (static_cast<uint32_t>(K) * bnh) : 0u};
     mtl_detail::encode_dispatch<7>(
         enc, ctx_.pipes->p_cmu,
-        {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_dummy_},
+        {&b_cort_u_, &b_cort_wk_, &b_mcur_, &b_m_ckpts_, &b_m_fix_, &b_ll_, &b_ds_s_},
         mu_scan, bnh, 64u);
 
     if (cfg_.use_ln) {
@@ -1736,9 +2250,10 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
         uint32_t flags, B, N, H, dv, D, max_lag, write_slot, ks;
       };
       for (int ks = 0; ks < K; ++ks) {
-        WYPC wy_pc{(cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) | 4u | 16u,
+        WYPC wy_pc{(cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) | 4u | 16u |
+                       (has_lesion_ ? 256u : 0u),
                    static_cast<uint32_t>(B), N, H, dv, D, max_lag,
-                   static_cast<uint32_t>(f * K + ks) + max_lag, static_cast<uint32_t>(ks)};
+                   static_cast<uint32_t>(t0_step + ks) + max_lag, static_cast<uint32_t>(ks)};
         mtl_detail::encode_dispatch<4>(
             enc, ctx_.pipes->p_cwy,
             {&b_params_, &b_cort_u_, &b_cort_wk_, &b_ytl_},
@@ -1750,15 +2265,17 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
                                   static_cast<uint32_t>(B) * N * D);
 
     struct BWYPC { uint32_t flags, B, N, H, dv, D, gstep, ks, T_tot, nnz; };
-    struct BMSPC { uint32_t mode, B, N, H, dk, dv, ks_or_K, flags; };
+    struct BMSPC { uint32_t mode, B, N, H, dk, dv, ks_or_K, flags, s_K; };
     struct BQKVPC { uint32_t mode, flags, B, N, H, dk, dv, D, max_lag, gstep, ks, nnz; };
     const uint32_t qb_flags = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.norm_kq ? 2u : 0u) |
-                              (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u);
+                              (has_dx_tr ? 4u : 0u) | (static_cast<uint32_t>(cfg_.act_kind & 7) << 5u) |
+                              (has_lesion_ ? 256u : 0u);
 
     for (int ks = K - 1; ks >= 0; --ks) {
-      const uint32_t gstep = static_cast<uint32_t>(f * K + ks);
+      const uint32_t gstep = static_cast<uint32_t>(t0_step + ks);
       const uint32_t wy_fl = (cfg_.per_region_weights ? 1u : 0u) | (cfg_.use_block_residual ? 2u : 0u) |
-                             (cfg_.use_ln ? 4u : 0u) | ((ks == K - 1) ? 8u : 0u);
+                             (cfg_.use_ln ? 4u : 0u) | ((ks == K - 1) ? 8u : 0u) |
+                             (add_dy_tr ? 16u : 0u) | (has_lesion_ ? 256u : 0u);
       BWYPC bwypc{wy_fl, static_cast<uint32_t>(B), N, H, dv, D, gstep, static_cast<uint32_t>(ks),
                   static_cast<uint32_t>(T_tot), nnz_out_};
       mtl_detail::encode_dispatch<6>(
@@ -1767,10 +2284,11 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
           {0u, 0u, 0u, 0u, dy_seed_byte_off, 0u},
           bwypc, bn, 64u);
 
-      BMSPC bmspc{0u, static_cast<uint32_t>(B), N, H, dk, dv, static_cast<uint32_t>(ks), cfg_.delta_rule ? 1u : 0u};
+      BMSPC bmspc{0u, static_cast<uint32_t>(B), N, H, dk, dv, static_cast<uint32_t>(ks),
+                  (cfg_.delta_rule ? 1u : 0u) | (has_ds_tr ? 2u : 0u), static_cast<uint32_t>(K)};
       mtl_detail::encode_dispatch<6>(
           enc, ctx_.pipes->p_cbms,
-          {&b_cort_u_, &b_cort_wk_, &b_m_fix_, &b_dm_cur_, &b_ll_, &b_dummy_},
+          {&b_cort_u_, &b_cort_wk_, &b_m_fix_, &b_dm_cur_, &b_ll_, &b_ds_s_},
           bmspc, bnh, 64u);
 
       BQKVPC bqpc{0u, qb_flags, static_cast<uint32_t>(B), N, H, dk, dv, D, max_lag, gstep, static_cast<uint32_t>(ks), nnz_in_};
@@ -1802,15 +2320,35 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
   }
 
   void run_bwd_and_opt(
-      int B, int F, int K, int T_tot, float kl_scale, bool apply_opt, float lr, int adam_step,
+      int B, int F, int K, int T_tot, bool has_noise, float kl_scale,
+      bool apply_opt, float lr, int adam_step,
       std::map<std::string, std::vector<float>> *out_grads) {
+    const uint32_t B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor)
+                               ? static_cast<uint32_t>(2 * B)
+                               : static_cast<uint32_t>(B);
+    bool any_frozen = false;
+    for (uint8_t fr : slot_frozen_) {
+      if (fr) { any_frozen = true; break; }
+    }
+
+    struct OptPC {
+      uint32_t mode, B, n_tr_slots, sens_stride, total_grad_floats, num_norm_wg;
+      float lr, grad_clip, inv_bc1, inv_bc2;
+    };
+    const uint32_t n_tr = static_cast<uint32_t>(layout_.trainable_slot_indices.size());
+    const uint32_t tg = static_cast<uint32_t>(layout_.total_grad_floats);
+    const uint32_t n_nwg = std::min(256u, (tg + 255u) / 256u);
+    const float inv_bc1 = apply_opt ? (1.0f / (1.0f - std::pow(0.9f, static_cast<float>(adam_step)))) : 1.0f;
+    const float inv_bc2 = apply_opt ? (1.0f / (1.0f - std::pow(0.999f, static_cast<float>(adam_step)))) : 1.0f;
+    OptPC opc{0u, B_fov, n_tr, sens_stride_, tg, n_nwg, lr, cfg_.grad_clip, inv_bc1, inv_bc2};
+
     mtl_detail::with_arp([&]() {
       auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::run_bwd_and_opt");
 
       mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_grads_,
                                     static_cast<uint32_t>(layout_.total_grad_floats));
       mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_sens_bg_,
-                                    static_cast<uint32_t>(B) * sens_stride_);
+                                    B_fov * sens_stride_);
       mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_dcep_,
                                     static_cast<uint32_t>(B) * cfg_.n_regions * cfg_.n_regions);
       mtl_detail::encode_zero_words(enc, *ctx_.pipes, b_dx_tl_,
@@ -1820,7 +2358,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
 
       for (int f = F - 1; f >= 0; --f) {
         dispatch_sensory_fwd(enc, f, B);
-        dispatch_cort_bwd_fixation(enc, B, f, K, T_tot);
+        dispatch_cort_bwd_segment(enc, B, f, K, f * K, T_tot, has_noise, false, false, false);
         dispatch_sensory_bwd(enc, f, B);
       }
 
@@ -1835,50 +2373,75 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
                                       b_grads_, ro_off_.goff_hpw, pr_cnt);
       }
 
-      struct OptPC {
-        uint32_t mode, B, n_tr_slots, sens_stride, total_grad_floats, num_norm_wg;
-        float lr, grad_clip, inv_bc1, inv_bc2;
-      };
-      const uint32_t n_tr = static_cast<uint32_t>(layout_.trainable_slot_indices.size());
-      const uint32_t tg = static_cast<uint32_t>(layout_.total_grad_floats);
-      const uint32_t n_nwg = std::min(256u, (tg + 255u) / 256u);
-      const float inv_bc1 = apply_opt ? (1.0f / (1.0f - std::pow(0.9f, static_cast<float>(adam_step)))) : 1.0f;
-      const float inv_bc2 = apply_opt ? (1.0f / (1.0f - std::pow(0.999f, static_cast<float>(adam_step)))) : 1.0f;
-
-      OptPC opc{0u, static_cast<uint32_t>(B), n_tr, sens_stride_, tg, n_nwg, lr, cfg_.grad_clip, inv_bc1, inv_bc2};
       mtl_detail::encode_dispatch<7>(
           enc, ctx_.pipes->p_opt,
           {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
           opc, (sens_stride_ + 255u) / 256u, 256u);
 
-      if (apply_opt) {
+      if (apply_opt && any_frozen) {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::run_bwd_and_opt(bwd)");
+
+        float *gdst = b_grads_.f32();
+        for (size_t sidx = 0; sidx < layout_.slots.size(); ++sidx) {
+          if (slot_frozen_[sidx] != 0 && layout_.slots[sidx].trainable) {
+            std::fill_n(gdst + layout_.slots[sidx].grad_offset, layout_.slots[sidx].nelem, 0.0f);
+          }
+        }
+
+        auto [cb2, enc2] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::run_bwd_and_opt(opt)");
         opc.mode = 1u;
         mtl_detail::encode_dispatch<7>(
-            enc, ctx_.pipes->p_opt,
+            enc2, ctx_.pipes->p_opt,
             {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
             opc, n_nwg, 256u);
-
         opc.mode = 2u;
         mtl_detail::encode_dispatch<7>(
-            enc, ctx_.pipes->p_opt,
+            enc2, ctx_.pipes->p_opt,
             {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
             opc, 1u, 256u);
-
         opc.mode = 3u;
         mtl_detail::encode_dispatch<7>(
-            enc, ctx_.pipes->p_opt,
+            enc2, ctx_.pipes->p_opt,
             {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
             opc, (tg + 255u) / 256u, 256u);
-      }
+        [enc2 endEncoding];
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        mtl_detail::check_cb_completed(cb2, "MetalVisualSearchTrainer::run_bwd_and_opt(opt)");
+      } else {
+        if (apply_opt) {
+          opc.mode = 1u;
+          mtl_detail::encode_dispatch<7>(
+              enc, ctx_.pipes->p_opt,
+              {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+              opc, n_nwg, 256u);
 
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::run_bwd_and_opt");
+          opc.mode = 2u;
+          mtl_detail::encode_dispatch<7>(
+              enc, ctx_.pipes->p_opt,
+              {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+              opc, 1u, 256u);
+
+          opc.mode = 3u;
+          mtl_detail::encode_dispatch<7>(
+              enc, ctx_.pipes->p_opt,
+              {&b_params_, &b_grads_, &b_madam_, &b_vadam_, &b_sens_bg_, &b_norm_part_, &b_slot_meta_},
+              opc, (tg + 255u) / 256u, 256u);
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        mtl_detail::check_cb_completed(cb, "MetalVisualSearchTrainer::run_bwd_and_opt");
+      }
     });
 
+    const float *gflat = b_grads_.f32();
+    std::copy_n(gflat, layout_.total_grad_floats, last_bwd_grads_.data());
     if (out_grads) {
-      const float *gflat = b_grads_.f32();
       for (const auto &s : layout_.slots) {
         if (!s.trainable) {
           (*out_grads)[s.name] = std::vector<float>(s.nelem, 0.0f);
@@ -1895,17 +2458,23 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       const float *images, int B, const int32_t *task_ids, const int32_t *labels,
       const float *scanpaths, int n_fix, const float *eps_conn, float kl_scale,
       bool apply_opt, float lr, int adam_step, float *out_aux5,
-      std::map<std::string, std::vector<float>> *out_grads) {
+      std::map<std::string, std::vector<float>> *out_grads,
+      const float *cort_noise_tbnd = nullptr) {
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
     const int G = cfg_.periph_grid, GG = G * G;
     const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v;
     const int D = cfg_.d_model, K = cfg_.steps_per_token;
     const int max_lag = graph_.max_lag, NN = N * N, T_tot = F * K;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
     const size_t patch_elems = static_cast<size_t>(cfg_.patch_size) * cfg_.patch_size * 3u;
+    const bool has_noise = (cort_noise_tbnd != nullptr);
 
-    ensure_workspace(B, F, /*need_bwd=*/true);
+    ensure_workspace_ext(B, F, K, T_tot, /*need_bwd=*/true, /*need_traces=*/false, has_noise);
     upload_eps_conn(B, NN, eps_conn);
+    if (has_noise && T_tot > 0) {
+      std::copy_n(cort_noise_tbnd, static_cast<size_t>(T_tot) * B * N * D, b_cort_wk_.f32() + off_noise_);
+    }
 
     std::vector<float> vis_prev(static_cast<size_t>(B) * GG, 0.0f);
     std::vector<float> vis_now(static_cast<size_t>(B) * GG, 0.0f);
@@ -1917,8 +2486,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
           cfg_, per_in_stride_, images, B, task_ids,
           is_blank ? nullptr : scanpaths, search_t, n_fix, cue, is_blank,
           vis_prev, vis_now,
-          b_ep_f_all_.f32() + static_cast<size_t>(f) * B * 12u,
-          b_patches_all_.f32() + static_cast<size_t>(f) * B * patch_elems,
+          b_ep_f_all_.f32() + static_cast<size_t>(f) * B_fov * 12u,
+          b_patches_all_.f32() + static_cast<size_t>(f) * B_fov * patch_elems,
           b_per_in_all_.f32() + static_cast<size_t>(f) * B * per_in_stride_);
     }
 
@@ -1932,7 +2501,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       for (int f = 0; f < F; ++f) {
         dispatch_sensory_fwd(enc, f, B);
         for (int ks = 0; ks < K; ++ks) {
-          dispatch_cort_fwd_step(enc, B, f, ks, f * K + ks, /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0));
+          dispatch_cort_fwd_step(enc, B, f, ks, f * K + ks, /*save_bwd=*/false,
+                                 /*save_ckpt=*/(f > 0 && ks == 0), has_noise, false, false, 0u);
         }
       }
       [enc endEncoding];
@@ -1980,7 +2550,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       }
     }
 
-    run_bwd_and_opt(B, F, K, T_tot, kl_scale, apply_opt, lr, adam_step, out_grads);
+    run_bwd_and_opt(B, F, K, T_tot, has_noise, kl_scale, apply_opt, lr, adam_step, out_grads);
 
     out_aux5[0] = summary.cls_loss + kl_scale * cfg_.kl_beta * kl_val;
     out_aux5[1] = summary.cls_loss;
@@ -1994,7 +2564,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       int n_saccades, const float *eps_conn, const float *eps_actions,
       float kl_scale, float min_log_std_val, bool deterministic,
       bool apply_opt, float lr, int adam_step, float *out_aux9,
-      std::map<std::string, std::vector<float>> *out_grads) {
+      std::map<std::string, std::vector<float>> *out_grads,
+      const float *cort_noise_tbnd = nullptr) {
     const int n_fix = n_saccades + 1;
     const int F = n_fix + (cfg_.transient_precue ? 1 : 0);
     const int pc_off = cfg_.transient_precue ? 1 : 0;
@@ -2002,10 +2573,14 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     const int N = cfg_.n_regions, H = cfg_.n_heads, dk = cfg_.d_k, dv = cfg_.d_v;
     const int D = cfg_.d_model, K = cfg_.steps_per_token;
     const int max_lag = graph_.max_lag, NN = N * N, T_tot = F * K;
+    const int B_fov = (cfg_.bilateral_mode && cfg_.symmetric_motor) ? (2 * B) : B;
     const int act_id = cfg_.action_mode_id();
     const int sacc_out_dim = (act_id == 2) ? GG : 2;
     const size_t patch_elems = static_cast<size_t>(cfg_.patch_size) * cfg_.patch_size * 3u;
+    const size_t img_elems = static_cast<size_t>(cfg_.image_size) * cfg_.image_size * 3u;
     const float cue_search = cfg_.transient_precue ? 0.0f : 1.0f;
+    const bool has_noise = (cort_noise_tbnd != nullptr);
+    const bool use_dorsal_ior = (act_id == 0 && cfg_.ior_suppression > 0.0f);
 
     float grid_xy_buf[256][2];
     if (act_id == 2) {
@@ -2020,8 +2595,11 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       }
     }
 
-    ensure_workspace(B, F, /*need_bwd=*/true);
+    ensure_workspace_ext(B, F, K, T_tot, /*need_bwd=*/true, /*need_traces=*/false, has_noise);
     upload_eps_conn(B, NN, eps_conn);
+    if (has_noise && T_tot > 0) {
+      std::copy_n(cort_noise_tbnd, static_cast<size_t>(T_tot) * B * N * D, b_cort_wk_.f32() + off_noise_);
+    }
 
     const float *params_ptr = b_params_.f32();
     const float lstd_raw[2] = {params_ptr[ro_off_.off_lstd + 0], params_ptr[ro_off_.off_lstd + 1]};
@@ -2059,6 +2637,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     std::vector<float> all_vals(static_cast<size_t>(B) * n_fix, 0.0f);
     std::vector<float> vis_prev(static_cast<size_t>(B) * GG, 0.0f);
     std::vector<float> vis_now(static_cast<size_t>(B) * GG, 0.0f);
+    std::vector<float> vis16_prev(use_dorsal_ior ? static_cast<size_t>(B) * 256u : 0u, 0.0f);
+    std::vector<float> vis16_now(use_dorsal_ior ? static_cast<size_t>(B) * 256u : 0u, 0.0f);
 
     std::vector<float> cur_pos(static_cast<size_t>(B) * 2, 0.0f);
     for (int f = 0; f < F; ++f) {
@@ -2074,8 +2654,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
           cfg_, per_in_stride_, images, B, task_ids,
           is_blank ? nullptr : pos_all.data(), is_blank ? 0 : search_t, is_blank ? 1 : n_fix,
           is_blank ? 1.0f : cue_search, is_blank, vis_prev, vis_now,
-          b_ep_f_all_.f32() + static_cast<size_t>(f) * B * 12u,
-          b_patches_all_.f32() + static_cast<size_t>(f) * B * patch_elems,
+          b_ep_f_all_.f32() + static_cast<size_t>(f) * B_fov * 12u,
+          b_patches_all_.f32() + static_cast<size_t>(f) * B_fov * patch_elems,
           b_per_in_all_.f32() + static_cast<size_t>(f) * B * per_in_stride_);
       if (!is_blank && search_t < n_saccades) {
         for (int b = 0; b < B; ++b) {
@@ -2088,7 +2668,8 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
         auto [cb, enc] = mtl_detail::begin_cb_and_enc(ctx_.queue, "MetalVisualSearchTrainer::run_active_step_impl(fix)");
         dispatch_sensory_fwd(enc, f, B);
         for (int ks = 0; ks < K; ++ks) {
-          dispatch_cort_fwd_step(enc, B, f, ks, f * K + ks, /*save_bwd=*/false, /*save_ckpt=*/(f > 0 && ks == 0));
+          dispatch_cort_fwd_step(enc, B, f, ks, f * K + ks, /*save_bwd=*/false,
+                                 /*save_ckpt=*/(f > 0 && ks == 0), has_noise, false, false, 0u);
         }
         [enc endEncoding];
         [cb commit];
@@ -2110,12 +2691,29 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
             const size_t bt = static_cast<size_t>(b) * n_saccades + search_t;
             float nx = cur_pos[b * 2 + 0], ny = cur_pos[b * 2 + 1];
             if (act_id == 0) {
-              float a0 = sp[0] + (deterministic ? 0.0f : (std_eff[0] * eps_actions[bt * 2 + 0]));
-              float a1 = sp[1] + (deterministic ? 0.0f : (std_eff[1] * eps_actions[bt * 2 + 1]));
-              act_const_seq[bt * 2 + 0] = a0; act_const_seq[bt * 2 + 1] = a1;
-              step_cost_seq[bt] = a0 * a0 + a1 * a1;
-              nx = std::max(-0.75f, std::min(0.75f, nx + a0));
-              ny = std::max(-0.75f, std::min(0.75f, ny + a1));
+              if (use_dorsal_ior) {
+                float pnx = nx, pny = ny;
+                float *v16p = vis16_prev.data() + static_cast<size_t>(b) * 256u;
+                float *v16n = vis16_now.data() + static_cast<size_t>(b) * 256u;
+                vsearch_host::compute_dorsal_ior_step_one(
+                    cfg_.image_size, cfg_.image_size,
+                    images + static_cast<size_t>(b) * img_elems, nx, ny,
+                    sp[0], sp[1], cfg_.ior_suppression, deterministic,
+                    eps_actions[bt * 2 + 0], eps_actions[bt * 2 + 1],
+                    (search_t == 0) ? nullptr : v16p, v16n, pnx, pny);
+                std::copy_n(v16n, 256u, v16p);
+                const float ax = pnx - nx, ay = pny - ny;
+                act_const_seq[bt * 2 + 0] = ax; act_const_seq[bt * 2 + 1] = ay;
+                step_cost_seq[bt] = ax * ax + ay * ay;
+                nx = pnx; ny = pny;
+              } else {
+                float a0 = sp[0] + (deterministic ? 0.0f : (std_eff[0] * eps_actions[bt * 2 + 0]));
+                float a1 = sp[1] + (deterministic ? 0.0f : (std_eff[1] * eps_actions[bt * 2 + 1]));
+                act_const_seq[bt * 2 + 0] = a0; act_const_seq[bt * 2 + 1] = a1;
+                step_cost_seq[bt] = a0 * a0 + a1 * a1;
+                nx = std::max(-0.75f, std::min(0.75f, nx + a0));
+                ny = std::max(-0.75f, std::min(0.75f, ny + a1));
+              }
             } else if (act_id == 1) {
               float u0 = sp[0] + (deterministic ? 0.0f : (std_eff[0] * eps_actions[bt * 2 + 0]));
               float u1 = sp[1] + (deterministic ? 0.0f : (std_eff[1] * eps_actions[bt * 2 + 1]));
@@ -2190,7 +2788,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
       }
     }
 
-    run_bwd_and_opt(B, F, K, T_tot, kl_scale, apply_opt, lr, adam_step, out_grads);
+    run_bwd_and_opt(B, F, K, T_tot, has_noise, kl_scale, apply_opt, lr, adam_step, out_grads);
 
     out_aux9[0] = summary.total_loss;
     out_aux9[1] = summary.cls_loss;
@@ -2203,6 +2801,15 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
     out_aux9[8] = summary.mean_reward;
   }
 
+  struct CachedSegments {
+    bool valid = false;
+    int n_img = 0, B = 0, F = 0, max_K = 0, T_tot = 0;
+    std::vector<float> images_nb, seg_pos_fb2, seg_vis_fbg, seg_cue_scale_f;
+    std::vector<int32_t> seg_img_idx, seg_task_ids_fb, seg_K_f;
+    std::vector<int> k_offs;
+    std::vector<float> eps_conn_bnn, cort_noise_tbnd;
+  };
+
   VisualSearchConfig cfg_;
   ParamLayout layout_;
   detail::PrecomputedGraph graph_;
@@ -2211,8 +2818,16 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
 
   uint32_t per_in_stride_ = 0u, fov_stride_ = 0u, per_work_stride_ = 0u, sens_stride_ = 0u;
   uint32_t nnz_in_ = 0u, nnz_out_ = 0u;
-  int alloc_B_ = 0, alloc_F_ = 0;
-  bool alloc_bwd_ = false;
+  int alloc_B_ = 0, alloc_F_ = 0, alloc_K_ = 0, alloc_T_tot_ = 0;
+  bool alloc_bwd_ = false, alloc_traces_ = false, alloc_noise_ = false, has_lesion_ = false;
+  uint32_t off_lesion_ = 0xFFFFFFFFu, off_noise_ = 0u, off_xtr_dxtr_ = 0u, off_dytr_ = 0u;
+
+  std::vector<float> lesion_mask_;
+  std::vector<uint8_t> slot_frozen_;
+  std::vector<float> grad_accum_;
+  std::vector<float> last_bwd_grads_;
+  std::vector<float> h_stage_noise_;
+  CachedSegments cached_segs_;
 
   uint32_t off_wq_ = 0, off_wk_ = 0, off_wv_ = 0, off_wy_ = 0, off_lng_ = 0, off_lnb_ = 0;
   uint32_t off_cmu_ = 0, off_clv_ = 0;
@@ -2232,7 +2847,7 @@ class MetalVisualSearchTrainer final : public VisualSearchBackendBase {
   uint32_t sgoff_plng_ = 0, sgoff_plnb_ = 0, sgoff_cpw_ = 0, sgoff_cpb_ = 0, sgoff_te_ = 0;
   std::map<std::string, uint32_t> sb_by_name_;
 
-  mtl_detail::MtlBuf b_dummy_, b_ro_grads_, b_params_, b_grads_, b_madam_, b_vadam_, b_norm_part_, b_slot_meta_;
+  mtl_detail::MtlBuf b_dummy_, b_ds_s_, b_ro_grads_, b_params_, b_grads_, b_madam_, b_vadam_, b_norm_part_, b_slot_meta_;
   mtl_detail::MtlBuf b_graph_f_, b_kl_vec_, b_ah_, b_ll_, b_cort_u_;
   mtl_detail::MtlBuf b_eps_conn_, b_cep_, b_zconn_, b_dcep_;
   mtl_detail::MtlBuf b_ep_f_all_, b_patches_all_, b_per_in_all_;

@@ -146,7 +146,12 @@ def probe_a_belief_update(
         import jax
         import jax.numpy as jnp
 
-        c_anat, lengths, _ = load_right_connectome(hp.mhsa.n_regions)
+        if getattr(hp, "atlas_mode", "cocomac") == "schaefer100":
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
+
+            c_anat, lengths, _, _ = load_schaefer100_connectome_np()
+        else:
+            c_anat, lengths, _ = load_right_connectome(hp.mhsa.n_regions)
         lags_np, max_lag = (
             (np.asarray(lags, dtype=np.int32), int(np.max(lags)) + 1)
             if lags is not None
@@ -247,7 +252,12 @@ def probe_b_cue_vector_field(
         import jax
         import jax.numpy as jnp
 
-        _, lengths, _ = load_right_connectome(hp.mhsa.n_regions)
+        if getattr(hp, "atlas_mode", "cocomac") == "schaefer100":
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
+
+            _, lengths, _, _ = load_schaefer100_connectome_np()
+        else:
+            _, lengths, _ = load_right_connectome(hp.mhsa.n_regions)
         lags_np, max_lag = (
             (np.asarray(lags, dtype=np.int32), int(np.max(lags)) + 1)
             if lags is not None

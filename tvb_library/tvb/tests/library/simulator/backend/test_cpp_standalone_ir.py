@@ -324,3 +324,134 @@ def test_ir_session_edge_cases(backend: str):
         sess.step(0, drive=drv)
     with pytest.raises((ValueError, RuntimeError)):
         sess.step(1, drive=np.zeros((2, 6, 31), dtype=np.float32))
+
+
+def test_ct_mhsa_session_batched_multistep_cpu_vulkan_parity():
+    if "vulkan" not in TEST_BACKENDS:
+        pytest.skip("Vulkan backend unavailable")
+    n_nodes, B, K, D = 6, 4, 3, 32
+    sim = _build_ct_mhsa_mosaic_sim(n_nodes=n_nodes, act="tanh", use_ln=True)
+    # Increase tract lengths so causal idelays >= 3 (horizon >= 5) and ring buffer wraps across multi-step calls.
+    proj = sim.nets.subnets[0].projections[0]
+    proj.idelays = np.full(proj.weights.nnz, 3, dtype=np.int_)
+
+    sess_c = train_backend.CtMhsaIrSession.from_simulator(
+        sim, backend="cpu-openmp", batch_size=B, n_threads=2
+    )
+    sess_v = train_backend.CtMhsaIrSession.from_simulator(
+        sim, backend="vulkan", batch_size=B
+    )
+    rng = np.random.RandomState(404)
+    for _step_call in range(2):
+        drv = (rng.randn(B, n_nodes, D) * 0.3).astype(np.float32)
+        y_c, s_c = sess_c.step(K, drive=drv)
+        y_v, s_v = sess_v.step(K, drive=drv)
+        np.testing.assert_allclose(y_v, y_c, atol=2e-4, rtol=2e-4)
+        np.testing.assert_allclose(s_v, s_c, atol=2e-4, rtol=2e-4)
+
+
+def test_benchmark_ct_mhsa_scan_validation():
+    for bad_kwargs in (
+        {"n_steps": 0},
+        {"batch_size": 0},
+        {"n_regions": 0},
+        {"n_heads": 0},
+        {"d_k": 65},
+        {"d_v": 65},
+        {"act_kind": 9},
+        {"warmup": -1},
+        {"iters": 0},
+    ):
+        with pytest.raises((ValueError, RuntimeError)):
+            train_backend.benchmark_ct_mhsa_scan(
+                backend="cpu-openmp",
+                batch_size=bad_kwargs.get("batch_size", 2),
+                n_regions=bad_kwargs.get("n_regions", 4),
+                n_heads=bad_kwargs.get("n_heads", 1),
+                d_k=bad_kwargs.get("d_k", 4),
+                d_v=bad_kwargs.get("d_v", 4),
+                n_steps=bad_kwargs.get("n_steps", 2),
+                act_kind=bad_kwargs.get("act_kind", 0),
+                warmup=bad_kwargs.get("warmup", 0),
+                iters=bad_kwargs.get("iters", 1),
+                n_threads=1,
+                check_parity=False,
+            )
+
+
+def test_ct_mhsa_per_region_dfun_upgrade_and_shared_3d_preservation():
+    rng = np.random.RandomState(91)
+    n_nodes, H, dk, dv, D = 6, 2, 4, 4, 8
+    m_auto = CorticoThalamicMHSA(
+        n_heads=H,
+        d_k=dk,
+        d_v=dv,
+        d_model=D,
+        per_region_weights=True,
+        weight_seed=17,
+        act="tanh",
+        use_ln=np.array([1.0]),
+    )
+    m_auto.configure()
+    assert m_auto.W_Q.ndim == 3
+
+    x_sv = rng.randn(m_auto.nvar, n_nodes, 1).astype(np.float64) * 0.1
+    cpl = rng.randn(D, n_nodes, 1).astype(np.float64) * 0.2
+    dx1 = m_auto.dfun(x_sv, cpl)
+    assert m_auto.W_Q.shape == (n_nodes, H, D, dk)
+    dx2 = m_auto.dfun(x_sv, cpl)
+    np.testing.assert_allclose(dx1, dx2, atol=1e-12, rtol=1e-12)
+
+    dd = m_auto.pack_cpp_derived_data()
+    assert dd.size == m_auto.expected_cpp_derived_size(n_nodes)
+    sess = train_backend.CtMhsaIrSession(
+        backend="cpu-openmp",
+        n_nodes=n_nodes,
+        n_heads=H,
+        d_k=dk,
+        d_v=dv,
+        d_model=D,
+        batch_size=1,
+        horizon=1,
+        act_kind=int(round(m_auto.act_kind)),
+        delta_rule=bool(np.asarray(m_auto.delta_rule).flat[0] != 0.0),
+        norm_kq=bool(np.asarray(m_auto.norm_kq).flat[0] != 0.0),
+        use_block_residual=bool(np.asarray(m_auto.use_block_residual).flat[0] != 0.0),
+        use_ln=bool(np.asarray(m_auto.use_ln).flat[0] != 0.0),
+        per_region_weights=True,
+        input_sat=float(np.asarray(m_auto.input_sat).flat[0]),
+        proj_scale=1.0,
+        lam=np.full((n_nodes,), float(np.asarray(m_auto.lam).flat[0]), dtype=np.float32),
+        leak=np.full((n_nodes,), float(np.asarray(m_auto.leak).flat[0]), dtype=np.float32),
+        derived_data=dd,
+        csr_weights=np.empty((0,), dtype=np.float32),
+        csr_indices=np.empty((0,), dtype=np.int32),
+        csr_indptr=np.zeros((n_nodes + 1,), dtype=np.int32),
+        csr_idelays=np.empty((0,), dtype=np.int32),
+        n_threads=1,
+    )
+    st0 = m_auto.unpack_state(x_sv[:, :, 0])
+    sess.reset(y_init=st0["y"], m_init=st0["M"])
+    y_cpp, s_cpp = sess.step(1, drive=cpl[:, :, 0].T[None, :, :].astype(np.float32))
+    st1_py = m_auto.unpack_state(dx1[:, :, 0])
+    np.testing.assert_allclose(y_cpp[0], st1_py["y"], atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(s_cpp[0], st1_py["s"], atol=1e-5, rtol=1e-5)
+
+    custom_wq = rng.randn(H, D, dk).astype(np.float32) * 0.2
+    m_shared = CorticoThalamicMHSA(
+        n_heads=H,
+        d_k=dk,
+        d_v=dv,
+        d_model=D,
+        per_region_weights=True,
+        W_Q=custom_wq,
+        act="tanh",
+    )
+    m_shared.configure()
+    assert m_shared.W_Q.ndim == 3
+    _ = m_shared.dfun(x_sv, cpl)
+    assert m_shared.W_Q.ndim == 3
+    np.testing.assert_allclose(m_shared.W_Q, custom_wq, atol=1e-6)
+    dd_shared = m_shared.pack_cpp_derived_data(n_nodes=n_nodes)
+    assert m_shared.W_Q.ndim == 3
+    assert dd_shared.size == m_shared.expected_cpp_derived_size(n_nodes)

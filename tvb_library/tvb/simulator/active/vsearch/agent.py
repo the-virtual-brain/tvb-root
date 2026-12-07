@@ -29,6 +29,7 @@ requiring training dependencies.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import pickle
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
@@ -66,6 +67,20 @@ IDX_L_PFC = 56
 IDX_L_TCI = 69
 IDX_L_V1 = 73
 IDX_L_V2 = 74
+
+# Human Schaefer-100 (17-Network) Bilateral Anchors (LH 0..49, RH 50..99)
+S100_L_V1 = 2     # 17Networks_LH_VisCent_Striate_1
+S100_R_V1 = 53    # 17Networks_RH_VisPeri_StriCal_1
+S100_L_TCI = 13   # 17Networks_LH_DorsAttnA_TempOcc_1
+S100_R_TCI = 64   # 17Networks_RH_DorsAttnA_TempOcc_1
+S100_L_PCIP = 15  # 17Networks_LH_DorsAttnA_SPL_1
+S100_R_PCIP = 66  # 17Networks_RH_DorsAttnA_SPL_1
+S100_L_FEF = 19   # 17Networks_LH_DorsAttnB_FEF_1
+S100_R_FEF = 69   # 17Networks_RH_DorsAttnB_FEF_1
+S100_L_CCA = 26   # 17Networks_LH_SalVentAttnB_PFCmp_1
+S100_R_CCA = 76   # 17Networks_RH_SalVentAttnB_PFCmp_1
+S100_L_PFC = 31   # 17Networks_LH_ContA_PFCl_1
+S100_R_PFC = 80   # 17Networks_RH_ContA_PFCl_1
 
 _CENTRES_76_CACHE: Optional[Tuple[List[str], np.ndarray]] = None
 
@@ -136,6 +151,31 @@ class VisualSearchHyperparameters(NamedTuple):
     timescale_mode: str = "uniform"
     cue_mode: str = "persistent"
     bilateral_mode: bool = False
+    symmetric_motor: bool = False
+    atlas_mode: str = "cocomac76"
+    ior_suppression: float = 0.0
+    cortical_noise_std: float = 0.0
+
+
+def _get_bilateral_anchors(hp: VisualSearchHyperparameters) -> Dict[str, int]:
+    """Return R/L functional region indices for CoCoMac-76 or Schaefer-100."""
+    if getattr(hp, "atlas_mode", "cocomac76") == "schaefer100":
+        return {
+            "r_v1": S100_R_V1, "l_v1": S100_L_V1,
+            "r_pcip": S100_R_PCIP, "l_pcip": S100_L_PCIP,
+            "r_pfc": S100_R_PFC, "l_pfc": S100_L_PFC,
+            "r_fef": S100_R_FEF, "l_fef": S100_L_FEF,
+            "r_tci": S100_R_TCI, "l_tci": S100_L_TCI,
+            "r_cca": S100_R_CCA, "l_cca": S100_L_CCA,
+        }
+    return {
+        "r_v1": IDX_R_V1, "l_v1": IDX_L_V1,
+        "r_pcip": IDX_R_PCIP, "l_pcip": IDX_L_PCIP,
+        "r_pfc": IDX_R_PFC, "l_pfc": IDX_L_PFC,
+        "r_fef": IDX_R_FEF, "l_fef": IDX_L_FEF,
+        "r_tci": IDX_R_TCI, "l_tci": IDX_L_TCI,
+        "r_cca": IDX_R_CCA, "l_cca": IDX_L_CCA,
+    }
 
 
 class VisualSearchParams(NamedTuple):
@@ -235,6 +275,27 @@ _BY_NAME_FALLBACK = {
 }
 
 
+_SAFE_BUILTINS = frozenset(
+    {
+        "dict",
+        "list",
+        "tuple",
+        "set",
+        "frozenset",
+        "slice",
+        "int",
+        "float",
+        "bool",
+        "str",
+        "bytes",
+        "bytearray",
+        "complex",
+    }
+)
+_SAFE_COLLECTIONS = frozenset({"OrderedDict", "defaultdict"})
+_SAFE_NUMPY_ATTRS = frozenset({"ndarray", "dtype", "scalar", "_reconstruct", "_frombuffer"})
+
+
 class _CompatUnpickler(pickle.Unpickler):
     def find_class(self, module: str, name: str):
         cls = _PICKLE_CLASS_MAP.get((module, name))
@@ -242,7 +303,26 @@ class _CompatUnpickler(pickle.Unpickler):
             return cls
         if module.startswith("vbjax") and name in _BY_NAME_FALLBACK:
             return _BY_NAME_FALLBACK[name]
-        return super().find_class(module, name)
+        if (
+            (module == "builtins" and name in _SAFE_BUILTINS)
+            or (module == "collections" and name in _SAFE_COLLECTIONS)
+            or (module == "_codecs" and name == "encode")
+            or (
+                (module == "numpy" or module.startswith("numpy."))
+                and (
+                    name in _SAFE_NUMPY_ATTRS
+                    or (module == "numpy.dtypes" and name.endswith("DType"))
+                )
+            )
+            or module.startswith(("jax._src.array", "jaxlib"))
+            or (
+                module in ("tvb.simulator.active.vsearch.agent", "tvb.simulator.models.ct_mhsa")
+                and name in _BY_NAME_FALLBACK
+            )
+            or (module == "copyreg" and name == "_reconstructor")
+        ):
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(f"Disallowed global during checkpoint load: {module}.{name}")
 
 
 def _upgrade_hp(raw_hp: Any) -> VisualSearchHyperparameters:
@@ -315,13 +395,77 @@ def save_checkpoint(
     hp: VisualSearchHyperparameters,
     lags: Optional[Any],
     extra: Optional[Dict[str, Any]] = None,
+    *,
+    dtype: str = "float32",
 ) -> None:
-    """Persist visual search parameters and hyperparameters to a pickle file."""
+    """Persist visual search parameters and hyperparameters to ``.pkl`` or pickle-free ``.npz``."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    hp_up = _upgrade_hp(hp)
+    p_np = _tree_to_numpy(params)
+    lags_np = np.asarray(lags, dtype=np.int32) if lags is not None else None
+
+    if str(path).endswith(".npz"):
+        if dtype not in ("float16", "float32"):
+            raise ValueError(f"Unsupported checkpoint dtype {dtype!r}; expected 'float16' or 'float32'")
+        np_dt = np.float16 if dtype == "float16" else np.float32
+        arrays: Dict[str, np.ndarray] = {}
+        none_fields: List[str] = []
+
+        for f in VisualSearchParams._fields:
+            val = getattr(p_np, f)
+            if f == "core":
+                for cf in CTMHSAParams._fields:
+                    cval = getattr(val, cf)
+                    if cval is None:
+                        none_fields.append(f"core.{cf}")
+                    else:
+                        arrays[f"param__core.{cf}"] = np.asarray(cval, dtype=np_dt)
+            elif val is None:
+                none_fields.append(f)
+            else:
+                arrays[f"param__{f}"] = np.asarray(val, dtype=np_dt)
+
+        if lags_np is not None:
+            arrays["lags"] = lags_np
+
+        hp_dict = hp_up._asdict()
+        mhsa_dict = hp_dict.pop("mhsa")._asdict()
+        hp_dict["fovea_channels"] = [int(x) for x in hp_dict["fovea_channels"]]
+
+        def _json_default(obj: Any) -> Any:
+            if isinstance(obj, np.ndarray):
+                return obj.tolist()
+            if isinstance(obj, (np.floating, np.integer, np.bool_)):
+                return obj.item()
+            if isinstance(obj, tuple):
+                return list(obj)
+            raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+        meta = {
+            "format": "tvb_vsearch_npz_v1",
+            "dtype": dtype,
+            "hp": hp_dict,
+            "mhsa": mhsa_dict,
+            "none_fields": none_fields,
+            "has_lags": lags_np is not None,
+            "extra": extra or {},
+        }
+        arrays["__meta_json__"] = np.array(json.dumps(meta, default=_json_default))
+        tmp_path = f"{path}.{os.getpid()}.tmp.npz"
+        try:
+            with open(tmp_path, "wb") as f:
+                np.savez_compressed(f, **arrays)
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+        return
+
     payload = {
-        "params": _tree_to_numpy(params),
-        "hp": _upgrade_hp(hp),
-        "lags": np.asarray(lags) if lags is not None else None,
+        "params": p_np,
+        "hp": hp_up,
+        "lags": lags_np,
         "extra": extra or {},
     }
     with open(path, "wb") as f:
@@ -334,14 +478,38 @@ def load_checkpoint(
     as_jax: bool = False,
 ) -> Tuple[VisualSearchParams, VisualSearchHyperparameters, Optional[Any], Dict[str, Any]]:
     """Load parameters, hyperparameters, causal lags, and metadata without importing JAX unless requested."""
-    with open(path, "rb") as f:
-        payload = _CompatUnpickler(f).load()
+    if str(path).endswith(".npz"):
+        with np.load(path, allow_pickle=False) as zf:
+            meta = json.loads(str(zf["__meta_json__"].item()))
+            hp_d = dict(meta["hp"])
+            hp_d["fovea_channels"] = tuple(int(x) for x in hp_d["fovea_channels"])
+            mhsa_hp = MHSAHyperparameters(**meta["mhsa"])
+            hp = _upgrade_hp(VisualSearchHyperparameters(mhsa=mhsa_hp, **hp_d))
 
-    params = _tree_to_numpy(payload["params"])
-    hp = _upgrade_hp(payload["hp"])
-    params = _upgrade_params(params, hp)
-    lags = np.asarray(payload["lags"]) if payload.get("lags") is not None else None
-    extra = payload.get("extra", {})
+            none_set = set(meta.get("none_fields", []))
+            core_kwargs: Dict[str, Any] = {}
+            for cf in CTMHSAParams._fields:
+                key = f"core.{cf}"
+                core_kwargs[cf] = None if key in none_set else np.asarray(zf[f"param__{key}"], dtype=np.float32)
+
+            p_kwargs: Dict[str, Any] = {"core": CTMHSAParams(**core_kwargs)}
+            for f in VisualSearchParams._fields:
+                if f == "core":
+                    continue
+                p_kwargs[f] = None if f in none_set else np.asarray(zf[f"param__{f}"], dtype=np.float32)
+
+            params = _upgrade_params(VisualSearchParams(**p_kwargs), hp)
+            lags = np.asarray(zf["lags"], dtype=np.int32) if meta.get("has_lags") and "lags" in zf else None
+            extra = dict(meta.get("extra", {}))
+    else:
+        with open(path, "rb") as f:
+            payload = _CompatUnpickler(f).load()
+
+        params = _tree_to_numpy(payload["params"])
+        hp = _upgrade_hp(payload["hp"])
+        params = _upgrade_params(params, hp)
+        lags = np.asarray(payload["lags"]) if payload.get("lags") is not None else None
+        extra = payload.get("extra", {})
 
     if as_jax:
         import jax
@@ -387,6 +555,9 @@ def make_causal_lags_np(
     return lags, max_lag
 
 
+_SCHAEFER_TS_CACHE: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+
+
 def make_cortical_timescale_vectors_np(
     hp: VisualSearchHyperparameters,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
@@ -397,10 +568,36 @@ def make_cortical_timescale_vectors_np(
     if mode != "hierarchical":
         raise ValueError(f"Unknown timescale_mode: {mode!r}")
 
+    N = int(hp.mhsa.n_regions)
+    if getattr(hp, "atlas_mode", "cocomac76") == "schaefer100":
+        cached = _SCHAEFER_TS_CACHE.get(N)
+        if cached is not None:
+            return cached
+        from tvb.simulator.active.vsearch.empirical_bridge import SCHAEFER100_17N_RAS
+
+        labels = [str(r[0]) for r in SCHAEFER100_17N_RAS[:N]]
+        h = np.full((len(labels),), 0.72, dtype=np.float32)
+        for idx, lbl in enumerate(labels):
+            if ("VisCent" in lbl) or ("VisPeri" in lbl) or ("SomMot" in lbl):
+                h[idx] = 0.08
+            elif ("DorsAttnA" in lbl) or ("SalVentAttnA" in lbl) or ("TempPar" in lbl):
+                h[idx] = 0.68
+            elif (
+                ("DorsAttnB_FEF" in lbl)
+                or ("Cont" in lbl)
+                or ("Default" in lbl)
+                or ("SalVentAttnB" in lbl)
+                or ("Limbic" in lbl)
+            ):
+                h[idx] = 0.92
+        u_vec = (0.50 - 0.18 * h).astype(np.float32)
+        leak_vec = np.exp(np.log(0.22) * (1.0 - h) + np.log(0.012) * h).astype(np.float32)
+        _SCHAEFER_TS_CACHE[N] = (u_vec, leak_vec)
+        return u_vec, leak_vec
+
     if _CENTRES_76_CACHE is None:
         load_right_connectome(76)
     _, centres = _CENTRES_76_CACHE
-    N = int(hp.mhsa.n_regions)
     xs = centres[:N, 0].astype(np.float64)
     h = np.clip((xs - xs.min()) / (xs.max() - xs.min() + 1e-8), 0.0, 1.0)
 
@@ -426,24 +623,54 @@ def make_cortical_timescale_vectors_np(
 
 
 def build_variational_connectivity(
-    params: VisualSearchParams, hp: VisualSearchHyperparameters
+    params: VisualSearchParams,
+    hp: VisualSearchHyperparameters,
+    tract_lengths_override: Optional[np.ndarray] = None,
 ) -> VariationalConnectivity:
     """Build a configured TVB :class:`VariationalConnectivity` from ``params`` and ``hp``."""
     N = int(params.core.C.shape[0])
-    _, lengths, names = load_right_connectome(N)
-    conn = Connectivity.from_file("connectivity_76.zip")
+    atlas_mode = getattr(hp, "atlas_mode", "cocomac76")
+    if atlas_mode == "schaefer100":
+        from tvb.simulator.active.vsearch.empirical_bridge import SCHAEFER100_17N_RAS
+        from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome_np
+
+        if tract_lengths_override is None:
+            _, lengths, _, _ = load_schaefer100_connectome_np()
+            lengths = lengths[:N, :N]
+        else:
+            lengths = np.asarray(tract_lengths_override, dtype=np.float32)[:N, :N]
+        names = [str(r[0]) for r in SCHAEFER100_17N_RAS[:N]]
+        ras = np.asarray([r[1] for r in SCHAEFER100_17N_RAS[:N]], dtype=np.float64)
+        norms = np.linalg.norm(ras, axis=-1, keepdims=True)
+        centres = ras
+        orientations = ras / np.maximum(norms, 1e-8)
+        cortical = np.ones((N,), dtype=bool)
+    else:
+        _, lengths, names = load_right_connectome(N)
+        conn = Connectivity.from_file("connectivity_76.zip")
+        centres = np.asarray(conn.centres[:N], dtype=np.float64)
+        orientations = (
+            np.asarray(conn.orientations[:N], dtype=np.float64)
+            if getattr(conn, "orientations", None) is not None and conn.orientations.size > 0
+            else np.empty((0, 3))
+        )
+        cortical = (
+            np.asarray(conn.cortical[:N], dtype=bool)
+            if getattr(conn, "cortical", None) is not None and conn.cortical.size > 0
+            else np.ones((N,), dtype=bool)
+        )
+
+    if tract_lengths_override is not None:
+        lengths = np.asarray(tract_lengths_override, dtype=np.float64)[:N, :N]
+
     vc = VariationalConnectivity(
         weights=np.asarray(params.core.C, dtype=np.float64),
         tract_lengths=lengths.astype(np.float64),
         speed=np.array([float(hp.mhsa.v_c)]),
         region_labels=np.asarray(names),
-        centres=np.asarray(conn.centres[:N], dtype=np.float64),
-        orientations=np.asarray(conn.orientations[:N], dtype=np.float64)
-        if getattr(conn, "orientations", None) is not None and conn.orientations.size > 0
-        else np.empty((0, 3)),
-        cortical=np.asarray(conn.cortical[:N], dtype=bool)
-        if getattr(conn, "cortical", None) is not None and conn.cortical.size > 0
-        else np.ones((N,), dtype=bool),
+        centres=centres,
+        orientations=orientations,
+        cortical=cortical,
         conn_mu=np.asarray(params.conn_mu, dtype=np.float32),
         conn_logvar=np.asarray(params.conn_logvar, dtype=np.float32),
         coupling_g=float(hp.coupling_g),
@@ -477,6 +704,15 @@ def make_rh_eeg_monitor(
             )
         valid_rows = np.isfinite(gain).all(axis=1)
         gain = np.where(np.isfinite(gain), gain, 0.0)
+    elif int(n_regions) == 100:
+        from tvb.simulator.active.vsearch.forward_monitors import build_schaefer100_eeg_leadfield
+
+        locs = np.asarray(eeg_full.sensors.locations, dtype=np.float32)
+        xyz_mm = locs * np.float32(85.0) if np.max(np.abs(locs)) < 10.0 else locs
+        lf = build_schaefer100_eeg_leadfield(xyz_mm, common_avg_ref=True)
+        gain = np.asarray(lf["gain"], dtype=np.float64)
+        valid_rows = np.isfinite(gain).all(axis=1)
+        gain = np.where(np.isfinite(gain), gain, 0.0)
     else:
         rm = np.asarray(eeg_full.region_mapping.array_data, dtype=np.int32)
         lf_full = np.asarray(eeg_full.projection.projection_data, dtype=np.float64)
@@ -487,20 +723,19 @@ def make_rh_eeg_monitor(
         gain = np.where(np.isfinite(gain), gain, 0.0)
 
     n_sens_eff = int(gain.shape[0])
-    if n_sens_eff < 1 or n_sens_eff > n_sens:
-        raise ValueError(
-            f"Unsupported EEG sensor count {n_sens_eff}; expected in [1, {n_sens}]"
-        )
+    if n_sens_eff < 1:
+        raise ValueError(f"Unsupported EEG sensor count {n_sens_eff}; expected >= 1")
     sensors_obj = eeg_full.sensors
     if n_sens_eff != n_sens:
-        sensors_obj = copy.copy(sensors_obj)
-        sensors_obj.labels = sensors_obj.labels[:n_sens_eff]
-        sensors_obj.locations = sensors_obj.locations[:n_sens_eff]
-        if (
-            getattr(sensors_obj, "orientations", None) is not None
-            and sensors_obj.orientations.size > 0
-        ):
-            sensors_obj.orientations = sensors_obj.orientations[:n_sens_eff]
+        from tvb.datatypes.sensors import SensorsEEG
+
+        sensors_obj = SensorsEEG()
+        sensors_obj.labels = np.array([f"CH{i:03d}" for i in range(n_sens_eff)], dtype=np.str_)
+        theta = np.linspace(0.0, 2.0 * np.pi, n_sens_eff, endpoint=False)
+        phi = np.linspace(0.15 * np.pi, 0.85 * np.pi, n_sens_eff)
+        sensors_obj.locations = np.stack(
+            [np.sin(phi) * np.cos(theta), np.sin(phi) * np.sin(theta), np.cos(phi)], axis=-1
+        ).astype(np.float64)
         sensors_obj.usable = valid_rows
         sensors_obj.configure()
     else:
@@ -633,6 +868,8 @@ def periph_forward_np(
     use_topdown_gain: bool = False,
     use_periph_radial: bool = False,
     hemifield_filter: Optional[str] = None,
+    mirror_x: bool = False,
+    ior_suppression: float = 0.0,
 ) -> np.ndarray:
     imgs = np.asarray(images, dtype=np.float32)
     pos_arr = np.asarray(pos, dtype=np.float32)
@@ -660,12 +897,15 @@ def periph_forward_np(
     gy_b = np.broadcast_to(gy[None, :, :, None], (B, periph_grid, periph_grid, 1))
     rel_x = (gx[None, :, :] - pos_arr[:, 0, None, None])[..., None]
     rel_y = (gy[None, :, :] - pos_arr[:, 1, None, None])[..., None]
+    gx_feat = -gx_b if mirror_x else gx_b
+    rel_x_feat = -rel_x if mirror_x else rel_x
     near_fovea = np.exp(-np.float32(12.0) * (rel_x ** 2 + rel_y ** 2))
-    ior_map = near_fovea if visited_mask is None else np.maximum(near_fovea, np.asarray(visited_mask, dtype=np.float32))
+    vis_arr = None if visited_mask is None else np.asarray(visited_mask, dtype=np.float32)
+    ior_map = near_fovea if vis_arr is None else np.maximum(near_fovea, vis_arr)
 
     feats_list = [
-        rgb_unit, energy, rel_x, rel_y, ior_map,
-        rgb_unit * rel_x, rgb_unit * rel_y, gx_b, gy_b,
+        rgb_unit, energy, rel_x_feat, rel_y, ior_map,
+        rgb_unit * rel_x_feat, rgb_unit * rel_y, gx_feat, gy_b,
     ]
     if use_periph_radial:
         m_px = np.sum(tiles, axis=-1)
@@ -698,6 +938,12 @@ def periph_forward_np(
         )
         x = x * gain[:, None, None, :]
     x = x * mask
+    if float(ior_suppression) > 0.0 and vis_arr is not None:
+        ior_att = np.maximum(
+            np.float32(1.0) - np.float32(ior_suppression) * np.clip(vis_arr, 0.0, 1.0),
+            np.float32(0.0),
+        )
+        x = x * ior_att
 
     mean_occ = np.sum(x, axis=(1, 2)) / (np.sum(mask, axis=(1, 2)) + np.float32(1e-5))
     max_occ = np.max(x, axis=(1, 2))
@@ -739,31 +985,54 @@ def compute_core_input_np(
     D = int(hp.mhsa.d_model)
     core_input = np.zeros((B, N, D), dtype=np.float32)
     use_radial = bool(getattr(hp, "use_periph_radial", False))
+    ior_supp = float(getattr(hp, "ior_suppression", 0.0))
+    anc = _get_bilateral_anchors(hp)
 
     if bool(getattr(hp, "bilateral_mode", False)):
-        vis_fov = fovea_forward_np(
+        sym_motor = bool(getattr(hp, "symmetric_motor", False))
+        vis_fov_r = fovea_forward_np(
             params, patches, task_feat=task_feat, use_topdown_gain=bool(hp.use_topdown_gain)
+        )
+        vis_fov_l = (
+            fovea_forward_np(
+                params,
+                patches[:, :, ::-1, :],
+                task_feat=task_feat,
+                use_topdown_gain=bool(hp.use_topdown_gain),
+            )
+            if sym_motor
+            else vis_fov_r
         )
         vis_pr = periph_forward_np(
             params, images, pos_arr, periph_grid=hp.periph_grid,
             visited_mask=visited_mask, task_feat=task_feat,
             use_topdown_gain=bool(hp.use_topdown_gain),
             use_periph_radial=use_radial, hemifield_filter="left",
+            mirror_x=False, ior_suppression=ior_supp,
         )
         vis_pl = periph_forward_np(
             params, images, pos_arr, periph_grid=hp.periph_grid,
             visited_mask=visited_mask, task_feat=task_feat,
             use_topdown_gain=bool(hp.use_topdown_gain),
             use_periph_radial=use_radial, hemifield_filter="right",
+            mirror_x=sym_motor, ior_suppression=ior_supp,
         )
         w_fr = (1.0 / (1.0 + np.exp(pos_arr[:, 0] / np.float32(0.15))))[:, None].astype(np.float32)
         w_fl = (1.0 / (1.0 + np.exp(-pos_arr[:, 0] / np.float32(0.15))))[:, None].astype(np.float32)
-        core_input[:, IDX_R_V1, :] = w_fr * vis_fov + vis_pr
-        core_input[:, IDX_L_V1, :] = w_fl * vis_fov + vis_pl
-        core_input[:, IDX_R_PCIP, :] = pos_feat
-        core_input[:, IDX_L_PCIP, :] = pos_feat
-        core_input[:, IDX_R_PFC, :] = task_feat
-        core_input[:, IDX_L_PFC, :] = task_feat
+        pos_l = (
+            np.float32(0.35) * np.tanh(
+                (pos_arr * np.array([-1.0, 1.0], dtype=np.float32)) @ np.asarray(params.pos_embed_w, dtype=np.float32)
+                + np.asarray(params.pos_embed_b, dtype=np.float32)
+            )
+            if sym_motor
+            else pos_feat
+        )
+        core_input[:, anc["r_v1"], :] = w_fr * vis_fov_r + vis_pr
+        core_input[:, anc["l_v1"], :] = w_fl * vis_fov_l + vis_pl
+        core_input[:, anc["r_pcip"], :] = pos_feat
+        core_input[:, anc["l_pcip"], :] = pos_l
+        core_input[:, anc["r_pfc"], :] = task_feat
+        core_input[:, anc["l_pfc"], :] = task_feat
     else:
         vis_fov = fovea_forward_np(
             params, patches, task_feat=task_feat, use_topdown_gain=bool(hp.use_topdown_gain)
@@ -772,10 +1041,11 @@ def compute_core_input_np(
             params, images, pos_arr, periph_grid=hp.periph_grid,
             visited_mask=visited_mask, task_feat=task_feat,
             use_topdown_gain=bool(hp.use_topdown_gain), use_periph_radial=use_radial,
+            ior_suppression=ior_supp,
         )
-        core_input[:, IDX_R_V1, :] = vis_fov + vis_per
-        core_input[:, IDX_R_PCIP, :] = pos_feat
-        core_input[:, IDX_R_PFC, :] = task_feat
+        core_input[:, anc["r_v1"], :] = vis_fov + vis_per
+        core_input[:, anc["r_pcip"], :] = pos_feat
+        core_input[:, anc["r_pfc"], :] = task_feat
 
     if lesion_mask is not None:
         lm_arr = np.asarray(lesion_mask, dtype=np.float32)
@@ -800,31 +1070,35 @@ def compute_readouts_np(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute ``(logits, saccade_out, value)`` from final cortical activations ``(B, N, D)``."""
     y = np.asarray(final_y, dtype=np.float32)
-    if bool(getattr(hp, "bilateral_mode", False)):
-        fef = np.concatenate([_norm_vec_np(y[:, IDX_R_FEF, :]), _norm_vec_np(y[:, IDX_L_FEF, :])], axis=-1)
-        pcip = np.concatenate([_norm_vec_np(y[:, IDX_R_PCIP, :]), _norm_vec_np(y[:, IDX_L_PCIP, :])], axis=-1)
-        tci = np.concatenate([_norm_vec_np(y[:, IDX_R_TCI, :]), _norm_vec_np(y[:, IDX_L_TCI, :])], axis=-1)
-        pfc = np.concatenate([_norm_vec_np(y[:, IDX_R_PFC, :]), _norm_vec_np(y[:, IDX_L_PFC, :])], axis=-1)
-        cca = np.concatenate([_norm_vec_np(y[:, IDX_R_CCA, :]), _norm_vec_np(y[:, IDX_L_CCA, :])], axis=-1)
+    bilateral = bool(getattr(hp, "bilateral_mode", False))
+    anc = _get_bilateral_anchors(hp)
+    if bilateral:
+        fef = np.concatenate([_norm_vec_np(y[:, anc["r_fef"], :]), _norm_vec_np(y[:, anc["l_fef"], :])], axis=-1)
+        pcip = np.concatenate([_norm_vec_np(y[:, anc["r_pcip"], :]), _norm_vec_np(y[:, anc["l_pcip"], :])], axis=-1)
+        tci = np.concatenate([_norm_vec_np(y[:, anc["r_tci"], :]), _norm_vec_np(y[:, anc["l_tci"], :])], axis=-1)
+        pfc = np.concatenate([_norm_vec_np(y[:, anc["r_pfc"], :]), _norm_vec_np(y[:, anc["l_pfc"], :])], axis=-1)
+        cca = np.concatenate([_norm_vec_np(y[:, anc["r_cca"], :]), _norm_vec_np(y[:, anc["l_cca"], :])], axis=-1)
     else:
-        fef = _norm_vec_np(y[:, IDX_R_FEF, :])
-        pcip = _norm_vec_np(y[:, IDX_R_PCIP, :])
-        tci = _norm_vec_np(y[:, IDX_R_TCI, :])
-        pfc = _norm_vec_np(y[:, IDX_R_PFC, :])
-        cca = _norm_vec_np(y[:, IDX_R_CCA, :])
+        fef = _norm_vec_np(y[:, anc["r_fef"], :])
+        pcip = _norm_vec_np(y[:, anc["r_pcip"], :])
+        tci = _norm_vec_np(y[:, anc["r_tci"], :])
+        pfc = _norm_vec_np(y[:, anc["r_pfc"], :])
+        cca = _norm_vec_np(y[:, anc["r_cca"], :])
+
+    raw_sac = (
+        fef @ np.asarray(params.head_saccade_w, dtype=np.float32)
+        + np.asarray(params.head_saccade_b, dtype=np.float32)
+    )
+    if bilateral and bool(getattr(hp, "symmetric_motor", False)) and hp.action_mode in ("delta", "tanh_abs"):
+        e_r = np.sqrt(np.mean(y[:, anc["r_fef"], :] ** 2, axis=-1, keepdims=True) + np.float32(1e-8))
+        e_l = np.sqrt(np.mean(y[:, anc["l_fef"], :] ** 2, axis=-1, keepdims=True) + np.float32(1e-8))
+        push_pull = np.float32(0.35) * (e_l - e_r)
+        raw_sac = raw_sac + np.concatenate([push_pull, np.zeros_like(push_pull)], axis=-1)
 
     if hp.action_mode == "delta":
-        saccade_out = np.float32(hp.saccade_max_step) * np.tanh(
-            fef @ np.asarray(params.head_saccade_w, dtype=np.float32)
-            + np.asarray(params.head_saccade_b, dtype=np.float32)
-        )
+        saccade_out = np.float32(hp.saccade_max_step) * np.tanh(raw_sac)
     elif hp.action_mode == "tanh_abs":
-        saccade_out = np.clip(
-            fef @ np.asarray(params.head_saccade_w, dtype=np.float32)
-            + np.asarray(params.head_saccade_b, dtype=np.float32),
-            -3.0,
-            3.0,
-        )
+        saccade_out = np.clip(raw_sac, -3.0, 3.0)
     elif hp.action_mode == "grid64":
         pri_in = np.concatenate([fef, pcip], axis=-1)
         saccade_out = (
@@ -852,6 +1126,8 @@ def sample_connectome_np(
     rng: Optional[np.random.RandomState] = None,
     batch_size: int = 1,
     deterministic: bool = False,
+    prior_new_mean_override: Optional[float] = None,
+    new_edge_scale_override: Optional[float] = None,
 ) -> Tuple[np.ndarray, float]:
     """Sample positive per-episode connectomes ``(B, N, N)`` in pure NumPy."""
     c_anat = np.asarray(params.core.C, dtype=np.float32)
@@ -867,18 +1143,21 @@ def sample_connectome_np(
         if hp.allow_new_pos_edges
         else np.zeros((N, N), dtype=np.float32)
     )
-    active_mask = m_anat + m_new
+    scale_new = np.float32(1.0 if new_edge_scale_override is None else float(new_edge_scale_override))
+    active_mask = m_anat + m_new * scale_new
+    prior_mask = m_anat + m_new
 
     mu = np.asarray(params.conn_mu, dtype=np.float32)
     logvar = np.clip(np.asarray(params.conn_logvar, dtype=np.float32), -12.0, 2.0)
     var = np.exp(logvar)
     std = np.sqrt(var)
 
-    mu_0 = m_new * np.float32(hp.prior_new_mean)
+    prior_new_m = np.float32(hp.prior_new_mean if prior_new_mean_override is None else float(prior_new_mean_override))
+    mu_0 = m_new * prior_new_m
     var_0 = (
         m_anat * np.float32(hp.prior_anat_std ** 2)
         + m_new * np.float32(hp.prior_new_std ** 2)
-        + (1.0 - active_mask) * np.float32(1.0)
+        + (1.0 - prior_mask) * np.float32(1.0)
     )
     kl_edge = 0.5 * ((var + (mu - mu_0) ** 2) / var_0 - 1.0 - logvar + np.log(var_0))
     kl_total = float(np.sum(kl_edge * active_mask))
@@ -891,7 +1170,7 @@ def sample_connectome_np(
 
     c_batch = np.float32(hp.coupling_g) * (
         c_anat[None, :, :] * np.exp(np.clip(z, -10.0, 4.0)) * m_anat[None, :, :]
-        + np.exp(np.clip(z, -12.0, 2.0)) * m_new[None, :, :]
+        + scale_new * np.exp(np.clip(z, -12.0, 2.0)) * m_new[None, :, :]
     )
     return np.ascontiguousarray(c_batch, dtype=np.float32), kl_total
 
@@ -994,6 +1273,7 @@ class VisualSearchCppSession:
         w_eeg: Optional[np.ndarray] = None,
         w_bw: Optional[np.ndarray] = None,
         n_threads: int = 0,
+        tract_lengths_override: Optional[np.ndarray] = None,
     ) -> None:
         self.params = _tree_to_numpy(params)
         self.hp = _upgrade_hp(hp)
@@ -1001,6 +1281,7 @@ class VisualSearchCppSession:
         self.n_threads = int(n_threads)
         self.enable_bold = bool(enable_bold)
         self.enable_eeg = bool(enable_eeg)
+        self.simulator = None
 
         N = int(self.params.core.C.shape[0])
         D = int(self.hp.mhsa.d_model)
@@ -1031,7 +1312,9 @@ class VisualSearchCppSession:
             self.model.leak = leak_vec.astype(np.float64)
             self.model.configure()
 
-        self.connectivity = build_variational_connectivity(self.params, self.hp)
+        self.connectivity = build_variational_connectivity(
+            self.params, self.hp, tract_lengths_override=tract_lengths_override
+        )
         c_init, _ = sample_connectome_np(
             self.params, self.hp, None, batch_size=1, deterministic=True
         )
@@ -1105,7 +1388,16 @@ class VisualSearchCppSession:
             backend="cpp",
         )
         self._has_lesion_mask = False
-        self.reset(batch_size=self.batch_size, deterministic=True)
+        self._last_lesion_mask: Optional[np.ndarray] = None
+        self._max_lag = int(max(1, int(np.max(lags_2d)) + 1 if lags_2d.size > 0 else 1))
+        self._lags_np = np.asarray(lags_2d, dtype=np.int32)
+        self._y_hist: Optional[np.ndarray] = None
+        self._step_idx: int = 0
+        try:
+            self.reset(batch_size=self.batch_size, deterministic=True)
+        except Exception:
+            self.close()
+            raise
 
     def __enter__(self) -> "VisualSearchCppSession":
         return self
@@ -1120,18 +1412,34 @@ class VisualSearchCppSession:
         deterministic: bool = True,
         rng: Optional[np.random.RandomState] = None,
         c_batch: Optional[np.ndarray] = None,
+        prior_new_mean_override: Optional[float] = None,
+        new_edge_scale_override: Optional[float] = None,
     ) -> np.ndarray:
         """Reset neural/monitor state and load (possibly sampled) connectomes onto C++."""
+        if getattr(self, "simulator", None) is None:
+            raise RuntimeError("VisualSearchCppSession is closed")
         B = self.batch_size if batch_size is None else int(batch_size)
         self.batch_size = B
         if c_batch is None:
             c_arr, _ = sample_connectome_np(
-                self.params, self.hp, rng, batch_size=B, deterministic=deterministic
+                self.params,
+                self.hp,
+                rng,
+                batch_size=B,
+                deterministic=deterministic,
+                prior_new_mean_override=prior_new_mean_override,
+                new_edge_scale_override=new_edge_scale_override,
             )
         else:
             c_arr = np.ascontiguousarray(c_batch, dtype=np.float32)
         self.current_c_batch = c_arr
         self._has_lesion_mask = False
+        self._last_lesion_mask = None
+        N = int(self.params.core.C.shape[0])
+        D = int(self.hp.mhsa.d_model)
+        self._y_hist = np.zeros((self._max_lag, B, N, D), dtype=np.float32)
+        self._y_prev = np.zeros((B, N, D), dtype=np.float32)
+        self._step_idx = 0
         self.simulator.reset_session(
             batch_size=B,
             projection_weights=c_arr,
@@ -1149,9 +1457,15 @@ class VisualSearchCppSession:
         cue_scale: float = 1.0,
         lesion_mask: Optional[np.ndarray] = None,
         full_surprise_trace: bool = False,
+        return_traces: bool = False,
+        noise_rng: Optional[np.random.RandomState] = None,
+        cort_noise: Optional[np.ndarray] = None,
         drain_monitors: bool = True,
-    ) -> Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], Dict[str, Tuple[np.ndarray, np.ndarray]]]:
+        steps_override: Optional[int] = None,
+    ):
         """Execute one fixation (``steps_per_token`` C++ micro-steps) and return readouts + monitors."""
+        if getattr(self, "simulator", None) is None:
+            raise RuntimeError("VisualSearchCppSession is closed")
         patches = extract_patches_np(images, pos, int(self.hp.patch_size))
         core_input = compute_core_input_np(
             self.params,
@@ -1165,34 +1479,83 @@ class VisualSearchCppSession:
             lesion_mask=lesion_mask,
         )  # (B, N, D)
 
-        # C++ coupling drive shape: (B, D, N, 1) when batched
-        drive = np.transpose(core_input, (0, 2, 1))[:, :, :, None]
         sess = self.simulator._cpp_session
-        if self.batch_size == 1 and not sess.is_batched:
-            drive = drive[0]
-
+        lm_3d = None
         if lesion_mask is not None:
             lm = np.asarray(lesion_mask, dtype=np.float32)
-            sess.set_node_mask(lm, subnet_idx=0)
-            self._has_lesion_mask = True
+            if not (bool(np.all(np.isfinite(lm))) and bool(np.all((lm == 0.0) | (lm == 1.0)))):
+                raise ValueError(
+                    "VisualSearchCppSession.step_fixation only supports binary {0, 1} lesion_mask; "
+                    "use CppVisualSearchTrainer.forward_segments or jax_agent_step for fractional attenuation"
+                )
+            if (
+                not self._has_lesion_mask
+                or self._last_lesion_mask is None
+                or self._last_lesion_mask.shape != lm.shape
+                or not np.array_equal(self._last_lesion_mask, lm)
+            ):
+                sess.set_node_mask(lm, subnet_idx=0)
+                self._last_lesion_mask = lm.copy()
+                self._has_lesion_mask = True
+            lm_3d = lm[None, :, None] if lm.ndim == 1 else lm[:, :, None]
         elif self._has_lesion_mask:
             sess.clear_node_mask(subnet_idx=0)
             self._has_lesion_mask = False
+            self._last_lesion_mask = None
 
-        K = int(self.hp.mhsa.steps_per_token)
+        K = int(self.hp.mhsa.steps_per_token if steps_override is None else steps_override)
+        D = int(self.hp.mhsa.d_model)
         y_s = self.model.y_slice
         s_s = self.model.s_slice
 
+        noise_std = float(getattr(self.hp, "cortical_noise_std", 0.0))
+        use_step_noise = (cort_noise is not None) or (noise_std > 0.0 and noise_rng is not None)
+        if cort_noise is not None:
+            noise_seq = np.asarray(cort_noise, dtype=np.float32)
+        elif use_step_noise:
+            noise_seq = (
+                noise_std * noise_rng.randn(core_input.shape[0], K, core_input.shape[1], D)
+            ).astype(np.float32)
+        else:
+            noise_seq = None
+
         eeg_chunks: List[Tuple[np.ndarray, np.ndarray]] = []
         bw_chunks: List[Tuple[np.ndarray, np.ndarray]] = []
+        x_list: List[np.ndarray] = []
+        y_list: List[np.ndarray] = []
 
-        if full_surprise_trace:
+        if full_surprise_trace or return_traces or use_step_noise:
             surp_list = []
             final_y = None
+            if return_traces and self._y_prev is None:
+                self._y_hist = np.zeros(
+                    (self._max_lag, core_input.shape[0], core_input.shape[1], D), dtype=np.float32
+                )
+                self._y_prev = np.zeros_like(core_input)
             for k_step in range(K):
+                step_core = core_input if noise_seq is None else (core_input + noise_seq[:, k_step, :, :])
+                if return_traces:
+                    idx_slot = (self._step_idx - 1) % self._max_lag
+                    self._y_hist[idx_slot] = self._y_prev
+                    B_cur, N_cur, _ = core_input.shape
+                    coupled = np.zeros_like(core_input)
+                    for i in range(N_cur):
+                        for j in range(N_cur):
+                            lag = int(self._lags_np[i, j])
+                            h_idx = (self._step_idx - lag) % self._max_lag
+                            coupled[:, i, :] += self.current_c_batch[:, i, j][:, None] * self._y_hist[h_idx, :, j, :]
+                    x_k = np.float32(3.0) * np.tanh((coupled + step_core) / np.float32(3.0))
+                    if lm_3d is not None:
+                        x_k = x_k * lm_3d
+                    x_list.append(x_k.astype(np.float32))
+
+                step_drive = np.transpose(step_core, (0, 2, 1))[:, :, :, None]
+                if self.batch_size == 1 and not sess.is_batched:
+                    step_drive = step_drive[0]
+                send_drive = step_drive if (use_step_noise or k_step == 0) else None
                 res = sess.step(
                     1,
-                    drive=drive if k_step == 0 else None,
+                    drive=send_drive,
                     drain_monitors=drain_monitors,
                     slice_svars=s_s,
                 )
@@ -1204,14 +1567,27 @@ class VisualSearchCppSession:
                 s_k = np.asarray(res.state, dtype=np.float32)
                 if s_k.ndim == 3:
                     s_k = s_k[None, ...]
-                surp_list.append(np.transpose(s_k[:, :, :, 0], (0, 2, 1)))  # (B, N_roi, H)
-                if k_step == K - 1:
+                surp_list.append(np.transpose(s_k[:, :, :, 0], (0, 2, 1)))
+                if return_traces or k_step == K - 1:
                     y_arr = sess.get_state(slice_svars=y_s)
                     if y_arr.ndim == 3:
                         y_arr = y_arr[None, ...]
-                    final_y = np.transpose(y_arr[:, :, :, 0], (0, 2, 1))
+                    y_k = np.transpose(y_arr[:, :, :, 0], (0, 2, 1))
+                    if return_traces:
+                        y_list.append(y_k.astype(np.float32))
+                    if k_step == K - 1 or return_traces:
+                        self._y_prev = y_k
+                    if k_step == K - 1:
+                        final_y = y_k
+                self._step_idx += 1
+            if self._y_hist is not None and self._y_prev is not None and not return_traces:
+                idx_slot = (self._step_idx - 1) % self._max_lag
+                self._y_hist[idx_slot] = self._y_prev
             surprise_trace = np.stack(surp_list, axis=1)  # (B, K, N_roi, H)
         else:
+            drive = np.transpose(core_input, (0, 2, 1))[:, :, :, None]
+            if self.batch_size == 1 and not sess.is_batched:
+                drive = drive[0]
             res = self.simulator.step(
                 K,
                 drive=drive,
@@ -1226,10 +1602,11 @@ class VisualSearchCppSession:
             st = np.asarray(res.state, dtype=np.float32)
             if st.ndim == 3:
                 st = st[None, ...]
-            D = int(self.hp.mhsa.d_model)
             final_y = np.transpose(st[:, 0:D, :, 0], (0, 2, 1))
             s_last = np.transpose(st[:, s_s, :, 0], (0, 2, 1))
             surprise_trace = s_last[:, None, :, :]
+            self._step_idx += K
+            self._y_prev = final_y
 
         logits, saccade_out, value = compute_readouts_np(self.params, final_y, self.hp)
         mon_dict: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
@@ -1243,10 +1620,17 @@ class VisualSearchCppSession:
             ds_list = [d for t, d in bw_chunks if t.size > 0]
             ds = np.concatenate(ds_list, axis=1 if ds_list and ds_list[0].ndim == 5 else 0) if ds_list else np.empty((0,), dtype=np.float32)
             mon_dict["bold"] = (ts, ds)
+        if return_traces:
+            x_trace = np.stack(x_list, axis=1)
+            y_trace = np.stack(y_list, axis=1)
+            return (logits, saccade_out, value, surprise_trace), mon_dict, (x_trace, y_trace)
         return (logits, saccade_out, value, surprise_trace), mon_dict
 
     def close(self) -> None:
-        self.simulator.close_session()
+        sim = getattr(self, "simulator", None)
+        if sim is not None:
+            sim.close_session()
+            self.simulator = None
 
 
 # ---------------------------------------------------------------------------
@@ -1278,6 +1662,11 @@ def _precompute_lag_buckets(
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     if lags is None:
         return None
+    if type(lags).__module__.startswith("jax"):
+        import jax
+
+        if isinstance(lags, jax.core.Tracer):
+            return None
     lags_np = np.asarray(lags, dtype=np.int32)
     uniq = np.unique(lags_np)
     masks = np.stack([(lags_np == u).astype(np.float32) for u in uniq], axis=0)
@@ -1369,6 +1758,21 @@ def jax_network_coupling(
     C = params.C if c_override is None else c_override
     if history is not None and (lag_buckets is not None or lags is not None):
         if lag_buckets is None:
+            import jax
+
+            if isinstance(lags, jax.core.Tracer):
+                N = int(external_input.shape[1])
+                L_max = history.shape[0]
+                step_lags = jnp.maximum(jnp.asarray(lags, dtype=jnp.int32), 1)
+                hist_idx = (step - step_lags) % L_max
+                j_idx = jnp.arange(N, dtype=jnp.int32)[None, :]
+                h_b = jnp.transpose(history, (1, 0, 2, 3))
+                hist_lags = h_b[:, hist_idx, j_idx, :]
+                if C.ndim == 3:
+                    coupled = jnp.einsum("bij,bijd->bid", C, hist_lags)
+                else:
+                    coupled = jnp.einsum("ij,bijd->bid", C, hist_lags)
+                return coupled + external_input
             lag_buckets = _precompute_lag_buckets(lags)
         uniq_lags, lag_masks = lag_buckets
         uniq_j = jnp.asarray(uniq_lags, dtype=jnp.int32)
@@ -1400,12 +1804,21 @@ def init_visual_search(
     import jax
     import jax.numpy as jnp
 
-    if getattr(hp, "bilateral_mode", False) and hp.mhsa.n_regions < 76:
-        raise ValueError(f"bilateral_mode requires n_regions >= 76, got {hp.mhsa.n_regions}")
+    atlas_mode = getattr(hp, "atlas_mode", "cocomac76")
+    if getattr(hp, "bilateral_mode", False):
+        if atlas_mode == "schaefer100" and hp.mhsa.n_regions < 100:
+            raise ValueError(f"bilateral schaefer100 requires n_regions >= 100, got {hp.mhsa.n_regions}")
+        if atlas_mode != "schaefer100" and hp.mhsa.n_regions < 76:
+            raise ValueError(f"bilateral_mode requires n_regions >= 76, got {hp.mhsa.n_regions}")
     if connectome_weights is None or connectome_lengths is None:
-        c_anat_np, lengths_np, _ = load_right_connectome(hp.mhsa.n_regions)
-        c_anat = jnp.asarray(c_anat_np, dtype=jnp.float32)
-        lengths = jnp.asarray(lengths_np, dtype=jnp.float32)
+        if atlas_mode == "schaefer100":
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_connectome
+
+            c_anat, lengths, _, _ = load_schaefer100_connectome()
+        else:
+            c_anat_np, lengths_np, _ = load_right_connectome(hp.mhsa.n_regions)
+            c_anat = jnp.asarray(c_anat_np, dtype=jnp.float32)
+            lengths = jnp.asarray(lengths_np, dtype=jnp.float32)
     else:
         c_anat = jnp.asarray(connectome_weights, dtype=jnp.float32)
         lengths = jnp.asarray(connectome_lengths, dtype=jnp.float32)
@@ -1422,6 +1835,21 @@ def init_visual_search(
     W_K = _init_linear(kk, prefix + (hp.mhsa.d_model, hp.mhsa.d_k))
     W_V = _init_linear(kv, prefix + (hp.mhsa.d_model, hp.mhsa.d_v))
     W_Y = _init_linear(ky, prefix + (hp.mhsa.d_v, hp.mhsa.d_model))
+    if getattr(hp, "bilateral_mode", False) and getattr(hp, "symmetric_motor", False) and hp.mhsa.per_region_weights:
+        if atlas_mode == "schaefer100":
+            from tvb.simulator.active.vsearch.schaefer100 import load_schaefer100_mirror_np
+
+            mir_rh = jnp.asarray(load_schaefer100_mirror_np()[50:], dtype=jnp.int32)
+            W_Q = W_Q.at[50:].set(W_Q[mir_rh])
+            W_K = W_K.at[50:].set(W_K[mir_rh])
+            W_V = W_V.at[50:].set(W_V[mir_rh])
+            W_Y = W_Y.at[50:].set(W_Y[mir_rh])
+        else:
+            W_Q = W_Q.at[38:].set(W_Q[:38])
+            W_K = W_K.at[38:].set(W_K[:38])
+            W_V = W_V.at[38:].set(W_V[:38])
+            W_Y = W_Y.at[38:].set(W_Y[:38])
+
     A_arr = jnp.asarray(
         make_apical_matrix(hp.mhsa.sigma_a, hp.mhsa.d_k, hp.mhsa.n_heads), dtype=jnp.float32
     )
@@ -1469,6 +1897,10 @@ def init_visual_search(
     hm = 2 if getattr(hp, "bilateral_mode", False) else 1
     ha_w, ha_b = _dense(keys[8], 2 * hm * hp.mhsa.d_model, hp.n_classes, scale=0.1)
     hs_w, hs_b = _dense(keys[9], hm * hp.mhsa.d_model, 2, scale=0.05)
+    if getattr(hp, "bilateral_mode", False) and getattr(hp, "symmetric_motor", False):
+        d_m = int(hp.mhsa.d_model)
+        w_l_mir = jnp.stack([-hs_w[:d_m, 0], hs_w[:d_m, 1]], axis=-1)
+        hs_w = hs_w.at[d_m:].set(w_l_mir)
     hv_w, hv_b = _dense(keys[10], hm * hp.mhsa.d_model, 1, scale=0.1)
     cf_w, cf_b = _dense(keys[11], hp.mhsa.d_model, c2, scale=0.2)
     cp_w, cp_b = _dense(keys[12], hp.mhsa.d_model, hp.periph_channels, scale=0.2)
@@ -1576,6 +2008,8 @@ def sample_connectome_jax(
     key: Optional[Any],
     batch_size: int,
     deterministic: bool = False,
+    prior_new_mean_override: Optional[Any] = None,
+    new_edge_scale_override: Optional[Any] = None,
 ):
     """Pure-JAX reparameterized connectome sampler + KL."""
     import jax
@@ -1592,15 +2026,24 @@ def sample_connectome_jax(
         if hp.allow_new_pos_edges
         else jnp.zeros((N, N), dtype=jnp.float32)
     )
-    active_mask = m_anat + m_new
+    scale_new = (
+        1.0
+        if new_edge_scale_override is None
+        else jnp.asarray(new_edge_scale_override, dtype=jnp.float32)
+    )
+    active_mask = m_anat + m_new * scale_new
+    prior_mask = m_anat + m_new
+
     logvar = jnp.clip(params.conn_logvar, -12.0, 2.0)
     var = jnp.exp(logvar)
     std = jnp.sqrt(var)
-    mu_0 = m_new * hp.prior_new_mean
+
+    prior_new_m = hp.prior_new_mean if prior_new_mean_override is None else prior_new_mean_override
+    mu_0 = m_new * prior_new_m
     var_0 = (
         m_anat * (hp.prior_anat_std ** 2)
         + m_new * (hp.prior_new_std ** 2)
-        + (1.0 - active_mask) * 1.0
+        + (1.0 - prior_mask) * 1.0
     )
     kl_edge = 0.5 * ((var + (params.conn_mu - mu_0) ** 2) / var_0 - 1.0 - logvar + jnp.log(var_0))
     kl_total = jnp.sum(kl_edge * active_mask)
@@ -1613,7 +2056,7 @@ def sample_connectome_jax(
 
     c_batch = hp.coupling_g * (
         params.core.C[None, :, :] * jnp.exp(jnp.clip(z, -10.0, 4.0)) * m_anat[None, :, :]
-        + jnp.exp(jnp.clip(z, -12.0, 2.0)) * m_new[None, :, :]
+        + scale_new * jnp.exp(jnp.clip(z, -12.0, 2.0)) * m_new[None, :, :]
     )
     return c_batch, kl_total
 
@@ -1688,6 +2131,8 @@ def jax_periph_forward(
     use_topdown_gain: bool = False,
     use_periph_radial: bool = False,
     hemifield_filter: Optional[str] = None,
+    mirror_x: bool = False,
+    ior_suppression: float = 0.0,
 ):
     """Coarse retinotopic PointNet periphery encoder in pure JAX."""
     import jax
@@ -1714,9 +2159,11 @@ def jax_periph_forward(
     gy_b = jnp.broadcast_to(gyp[None, :, :, None], (B, periph_grid, periph_grid, 1))
     rx = (gxp[None, :, :] - pos[:, 0, None, None])[..., None]
     ry = (gyp[None, :, :] - pos[:, 1, None, None])[..., None]
+    gx_feat = -gx_b if mirror_x else gx_b
+    rx_feat = -rx if mirror_x else rx
     near = jnp.exp(-12.0 * (rx ** 2 + ry ** 2))
     ior = near if visited_mask is None else jnp.maximum(near, visited_mask)
-    feats = [rgb_unit, energy, rx, ry, ior, rgb_unit * rx, rgb_unit * ry, gx_b, gy_b]
+    feats = [rgb_unit, energy, rx_feat, ry, ior, rgb_unit * rx_feat, rgb_unit * ry, gx_feat, gy_b]
     if use_periph_radial:
         m_px = jnp.sum(tiles, axis=-1)
         m_safe = jnp.maximum(jnp.sum(m_px, axis=(2, 4)), 1.0)
@@ -1737,6 +2184,9 @@ def jax_periph_forward(
     if use_topdown_gain and task_feat is not None:
         xp = xp * (1.0 + jnp.tanh(task_feat @ params.cue_periph_w + params.cue_periph_b))[:, None, None, :]
     xp = xp * mask
+    if float(ior_suppression) > 0.0 and visited_mask is not None:
+        ior_att = jnp.maximum(1.0 - float(ior_suppression) * jnp.clip(visited_mask, 0.0, 1.0), 0.0)
+        xp = xp * ior_att
     mean_occ = jnp.sum(xp, axis=(1, 2)) / (jnp.sum(mask, axis=(1, 2)) + 1e-5)
     pooled = jnp.concatenate([mean_occ, jnp.max(xp, axis=(1, 2))], axis=-1)
     out_p = _jax_layer_norm(pooled @ params.periph_out_w + params.periph_out_b, params.periph_ln_gamma, params.periph_ln_beta)
@@ -1755,6 +2205,7 @@ def jax_retina_forward(
     use_topdown_gain: bool = False,
     use_periph_radial: bool = False,
     hemifield_filter: Optional[str] = None,
+    ior_suppression: float = 0.0,
 ):
     vis_fovea = jax_fovea_forward(
         params,
@@ -1772,6 +2223,7 @@ def jax_retina_forward(
         use_topdown_gain=use_topdown_gain,
         use_periph_radial=use_periph_radial,
         hemifield_filter=hemifield_filter,
+        ior_suppression=ior_suppression,
     )
     return vis_fovea, vis_periph
 
@@ -1791,6 +2243,7 @@ def jax_agent_step(
     lesion_mask: Optional[Any] = None,
     return_traces: bool = False,
     lag_buckets: Optional[Tuple[Any, Any]] = None,
+    noise_key: Optional[Any] = None,
 ):
     """Run one fixation in lag-bucketed pure JAX matching :class:`VisualSearchCppSession`."""
     import jax
@@ -1803,38 +2256,56 @@ def jax_agent_step(
     core_input = jnp.zeros((B, N, hp.mhsa.d_model), dtype=jnp.float32)
     use_radial = bool(getattr(hp, "use_periph_radial", False))
     bilateral = bool(getattr(hp, "bilateral_mode", False))
+    ior_supp = float(getattr(hp, "ior_suppression", 0.0))
+    anc = _get_bilateral_anchors(hp)
 
     if bilateral:
-        vis_f = jax_fovea_forward(
+        sym_motor = bool(getattr(hp, "symmetric_motor", False))
+        vis_fr = jax_fovea_forward(
             params, patches, task_feat=task_feat, use_topdown_gain=hp.use_topdown_gain
+        )
+        vis_fl = (
+            jax_fovea_forward(
+                params, patches[:, :, ::-1, :], task_feat=task_feat, use_topdown_gain=hp.use_topdown_gain
+            )
+            if sym_motor
+            else vis_fr
         )
         vis_pr = jax_periph_forward(
             params, images, pos, periph_grid=hp.periph_grid,
             visited_mask=visited_mask, task_feat=task_feat,
-            use_topdown_gain=hp.use_topdown_gain, use_periph_radial=use_radial, hemifield_filter="left",
+            use_topdown_gain=hp.use_topdown_gain, use_periph_radial=use_radial,
+            hemifield_filter="left", mirror_x=False, ior_suppression=ior_supp,
         )
         vis_pl = jax_periph_forward(
             params, images, pos, periph_grid=hp.periph_grid,
             visited_mask=visited_mask, task_feat=task_feat,
-            use_topdown_gain=hp.use_topdown_gain, use_periph_radial=use_radial, hemifield_filter="right",
+            use_topdown_gain=hp.use_topdown_gain, use_periph_radial=use_radial,
+            hemifield_filter="right", mirror_x=sym_motor, ior_suppression=ior_supp,
         )
         w_fr = jax.nn.sigmoid(-pos[:, 0] / 0.15)[:, None]
         w_fl = jax.nn.sigmoid(pos[:, 0] / 0.15)[:, None]
-        core_input = core_input.at[:, IDX_R_V1, :].set(w_fr * vis_f + vis_pr)
-        core_input = core_input.at[:, IDX_L_V1, :].set(w_fl * vis_f + vis_pl)
-        core_input = core_input.at[:, IDX_R_PCIP, :].set(pos_feat)
-        core_input = core_input.at[:, IDX_L_PCIP, :].set(pos_feat)
-        core_input = core_input.at[:, IDX_R_PFC, :].set(task_feat)
-        core_input = core_input.at[:, IDX_L_PFC, :].set(task_feat)
+        pos_l = (
+            0.35 * jnp.tanh((pos * jnp.array([-1.0, 1.0], dtype=jnp.float32)) @ params.pos_embed_w + params.pos_embed_b)
+            if sym_motor
+            else pos_feat
+        )
+        core_input = core_input.at[:, anc["r_v1"], :].set(w_fr * vis_fr + vis_pr)
+        core_input = core_input.at[:, anc["l_v1"], :].set(w_fl * vis_fl + vis_pl)
+        core_input = core_input.at[:, anc["r_pcip"], :].set(pos_feat)
+        core_input = core_input.at[:, anc["l_pcip"], :].set(pos_l)
+        core_input = core_input.at[:, anc["r_pfc"], :].set(task_feat)
+        core_input = core_input.at[:, anc["l_pfc"], :].set(task_feat)
     else:
         vis_f, vis_p = jax_retina_forward(
             params, images, patches, pos, periph_grid=hp.periph_grid,
             visited_mask=visited_mask, task_feat=task_feat,
             use_topdown_gain=hp.use_topdown_gain, use_periph_radial=use_radial,
+            ior_suppression=ior_supp,
         )
-        core_input = core_input.at[:, IDX_R_V1, :].set(vis_f + vis_p)
-        core_input = core_input.at[:, IDX_R_PCIP, :].set(pos_feat)
-        core_input = core_input.at[:, IDX_R_PFC, :].set(task_feat)
+        core_input = core_input.at[:, anc["r_v1"], :].set(vis_f + vis_p)
+        core_input = core_input.at[:, anc["r_pcip"], :].set(pos_feat)
+        core_input = core_input.at[:, anc["r_pfc"], :].set(task_feat)
 
     lesion_3d = None
     if lesion_mask is not None:
@@ -1852,8 +2323,12 @@ def jax_agent_step(
     leak_vec = jnp.asarray(leak_np, dtype=jnp.float32) if leak_np is not None else None
     buckets = _precompute_lag_buckets(lags) if (lag_buckets is None and lags is not None) else lag_buckets
 
+    noise_std = float(getattr(hp, "cortical_noise_std", 0.0))
+    use_cort_noise = (noise_std > 0.0) and (noise_key is not None)
+    scan_xs = jax.random.split(noise_key, hp.mhsa.steps_per_token) if use_cort_noise else None
+
     @jax.checkpoint
-    def loop_body(carry, _):
+    def loop_body(carry, k_step):
         curr_state, y_prev = carry
         history = curr_state.history
         step = curr_state.step
@@ -1865,6 +2340,8 @@ def jax_agent_step(
             y_prev, params.core, core_input,
             history=history, step=step, lags=lags, lag_buckets=buckets, c_override=c_batch,
         )
+        if use_cort_noise:
+            raw_x_t = raw_x_t + noise_std * jax.random.normal(k_step, raw_x_t.shape)
         x_t = 3.0 * jnp.tanh(raw_x_t / 3.0)
         if lesion_3d is not None:
             x_t = x_t * lesion_3d
@@ -1882,10 +2359,14 @@ def jax_agent_step(
         else jnp.zeros((B, N, hp.mhsa.d_model), dtype=jnp.float32)
     )
     if lesion_3d is not None:
-        y_init = y_init * lesion_3d
+        y_init = jnp.where(
+            state.step == 0,
+            y_init * lesion_3d,
+            jnp.where(lesion_3d == 0.0, 0.0, y_init),
+        )
 
     (final_state, final_y), scan_out = jax.lax.scan(
-        loop_body, (state, y_init), None, length=hp.mhsa.steps_per_token
+        loop_body, (state, y_init), scan_xs, length=hp.mhsa.steps_per_token
     )
     if return_traces:
         surprise_trace = jnp.transpose(scan_out[0], (1, 0, 2, 3))
@@ -1900,22 +2381,29 @@ def jax_agent_step(
         )
 
     if bilateral:
-        fef = jnp.concatenate([_nv(final_y[:, IDX_R_FEF, :]), _nv(final_y[:, IDX_L_FEF, :])], axis=-1)
-        pcip = jnp.concatenate([_nv(final_y[:, IDX_R_PCIP, :]), _nv(final_y[:, IDX_L_PCIP, :])], axis=-1)
-        tci = jnp.concatenate([_nv(final_y[:, IDX_R_TCI, :]), _nv(final_y[:, IDX_L_TCI, :])], axis=-1)
-        pfc = jnp.concatenate([_nv(final_y[:, IDX_R_PFC, :]), _nv(final_y[:, IDX_L_PFC, :])], axis=-1)
-        cca = jnp.concatenate([_nv(final_y[:, IDX_R_CCA, :]), _nv(final_y[:, IDX_L_CCA, :])], axis=-1)
+        fef = jnp.concatenate([_nv(final_y[:, anc["r_fef"], :]), _nv(final_y[:, anc["l_fef"], :])], axis=-1)
+        pcip = jnp.concatenate([_nv(final_y[:, anc["r_pcip"], :]), _nv(final_y[:, anc["l_pcip"], :])], axis=-1)
+        tci = jnp.concatenate([_nv(final_y[:, anc["r_tci"], :]), _nv(final_y[:, anc["l_tci"], :])], axis=-1)
+        pfc = jnp.concatenate([_nv(final_y[:, anc["r_pfc"], :]), _nv(final_y[:, anc["l_pfc"], :])], axis=-1)
+        cca = jnp.concatenate([_nv(final_y[:, anc["r_cca"], :]), _nv(final_y[:, anc["l_cca"], :])], axis=-1)
     else:
-        fef = _nv(final_y[:, IDX_R_FEF, :])
-        pcip = _nv(final_y[:, IDX_R_PCIP, :])
-        tci = _nv(final_y[:, IDX_R_TCI, :])
-        pfc = _nv(final_y[:, IDX_R_PFC, :])
-        cca = _nv(final_y[:, IDX_R_CCA, :])
+        fef = _nv(final_y[:, anc["r_fef"], :])
+        pcip = _nv(final_y[:, anc["r_pcip"], :])
+        tci = _nv(final_y[:, anc["r_tci"], :])
+        pfc = _nv(final_y[:, anc["r_pfc"], :])
+        cca = _nv(final_y[:, anc["r_cca"], :])
+
+    raw_sac = fef @ params.head_saccade_w + params.head_saccade_b
+    if bilateral and getattr(hp, "symmetric_motor", False) and hp.action_mode in ("delta", "tanh_abs"):
+        e_r = jnp.sqrt(jnp.mean(final_y[:, anc["r_fef"], :] ** 2, axis=-1, keepdims=True) + 1e-8)
+        e_l = jnp.sqrt(jnp.mean(final_y[:, anc["l_fef"], :] ** 2, axis=-1, keepdims=True) + 1e-8)
+        push_pull = 0.35 * (e_l - e_r)
+        raw_sac = raw_sac + jnp.concatenate([push_pull, jnp.zeros_like(push_pull)], axis=-1)
 
     if hp.action_mode == "delta":
-        saccade_out = hp.saccade_max_step * jnp.tanh(fef @ params.head_saccade_w + params.head_saccade_b)
+        saccade_out = hp.saccade_max_step * jnp.tanh(raw_sac)
     elif hp.action_mode == "tanh_abs":
-        saccade_out = jnp.clip(fef @ params.head_saccade_w + params.head_saccade_b, -3.0, 3.0)
+        saccade_out = jnp.clip(raw_sac, -3.0, 3.0)
     elif hp.action_mode == "grid64":
         saccade_out = jnp.concatenate([fef, pcip], axis=-1) @ params.head_priority_w + params.head_priority_b
     else:
@@ -1926,3 +2414,19 @@ def jax_agent_step(
     if return_traces:
         return final_state, (logits, saccade_out, value, surprise_trace), (x_trace, y_trace)
     return final_state, (logits, saccade_out, value, surprise_trace)
+
+
+def __getattr__(name: str):
+    if name == "_REGION_NAMES_76":
+        global _CENTRES_76_CACHE
+        if _CENTRES_76_CACHE is None:
+            load_right_connectome(76)
+        assert _CENTRES_76_CACHE is not None
+        return list(_CENTRES_76_CACHE[0])
+    if name == "agent_step":
+        return jax_agent_step
+    if name == "extract_patches":
+        return jax_extract_patches
+    if name == "sample_connectome":
+        return sample_connectome_jax
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

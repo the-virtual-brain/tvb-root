@@ -2451,12 +2451,14 @@ def test_numba_models_numpy_vs_numba_vs_cpp_dfun_parity(monkeypatch):
 
 
 def test_eval_model_dfun_all_30_models():
-    """Verify public eval_model_dfun across all 30 registered models, local coupling channels, Hopfield modes, and error guards."""
+    """Verify public eval_model_dfun across all 30 stock models, CorticoThalamicMHSA, local coupling, Hopfield modes, and guards."""
     reg_models = ir.list_models()
-    assert len(reg_models) == 30
+    assert "CorticoThalamicMHSA" in {m.name for m in reg_models}
+    stock_models = [m for m in reg_models if m.name != "CorticoThalamicMHSA"]
+    assert len(stock_models) == 30
 
     n_nodes = 3
-    for info in reg_models:
+    for info in stock_models:
         model = _instantiate_model(info.name)
         x0 = _make_interior_state(model, n_nodes=n_nodes)
         c0 = _deterministic_coupling(model, n_nodes=n_nodes)
@@ -2473,6 +2475,25 @@ def test_eval_model_dfun_all_30_models():
             atol=2e-4,
             err_msg=f"{info.name}: eval_model_dfun parity mismatch",
         )
+
+    # CorticoThalamicMHSA dynamic-size eval_model_dfun parity (continuous & discrete)
+    rng_ct = np.random.default_rng(13)
+    for tau_val in (5.0, 0.0):
+        ct_m = models.CorticoThalamicMHSA(
+            n_heads=2,
+            d_k=4,
+            d_v=4,
+            d_model=8,
+            tau=np.array([tau_val]),
+            tau_y=np.array([tau_val]),
+        )
+        ct_m.configure()
+        x_ct = rng_ct.uniform(-0.3, 0.3, size=(len(ct_m.state_variables), n_nodes, 1)).astype(np.float32).astype(np.float64)
+        c_ct = rng_ct.uniform(-0.3, 0.3, size=(len(ct_m.cvar), n_nodes, 1)).astype(np.float32).astype(np.float64)
+        dx_ct_py = np.asarray(ct_m.dfun(x_ct, c_ct, local_coupling=0.0), dtype=np.float64)
+        dx_ct_cpp = cpp_backend.eval_model_dfun(ct_m, x_ct, c_ct, local_coupling=0.0)
+        assert dx_ct_cpp.dtype == np.float64 and dx_ct_cpp.shape == x_ct.shape
+        np.testing.assert_allclose(dx_ct_cpp, dx_ct_py, rtol=1e-4, atol=1e-5)
 
     # Non-zero local coupling across models with distinct local coupling channel mappings
     lc = float(np.float32(0.05))
