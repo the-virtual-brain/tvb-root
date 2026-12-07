@@ -391,3 +391,29 @@ def test_active_subspace_filters_out_of_support_rows(bk):
     eval_mixed, evec_mixed = npe.active_subspace(x_obs, theta_samples=th_mixed)
     np.testing.assert_allclose(eval_mixed, eval_clean, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(np.abs(evec_mixed), np.abs(evec_clean), rtol=1e-8, atol=1e-8)
+
+
+def test_resolve_attn_token_shape_kwargs_edges():
+    from tvb.inference.npe import resolve_attn_token_shape_kwargs
+
+    arr_2d = np.zeros((4, 6), dtype=np.float32)
+
+    # Flattened 2D feature-major arrays default to per-scalar tokens rather than splitting across stats
+    kw = {}
+    resolve_attn_token_shape_kwargs("AttnMAF", {"features": ["mean", "std"]}, arr_2d, kw)
+    assert kw == {"seq_len": 6, "token_dim": 1}
+
+    # Explicit matching token_shape is honored
+    kw_tok = {}
+    resolve_attn_token_shape_kwargs("AttnMAF", {"token_shape": (2, 3)}, arr_2d, kw_tok)
+    assert kw_tok == {"seq_len": 2, "token_dim": 3}
+
+    # User-provided n_tokens / seq_len / token_dim is never overwritten
+    kw_user = {"n_tokens": 3}
+    resolve_attn_token_shape_kwargs("AttnMAF", {"token_shape": (2, 3)}, arr_2d, kw_user)
+    assert kw_user == {"n_tokens": 3}
+
+    # Non-AttnMAF estimators remain untouched
+    kw_maf = {}
+    resolve_attn_token_shape_kwargs("MAF", {"token_shape": (2, 3)}, arr_2d, kw_maf)
+    assert kw_maf == {}

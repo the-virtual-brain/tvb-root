@@ -267,3 +267,25 @@ class TestMosaicSimulatorService(object):
 
         c.model_params['nested']['k'] = 99
         assert self.subnetworks[0].model_params['nested']['k'] == 1
+
+    def test_get_region_labels_decodes_bytes_and_nul_padding(self):
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
+
+        fake_conn_idx = MagicMock(spec=ConnectivityIndex)
+        fake_h5 = MagicMock()
+        fake_h5.__enter__.return_value = fake_h5
+        fake_h5.get_region_labels.return_value = [
+            b"Region_A\x00\x00",
+            bytearray(b"Region_B"),
+            np.bytes_(b"Region_C\x00"),
+            "Region_D",
+        ]
+
+        with patch("tvb.core.services.mosaic_simulator_service.load_entity_by_gid", return_value=fake_conn_idx), \
+             patch("tvb.core.services.mosaic_simulator_service.h5.h5_file_for_index", return_value=fake_h5):
+            labels = self.service.get_region_labels("fake-gid")
+
+        assert labels == ["Region_A", "Region_B", "Region_C", "Region_D"]
+        assert all(isinstance(lbl, str) for lbl in labels)

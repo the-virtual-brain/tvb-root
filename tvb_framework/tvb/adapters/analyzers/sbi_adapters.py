@@ -65,6 +65,7 @@ from tvb.inference.npe import (
     NPE,
     _normalize_estimator_kind,
     infer_posterior,
+    resolve_attn_token_shape_kwargs,
     sample_prior_predictive,
     sbi_train_online,
 )
@@ -358,15 +359,7 @@ def _estimate_network_nodes(net, default_nodes=76):
 
 
 def _attach_token_shape_kwargs(est_kind, feature_config, features_arr, est_kwargs):
-    if est_kind != "AttnMAF":
-        return
-    tok_shape = (feature_config or {}).get("token_shape")
-    if tok_shape and len(tok_shape) == 2:
-        est_kwargs.setdefault("seq_len", int(tok_shape[0]))
-        est_kwargs.setdefault("token_dim", int(tok_shape[1]))
-    elif features_arr is not None and features_arr.ndim == 3:
-        est_kwargs.setdefault("seq_len", int(features_arr.shape[1]))
-        est_kwargs.setdefault("token_dim", int(features_arr.shape[2]))
+    resolve_attn_token_shape_kwargs(est_kind, feature_config, features_arr, est_kwargs)
 
 
 # ---------------------------------------------------------------------------

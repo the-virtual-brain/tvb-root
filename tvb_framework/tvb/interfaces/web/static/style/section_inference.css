@@ -22,6 +22,7 @@
 }
 
 #main.sbi-inference-layout .view-column.col-1 {
+    position: relative;
     width: 18%;
     overflow-y: auto;
     overflow-x: hidden;
@@ -207,6 +208,13 @@
     resize: vertical;
 }
 
+.sbi-field input:disabled,
+.sbi-field select:disabled {
+    opacity: 0.52;
+    cursor: not-allowed;
+    background: rgba(226, 232, 240, 0.72);
+}
+
 .sbi-checkbox-row {
     display: flex;
     align-items: center;
@@ -294,11 +302,19 @@
     margin-bottom: 8px;
 }
 
-.sbi-viz-title {
+#main .sbi-viz-container h4.sbi-viz-title,
+.sbi-viz-container h4.sbi-viz-title {
     margin: 0;
+    padding: 0;
+    height: auto;
+    line-height: 1.3;
     font-size: 14px;
     font-weight: 700;
     color: #0f172a;
+    background: none;
+    border: none;
+    text-shadow: none;
+    white-space: normal;
 }
 
 .sbi-viz-controls {
@@ -399,7 +415,7 @@
 /* Calibration 4-panel grid */
 .sbi-cal-grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
     gap: 10px;
 }
 
@@ -409,6 +425,12 @@
     border-radius: 4px;
     padding: 8px;
     position: relative;
+    min-width: 0;
+}
+
+.sbi-table-scroll {
+    width: 100%;
+    overflow-x: auto;
 }
 
 .sbi-cal-panel-title {
@@ -515,7 +537,7 @@
 /* Active Subspace dual panel */
 .sbi-subspace-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
     gap: 10px;
 }
 

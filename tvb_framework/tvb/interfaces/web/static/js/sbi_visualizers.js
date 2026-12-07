@@ -89,6 +89,16 @@
         container.appendChild(el("div", "sbi-empty-state", message || "No data available."));
     }
 
+    function appendResponsiveSvg(stage, w, h) {
+        return d3.select(stage).append("svg")
+            .attr("viewBox", "0 0 " + w + " " + h)
+            .attr("preserveAspectRatio", "xMidYMid meet")
+            .style("width", "100%")
+            .style("max-width", w + "px")
+            .style("height", "auto")
+            .style("display", "block");
+    }
+
     // -------------------------------------------------------------------------
     // 1. CDE Training Loss Visualizer (D3 v4)
     // -------------------------------------------------------------------------
@@ -153,9 +163,7 @@
             const innerW = width - margin.left - margin.right;
             const innerH = height - margin.top - margin.bottom;
 
-            const svg = d3.select(stage).append("svg")
-                .attr("width", width)
-                .attr("height", height);
+            const svg = appendResponsiveSvg(stage, width, height);
             const g = svg.append("g").attr("transform", "translate(" + margin.left + "," + margin.top + ")");
 
             const epochs = payload.epochs || [];
@@ -408,7 +416,7 @@
         const innerW = width - margin.left - margin.right;
         const innerH = height - margin.top - margin.bottom;
 
-        const svg = d3.select(stage).append("svg").attr("width", width).attr("height", height);
+        const svg = appendResponsiveSvg(stage, width, height);
         const g = svg.append("g").attr("transform", "translate(" + margin.left + "," + margin.top + ")");
 
         const allVals = [];
@@ -473,7 +481,7 @@
                     .attr("stroke", "#fff");
             }
             g.append("rect")
-                .attr("x", x(fname)).attr("y", 0).attr("width", bw).attr("height", innerH)
+                .attr("x", x(fKey)).attr("y", 0).attr("width", bw).attr("height", innerH)
                 .attr("fill", "transparent")
                 .on("mousemove", function () {
                     const lines = [
@@ -850,7 +858,9 @@
             tbody.appendChild(tr);
         });
         tbl.appendChild(tbody);
-        container.appendChild(tbl);
+        const tblWrap = el("div", "sbi-table-scroll");
+        tblWrap.appendChild(tbl);
+        container.appendChild(tblWrap);
 
         if (payload.has_predictive_summary && payload.predictive_summary) {
             mountPredictiveSummary(container, payload.predictive_summary);
@@ -913,7 +923,7 @@
             const ecdf = payload.sbc_ecdf;
             const w = 310, h = 210, m = {top: 12, right: 14, bottom: 32, left: 42};
             const iw = w - m.left - m.right, ih = h - m.top - m.bottom;
-            const svg = d3.select(stage).append("svg").attr("width", w).attr("height", h);
+            const svg = appendResponsiveSvg(stage, w, h);
             const g = svg.append("g").attr("transform", "translate(" + m.left + "," + m.top + ")");
 
             const tGrid = ecdf.t_grid || [];
@@ -966,7 +976,7 @@
             const cov = payload.coverage;
             const w = 310, h = 210, m = {top: 12, right: 14, bottom: 32, left: 42};
             const iw = w - m.left - m.right, ih = h - m.top - m.bottom;
-            const svg = d3.select(stage).append("svg").attr("width", w).attr("height", h);
+            const svg = appendResponsiveSvg(stage, w, h);
             const g = svg.append("g").attr("transform", "translate(" + m.left + "," + m.top + ")");
 
             const x = d3.scaleLinear().domain([0, 1]).range([0, iw]);
@@ -1040,7 +1050,7 @@
             const cr = payload.contraction_recovery || {};
             const w = 310, h = 210, m = {top: 12, right: 14, bottom: 44, left: 42};
             const iw = w - m.left - m.right, ih = h - m.top - m.bottom;
-            const svg = d3.select(stage).append("svg").attr("width", w).attr("height", h);
+            const svg = appendResponsiveSvg(stage, w, h);
             const g = svg.append("g").attr("transform", "translate(" + m.left + "," + m.top + ")");
 
             if (panel3Mode === "bars") {
@@ -1139,7 +1149,9 @@
                 tb.appendChild(tr);
             });
             tbl.appendChild(tb);
-            p4.appendChild(tbl);
+            const tblWrap = el("div", "sbi-table-scroll");
+            tblWrap.appendChild(tbl);
+            p4.appendChild(tblWrap);
         }
 
         ecdfBtn.addEventListener("click", function () {
@@ -1217,7 +1229,7 @@
             const modes = payload.modes || [];
             const w = 310, h = 230, m = {top: 14, right: 38, bottom: 38, left: 50};
             const iw = w - m.left - m.right, ih = h - m.top - m.bottom;
-            const svg = d3.select(stage).append("svg").attr("width", w).attr("height", h);
+            const svg = appendResponsiveSvg(stage, w, h);
             const g = svg.append("g").attr("transform", "translate(" + m.left + "," + m.top + ")");
 
             const x = d3.scaleBand().domain(modes.map(function (d) { return d.label; })).range([0, iw]).padding(0.25);
@@ -1272,10 +1284,14 @@
             const evecs = payload.eigenvectors || [];
             const act = payload.activity_scores || [];
 
-            const w = 310, h = Math.max(210, pnames.length * 26 + 56);
-            const m = {top: 14, right: 56, bottom: 32, left: 82};
+            const maxLabelLen = pnames.reduce(function (best, name) {
+                return Math.max(best, String(name || "").length);
+            }, 6);
+            const leftM = Math.min(180, Math.max(92, Math.ceil(maxLabelLen * 6.8 + 18)));
+            const w = Math.max(320, leftM + 205), h = Math.max(210, pnames.length * 26 + 56);
+            const m = {top: 14, right: 56, bottom: 32, left: leftM};
             const iw = w - m.left - m.right, ih = h - m.top - m.bottom;
-            const svg = d3.select(stage).append("svg").attr("width", w).attr("height", h);
+            const svg = appendResponsiveSvg(stage, w, h);
             const g = svg.append("g").attr("transform", "translate(" + m.left + "," + m.top + ")");
 
             const heatW = Math.max(80, iw - 54);

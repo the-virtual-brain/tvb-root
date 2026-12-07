@@ -243,12 +243,12 @@ class MosaicSimulatorController(BurstBaseController):
 
     @expose_fragment('burst/mosaic_burst_history')
     @context_selected
-    def load_mosaic_history(self):
+    def load_mosaic_history(self, **_data):
         return {'burst_list': self.get_available_mosaic_bursts(self.context.project.id)}
 
     @expose_fragment('mosaic_simulator_fragment')
     @context_selected
-    def reset_mosaic_simulator_configuration(self):
+    def reset_mosaic_simulator_configuration(self, **_data):
         self.context.reset_mosaic_simulator()
         self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_CONNECTIVITY_URL)
         form = self._prepare_connectivity_form()

@@ -1836,6 +1836,40 @@ def callable_only(simulator_or_net: Any) -> bool:
     )
 
 
+def resolve_attn_token_shape_kwargs(
+    estimator: str,
+    feature_config: Optional[Dict[str, Any]],
+    features_arr: Optional[np.ndarray],
+    est_kwargs: Dict[str, Any],
+) -> None:
+    """Populate AttnMAF ``seq_len`` and ``token_dim`` when not already set."""
+    if _normalize_estimator_kind(estimator) != "AttnMAF":
+        return
+    if any(k in est_kwargs for k in ("seq_len", "n_tokens", "token_dim")):
+        return
+
+    tok_shape = (feature_config or {}).get("token_shape")
+    if isinstance(tok_shape, (list, tuple)) and len(tok_shape) == 2:
+        sl, td = int(tok_shape[0]), int(tok_shape[1])
+        if sl > 0 and td > 0:
+            shape_ok = (
+                features_arr is None
+                or (features_arr.ndim == 3 and tuple(features_arr.shape[1:]) == (sl, td))
+                or (features_arr.ndim == 2 and int(features_arr.shape[1]) == sl * td)
+            )
+            if shape_ok:
+                est_kwargs["seq_len"] = sl
+                est_kwargs["token_dim"] = td
+                return
+
+    if features_arr is not None and features_arr.ndim == 3:
+        est_kwargs["seq_len"] = int(features_arr.shape[1])
+        est_kwargs["token_dim"] = int(features_arr.shape[2])
+    elif features_arr is not None and features_arr.ndim == 2:
+        est_kwargs["seq_len"] = max(1, int(features_arr.shape[1]))
+        est_kwargs["token_dim"] = 1
+
+
 def sbi_train_online(
     simulator_or_net: Any,
     prior: Any,
@@ -1895,10 +1929,7 @@ def sbi_train_online(
         )
 
     est_kw = dict(estimator_kwargs or {})
-    tok_shape = bank.feature_config.get("token_shape")
-    if tok_shape and len(tok_shape) == 2 and _normalize_estimator_kind(estimator) == "AttnMAF":
-        est_kw.setdefault("seq_len", int(tok_shape[0]))
-        est_kw.setdefault("token_dim", int(tok_shape[1]))
+    resolve_attn_token_shape_kwargs(estimator, bank.feature_config, bank.features, est_kw)
 
     tr_kw = dict(train_kwargs or {})
     tr_kw.setdefault("seed", int(seed))

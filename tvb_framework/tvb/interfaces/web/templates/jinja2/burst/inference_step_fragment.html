@@ -154,7 +154,7 @@
                 </div>
                 <div class="sbi-field">
                     <label for="sbi_s2_attn">Attention Type (AttnMAF)</label>
-                    <select id="sbi_s2_attn" name="attn_type">
+                    <select id="sbi_s2_attn" name="attn_type" {{ '' if step_config.estimator_kind == 'AttnMAF' else 'disabled="disabled"' }}>
                         {% for at in ['softmax', 'linear'] %}
                             <option value="{{ at }}" {{ 'selected' if step_config.attn_type == at else '' }}>{{ at }}</option>
                         {% endfor %}

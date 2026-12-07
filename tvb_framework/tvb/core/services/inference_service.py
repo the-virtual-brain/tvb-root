@@ -36,6 +36,7 @@ import uuid
 
 from sqlalchemy import and_, desc, or_
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
 
 from tvb.adapters.analyzers.sbi_adapters import (
     CalibratePosteriorAdapter,
@@ -84,6 +85,8 @@ from tvb.core.entities.storage import dao
 from tvb.core.services.exceptions import ServicesBaseException
 from tvb.core.services.operation_service import OperationService
 from tvb.core.utils import string2bool
+
+LOGGER = get_logger(__name__)
 
 SBI_STEP_TITLES = {
     1: "Step 1: Prior & Simulation Bank",
@@ -168,6 +171,7 @@ class InferenceService(object):
 
     @staticmethod
     def _query_project_entities(project_id, index_cls, limit=50):
+        dao.session.open_session()
         try:
             query = (
                 dao.session.query(index_cls)
@@ -189,7 +193,11 @@ class InferenceService(object):
             )
             return query.limit(max(1, int(limit))).all()
         except SQLAlchemyError:
+            dao.session.rollback()
+            LOGGER.exception("Failed querying %s for project %s", index_cls.__name__, project_id)
             return []
+        finally:
+            dao.session.close_session()
 
     @staticmethod
     def _require_project_gid(project_id, raw_gid, expected_cls, field_label, required=True):
@@ -232,9 +240,11 @@ class InferenceService(object):
 
     @staticmethod
     def _query_recent_operations(project_id, limit=15):
+        dao.session.open_session()
         try:
             return (
                 dao.session.query(Operation)
+                .options(joinedload(Operation.algorithm))
                 .join(Algorithm, Operation.fk_from_algo == Algorithm.id)
                 .filter(
                     Operation.fk_launched_in == project_id,
@@ -245,7 +255,11 @@ class InferenceService(object):
                 .all()
             )
         except SQLAlchemyError:
+            dao.session.rollback()
+            LOGGER.exception("Failed querying recent SBI operations for project %s", project_id)
             return []
+        finally:
+            dao.session.close_session()
 
     def get_inference_history(self, project_id):
         """Return persisted SBI assets and recent SBI operations for Col 1."""
@@ -759,8 +773,13 @@ class InferenceService(object):
                 clean_cmp = self._require_project_gid(
                     project_id, compare_gid, PosteriorResultIndex, "compare_result", required=False
                 )
+                if clean_cmp == clean:
+                    clean_cmp = None
                 updates["compare_result_gid"] = clean_cmp
                 context.update_step_config(4, {"compare_result": clean_cmp or ""})
+            elif context.compare_result_gid == clean:
+                updates["compare_result_gid"] = None
+                context.update_step_config(4, {"compare_result": ""})
             return context.update_state(**updates)
 
         raise LaunchException("Unsupported entity kind {!r}.".format(kind))
@@ -882,17 +901,21 @@ class InferenceService(object):
             cmp_gid = self._require_project_gid(
                 project_id, compare_result_gid, PosteriorResultIndex, "compare_result", required=False
             )
+            if cmp_gid == gid:
+                cmp_gid = None
             context.update_state(compare_result_gid=cmp_gid)
+            context.update_step_config(4, {"compare_result": cmp_gid or ""})
         else:
             cmp_gid = None
             if context.compare_result_gid:
                 cmp_idx = load_entity_in_project(
                     context.compare_result_gid, project_id, expected_cls=PosteriorResultIndex
                 )
-                if cmp_idx is not None:
+                if cmp_idx is not None and str(cmp_idx.gid) != gid:
                     cmp_gid = str(cmp_idx.gid)
                 else:
                     context.update_state(compare_result_gid=None)
+                    context.update_step_config(4, {"compare_result": ""})
         updates = {"active_viz_tab": "pairplot"}
         if gid:
             updates["selected_result_gid"] = gid
