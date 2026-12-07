@@ -29,6 +29,7 @@ try:
         ir,
     )
     from .backend import CompiledCppSim, CppBackend, SweepResult  # noqa: F401
+    from .ir_adapters import eval_model_dfun  # noqa: F401
     _HAS_EXTENSION = True
 except ImportError:
     _HAS_EXTENSION = False
@@ -49,6 +50,7 @@ __all__ = [
         "balloon_windkessel_nominal_params",
         "compute_features",
         "cpp_executor_supported",
+        "eval_model_dfun",
         "generic_model_table",
         "ir",
         "notebook",

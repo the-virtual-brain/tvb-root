@@ -28,27 +28,48 @@ It's used by the other test for testing the co-simulation
 .. moduleauthor:: Dionysios Perdikis <dionperd@gmail.com>
 """
 
-from numba import guvectorize, float64
 import numpy
 
 from tvb.simulator.models.wong_wang import ReducedWongWang, Final, List
 
+try:
+    from numba import guvectorize, float64
 
-@guvectorize([(float64[:],) * 12], '(n),(m)' + ',()' * 8 + '->(n),(n)', nopython=True)
-def _numba_dfun(S, c, a, b, d, g, ts, w, j, io, dx, h):
-    """Gufunc for reduced Wong-Wang model equations.(modification for saving the firing rate h)"""
-    x = w[0] * j[0] * S[0] + io[0] + j[0] * c[0]
-    h[0] = (a[0] * x - b[0]) / (1 - numpy.exp(-d[0] * (a[0] * x - b[0])))
-    dx[0] = - (S[0] / ts[0]) + (1.0 - S[0]) * h[0] * g[0]
+    @guvectorize([(float64[:],) * 12], '(n),(m)' + ',()' * 8 + '->(n),(n)', nopython=True)
+    def _numba_dfun(S, c, a, b, d, g, ts, w, j, io, dx, h):
+        """Gufunc for reduced Wong-Wang model equations.(modification for saving the firing rate h)"""
+        x = w[0] * j[0] * S[0] + io[0] + j[0] * c[0]
+        h[0] = (a[0] * x - b[0]) / (1 - numpy.exp(-d[0] * (a[0] * x - b[0])))
+        dx[0] = - (S[0] / ts[0]) + (1.0 - S[0]) * h[0] * g[0]
 
+    @guvectorize([(float64[:],) * 5], '(n),(m)' + ',()' * 2 + '->(n)', nopython=True)
+    def _numba_dfun_proxy(s, h, g, ts, dx):
+        """Gufunc for reduced Wong-Wang model equations for proxy node."""
+        dx[0] = - (s[0] / ts[0]) + (1.0 - s[0]) * h[0] * g[0]
+except ImportError:
+    def _p1(val):
+        arr = numpy.asarray(val)
+        return arr.reshape(-1) if arr.ndim > 1 else arr
 
-@guvectorize([(float64[:],) * 5], '(n),(m)' + ',()' * 2 + '->(n)', nopython=True)
-def _numba_dfun_proxy(s, h, g, ts, dx):
-    """Gufunc for reduced Wong-Wang model equations for proxy node."""
-    dx[0] = - (s[0] / ts[0]) + (1.0 - s[0]) * h[0] * g[0]
+    def _numba_dfun(S, c, a, b, d, g, ts, w, j, io):
+        a, b, d, g, ts, w, j, io = (_p1(v) for v in (a, b, d, g, ts, w, j, io))
+        x = w * j * S[:, 0] + io + j * c[:, 0]
+        h_val = (a * x - b) / (1.0 - numpy.exp(-d * (a * x - b)))
+        dx = numpy.zeros_like(S)
+        h_out = numpy.zeros_like(S)
+        dx[:, 0] = -(S[:, 0] / ts) + (1.0 - S[:, 0]) * h_val * g
+        h_out[:, 0] = h_val
+        return dx, h_out
+
+    def _numba_dfun_proxy(s, h, g, ts):
+        return -(s / ts) + (1.0 - s) * h * g
 
 
 class ReducedWongWangProxy(ReducedWongWang):
+
+    @property
+    def spatial_param_reshape(self):
+        return -1,
     """
     modify class in order to take in count proxy firing rate and to monitor the firing rate
     """

@@ -29,21 +29,28 @@ Models based on Wong-Wang's work.
 
 """
 
+import functools
 import numpy
-from .base import ModelNumbaDfun
-from numba import guvectorize, float64
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, Final, List, Range
 
 
-@guvectorize([(float64[:],)*11], '(n),(m)' + ',()'*8 + '->(n)', nopython=True)
-def _numba_dfun(S, c, a, b, d, g, ts, w, j, io, dx):
-    "Gufunc for reduced Wong-Wang model equations."
-    x = w[0]*j[0]*S[0] + io[0] + j[0]*c[0]
-    h = (a[0]*x - b[0]) / (1 - numpy.exp(-d[0]*(a[0]*x - b[0])))
-    dx[0] = - (S[0] / ts[0]) + (1.0 - S[0]) * h * g[0]
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_wong_wang():
+    """Return the lazily JIT-compiled Numba gufunc for ``ReducedWongWang``."""
+    from numba import guvectorize, float64
+
+    @guvectorize([(float64[:],)*11], '(n),(m)' + ',()'*8 + '->(n)', nopython=True)
+    def _numba_dfun(S, c, a, b, d, g, ts, w, j, io, dx):
+        "Gufunc for reduced Wong-Wang model equations."
+        x = w[0]*j[0]*S[0] + io[0] + j[0]*c[0]
+        h = (a[0]*x - b[0]) / (1 - numpy.exp(-d[0]*(a[0]*x - b[0])))
+        dx[0] = - (S[0] / ts[0]) + (1.0 - S[0]) * h * g[0]
+
+    return _numba_dfun
 
 
-class ReducedWongWang(ModelNumbaDfun):
+class ReducedWongWang(Model):
     r"""
     .. [WW_2006] Kong-Fatt Wong and Xiao-Jing Wang,  *A Recurrent Network
                 Mechanism of Time Integration in Perceptual Decisions*.
@@ -199,8 +206,21 @@ class ReducedWongWang(ModelNumbaDfun):
                  \dot{S}_k &= -\dfrac{S_k}{\tau_s} + (1 - S_k) \, H(x_k) \, \gamma
 
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_wong_wang)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T + local_coupling * x[0]
-        deriv = _numba_dfun(x_, c_, self.a, self.b, self.d, self.gamma,
-                        self.tau_s, self.w, self.J_N, self.I_o)
+        deriv = nb_dfun(
+            x_,
+            c_,
+            _numba_param_1d(self.a),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.d),
+            _numba_param_1d(self.gamma),
+            _numba_param_1d(self.tau_s),
+            _numba_param_1d(self.w),
+            _numba_param_1d(self.J_N),
+            _numba_param_1d(self.I_o),
+        )
         return deriv.T[..., numpy.newaxis]

@@ -29,9 +29,35 @@ This module defines the common imports and abstract base class for model definit
 
 """
 import abc
+import sys
 import numpy
 import typing
 from tvb.basic.neotraits.api import HasTraits
+
+_UNSET = object()
+_NUMBA_DFUN_CACHE = {}
+
+
+def _numba_param_1d(arr):
+    """Flatten spatialized (n_nodes, 1) model params to 1D for Numba gufuncs."""
+    a = numpy.asarray(arr)
+    return a.reshape(-1) if a.ndim > 1 else a
+
+
+def _resolve_optional_numba(factory):
+    """Lazily compile and cache a Numba callable, returning ``None`` if unavailable."""
+    if "numba" in sys.modules and sys.modules["numba"] is None:
+        return None
+    cached = _NUMBA_DFUN_CACHE.get(factory, _UNSET)
+    if cached is not _UNSET:
+        return cached
+    try:
+        compiled = factory()
+    except ImportError:
+        _NUMBA_DFUN_CACHE[factory] = None
+        return None
+    _NUMBA_DFUN_CACHE[factory] = compiled
+    return compiled
 
 
 
@@ -260,11 +286,3 @@ class Model(HasTraits):
         names = self.spatial_parameter_names
         matrix = numpy.array([getattr(self, _).reshape((-1,)) for _ in names])
         return matrix
-
-
-class ModelNumbaDfun(Model):
-    """Base model for Numba-implemented dfuns."""
-
-    @property
-    def spatial_param_reshape(self):
-        return -1,

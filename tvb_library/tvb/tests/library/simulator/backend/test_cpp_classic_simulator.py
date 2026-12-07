@@ -534,7 +534,7 @@ def _make_classic_linear_sim(
 
 def test_default_simulator_attributes_and_ref_backend():
     sim = ClassicSimulator()
-    assert sim.backend == "python"
+    assert sim.backend == "auto"
     assert sim.scientific_profile == "classic_compat"
     assert sim.coupling_schedule == "once_per_step"
     assert sim.rng_mode == "numpy"
@@ -2451,7 +2451,7 @@ def test_classic_history_hooks_and_direct_coupling_lowering():
 
 def test_classic_slice_ownership_philox_rejection_and_info_log(caplog):
     """Verify Classic slice ownership, philox random_state rejection, cvar/stvar/NaN-stim guards, and Option-A INFO log."""
-    assert simulator.Simulator.backend.default == "python"
+    assert simulator.Simulator.backend.default == "auto"
 
     conn = connectivity.Connectivity()
     conn.weights = np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float64)

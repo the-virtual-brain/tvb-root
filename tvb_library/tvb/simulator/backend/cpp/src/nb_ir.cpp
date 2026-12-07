@@ -731,6 +731,128 @@ void bind_ir_module(nb::module_ &parent) {
         return *mi;
       },
       nb::arg("model_id"));
+  m.def(
+      "eval_model_dfun",
+      [](int model_id,
+         nb::ndarray<const float, nb::c_contig, nb::device::cpu> x,
+         nb::ndarray<const float, nb::c_contig, nb::device::cpu> c,
+         nb::ndarray<const float, nb::c_contig, nb::device::cpu> params,
+         std::optional<nb::ndarray<const float, nb::c_contig, nb::device::cpu>>
+             derived,
+         std::optional<nb::ndarray<const float, nb::c_contig, nb::device::cpu>>
+             lc) {
+        const ModelInfo *mi = ModelRegistry::instance().find_by_id(model_id);
+        if (mi == nullptr) {
+          throw std::invalid_argument(
+              "eval_model_dfun: unknown model_id " + std::to_string(model_id));
+        }
+        if (x.ndim() != 3 || x.shape(0) != static_cast<size_t>(mi->n_svar) ||
+            x.shape(2) < 1) {
+          throw std::invalid_argument(
+              "eval_model_dfun: x must have shape (n_svar, n_node, n_modes>=1)");
+        }
+        const size_t n_svar_s = x.shape(0);
+        const size_t n_node_s = x.shape(1);
+        const size_t n_modes_s = x.shape(2);
+        if (n_node_s > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+            n_modes_s > static_cast<size_t>(std::numeric_limits<int>::max())) {
+          throw std::overflow_error("eval_model_dfun: dimension overflow");
+        }
+        const int n_node = static_cast<int>(n_node_s);
+        const int n_modes = static_cast<int>(n_modes_s);
+        if (c.ndim() != 3 || c.shape(0) != static_cast<size_t>(mi->n_cvar) ||
+            c.shape(1) != n_node_s || c.shape(2) != n_modes_s) {
+          throw std::invalid_argument(
+              "eval_model_dfun: c must have shape (n_cvar, n_node, n_modes)");
+        }
+        if (params.ndim() != 2 || params.shape(0) != n_node_s ||
+            params.shape(1) != static_cast<size_t>(mi->n_parm)) {
+          throw std::invalid_argument(
+              "eval_model_dfun: params must have shape (n_node, n_parm)");
+        }
+
+        size_t expected_derived =
+            static_cast<size_t>(std::max(0, mi->derived_size));
+        const bool is_rs_fhn = (mi->name == "ReducedSetFitzHughNagumo");
+        const bool is_rs_hr = (mi->name == "ReducedSetHindmarshRose");
+        if (is_rs_fhn || is_rs_hr) {
+          const size_t nm2 = tvb::checked_mul_size(n_modes_s, n_modes_s,
+                                                   "eval_model_dfun: n_modes");
+          const size_t vec_part = tvb::checked_mul_size(
+              is_rs_fhn ? size_t{6} : size_t{12}, n_modes_s,
+              "eval_model_dfun: derived vec");
+          const size_t mat_part =
+              tvb::checked_mul_size(size_t{3}, nm2, "eval_model_dfun: derived");
+          if (vec_part > std::numeric_limits<size_t>::max() - mat_part) {
+            throw std::overflow_error("eval_model_dfun: derived overflow");
+          }
+          expected_derived = vec_part + mat_part;
+        }
+        const float *derived_ptr = nullptr;
+        if (derived.has_value()) {
+          if (derived->ndim() != 1) {
+            throw std::invalid_argument(
+                "eval_model_dfun: derived must be 1D float32 array");
+          }
+          if (expected_derived == 0) {
+            if (derived->size() != 0) {
+              throw std::invalid_argument(
+                  "eval_model_dfun: derived must be empty when derived_size=0");
+            }
+          } else if (derived->size() != expected_derived) {
+            throw std::invalid_argument(
+                "eval_model_dfun: derived length mismatch");
+          }
+          derived_ptr = derived->size() > 0 ? derived->data() : nullptr;
+        } else if (expected_derived > 0 && !((is_rs_fhn || is_rs_hr) && n_modes == 3)) {
+          throw std::invalid_argument(
+              "eval_model_dfun: derived array required for this model / n_modes");
+        }
+
+        const float *lc_ptr = nullptr;
+        int n_lc = 0;
+        if (lc.has_value()) {
+          if (lc->ndim() != 3 || lc->shape(1) != n_node_s ||
+              lc->shape(2) != n_modes_s) {
+            throw std::invalid_argument(
+                "eval_model_dfun: lc must have shape (n_lc, n_node, n_modes)");
+          }
+          if (mi->n_lc_channels > 0 &&
+              lc->shape(0) < static_cast<size_t>(mi->n_lc_channels)) {
+            throw std::invalid_argument(
+                "eval_model_dfun: lc channel count is smaller than model n_lc_channels");
+          }
+          if (lc->shape(0) > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("eval_model_dfun: lc channel overflow");
+          }
+          n_lc = static_cast<int>(lc->shape(0));
+          lc_ptr = (n_lc > 0 && n_node > 0) ? lc->data() : nullptr;
+        }
+
+        const size_t total = tvb::checked_mul_size(
+            n_svar_s,
+            tvb::checked_mul_size(n_node_s, n_modes_s, "eval_model_dfun"),
+            "eval_model_dfun");
+        float *dx = new float[total > 0 ? total : 1]();
+        nb::capsule owner(
+            dx, [](void *p) noexcept { delete[] static_cast<float *>(p); });
+        if (n_node > 0) {
+          const tvb::IsaKind isa = tvb::resolve_executor_isa();
+          const int ok = tvb::dispatch_dfun_isa_with_isa<1>(
+              isa, model_id, n_node, n_modes, mi->n_parm, mi->n_svar,
+              mi->n_cvar, x.data(), c.data(), params.data(), derived_ptr,
+              lc_ptr, n_lc, dx);
+          if (ok == 0) {
+            throw std::runtime_error(
+                "eval_model_dfun: dispatch failed for model '" + mi->name +
+                "'");
+          }
+        }
+        return nb::ndarray<nb::numpy, float, nb::shape<-1, -1, -1>>(
+            dx, {n_svar_s, n_node_s, n_modes_s}, owner);
+      },
+      nb::arg("model_id"), nb::arg("x"), nb::arg("c"), nb::arg("params"),
+      nb::arg("derived") = nb::none(), nb::arg("lc") = nb::none());
 
   // -------------------------------------------------------------------------
   // Layer 1: Declarative IR Specs

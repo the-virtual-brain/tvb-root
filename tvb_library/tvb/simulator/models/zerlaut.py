@@ -28,11 +28,55 @@
 Mean field model based on Master equation about adaptative exponential leacky integrate and fire neurons population
 """
 
+import functools
 import numpy
 import scipy.special as sp_spec
-from tvb.simulator.models.base import Model
+from tvb.simulator.models.base import Model, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, Range, Final, List
-from numba import jit
+
+
+def _get_fluct_regime_vars_numpy(
+    Fe, Fi, Fe_ext, Fi_ext, W, Q_e, tau_e, E_e, Q_i, tau_i, E_i, g_L, C_m, E_L, N_tot,
+    p_connect_e, p_connect_i, g, K_ext_e, K_ext_i,
+):
+    fe = (Fe + 1.0e-6) * (1. - g) * p_connect_e * N_tot + Fe_ext * K_ext_e
+    fi = (Fi + 1.0e-6) * g * p_connect_i * N_tot + Fi_ext * K_ext_i
+    mu_Ge, mu_Gi = Q_e * tau_e * fe, Q_i * tau_i * fi  # Eqns 5 from [MV_2018]
+    mu_G = g_L + mu_Ge + mu_Gi  # Eqns 6 from [MV_2018]
+    T_m = C_m / mu_G  # Eqns 6 from [MV_2018]
+    mu_V = (mu_Ge * E_e + mu_Gi * E_i + g_L * E_L - W) / mu_G  # Eqns 7 from [MV_2018]
+    U_e, U_i = Q_e / mu_G * (E_e - mu_V), Q_i / mu_G * (E_i - mu_V)
+    sigma_V = numpy.sqrt(
+        fe * (U_e * tau_e) ** 2 / (2. * (tau_e + T_m)) + fi * (U_i * tau_i) ** 2 / (2. * (tau_i + T_m))
+    )
+    T_V_numerator = (fe * (U_e * tau_e) ** 2 + fi * (U_i * tau_i) ** 2)
+    T_V_denominator = (fe * (U_e * tau_e) ** 2 / (tau_e + T_m) + fi * (U_i * tau_i) ** 2 / (tau_i + T_m))
+    T_V = T_V_numerator / T_V_denominator
+    return mu_V, sigma_V, T_V
+
+
+def _threshold_func_numpy(muV, sigmaV, TvN, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9):
+    muV0, DmuV0 = -60.0, 10.0
+    sV0, DsV0 = 4.0, 6.0
+    TvN0, DTvN0 = 0.5, 1.
+    V = (muV - muV0) / DmuV0
+    S = (sigmaV - sV0) / DsV0
+    T = (TvN - TvN0) / DTvN0
+    return P0 + P1 * V + P2 * S + P3 * T + P4 * V ** 2 + P5 * S ** 2 + P6 * T ** 2 + P7 * V * S + P8 * V * T + P9 * S * T
+
+
+@functools.lru_cache(maxsize=1)
+def get_numba_fluct_regime_vars():
+    """Return the lazily JIT-compiled Numba ``get_fluct_regime_vars`` helper."""
+    from numba import jit
+    return jit(nopython=True, cache=True)(_get_fluct_regime_vars_numpy)
+
+
+@functools.lru_cache(maxsize=1)
+def get_numba_threshold_func():
+    """Return the lazily JIT-compiled Numba ``threshold_func`` helper."""
+    from numba import jit
+    return jit(nopython=True, cache=True)(_threshold_func_numpy)
 
 
 class ZerlautAdaptationFirstOrder(Model):
@@ -500,7 +544,6 @@ class ZerlautAdaptationFirstOrder(Model):
         return f_out
 
     @staticmethod
-    @jit(nopython=True, cache=True)
     def get_fluct_regime_vars(Fe, Fi, Fe_ext, Fi_ext, W, Q_e, tau_e, E_e, Q_i, tau_i, E_i, g_L, C_m, E_L, N_tot,
                               p_connect_e, p_connect_i, g, K_ext_e, K_ext_i):
         """
@@ -528,34 +571,11 @@ class ZerlautAdaptationFirstOrder(Model):
         :param g: fraction of inhibitory cells
         :return: mean and variance of membrane voltage of neurons and autocorrelation time constant
         """
-        # firing rate
-        # 1e-6 represent spontaneous release of synaptic neurotransmitter or some intrinsic currents of neurons
-        fe = (Fe + 1.0e-6) * (1. - g) * p_connect_e * N_tot + Fe_ext * K_ext_e
-        fi = (Fi + 1.0e-6) * g * p_connect_i * N_tot + Fi_ext * K_ext_i
-
-        # conductance fluctuation and effective membrane time constant
-        mu_Ge, mu_Gi = Q_e * tau_e * fe, Q_i * tau_i * fi  # Eqns 5 from [MV_2018]
-        mu_G = g_L + mu_Ge + mu_Gi  # Eqns 6 from [MV_2018]
-        T_m = C_m / mu_G  # Eqns 6 from [MV_2018]
-
-        # membrane potential
-        mu_V = (mu_Ge * E_e + mu_Gi * E_i + g_L * E_L - W) / mu_G  # Eqns 7 from [MV_2018]
-        # post-synaptic membrane potential event s around muV
-        U_e, U_i = Q_e / mu_G * (E_e - mu_V), Q_i / mu_G * (E_i - mu_V)
-        # Standard deviation of the fluctuations
-        # Eqns 8 from [MV_2018]
-        sigma_V = numpy.sqrt(
-            fe * (U_e * tau_e) ** 2 / (2. * (tau_e + T_m)) + fi * (U_i * tau_i) ** 2 / (2. * (tau_i + T_m)))
-        # Autocorrelation-time of the fluctuations Eqns 9 from [MV_2018]
-        T_V_numerator = (fe * (U_e * tau_e) ** 2 + fi * (U_i * tau_i) ** 2)
-        T_V_denominator = (fe * (U_e * tau_e) ** 2 / (tau_e + T_m) + fi * (U_i * tau_i) ** 2 / (tau_i + T_m))
-        # T_V = numpy.divide(T_V_numerator, T_V_denominator, out=numpy.ones_like(T_V_numerator),
-        #                    where=T_V_denominator != 0.0) # avoid numerical error but not use with numba
-        T_V = T_V_numerator / T_V_denominator
-        return mu_V, sigma_V, T_V
+        fn = _resolve_optional_numba(get_numba_fluct_regime_vars) or _get_fluct_regime_vars_numpy
+        return fn(Fe, Fi, Fe_ext, Fi_ext, W, Q_e, tau_e, E_e, Q_i, tau_i, E_i, g_L, C_m, E_L, N_tot,
+                  p_connect_e, p_connect_i, g, K_ext_e, K_ext_i)
 
     @staticmethod
-    @jit(nopython=True, cache=True)
     def threshold_func(muV, sigmaV, TvN, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9):
         """
         The threshold function of the neurons
@@ -565,15 +585,8 @@ class ZerlautAdaptationFirstOrder(Model):
         :param P: Fitted coefficients of the transfer functions
         :return: threshold of neurons
         """
-        # Normalization factors page 48 after the equation 4 from [ZD_2018]
-        muV0, DmuV0 = -60.0, 10.0
-        sV0, DsV0 = 4.0, 6.0
-        TvN0, DTvN0 = 0.5, 1.
-        V = (muV - muV0) / DmuV0
-        S = (sigmaV - sV0) / DsV0
-        T = (TvN - TvN0) / DTvN0
-        # Eqns 11 from [MV_2018]
-        return P0 + P1 * V + P2 * S + P3 * T + P4 * V ** 2 + P5 * S ** 2 + P6 * T ** 2 + P7 * V * S + P8 * V * T + P9 * S * T
+        fn = _resolve_optional_numba(get_numba_threshold_func) or _threshold_func_numpy
+        return fn(muV, sigmaV, TvN, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9)
 
     @staticmethod
     def estimate_firing_rate(muV, sigmaV, Tv, Vthre):

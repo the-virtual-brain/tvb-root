@@ -53,6 +53,7 @@ from tvb.simulator.backend.mosaic_common import (
 
 __all__ = [
     "_pack_model_params",
+    "eval_model_dfun",
     "_extract_voi_specs",
     "_pack_classic_coupling",
     "_lower_equation",
@@ -192,6 +193,26 @@ _PROJECTION_MONITOR_KIND_NAMES = (
 _LOCAL_COUPLING_MODELS = frozenset(dfungen._LOCAL_COUPLING_SPEC.keys()) | frozenset(
     {"ZerlautAdaptationFirstOrder", "ZerlautAdaptationSecondOrder"}
 )
+
+# Classic single-mode models (formerly ModelNumbaDfun subclasses).
+_SINGLE_MODE_CLASSIC_MODELS = frozenset(
+    {
+        "CerebellarMF",
+        "DecoBalancedExcInh",
+        "Epileptor",
+        "Epileptor2D",
+        "EpileptorCodim3",
+        "EpileptorCodim3SlowMod",
+        "EpileptorRestingState",
+        "Generic2dOscillator",
+        "JansenRit",
+        "ReducedWongWang",
+        "ReducedWongWangExcInh",
+        "SupHopf",
+        "WilsonCowan",
+    }
+)
+
 
 # Stock separable analytic temporal equations evaluated on-the-fly in C++ (O(1) memory).
 _ANALYTIC_STIM_EQUATION_NAMES = frozenset(
@@ -3671,10 +3692,10 @@ def check_classic_cpp_support(
 
         if not model_rejected and model_info is not None:
             model_n_svar = int(model_info.n_svar)
-            # R1-B13: ModelNumbaDfun subclasses do not support number_of_modes > 1.
-            if isinstance(model, tvb_model_base.ModelNumbaDfun) and model_n_modes > 1:
+            # R1-B13: Single-mode classic models do not support number_of_modes > 1.
+            if cls_name in _SINGLE_MODE_CLASSIC_MODELS and model_n_modes > 1:
                 reasons.append(
-                    f"Model {cls_name} (ModelNumbaDfun) does not support "
+                    f"Model {cls_name} does not support "
                     f"number_of_modes > 1 (got {model_n_modes})"
                 )
             # R2-04: Hopfield dynamic-branch consistency with configured model.dfun.
@@ -7695,3 +7716,86 @@ def run_ir_sweep_result(
         bw_global=bw_global,
         bw_local=bw_local,
     )
+
+
+def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
+    """Evaluate a compiled C++ built-in ``dfun`` kernel on a single state array.
+
+    Translates the classic ``model.dfun(state_variables, coupling, local_coupling)``
+    signature onto :func:`_cpp.ir.eval_model_dfun` for registered stock models.
+    Returns derivatives in ``float64`` with shape ``(n_svar, n_node, n_modes)``.
+    """
+    model_info = _lookup_model_info(model, allow_custom=False)
+    sv_f64 = np.asarray(state_variables, dtype=np.float64)
+    if sv_f64.ndim != 3:
+        raise ValueError(
+            f"state_variables must be 3D (n_svar, n_node, n_modes), got {sv_f64.shape}"
+        )
+    n_svar, n_node, n_modes = sv_f64.shape
+    if n_svar != int(model_info.n_svar):
+        raise ValueError(
+            f"{model_info.name}: expected {int(model_info.n_svar)} state variables, got {n_svar}"
+        )
+
+    c_f64 = np.asarray(coupling, dtype=np.float64)
+    expected_cvar = int(model_info.n_cvar)
+    if c_f64.ndim != 3 or c_f64.shape[1] != n_node or c_f64.shape[2] != n_modes:
+        raise ValueError(
+            f"{model_info.name}: coupling must have shape ({expected_cvar}, {n_node}, {n_modes}), "
+            f"got {c_f64.shape}"
+        )
+    if model_info.name == "Hopfield" and c_f64.shape[0] == 1 and expected_cvar == 2:
+        c_padded = np.zeros((2, n_node, n_modes), dtype=np.float32)
+        c_padded[0] = c_f64[0].astype(np.float32, copy=False)
+        c_f32 = np.ascontiguousarray(c_padded, dtype=np.float32)
+    else:
+        if c_f64.shape[0] != expected_cvar:
+            raise ValueError(
+                f"{model_info.name}: expected {expected_cvar} coupling vars, got {c_f64.shape[0]}"
+            )
+        c_f32 = np.ascontiguousarray(c_f64, dtype=np.float32)
+
+    x_f32 = np.ascontiguousarray(sv_f64, dtype=np.float32)
+    params_f32 = np.ascontiguousarray(
+        _pack_model_params(model, n_node, model_info), dtype=np.float32
+    )
+
+    expected_derived = _expected_derived_size(model_info, n_modes)
+    derived_f32 = (
+        np.ascontiguousarray(dfungen.pack_derived_data(model), dtype=np.float32)
+        if expected_derived > 0
+        else None
+    )
+
+    n_lc = int(getattr(model_info, "n_lc_channels", 0) or 0)
+    lc_f32 = None
+    has_nonzero_lc = not (
+        isinstance(local_coupling, (int, float, np.floating, np.integer))
+        and float(local_coupling) == 0.0
+    )
+    if n_lc > 0 and has_nonzero_lc and n_node > 0:
+        mname = str(model_info.name)
+        if mname == "ZetterbergJansen":
+            chans = [local_coupling * sv_f64[10]]
+        elif mname == "JansenRit":
+            chans = [local_coupling * (sv_f64[1] - sv_f64[2])]
+        elif mname in ("WilsonCowan", "ZerlautAdaptationFirstOrder", "ZerlautAdaptationSecondOrder"):
+            chans = [local_coupling * sv_f64[0], local_coupling * sv_f64[1]]
+        elif mname == "EpileptorRestingState":
+            chans = [local_coupling * sv_f64[0], local_coupling * sv_f64[6]]
+        elif mname == "LarterBreakspear":
+            qv = 0.5 * model.QV_max * (1.0 + np.tanh((sv_f64[0] - model.VT) / model.d_V))
+            chans = [local_coupling * qv]
+        else:
+            chans = [local_coupling * sv_f64[0]]
+        lc_f32 = np.ascontiguousarray(np.stack(chans, axis=0), dtype=np.float32)
+
+    out_f32 = ir.eval_model_dfun(
+        int(model_info.id),
+        x_f32,
+        c_f32,
+        params_f32,
+        derived=derived_f32,
+        lc=lc_f32,
+    )
+    return np.asarray(out_f32, dtype=np.float64)

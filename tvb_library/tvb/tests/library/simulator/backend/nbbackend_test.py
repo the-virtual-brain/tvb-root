@@ -32,7 +32,10 @@ Tests for the Numba backend.
 """
 
 import unittest
+import pytest
 import numpy as np
+
+pytest.importorskip("numba")
 
 from tvb.simulator.coupling import Sigmoidal, Linear
 from tvb.simulator.noise import Additive, Multiplicative

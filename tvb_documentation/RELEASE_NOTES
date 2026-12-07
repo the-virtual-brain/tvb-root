@@ -7,11 +7,16 @@
       shipped in cp312-abi3 wheels with runtime SIMD dispatch) supporting all
       30 neural mass models, regional and cortical-surface connectivity, native
       C++ monitors and Balloon-Windkessel BOLD, multithreaded SIMD parameter
-      sweeps (notebook.sweep), and SimulationHistoryH5 checkpoint continuation.
-      Classic Simulator keeps backend="python" as default, with opt-in
-      backend="cpp" and backend="auto" (float32 internal state, float64
-      classic_compat monitor outputs; configurable via scientific_profile,
-      coupling_schedule, and rng_mode).
+      sweeps (notebook.sweep), SimulationHistoryH5 checkpoint continuation, and
+      direct single-call derivative evaluation (eval_model_dfun). Classic
+      Simulator now defaults to backend="auto" (using C++ when supported and
+      falling back to Python otherwise, with explicit backend="cpp" and
+      backend="python" options; float32 internal state, float64 classic_compat
+      monitor outputs; configurable via scientific_profile, coupling_schedule,
+      and rng_mode).
+    * Make numba/llvmlite an optional dependency (tvb-library[numba]): remove
+      ModelNumbaDfun and load Numba kernels lazily on demand with pure-NumPy
+      fallbacks when numba is not installed.
     * Rename the multi-subnetwork simulator package, demo notebooks, and
       tvb-framework web interface/services from hybrid to mosaic
       (tvb.simulator.mosaic), add multi-rate (multi-dt) subnetwork stepping

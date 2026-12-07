@@ -163,12 +163,12 @@ class Simulator(HasTraits):
     backend = Attr(
         field_type=str,
         label="Execution backend",
-        default="python",
+        default="auto",
         required=False,
-        doc="""Execution backend for Simulator: ``"python"`` (default NumPy
-        float64 reference), ``"cpp"`` (strict C++ IR execution; raises
-        NotImplementedError if unsupported), or ``"auto"`` (uses C++ IR when
-        supported, otherwise falls back to Python and records diagnostics).
+        doc="""Execution backend for Simulator: ``"auto"`` (default; uses C++ IR
+        when supported, otherwise falls back to Python and records diagnostics),
+        ``"cpp"`` (strict C++ IR execution; raises NotImplementedError if
+        unsupported), or ``"python"`` (NumPy float64 reference opt-out).
         C++ IR execution integrates internal state in ``float32`` with
         ``float64`` precision islands (HRF BOLD, projection accumulators and
         references, RNG/OU noise state, and timestamps); monitor output arrays

@@ -100,7 +100,6 @@ dependencies = [
     "mako>=1.1.4",
     "matplotlib",
     "networkx",
-    "numba",
     "numexpr",
     "numpy",
     "scipy",
@@ -108,6 +107,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+numba = [
+    "numba",
+]
 test = [
     "h5py",
     "pytest",

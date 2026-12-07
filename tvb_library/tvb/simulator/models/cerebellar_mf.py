@@ -45,10 +45,10 @@ noise : Ornstein-Uhlenbeck noise process
 import numpy
 from scipy.special import erfc as _erfc
 from tvb.basic.neotraits.api import NArray, Final, List, Range
-from tvb.simulator.models.base import ModelNumbaDfun
+from tvb.simulator.models.base import Model
 
 
-class CerebellarMF(ModelNumbaDfun):
+class CerebellarMF(Model):
     r"""
     Cerebellar microcircuit mean-field model.
 

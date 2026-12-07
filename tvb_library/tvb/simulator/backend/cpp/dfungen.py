@@ -1720,7 +1720,7 @@ def _collect_models(only_supported: bool = False):
     configured instance, ``failures`` lists ``(qualified_name, stage,
     exception_text)`` for model modules that could not be imported and concrete
     ``state_variable_dfuns`` classes that could not be instantiated/configured.
-    Abstract scaffolding (``ModelNumbaDfun``, ``ReducedSetBase``) is skipped: it
+    Abstract scaffolding (``Model``, ``ReducedSetBase``) is skipped: it
     is not a model, so its absence is not a coverage loss.  Failures are always
     collected and never raised here; callers decide whether to report them
     (``collect_models``/``emit_sources`` with ``strict=True``) or ignore them.

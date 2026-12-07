@@ -27,7 +27,7 @@ Models based on Wong-Wang's work.
 
 from numba import guvectorize, float64
 from tvb.simulator.models.wong_wang_exc_inh import ReducedWongWangExcInh as TVBReducedWongWangExcInh
-from tvb.simulator.models.base import numpy, ModelNumbaDfun
+from tvb.simulator.models.base import numpy
 from tvb.basic.neotraits.api import NArray, Final, List, Range
 
 
@@ -90,6 +90,10 @@ def _numba_dfun(S, rine, rini, ge, te, re_mask, tre, gi, ti, ri_mask,  tri, dx):
 
 
 class ReducedWongWangExcIOInhI(TVBReducedWongWangExcInh):
+
+    @property
+    def spatial_param_reshape(self):
+        return -1,
 
     r"""
     .. [WW_2006] Kong-Fatt Wong and Xiao-Jing Wang,  *A Recurrent Network

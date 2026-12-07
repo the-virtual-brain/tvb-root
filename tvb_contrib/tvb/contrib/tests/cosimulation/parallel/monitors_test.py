@@ -64,6 +64,7 @@ class TestMonitors(BaseTestCase):
                                       integrator=integrator,
                                       monitors=(monitors,),
                                       initial_conditions=init,
+                                      backend="python",
                                       )
         sim.configure()
         result_all = sim.run(simulation_length=simulation_lenght)

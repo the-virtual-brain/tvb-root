@@ -2,7 +2,7 @@
 
 The `cpp` (`tvb.simulator.backend.cpp`) package provides an optional high-performance C++17 simulation engine (`_cpp`, compiled with `nanobind`) for TVB's classic `Simulator`, multi-timescale mosaic networks (`NetworkSet`), and vectorized parameter sweeps (`SweepRunner`).
 
-All execution paths target the **Unified v2 IR (`IrRunner` / `SweepRunner`)** architecture. Classic `Simulator.backend.default` remains `"python"` so existing TVB workflows preserve default Python/Numba behavior unless `backend="cpp"` or `backend="auto"` is explicitly selected.
+All execution paths target the **Unified v2 IR (`IrRunner` / `SweepRunner`)** architecture. Classic `Simulator.backend.default` is `"auto"`, so supported configurations run on C++ automatically and unsupported configurations fall back cleanly to Python (`backend="python"` opts out explicitly). Numba/LLVM is optional (`tvb-library[numba]`).
 
 ---
 
@@ -72,7 +72,7 @@ All paths below are relative to `tvb_library/tvb/simulator/` unless prefixed fro
 
 | File | Responsibility |
 | --- | --- |
-| `__init__.py` | Extension loader and public Python package exports. |
+| `__init__.py` | Extension loader and public Python package exports (`CppBackend`, `eval_model_dfun`, etc.). |
 | `backend.py` | Classic and mosaic (`CppBackend`) C++ execution orchestration, `check_classic_cpp_support`, checkpoint/resume hooks, diagnostics. |
 | `ir_adapters.py` | Lowers classic `Simulator` and mosaic `NetworkSet` configs to Unified v2 IR; checks stimulus hooks, integrators, and monitors. |
 | `dfungen.py` | Build-time AST code generator emitting hermetic model kernels, metadata, JSON manifests (`models_manifest.json`). |
@@ -98,10 +98,11 @@ All paths below are relative to `tvb_library/tvb/simulator/` unless prefixed fro
 
 ### `Simulator` Backend Selection & Fallback Rules
 
-- `Simulator(..., backend="python" | "cpp" | "auto", scientific_profile="classic_compat" | "unified_v2", coupling_schedule="once_per_step" | "per_stage", rng_mode="numpy" | "philox")`
-- **`"python"` (default):** standard Python/Numba simulator.
+- `Simulator(..., backend="auto" | "cpp" | "python", scientific_profile="classic_compat" | "unified_v2", coupling_schedule="once_per_step" | "per_stage", rng_mode="numpy" | "philox")`
+- **`"auto"` (default):** runs `check_classic_cpp_support(sim)` first; uses `_cpp` when supported and falls back to Python otherwise, storing capability and execution details in `sim.last_run_diagnostics`.
 - **`"cpp"`:** requires full C++ support upfront via `check_classic_cpp_support(sim)` and `_check_classic_stimulus_hooks` in `ir_adapters.py`; unsupported models, integrators, monitors, or custom non-stock stimulus equations fail explicitly instead of silently falling back or diverging.
-- **`"auto"`:** runs `check_classic_cpp_support(sim)` first; uses `_cpp` when supported and falls back to Python otherwise, storing capability and execution details in `sim.last_run_diagnostics`.
+- **`"python"`:** standard Python simulator (NumPy, with optional Numba acceleration when `numba` is installed via `tvb-library[numba]`).
+- Direct single-call derivative evaluation in C++ is also available via `tvb.simulator.backend.cpp.eval_model_dfun(model, state_variables, coupling, local_coupling=0.0)`.
 
 ### Scientific Profiles & Coupling Schedules
 

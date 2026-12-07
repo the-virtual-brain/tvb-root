@@ -23,9 +23,12 @@
 # https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 #
 #
+import pytest
 import numpy
 import numpy as np
 import scipy.sparse as ss
+
+pytest.importorskip("numba")
 
 from .backendtestbase import BaseTestSim
 from tvb.simulator.backend.nb_mpr import NbMPRBackend

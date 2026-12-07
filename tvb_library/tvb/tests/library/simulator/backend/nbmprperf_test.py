@@ -24,7 +24,10 @@
 #
 #
 
+import pytest
 import numpy as np
+
+pytest.importorskip("numba")
 
 from tvb.simulator import simulator, models, integrators, monitors, noise
 from tvb.datatypes import connectivity

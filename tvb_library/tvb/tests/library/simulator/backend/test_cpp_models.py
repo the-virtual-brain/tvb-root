@@ -20,6 +20,7 @@ Covers:
 from __future__ import annotations
 
 import math
+import subprocess
 import sys
 
 import numpy as np
@@ -28,9 +29,11 @@ import scipy.sparse as sp
 
 from tvb.datatypes import connectivity
 from tvb.simulator import coupling, integrators, models, monitors, noise
+from tvb.simulator.backend import cpp as cpp_backend
 from tvb.simulator.backend.cpp import (
     CppBackend,
     dfungen,
+    eval_model_dfun,
     features as cpp_features,
 )
 from tvb.simulator.backend.cpp.ir_adapters import (
@@ -2326,3 +2329,259 @@ def test_custom_kernel_larter_oob_and_local_coupling_rejection(tmp_path):
     sn_lc.local_coupling = lc_spec
     with pytest.raises((ValueError, RuntimeError)):
         ir.compile_network(ir.NetworkSpec(subnets=[sn_lc], projections=[]))
+
+
+_FORMER_NUMBA_MODEL_SPATIAL_PARAM = (
+    ("Epileptor", "x0"),
+    ("Epileptor2D", "x0"),
+    ("EpileptorRestingState", "x0"),
+    ("EpileptorCodim3", "dstar"),
+    ("EpileptorCodim3SlowMod", "dstar"),
+    ("JansenRit", "A"),
+    ("KIonEx", "K_bath"),
+    ("Generic2dOscillator", "a"),
+    ("SupHopf", "omega"),
+    ("WilsonCowan", "c_ee"),
+    ("ReducedWongWang", "a"),
+    ("ReducedWongWangExcInh", "a_e"),
+    ("DecoBalancedExcInh", "a_e"),
+    ("ZerlautAdaptationFirstOrder", "g_L"),
+    ("ZerlautAdaptationSecondOrder", "g_L"),
+)
+
+
+def _deterministic_coupling(model, n_nodes: int) -> np.ndarray:
+    """Build small positive float32-roundtripped coupling of shape (len(cvar), n_nodes, n_modes)."""
+    name = type(model).__name__
+    n_cvar = int(len(model.cvar))
+    n_modes = int(getattr(model, "number_of_modes", 1))
+    scale = 1e-4 if name == "CerebellarMF" else 0.05
+    c = np.linspace(0.4, 1.2, n_cvar * n_nodes * n_modes, dtype=np.float64).reshape(
+        (n_cvar, n_nodes, n_modes)
+    )
+    return (c * scale).astype(np.float32).astype(np.float64)
+
+
+def test_numba_models_numpy_vs_numba_vs_cpp_dfun_parity(monkeypatch):
+    """NumPy fallback, optional Numba kernels, and C++ eval_model_dfun agree on scalar and spatial params."""
+    try:
+        import numba  # noqa: F401
+        has_numba = True
+    except ImportError:
+        has_numba = False
+
+    n_nodes = 4
+    lc = np.float64(np.float32(0.07))
+    spread = np.linspace(-0.05, 0.05, n_nodes, dtype=np.float64)
+
+    for model_name, spatial_attr in _FORMER_NUMBA_MODEL_SPATIAL_PARAM:
+        for mode in ("scalar", "spatial"):
+            model = _instantiate_model(model_name)
+            if mode == "spatial":
+                base = float(np.asarray(getattr(model, spatial_attr)).flat[0])
+                vec = (base * (1.0 + spread)) if abs(base) > 1e-12 else (spread + 0.1)
+                setattr(model, spatial_attr, vec.reshape(n_nodes, 1).astype(np.float32).astype(np.float64))
+                model.configure()
+
+            x0 = _make_interior_state(model, n_nodes=n_nodes)
+            c0 = _deterministic_coupling(model, n_nodes=n_nodes)
+
+            # 1. Pure-NumPy path with numba blocked in sys.modules
+            with monkeypatch.context() as mp:
+                mp.setitem(sys.modules, "numba", None)
+                dx_no_numba = np.asarray(model.dfun(x0, c0, local_coupling=lc), dtype=np.float64)
+            assert dx_no_numba.shape == x0.shape and np.all(np.isfinite(dx_no_numba)), (
+                f"{model_name} ({mode}): dfun without numba produced non-finite output"
+            )
+
+            if hasattr(model, "_numpy_dfun"):
+                dx_numpy = np.asarray(model._numpy_dfun(x0, c0, local_coupling=lc), dtype=np.float64)
+                np.testing.assert_allclose(
+                    dx_no_numba,
+                    dx_numpy,
+                    rtol=1e-12,
+                    atol=1e-12,
+                    err_msg=f"{model_name} ({mode}): blocked-numba dfun != _numpy_dfun",
+                )
+            else:
+                dx_numpy = dx_no_numba
+
+            # 2. Optional Numba path (when numba is available)
+            if has_numba:
+                dx_numba = np.asarray(model.dfun(x0, c0, local_coupling=lc), dtype=np.float64)
+                np.testing.assert_allclose(
+                    dx_numba,
+                    dx_numpy,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"{model_name} ({mode}): numba dfun != numpy dfun",
+                )
+
+            # 3. Single-call C++ eval_model_dfun (float32 kernel precision)
+            dx_cpp = eval_model_dfun(model, x0, c0, local_coupling=lc)
+            assert dx_cpp.dtype == np.float64 and dx_cpp.shape == x0.shape
+            assert np.all(np.isfinite(dx_cpp))
+            np.testing.assert_allclose(
+                dx_cpp,
+                dx_numpy,
+                rtol=2e-3,
+                atol=2e-4,
+                err_msg=f"{model_name} ({mode}): cpp eval_model_dfun != numpy dfun",
+            )
+
+            # 4. KIonEx._numpy_dfun must also handle 2D (5, n_nodes) arrays cleanly (scalar + spatial)
+            if model_name == "KIonEx":
+                dx_k2d = np.asarray(
+                    model._numpy_dfun(x0[:, :, 0], c0[:, :, 0], local_coupling=lc),
+                    dtype=np.float64,
+                )
+                np.testing.assert_allclose(
+                    dx_k2d,
+                    dx_numpy[:, :, 0],
+                    rtol=1e-12,
+                    atol=1e-12,
+                    err_msg=f"KIonEx ({mode}): 2D _numpy_dfun mismatch",
+                )
+
+
+def test_eval_model_dfun_all_30_models():
+    """Verify public eval_model_dfun across all 30 registered models, local coupling channels, Hopfield modes, and error guards."""
+    reg_models = ir.list_models()
+    assert len(reg_models) == 30
+
+    n_nodes = 3
+    for info in reg_models:
+        model = _instantiate_model(info.name)
+        x0 = _make_interior_state(model, n_nodes=n_nodes)
+        c0 = _deterministic_coupling(model, n_nodes=n_nodes)
+
+        dx_py = np.asarray(model.dfun(x0, c0, local_coupling=0.0), dtype=np.float64)
+        dx_cpp = cpp_backend.eval_model_dfun(model, x0, c0, local_coupling=0.0)
+        assert dx_cpp.dtype == np.float64
+        assert dx_cpp.shape == x0.shape
+        assert np.all(np.isfinite(dx_cpp)), f"{info.name}: eval_model_dfun returned non-finite output"
+        np.testing.assert_allclose(
+            dx_cpp,
+            dx_py,
+            rtol=2e-3,
+            atol=2e-4,
+            err_msg=f"{info.name}: eval_model_dfun parity mismatch",
+        )
+
+    # Non-zero local coupling across models with distinct local coupling channel mappings
+    lc = float(np.float32(0.05))
+    for lc_name in (
+        "Epileptor",
+        "JansenRit",
+        "WilsonCowan",
+        "KIonEx",
+        "LarterBreakspear",
+        "ZetterbergJansen",
+        "EpileptorRestingState",
+        "ZerlautAdaptationFirstOrder",
+        "ReducedSetFitzHughNagumo",
+    ):
+        model = _instantiate_model(lc_name)
+        x0 = _make_interior_state(model, n_nodes=n_nodes)
+        c0 = _deterministic_coupling(model, n_nodes=n_nodes)
+        dx_py = np.asarray(model.dfun(x0, c0, local_coupling=lc), dtype=np.float64)
+        dx_cpp = eval_model_dfun(model, x0, c0, local_coupling=lc)
+        np.testing.assert_allclose(
+            dx_cpp,
+            dx_py,
+            rtol=2e-3,
+            atol=2e-4,
+            err_msg=f"{lc_name}: eval_model_dfun non-zero local_coupling mismatch",
+        )
+
+    # Hopfield static (1 cvar zero-padded -> 2) and dynamic (2 cvar)
+    for dyn in (False, True):
+        hop = models.Hopfield(dynamic=np.array([dyn]))
+        hop.configure()
+        x0 = _make_interior_state(hop, n_nodes=n_nodes)
+        c0 = _deterministic_coupling(hop, n_nodes=n_nodes)
+        dx_py = np.asarray(hop.dfun(x0, c0, local_coupling=0.0), dtype=np.float64)
+        dx_cpp = eval_model_dfun(hop, x0, c0, local_coupling=0.0)
+        np.testing.assert_allclose(dx_cpp, dx_py, rtol=2e-3, atol=2e-4)
+
+    # Input validation guards
+    ep = _instantiate_model("Epileptor")
+    x_ok = _make_interior_state(ep, n_nodes=n_nodes)
+    c_ok = _deterministic_coupling(ep, n_nodes=n_nodes)
+    with pytest.raises(ValueError, match="3D"):
+        eval_model_dfun(ep, x_ok[:, :, 0], c_ok)
+    with pytest.raises(ValueError, match="state variables"):
+        eval_model_dfun(ep, x_ok[:-1], c_ok)
+    with pytest.raises(ValueError, match="coupling"):
+        eval_model_dfun(ep, x_ok, np.zeros((len(ep.cvar) + 1, n_nodes, 1), dtype=np.float64))
+
+
+def test_import_and_simulate_without_numba():
+    """Verify TVB imports cleanly and runs default C++ + Python NumPy simulations without numba."""
+    code = r"""
+import importlib.abc
+import sys
+import numpy as np
+
+
+class _BlockNumbaFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "numba" or fullname.startswith("numba."):
+            raise ModuleNotFoundError("blocked numba for test")
+        return None
+
+
+sys.meta_path.insert(0, _BlockNumbaFinder())
+
+from tvb.simulator import lab
+
+assert "numba" not in sys.modules
+assert not hasattr(lab.models.base, "ModelNumbaDfun")
+
+conn = lab.connectivity.Connectivity.from_file()
+conn.speed = np.array([4.0])
+conn.configure()
+n_reg = conn.number_of_regions
+
+# 1. Default backend ("auto") -> executes on C++
+sim_auto = lab.simulator.Simulator(
+    model=lab.models.Epileptor(),
+    connectivity=conn,
+    coupling=lab.coupling.Linear(a=np.array([0.05])),
+    integrator=lab.integrators.HeunDeterministic(dt=0.05),
+    monitors=(lab.monitors.Raw(),),
+    simulation_length=0.5,
+).configure()
+assert sim_auto.backend == "auto"
+(t_auto, y_auto), = sim_auto.run()
+assert sim_auto.last_run_diagnostics["executor"] == "cpp"
+assert y_auto.shape[0] > 0 and np.all(np.isfinite(y_auto))
+
+# 2. Explicit Python backend with KIonEx -> falls back cleanly to _numpy_dfun
+sim_py = lab.simulator.Simulator(
+    model=lab.models.KIonEx(),
+    connectivity=conn,
+    coupling=lab.coupling.Linear(a=np.array([0.01])),
+    integrator=lab.integrators.HeunDeterministic(dt=0.05),
+    monitors=(lab.monitors.Raw(),),
+    simulation_length=0.5,
+    backend="python",
+    initial_conditions=np.broadcast_to(
+        np.array([0.35, -58.0, 0.35, -3.5, -11.0]).reshape(1, 5, 1, 1),
+        (1, 5, n_reg, 1),
+    ).copy(),
+).configure()
+(t_py, y_py), = sim_py.run()
+assert sim_py.last_run_diagnostics["executor"] == "python"
+assert y_py.shape[0] > 0 and np.all(np.isfinite(y_py))
+assert "numba" not in sys.modules
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Subprocess failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
