@@ -7769,11 +7769,11 @@ def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
 
     n_lc = int(getattr(model_info, "n_lc_channels", 0) or 0)
     lc_f32 = None
-    has_nonzero_lc = not (
+    is_zero_scalar_lc = (
         isinstance(local_coupling, (int, float, np.floating, np.integer))
-        and float(local_coupling) == 0.0
+        and not bool(local_coupling)
     )
-    if n_lc > 0 and has_nonzero_lc and n_node > 0:
+    if n_lc > 0 and not is_zero_scalar_lc and n_node > 0:
         mname = str(model_info.name)
         if mname == "ZetterbergJansen":
             chans = [local_coupling * sv_f64[10]]
