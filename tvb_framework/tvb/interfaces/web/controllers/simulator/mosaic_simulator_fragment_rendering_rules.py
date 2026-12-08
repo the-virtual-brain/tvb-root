@@ -29,6 +29,7 @@ from tvb.adapters.forms.integrator_forms import NoiseTypesEnum
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.core.entities.file.simulator.view_model import IntegratorViewModelsEnum
 from tvb.core.services.mosaic_simulator_service import MosaicSimulatorService
+from tvb.interfaces.web.controllers import common
 from tvb.interfaces.web.controllers.simulator.mosaic_simulator_wizzard_urls import MosaicSimulatorURLs
 
 
@@ -236,4 +237,6 @@ class MosaicSimulatorFragmentRenderingRules(object):
         return payload.replace('<', '\\u003c')
 
     def to_dict(self):
-        return {"renderer": self, "isCallout": False}
+        return {"renderer": self,
+                "showOnlineHelp": common.get_logged_user().is_online_help_active(),
+                "isCallout": False}
