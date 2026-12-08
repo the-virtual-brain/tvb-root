@@ -120,6 +120,9 @@ function _syncMosaicContextColumn() {
             $("#" + MOSAIC_RESULTS_DIV).hide();
             contextDiv.style.display = "";
             renderWithMathjax($(contextDiv), _asFragment(response), true);
+            if (typeof setupMenuEvents === "function") {
+                setupMenuEvents();
+            }
             _setMosaicContextTitle(form.dataset.mosaicContextTitle || "");
         },
         error: function () {
@@ -147,6 +150,9 @@ function mosaicConfigureRegionModel() {
             $("#" + MOSAIC_RESULTS_DIV).hide();
             contextDiv.style.display = "";
             renderWithMathjax($(contextDiv), _asFragment(response), true);
+            if (typeof setupMenuEvents === "function") {
+                setupMenuEvents();
+            }
             _setMosaicContextTitle("Region Model");
         },
         error: function () {
@@ -907,6 +913,9 @@ function _replaceMosaicProjectionsEditor(response, focusedId, done) {
     config.replaceWith(_asFragment(response));
     const newConfig = document.getElementById(MOSAIC_PROJECTIONS_CONFIG_ID);
     _typesetMosaic(newConfig);
+    if (typeof setupMenuEvents === "function") {
+        setupMenuEvents();
+    }
     const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
     if (focusedId && editor !== null) {
         const field = editor.querySelector("#" + CSS.escape(focusedId));
