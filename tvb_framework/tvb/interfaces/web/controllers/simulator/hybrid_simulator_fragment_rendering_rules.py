@@ -29,6 +29,7 @@ from tvb.adapters.forms.integrator_forms import NoiseTypesEnum
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.core.entities.file.simulator.view_model import IntegratorViewModelsEnum
 from tvb.core.services.hybrid_simulator_service import HybridSimulatorService
+from tvb.interfaces.web.controllers import common
 from tvb.interfaces.web.controllers.simulator.hybrid_simulator_wizzard_urls import HybridSimulatorURLs
 
 
@@ -236,4 +237,6 @@ class HybridSimulatorFragmentRenderingRules(object):
         return payload.replace('<', '\\u003c')
 
     def to_dict(self):
-        return {"renderer": self, "isCallout": False}
+        return {"renderer": self,
+                "showOnlineHelp": common.get_logged_user().is_online_help_active(),
+                "isCallout": False}

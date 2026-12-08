@@ -120,6 +120,9 @@ function _syncHybridContextColumn() {
             $("#" + HYBRID_RESULTS_DIV).hide();
             contextDiv.style.display = "";
             renderWithMathjax($(contextDiv), _asFragment(response), true);
+            if (typeof setupMenuEvents === "function") {
+                setupMenuEvents();
+            }
             _setHybridContextTitle(form.dataset.hybridContextTitle || "");
         },
         error: function () {
@@ -147,6 +150,9 @@ function hybridConfigureRegionModel() {
             $("#" + HYBRID_RESULTS_DIV).hide();
             contextDiv.style.display = "";
             renderWithMathjax($(contextDiv), _asFragment(response), true);
+            if (typeof setupMenuEvents === "function") {
+                setupMenuEvents();
+            }
             _setHybridContextTitle("Region Model");
         },
         error: function () {
@@ -907,6 +913,9 @@ function _replaceHybridProjectionsEditor(response, focusedId, done) {
     config.replaceWith(_asFragment(response));
     const newConfig = document.getElementById(HYBRID_PROJECTIONS_CONFIG_ID);
     _typesetHybrid(newConfig);
+    if (typeof setupMenuEvents === "function") {
+        setupMenuEvents();
+    }
     const editor = document.getElementById(HYBRID_PROJECTION_EDITOR_ID);
     if (focusedId && editor !== null) {
         const field = editor.querySelector("#" + CSS.escape(focusedId));
