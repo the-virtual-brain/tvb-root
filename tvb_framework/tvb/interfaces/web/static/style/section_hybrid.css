@@ -866,6 +866,7 @@ form[id="/burst/hybrid/set_connectivity"] + form[id="/burst/hybrid/set_subnetwor
  * this column's dark ground, so they are the column's own cream and underlined.
  */
 .hybrid-context-column .hybrid-subnetworks-hint a {
+    display: inline;
     color: #faf7e4;
     text-decoration: underline;
 }
