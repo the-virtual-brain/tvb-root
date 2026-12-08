@@ -945,6 +945,7 @@ table.mosaic-projections-summary tr.mosaic-projection-row > th[scope="row"] {
  * this column's dark ground, so they are the column's own cream and underlined.
  */
 .mosaic-context-column .mosaic-subnetworks-hint a {
+    display: inline;
     color: #faf7e4;
     text-decoration: underline;
 }
