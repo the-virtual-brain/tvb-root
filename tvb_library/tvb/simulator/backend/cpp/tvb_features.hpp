@@ -184,43 +184,61 @@ inline FeatureLayout resolve_feature_layout(
     const std::string &name, int order, int n_sp_eff, size_t n_pairs_eff,
     size_t ns_eff, size_t ng, int max_welch_nfreq, int max_welch_nsel,
     int stft_n_f_tok, int max_stft_tokens, int d_tok) {
+  const std::string canon =
+      tvb::ir::FeatureRegistry::instance().canonicalize(name);
+  if (find_online_feature_spec(canon) == nullptr) {
+    throw std::invalid_argument(
+        "resolve_feature_layout: unknown or non-pipeline feature '" + name +
+        "'");
+  }
+  if (n_sp_eff < 0 || max_welch_nfreq < 0 || max_welch_nsel < 0 ||
+      stft_n_f_tok < 0 || max_stft_tokens < 0 || d_tok < 0) {
+    throw std::invalid_argument(
+        "resolve_feature_layout: integer dimensions must be >= 0");
+  }
+  if (order < 0 || order >= std::numeric_limits<int>::max() ||
+      (canon == "moments" && order > 4) ||
+      (canon == "spectrum_moments" && order > 64)) {
+    throw std::invalid_argument(
+        "resolve_feature_layout: order out of valid range");
+  }
   FeatureLayout fl;
-  fl.is_multi_component = is_multi_component_feature(name);
-  fl.is_psd_raw = (name == "psd_raw");
-  fl.is_stft_tokens = (name == "stft_tokens");
-  if (name == "moments") {
+  fl.is_multi_component = is_multi_component_feature(canon);
+  fl.is_psd_raw = (canon == "psd_raw");
+  fl.is_stft_tokens = (canon == "stft_tokens");
+  if (canon == "moments") {
     fl.n_components = order + 1;
     fl.n_space_out = n_sp_eff;
     fl.per_win = checked_mul(static_cast<size_t>(fl.n_components), ns_eff,
                              "resolve_feature_layout: moments per_win");
-  } else if (name == "temporal_moments") {
+  } else if (canon == "temporal_moments") {
     fl.n_components = 5;
     fl.n_space_out = n_sp_eff;
     fl.per_win = checked_mul(size_t{5u}, ns_eff,
                              "resolve_feature_layout: temporal_moments per_win");
-  } else if (name == "spectrum_stats") {
+  } else if (canon == "spectrum_stats") {
     fl.n_components = 3;
     fl.n_space_out = n_sp_eff;
     fl.per_win = checked_mul(size_t{3u}, ns_eff,
                              "resolve_feature_layout: spectrum_stats per_win");
-  } else if (name == "spectrum_moments") {
+  } else if (canon == "spectrum_moments") {
     fl.n_components = order + 1;
     fl.n_space_out = n_sp_eff;
     fl.per_win = checked_mul(static_cast<size_t>(fl.n_components), ns_eff,
                              "resolve_feature_layout: spectrum_moments per_win");
-  } else if (name == "psd_raw") {
+  } else if (canon == "psd_raw") {
     fl.n_components = 1;
     fl.n_freq = max_welch_nfreq;
     fl.n_space_out = n_sp_eff;
     fl.per_win = checked_mul(ns_eff, static_cast<size_t>(max_welch_nfreq),
                              "resolve_feature_layout: psd_raw per_win");
-  } else if (name == "welch_psd") {
+  } else if (canon == "welch_psd") {
     fl.n_components = max_welch_nsel;
     fl.n_freq = max_welch_nsel;
     fl.n_space_out = n_sp_eff;
     fl.per_win = checked_mul(static_cast<size_t>(max_welch_nsel), ns_eff,
                              "resolve_feature_layout: welch_psd per_win");
-  } else if (name == "spectral_coherence") {
+  } else if (canon == "spectral_coherence") {
     fl.n_components = max_welch_nsel;
     fl.n_freq = max_welch_nsel;
     fl.n_space_out = static_cast<int>(n_pairs_eff);
@@ -230,32 +248,32 @@ inline FeatureLayout resolve_feature_layout(
         checked_mul(ng, n_pairs_eff,
                     "resolve_feature_layout: spectral_coherence ng*pairs"),
         "resolve_feature_layout: spectral_coherence per_win");
-  } else if (name == "fc_tril" || name == "fc_fisher_z" ||
-             name == "band_coherence") {
+  } else if (canon == "fc_tril" || canon == "fc_fisher_z" ||
+             canon == "band_coherence") {
     fl.n_components = 1;
     fl.n_space_out = static_cast<int>(n_pairs_eff);
     fl.is_pair_feature = true;
     fl.per_win = checked_mul(ng, n_pairs_eff,
                              "resolve_feature_layout: pair feat per_win");
-  } else if (name == "fc_eigenspectrum") {
+  } else if (canon == "fc_eigenspectrum") {
     fl.n_components = 1;
     fl.n_space_out = n_sp_eff;
     fl.per_win = ns_eff;
-  } else if (name == "fc_summary" || name == "fcd_summary") {
+  } else if (canon == "fc_summary" || canon == "fcd_summary") {
     fl.n_components = 5;
     fl.n_space_out = 1;
     fl.per_win = checked_mul(size_t{5u}, ng,
                              "resolve_feature_layout: fc/fcd_summary per_win");
-  } else if (name == "kuramoto_sync") {
+  } else if (canon == "kuramoto_sync") {
     fl.n_components = 2;
     fl.n_space_out = 1;
     fl.per_win = checked_mul(size_t{2u}, ng,
                              "resolve_feature_layout: kuramoto_sync per_win");
-  } else if (name == "fc_sc_corr") {
+  } else if (canon == "fc_sc_corr") {
     fl.n_components = 1;
     fl.n_space_out = 1;
     fl.per_win = ng;
-  } else if (name == "stft_tokens") {
+  } else if (canon == "stft_tokens") {
     fl.n_components = 1;
     fl.n_freq = stft_n_f_tok;
     fl.n_space_out = n_sp_eff;

@@ -591,6 +591,63 @@ nb::list drain_to_py(std::vector<DrainOutput> &&outs) {
   return res;
 }
 
+inline bool is_0d_ndarray(nb::handle h) {
+  if (!nb::ndarray_check(h)) return false;
+  nb::ndarray<> arr;
+  if (nb::try_cast(h, arr)) return arr.ndim() == 0;
+  if (PyObject *raw_ndim = PyObject_GetAttrString(h.ptr(), "ndim")) {
+    nb::object ndim_obj = nb::steal<nb::object>(raw_ndim);
+    size_t nd = 1u;
+    return nb::try_cast<size_t>(ndim_obj, nd) && nd == 0u;
+  }
+  PyErr_Clear();
+  return false;
+}
+
+inline double parse_window_endpoint(nb::handle v) {
+  if (nb::isinstance<nb::bool_>(v)) {
+    throw std::invalid_argument(
+        "windows_ms endpoints must be numeric, not bool");
+  }
+  if (nb::ndarray_check(v)) {
+    nb::ndarray<> arr;
+    if (!nb::try_cast(v, arr) || arr.ndim() != 0) {
+      throw std::invalid_argument(
+          "windows_ms endpoints must be scalar numbers");
+    }
+  }
+  if (PyObject *raw_dt = PyObject_GetAttrString(v.ptr(), "dtype")) {
+    nb::object dt = nb::steal<nb::object>(raw_dt);
+    if (PyObject *raw_kind = PyObject_GetAttrString(dt.ptr(), "kind")) {
+      nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+      std::string kind;
+      if (nb::try_cast<std::string>(kind_obj, kind) && kind == "b") {
+        throw std::invalid_argument(
+            "windows_ms endpoints must be numeric, not bool");
+      }
+    } else {
+      PyErr_Clear();
+    }
+  } else {
+    PyErr_Clear();
+  }
+  if (nb::isinstance<nb::str>(v) || nb::isinstance<nb::bytes>(v) ||
+      nb::isinstance<nb::bytearray>(v)) {
+    throw std::invalid_argument("windows_ms endpoints must be numeric");
+  }
+  double out = 0.0;
+  if (nb::try_cast<double>(v, out)) {
+    return out;
+  }
+  PyObject *flt = PyNumber_Float(v.ptr());
+  if (flt == nullptr) {
+    PyErr_Clear();
+    throw std::invalid_argument("windows_ms endpoints must be numeric");
+  }
+  nb::object flt_obj = nb::steal<nb::object>(flt);
+  return nb::cast<double>(flt_obj);
+}
+
 }  // namespace
 
 void bind_ir_module(nb::module_ &parent) {
@@ -2377,11 +2434,13 @@ void bind_ir_module(nb::module_ &parent) {
       [](const std::string &name, int order, int n_sp_eff, size_t n_pairs_eff,
          size_t ns_eff, size_t ng, int max_welch_nfreq, int max_welch_nsel,
          int stft_n_f_tok, int max_stft_tokens, int d_tok) {
-        if (order < 0 || n_sp_eff < 0 || max_welch_nfreq < 0 ||
+        if (order < 0 || order >= std::numeric_limits<int>::max() ||
+            n_sp_eff < 0 || max_welch_nfreq < 0 ||
             max_welch_nsel < 0 || stft_n_f_tok < 0 || max_stft_tokens < 0 ||
             d_tok < 0) {
           throw std::invalid_argument(
-              "resolve_feature_layout: integer dimensions must be >= 0");
+              "resolve_feature_layout: integer dimensions must be >= 0 and "
+              "order < INT_MAX");
         }
         return tvb::detail::resolve_feature_layout(
             name, order, n_sp_eff, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
@@ -2419,13 +2478,22 @@ void bind_ir_module(nb::module_ &parent) {
       for (char &ch : s) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
       }
-      if (s.empty() || s == "none") return tvb::SpatialReduction::None;
-      if (s == "mean" || s == "region_mean" || s == "regionmean")
+      if (s.empty() || s == "none" || s == "0" ||
+          s == "spatialreduction.none") {
+        return tvb::SpatialReduction::None;
+      }
+      if (s == "mean" || s == "region_mean" || s == "regionmean" || s == "1" ||
+          s == "spatialreduction.mean") {
         return tvb::SpatialReduction::Mean;
-      if (s == "mean_std" || s == "region_mean_std" || s == "regionmeanstd")
+      }
+      if (s == "mean_std" || s == "region_mean_std" || s == "regionmeanstd" ||
+          s == "2" || s == "spatialreduction.meanstd") {
         return tvb::SpatialReduction::MeanStd;
-      if (s == "roi_subset" || s == "roisubset")
+      }
+      if (s == "roi_subset" || s == "roisubset" || s == "3" ||
+          s == "spatialreduction.roisubset") {
         return tvb::SpatialReduction::RoiSubset;
+      }
     }
     throw std::invalid_argument(
         "spatial_reduction must be None, 'mean', 'mean_std', 'roi_subset', or "
@@ -2436,18 +2504,20 @@ void bind_ir_module(nb::module_ &parent) {
       [](nb::handle h) -> std::vector<std::pair<double, double>> {
     std::vector<std::pair<double, double>> out;
     if (h.is_none()) return out;
-    if (!is_non_string_sequence(h)) {
+    if (is_0d_ndarray(h) || !is_non_string_sequence(h)) {
       throw std::invalid_argument("windows_ms must be a sequence of (start, end)");
     }
     nb::sequence seq = nb::borrow<nb::sequence>(h);
     out.reserve(nb::len(seq));
     for (nb::handle item : seq) {
-      if (!is_non_string_sequence(item) || nb::len(item) != 2) {
+      if (is_0d_ndarray(item) || !is_non_string_sequence(item) ||
+          nb::len(item) != 2) {
         throw std::invalid_argument(
             "each window in windows_ms must be a 2-element (start, end) pair");
       }
       nb::sequence pair = nb::borrow<nb::sequence>(item);
-      out.emplace_back(nb::cast<double>(pair[0]), nb::cast<double>(pair[1]));
+      out.emplace_back(parse_window_endpoint(pair[0]),
+                       parse_window_endpoint(pair[1]));
     }
     return out;
   };
@@ -2798,8 +2868,17 @@ void bind_ir_module(nb::module_ &parent) {
               }
             }
             nb::object has_band_raw = get_opt("has_band");
-            tmp.has_band = has_band_raw.is_none() ? (has_lo && has_hi)
-                                                  : py_to_bool(has_band_raw);
+            if (!has_band_raw.is_none()) {
+              const bool hb = py_to_bool(has_band_raw);
+              if (hb && !(has_lo && has_hi)) {
+                throw std::invalid_argument(
+                    "FeatureParams.from_options: has_band=True requires both "
+                    "lo and hi bounds");
+              }
+              tmp.has_band = hb;
+            } else {
+              tmp.has_band = (has_lo && has_hi);
+            }
             tmp.lo = has_lo ? lo_val : 0.0;
             tmp.hi = has_hi ? hi_val : 0.0;
 
@@ -2856,9 +2935,13 @@ void bind_ir_module(nb::module_ &parent) {
                   if (count == 0u) sole_fs = fval;
                   ++count;
                 }
-                if (count == 1u) {
-                  tmp.fs = sole_fs;
+                if (count != 1u) {
+                  throw std::invalid_argument(
+                      "FeatureParams.from_options: fs mapping must contain "
+                      "exactly one entry (resolve per-monitor fs before "
+                      "constructing FeatureParams)");
                 }
+                tmp.fs = sole_fs;
               } else {
                 const double fs_val = py_to_double(fs_raw);
                 if (needs_fs && (!std::isfinite(fs_val) || fs_val <= 0.0)) {

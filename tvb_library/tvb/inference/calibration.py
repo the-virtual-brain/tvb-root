@@ -31,6 +31,7 @@ active subspaces, KS uniformity checks, and lazy-matplotlib diagnostic plots.
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -54,6 +55,14 @@ __all__ = [
 
 
 def _get_cpp_infer():
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
+        )
+    ):
+        return None
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -62,12 +71,117 @@ def _get_cpp_infer():
         return None
 
 
+def _resolve_backend(backend: str) -> str:
+    b = "auto" if backend is None else str(backend).strip().lower()
+    if b not in ("auto", "cpp", "numpy"):
+        raise ValueError(
+            f"Unsupported backend {backend!r}; expected 'auto', 'cpp', or 'numpy'."
+        )
+    if b == "cpp" and _get_cpp_infer() is None:
+        raise RuntimeError(
+            "Requested backend='cpp', but tvb.simulator.backend.cpp._cpp.infer is unavailable."
+        )
+    return b
+
+
 def _ensure_npe(
     posterior: Union[NPE, AmortizedPosterior, Any], backend: str = "auto"
 ) -> Any:
+    b_req = _resolve_backend(backend)
     if isinstance(posterior, AmortizedPosterior):
-        return NPE.from_datatype(posterior, backend=backend)
+        return NPE.from_datatype(posterior, backend=b_req)
     return posterior
+
+
+def _prepare_cal_x(npe: Any, x_obs: Any, n_cal: int) -> Any:
+    if x_obs is None:
+        return None
+    x_arr = np.asarray(x_obs, dtype=np.float64)
+    if (
+        isinstance(npe, NPE)
+        and npe._is_token_mode
+        and npe._seq_len > 0
+        and npe._token_dim > 0
+        and x_arr.ndim == 2
+        and x_arr.shape == (n_cal, npe._feature_dim)
+    ):
+        return np.ascontiguousarray(
+            x_arr.reshape(n_cal, npe._seq_len, npe._token_dim), dtype=np.float64
+        )
+    return np.ascontiguousarray(x_arr, dtype=np.float64)
+
+
+def _sample_batch_for_cal(
+    npe: Any,
+    x_prep: Any,
+    n_samp: int,
+    seed: int,
+    n_cal: int,
+    dim: int,
+    attn_bias: Optional[np.ndarray],
+) -> np.ndarray:
+    if isinstance(npe, NPE):
+        samples = npe.sample(
+            x_prep, n_samples=n_samp, seed=int(seed), attn_bias=attn_bias
+        )
+    else:
+        samples = npe.sample(x_prep, n_samples=n_samp, seed=int(seed))
+    samples = np.asarray(samples, dtype=np.float64)
+    if samples.ndim == 2 and n_cal == 1 and samples.shape == (n_samp, dim):
+        samples = samples[None, :, :]
+    if samples.shape != (n_cal, n_samp, dim):
+        raise ValueError(
+            f"Expected batch samples of shape ({n_cal}, {n_samp}, {dim}), got {samples.shape}."
+        )
+    return samples
+
+
+def _central_coverage_from_ranks_numpy(
+    ranks_arr: np.ndarray, n_samples_i: int, lvls: np.ndarray
+) -> np.ndarray:
+    q = (ranks_arr.astype(np.float64) + 0.5) / float(n_samples_i + 1)
+    cov = np.empty((lvls.size, ranks_arr.shape[1]), dtype=np.float64)
+    for li, alpha in enumerate(lvls):
+        cov[li] = np.mean(np.abs(q - 0.5) <= 0.5 * float(alpha), axis=0)
+    return cov
+
+
+def _hpd_coverage_from_samples_numpy(
+    npe: Any,
+    th: np.ndarray,
+    x_arr: Any,
+    samples: np.ndarray,
+    lvls: np.ndarray,
+    attn_bias: Optional[np.ndarray],
+) -> np.ndarray:
+    n_cal = th.shape[0]
+    inside_counts = np.zeros(lvls.size, dtype=np.float64)
+    for i in range(n_cal):
+        xi = None if x_arr is None else x_arr[i]
+        si = samples[i]
+        if isinstance(npe, NPE):
+            lp_s = np.asarray(npe.log_prob(si, xi, attn_bias=attn_bias), dtype=np.float64)
+            lp_t = float(npe.log_prob(th[i : i + 1], xi, attn_bias=attn_bias)[0])
+        else:
+            lp_s = np.asarray(npe.log_prob(si, xi), dtype=np.float64)
+            lp_t = float(npe.log_prob(th[i : i + 1], xi)[0])
+        for li, alpha in enumerate(lvls):
+            thresh = float(np.quantile(lp_s, 1.0 - float(alpha)))
+            if lp_t >= thresh:
+                inside_counts[li] += 1.0
+    return inside_counts / float(n_cal)
+
+
+def _shrinkage_zscore_numpy(
+    samp: np.ndarray, th: np.ndarray, pstd: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    mean = np.mean(samp, axis=1)
+    std = np.std(samp, axis=1, ddof=0)
+    safe_pstd = np.where(pstd > 0.0, pstd, 1.0)
+    safe_std = np.where(std > 1e-12, std, 1e-12)
+    shrinkage = 1.0 - (std / safe_pstd[None, :]) ** 2
+    zscore = (mean - th) / safe_std
+    return shrinkage, zscore
 
 
 def _extract_seed(seed: int, rng: Optional[np.random.Generator]) -> int:
@@ -94,28 +208,32 @@ def sbc_ranks(
     ``(theta_true, x_obs)``. Returns integer array of shape ``(N_cal, D)``
     with values in ``[0, n_posterior_samples]``.
     """
-    npe = _ensure_npe(posterior, backend=backend)
+    b_req = _resolve_backend(backend)
+    npe = _ensure_npe(posterior, backend=b_req)
     th = np.asarray(theta_true, dtype=np.float64)
-    if th.ndim != 2:
-        raise ValueError(f"theta_true must be 2D (N_cal, D), got {th.shape}.")
+    if th.ndim != 2 or th.shape[0] <= 0 or th.shape[1] <= 0:
+        raise ValueError(
+            f"theta_true must be non-empty 2D (N_cal, D), got {th.shape}."
+        )
     n_samp = int(n_samples) if n_samples is not None else int(n_posterior_samples)
     if n_samp <= 0:
         raise ValueError(f"n_posterior_samples must be positive, got {n_samp}.")
     actual_seed = _extract_seed(seed, rng)
+    x_prep = _prepare_cal_x(npe, x_obs, th.shape[0])
 
     cpp_infer = _get_cpp_infer()
     if (
-        cpp_infer is not None
+        b_req != "numpy"
+        and cpp_infer is not None
         and isinstance(npe, NPE)
         and npe.backend == "cpp"
         and npe._cpp_post is not None
     ):
         ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
-        x_arr = None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64)
         ranks = cpp_infer.sbc_ranks(
             npe._cpp_post,
             np.ascontiguousarray(th, dtype=np.float64),
-            x_arr,
+            x_prep,
             n_samp,
             actual_seed,
             int(n_threads),
@@ -124,15 +242,9 @@ def sbc_ranks(
         return np.asarray(ranks, dtype=np.int64)
 
     # Fallback supports both NPE(backend="numpy") and any custom posterior with .sample().
-    if isinstance(npe, NPE):
-        samples = npe.sample(x_obs, n_samples=n_samp, seed=actual_seed, attn_bias=attn_bias)
-    else:
-        samples = npe.sample(x_obs, n_samples=n_samp, seed=actual_seed)
-    samples = np.asarray(samples, dtype=np.float64)
-    if samples.shape != (th.shape[0], n_samp, th.shape[1]):
-        raise ValueError(
-            f"Expected batch samples of shape ({th.shape[0]}, {n_samp}, {th.shape[1]}), got {samples.shape}."
-        )
+    samples = _sample_batch_for_cal(
+        npe, x_prep, n_samp, actual_seed, th.shape[0], th.shape[1], attn_bias
+    )
     return np.sum(samples < th[:, None, :], axis=1).astype(np.int64)
 
 
@@ -154,19 +266,14 @@ def central_coverage(
     if lvls.ndim != 1 or lvls.size == 0 or np.any((lvls <= 0.0) | (lvls >= 1.0)):
         raise ValueError(f"levels must contain values strictly in (0, 1), got {levels!r}.")
 
-    def _coverage_from_ranks_numpy(ranks_arr: np.ndarray, n_samples_i: int) -> np.ndarray:
-        q = (ranks_arr.astype(np.float64) + 0.5) / float(n_samples_i + 1)
-        cov = np.empty((lvls.size, ranks_arr.shape[1]), dtype=np.float64)
-        for li, alpha in enumerate(lvls):
-            cov[li] = np.mean(np.abs(q - 0.5) <= 0.5 * float(alpha), axis=0)
-        return cov
-
     cpp_infer = _get_cpp_infer()
     if np.ndim(n_samples_or_theta_true) == 0:
         ranks = np.asarray(arr, dtype=np.int64)
         n_samp = int(n_samples_or_theta_true)
-        if ranks.ndim != 2:
-            raise ValueError(f"ranks must be 2D (N_cal, D), got {ranks.shape}.")
+        if ranks.ndim != 2 or ranks.shape[0] <= 0 or ranks.shape[1] <= 0:
+            raise ValueError(
+                f"ranks must be non-empty 2D (N_cal, D), got {ranks.shape}."
+            )
         if n_samp <= 0:
             raise ValueError(f"n_samples must be positive, got {n_samp}.")
         if cpp_infer is not None:
@@ -178,13 +285,21 @@ def central_coverage(
                 ),
                 dtype=np.float64,
             )
-        return _coverage_from_ranks_numpy(ranks, n_samp)
+        return _central_coverage_from_ranks_numpy(ranks, n_samp, lvls)
 
     samples = np.asarray(arr, dtype=np.float64)
     th = np.asarray(n_samples_or_theta_true, dtype=np.float64)
-    if samples.ndim != 3 or th.ndim != 2 or samples.shape[0] != th.shape[0] or samples.shape[2] != th.shape[1]:
+    if (
+        samples.ndim != 3
+        or th.ndim != 2
+        or th.shape[0] <= 0
+        or th.shape[1] <= 0
+        or samples.shape[1] <= 0
+        or samples.shape[0] != th.shape[0]
+        or samples.shape[2] != th.shape[1]
+    ):
         raise ValueError(
-            f"Incompatible shapes for samples {samples.shape} and theta_true {th.shape}."
+            f"Incompatible or empty shapes for samples {samples.shape} and theta_true {th.shape}."
         )
     if cpp_infer is not None:
         return np.asarray(
@@ -196,7 +311,7 @@ def central_coverage(
             dtype=np.float64,
         )
     ranks = np.sum(samples < th[:, None, :], axis=1)
-    return _coverage_from_ranks_numpy(ranks, samples.shape[1])
+    return _central_coverage_from_ranks_numpy(ranks, samples.shape[1], lvls)
 
 
 def hpd_coverage(
@@ -251,24 +366,32 @@ def hpd_coverage(
     if lvls.ndim != 1 or lvls.size == 0 or np.any((lvls <= 0.0) | (lvls >= 1.0)):
         raise ValueError(f"levels must contain values strictly in (0, 1), got {eff_levels!r}.")
 
-    npe = _ensure_npe(posterior, backend=backend)
+    b_req = _resolve_backend(backend)
+    npe = _ensure_npe(posterior, backend=b_req)
     th = np.asarray(theta_true, dtype=np.float64)
-    if th.ndim != 2:
-        raise ValueError(f"theta_true must be 2D (N_cal, D), got {th.shape}.")
+    if th.ndim != 2 or th.shape[0] <= 0 or th.shape[1] <= 0:
+        raise ValueError(
+            f"theta_true must be non-empty 2D (N_cal, D), got {th.shape}."
+        )
+    if eff_n_samples <= 0:
+        raise ValueError(
+            f"n_posterior_samples must be positive, got {eff_n_samples}."
+        )
+    x_prep = _prepare_cal_x(npe, x_obs, th.shape[0])
 
     cpp_infer = _get_cpp_infer()
     if (
-        cpp_infer is not None
+        b_req != "numpy"
+        and cpp_infer is not None
         and isinstance(npe, NPE)
         and npe.backend == "cpp"
         and npe._cpp_post is not None
     ):
         ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
-        x_arr = None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64)
         cov = cpp_infer.hpd_coverage(
             npe._cpp_post,
             np.ascontiguousarray(th, dtype=np.float64),
-            x_arr,
+            x_prep,
             np.ascontiguousarray(lvls, dtype=np.float64),
             eff_n_samples,
             actual_seed,
@@ -278,30 +401,13 @@ def hpd_coverage(
         return np.asarray(cov, dtype=np.float64)
 
     n_cal = th.shape[0]
-    x_arr = np.asarray(x_obs, dtype=np.float64)
-    if x_arr.shape[0] != n_cal:
-        raise ValueError(f"x_obs batch length {x_arr.shape[0]} != theta_true rows {n_cal}.")
+    if x_prep is not None and x_prep.shape[0] != n_cal:
+        raise ValueError(f"x_obs batch length {x_prep.shape[0]} != theta_true rows {n_cal}.")
 
-    if isinstance(npe, NPE):
-        samples = npe.sample(x_arr, n_samples=eff_n_samples, seed=actual_seed, attn_bias=attn_bias)
-    else:
-        samples = npe.sample(x_arr, n_samples=eff_n_samples, seed=actual_seed)
-
-    inside_counts = np.zeros(lvls.size, dtype=np.float64)
-    for i in range(n_cal):
-        xi = x_arr[i]
-        si = samples[i]
-        if isinstance(npe, NPE):
-            lp_s = np.asarray(npe.log_prob(si, xi, attn_bias=attn_bias), dtype=np.float64)
-            lp_t = float(npe.log_prob(th[i : i + 1], xi, attn_bias=attn_bias)[0])
-        else:
-            lp_s = np.asarray(npe.log_prob(si, xi), dtype=np.float64)
-            lp_t = float(npe.log_prob(th[i : i + 1], xi)[0])
-        for li, alpha in enumerate(lvls):
-            thresh = float(np.quantile(lp_s, 1.0 - float(alpha)))
-            if lp_t >= thresh:
-                inside_counts[li] += 1.0
-    return inside_counts / float(n_cal)
+    samples = _sample_batch_for_cal(
+        npe, x_prep, eff_n_samples, actual_seed, n_cal, th.shape[1], attn_bias
+    )
+    return _hpd_coverage_from_samples_numpy(npe, th, x_prep, samples, lvls, attn_bias)
 
 
 def shrinkage_zscore(
@@ -315,9 +421,17 @@ def shrinkage_zscore(
     """
     samp = np.asarray(samples, dtype=np.float64)
     th = np.asarray(theta_true, dtype=np.float64)
-    if samp.ndim != 3 or th.ndim != 2 or samp.shape[0] != th.shape[0] or samp.shape[2] != th.shape[1]:
+    if (
+        samp.ndim != 3
+        or th.ndim != 2
+        or th.shape[0] <= 0
+        or th.shape[1] <= 0
+        or samp.shape[1] <= 0
+        or samp.shape[0] != th.shape[0]
+        or samp.shape[2] != th.shape[1]
+    ):
         raise ValueError(
-            f"Incompatible shapes for samples {samp.shape} and theta_true {th.shape}."
+            f"Incompatible or empty shapes for samples {samp.shape} and theta_true {th.shape}."
         )
     pstd = np.broadcast_to(np.asarray(prior_std, dtype=np.float64), (th.shape[1],))
 
@@ -330,13 +444,7 @@ def shrinkage_zscore(
         )
         return np.asarray(sh, dtype=np.float64), np.asarray(zs, dtype=np.float64)
 
-    mean = np.mean(samp, axis=1)
-    std = np.std(samp, axis=1, ddof=0)
-    safe_pstd = np.where(pstd > 0.0, pstd, 1.0)
-    safe_std = np.where(std > 1e-12, std, 1e-12)
-    shrinkage = 1.0 - (std / safe_pstd[None, :]) ** 2
-    zscore = (mean - th) / safe_std
-    return shrinkage, zscore
+    return _shrinkage_zscore_numpy(samp, th, pstd)
 
 
 def active_subspace(
@@ -402,11 +510,14 @@ def evaluate_calibration(
     coverage, shrinkage, z-score, KS uniformity p-values) and package them into
     a :class:`PosteriorCalibrationReport` datatype.
     """
-    npe = _ensure_npe(posterior, backend=backend)
+    b_req = _resolve_backend(backend)
+    npe = _ensure_npe(posterior, backend=b_req)
     eff_prior = prior if prior is not None else getattr(npe, "prior", None)
     th = np.asarray(theta_cal, dtype=np.float64)
-    if th.ndim != 2:
-        raise ValueError(f"theta_cal must be 2D (N_cal, D), got {th.shape}.")
+    if th.ndim != 2 or th.shape[0] <= 0 or th.shape[1] <= 0:
+        raise ValueError(
+            f"theta_cal must be non-empty 2D (N_cal, D), got {th.shape}."
+        )
     lvls = np.asarray(levels, dtype=np.float64)
     n_cal, dim = th.shape
     n_samp = int(n_posterior_samples)
@@ -428,21 +539,22 @@ def evaluate_calibration(
         else np.std(th, axis=0, ddof=0),
         (dim,),
     )
+    x_prep = _prepare_cal_x(npe, x_cal, n_cal)
 
     cpp_infer = _get_cpp_infer()
     if (
-        cpp_infer is not None
+        b_req != "numpy"
+        and cpp_infer is not None
         and hasattr(cpp_infer, "evaluate_calibration_core")
         and isinstance(npe, NPE)
         and npe.backend == "cpp"
         and npe._cpp_post is not None
     ):
         ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
-        x_arr = None if x_cal is None else np.ascontiguousarray(x_cal, dtype=np.float64)
         core = cpp_infer.evaluate_calibration_core(
             npe._cpp_post,
             np.ascontiguousarray(th, dtype=np.float64),
-            x_arr,
+            x_prep,
             levels=np.ascontiguousarray(lvls, dtype=np.float64),
             n_samples=n_samp,
             prior_std=np.ascontiguousarray(prior_std, dtype=np.float64),
@@ -456,34 +568,19 @@ def evaluate_calibration(
         sh = np.asarray(core["shrinkage"], dtype=np.float64)
         zs = np.asarray(core["zscore"], dtype=np.float64)
     else:
-        ranks = sbc_ranks(
-            npe,
-            th,
-            x_cal,
-            n_posterior_samples=n_samp,
-            seed=seed,
-            n_threads=n_threads,
-            attn_bias=attn_bias,
-        )
-        if isinstance(npe, NPE):
-            cal_samples = npe.sample(
-                x_cal, n_samples=n_samp, seed=seed, attn_bias=attn_bias
+        if x_prep is not None and x_prep.shape[0] != n_cal:
+            raise ValueError(
+                f"x_cal batch length {x_prep.shape[0]} != theta_cal rows {n_cal}."
             )
-        else:
-            cal_samples = npe.sample(x_cal, n_samples=n_samp, seed=seed)
-
-        cc = central_coverage(ranks, n_samp, lvls)
-        hc = hpd_coverage(
-            npe,
-            th,
-            x_cal,
-            levels=lvls,
-            n_samples=n_samp,
-            seed=seed,
-            n_threads=n_threads,
-            attn_bias=attn_bias,
+        cal_samples = _sample_batch_for_cal(
+            npe, x_prep, n_samp, int(seed), n_cal, dim, attn_bias
         )
-        sh, zs = shrinkage_zscore(cal_samples, th, prior_std)
+        ranks = np.sum(cal_samples < th[:, None, :], axis=1).astype(np.int64)
+        cc = _central_coverage_from_ranks_numpy(ranks, n_samp, lvls)
+        hc = _hpd_coverage_from_samples_numpy(
+            npe, th, x_prep, cal_samples, lvls, attn_bias
+        )
+        sh, zs = _shrinkage_zscore_numpy(cal_samples, th, prior_std)
     ks_p = ks_uniformity_pvalues(ranks, n_samp)
 
     return PosteriorCalibrationReport(

@@ -32,6 +32,7 @@ TVB Simulation-Based Inference.
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -103,6 +104,14 @@ _SCALAR_FEATURES = _load_scalar_features()
 
 
 def _get_cpp():
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
+        )
+    ):
+        return None
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -767,6 +776,8 @@ class FeaturePipeline:
 
         total = 0
         for fn in fnames:
+            if not isinstance(fn, str):
+                return -1
             if fn in _SCALAR_FEATURES:
                 d_f = n_win * n_voi * n_sp * n_modes
             elif fn in ("fc_tril", "fc_fisher_z", "band_coherence"):

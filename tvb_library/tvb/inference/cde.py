@@ -38,6 +38,7 @@ import abc
 import io
 import json
 import math
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
@@ -62,6 +63,14 @@ _RQS_SOFTPLUS_SHIFT = math.log(math.expm1(1.0 - _MIN_DERIVATIVE))
 
 
 def _get_cpp_cde():
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
+        )
+    ):
+        return None
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -198,8 +207,11 @@ def _logsumexp(a: np.ndarray, axis: int = -1, keepdims: bool = False) -> np.ndar
 
 def _softmax(a: np.ndarray, axis: int = -1) -> np.ndarray:
     m = np.max(a, axis=axis, keepdims=True)
-    e = np.exp(a - m)
-    return e / np.sum(e, axis=axis, keepdims=True)
+    finite_m = np.where(m == -np.inf, 0.0, m)
+    e = np.exp(a - finite_m)
+    den = np.sum(e, axis=axis, keepdims=True)
+    safe_den = np.where(den > 0.0, den, 1.0)
+    return np.where(den > 0.0, e / safe_den, 1.0 / float(a.shape[axis]))
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -1586,7 +1598,13 @@ class _AttnEncoderBlock:
             inv_sqrt_d = 1.0 / math.sqrt(float(dh))
             scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * inv_sqrt_d
             if bias_4d is not None:
-                scores = scores + self.e_bias_scale[None, :, None, None] * bias_4d
+                with np.errstate(invalid="ignore"):
+                    scaled_bias = np.where(
+                        np.isfinite(bias_4d),
+                        self.e_bias_scale[None, :, None, None] * bias_4d,
+                        bias_4d,
+                    )
+                scores = scores + scaled_bias
             probs = _softmax(scores, axis=-1)
             attn_h = np.matmul(probs, v)
             attn_cache = (probs, bias_4d)
@@ -1656,7 +1674,11 @@ class _AttnEncoderBlock:
             dot = np.sum(bar_probs * probs, axis=-1, keepdims=True)
             bar_scores = probs * (bar_probs - dot)
             if bias_4d is not None:
-                g_bias_scale = np.sum(bar_scores * bias_4d, axis=(0, 2, 3))
+                with np.errstate(invalid="ignore"):
+                    g_bias_scale = np.sum(
+                        np.where(np.isfinite(bias_4d), bar_scores * bias_4d, 0.0),
+                        axis=(0, 2, 3),
+                    )
             else:
                 g_bias_scale = np.zeros(nh, dtype=np.float64)
             bar_qk = bar_scores * inv_sqrt_d
@@ -2127,6 +2149,12 @@ class ConditionalDensityEstimator(abc.ABC):
             return np.ascontiguousarray(arr), False
         raise ValueError(f"x must be 1D or 2D, got shape {arr.shape}.")
 
+    def _check_no_attn_bias(self, attn_bias: Optional[np.ndarray]) -> None:
+        if attn_bias is not None:
+            raise ValueError(
+                f"attn_bias is only supported for AttnMAFEstimator, not {type(self).__name__}."
+            )
+
     def fit(
         self,
         theta: np.ndarray,
@@ -2136,7 +2164,7 @@ class ConditionalDensityEstimator(abc.ABC):
         attn_bias: Optional[np.ndarray] = None,
         **train_kwargs: Any,
     ) -> "ConditionalDensityEstimator":
-        _ = attn_bias
+        self._check_no_attn_bias(attn_bias)
         th = self._validate_theta(theta)
         xf = self._validate_x_fit(x, th.shape[0])
         cfg = _parse_train_kwargs(config=config, **train_kwargs)
@@ -2162,7 +2190,7 @@ class ConditionalDensityEstimator(abc.ABC):
         x: np.ndarray,
         attn_bias: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        _ = attn_bias
+        self._check_no_attn_bias(attn_bias)
         if not self.is_trained:
             raise RuntimeError(f"{type(self).__name__}: estimator is not trained.")
         th = self._validate_theta(theta)
@@ -2180,7 +2208,7 @@ class ConditionalDensityEstimator(abc.ABC):
         x: np.ndarray,
         attn_bias: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        _ = attn_bias
+        self._check_no_attn_bias(attn_bias)
         if not self.is_trained:
             raise RuntimeError(f"{type(self).__name__}: estimator is not trained.")
         th = self._validate_theta(theta)
@@ -2201,7 +2229,7 @@ class ConditionalDensityEstimator(abc.ABC):
         *,
         rng: Optional[np.random.Generator] = None,
     ) -> np.ndarray:
-        _ = attn_bias
+        self._check_no_attn_bias(attn_bias)
         if not self.is_trained:
             raise RuntimeError(f"{type(self).__name__}: estimator is not trained.")
         n_samp = int(n_samples)
@@ -2550,17 +2578,14 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         th = self._validate_theta(theta)
         xf = self._validate_x_fit(x, th.shape[0])
         cfg = _parse_train_kwargs(config=config, **train_kwargs)
-        if attn_bias is not None and not self.is_trained:
-            self.attn_bias = np.asarray(attn_bias, dtype=np.float64).copy()
-            self._build_impl()
         if self.backend == "cpp":
             cpp_cde = _get_cpp_cde()
             ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
-            if attn_bias is not None and self.is_trained:
-                self.attn_bias = np.asarray(attn_bias, dtype=np.float64).copy()
             self._impl.fit(th, xf, _to_cpp_train_config(cpp_cde, cfg), attn_bias=ab)
         else:
             self._impl.fit(th, xf, cfg, attn_bias=attn_bias)
+        if attn_bias is not None:
+            self.attn_bias = np.asarray(attn_bias, dtype=np.float64).copy()
         return self
 
     def log_prob(
@@ -2656,6 +2681,8 @@ def _wrap_cpp_cde(cpp_impl: Any) -> ConditionalDensityEstimator:
         obj.token_dim = int(cpp_impl.token_dim)
         obj.param_dim = int(cpp_impl.param_dim)
         obj.feature_dim = obj.seq_len * obj.token_dim
+        obj.n_heads = int(cpp_impl.n_heads)
+        obj.attn_type = str(cpp_impl.attn_type).split(".")[-1].lower()
         obj.attn_bias = None
         obj.backend = "cpp"
         obj._impl = cpp_impl

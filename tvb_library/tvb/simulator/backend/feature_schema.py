@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """Canonical feature schema shared across TVB backend, inference, and fitting.
 
-This module is pure Python (stdlib + NumPy only) and MUST NOT import
-``tvb.simulator.fit``, ``tvb.inference``, ``tvb.interfaces``, or ``tvb.core``.
+Queries ``tvb.simulator.backend.cpp._cpp.ir`` when the compiled C++ extension is
+available, with an identical pure-Python (stdlib + NumPy) fallback when absent.
+To preserve strict import isolation, this module MUST NOT trigger imports of
+``tvb.simulator.backend.cpp.backend``, ``tvb.simulator.backend.cpp.ir_adapters``,
+``tvb.simulator.mosaic``, ``tvb.simulator.fit``, ``tvb.inference``,
+``tvb.interfaces``, or ``tvb.core``.
 It provides a single source of truth for feature names, canonical defaults,
 differentiability metadata, option-alias normalization, Welch window resolution,
 and sampling-rate inference.
@@ -11,9 +15,6 @@ and sampling-rate inference.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import importlib.machinery
-import importlib.util
-from pathlib import Path
 import sys
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, Union
 
@@ -135,40 +136,15 @@ _PY_FS_REQUIRED_FEATURES = frozenset({
 
 
 def _get_cpp_ir() -> Any:
-    """Return ``_cpp.ir`` when the C++ extension is available, else ``None``.
-
-    Loads ``tvb.simulator.backend.cpp._cpp`` directly from its extension binary
-    when not already imported so ``feature_schema`` (and ``tvb.inference``) avoid
-    importing ``tvb.simulator.backend.cpp.__init__`` and heavy simulation modules.
-    """
-    if "tvb.simulator.backend.cpp._cpp" in sys.modules:
-        mod = sys.modules["tvb.simulator.backend.cpp._cpp"]
-        return getattr(mod, "ir", None) if mod is not None else None
-    if "tvb.simulator.backend.cpp" in sys.modules:
-        pkg = sys.modules["tvb.simulator.backend.cpp"]
-        if pkg is None:
-            return None
-        mod = getattr(pkg, "_cpp", None)
-        if mod is not None:
-            return getattr(mod, "ir", None)
-    try:
-        cpp_dir = Path(__file__).resolve().parent / "cpp"
-        finder = importlib.machinery.FileFinder(
-            str(cpp_dir),
-            (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
+    """Return ``_cpp.ir`` when the C++ extension is available, else ``None``."""
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
         )
-        raw_spec = finder.find_spec("_cpp")
-        if raw_spec is not None and raw_spec.origin:
-            spec = importlib.util.spec_from_file_location(
-                "tvb.simulator.backend.cpp._cpp", raw_spec.origin
-            )
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                sys.modules["tvb.simulator.backend.cpp._cpp"] = mod
-                return getattr(mod, "ir", None)
-    except Exception:
-        pass
+    ):
+        return None
     try:
         from tvb.simulator.backend.cpp import _cpp
 

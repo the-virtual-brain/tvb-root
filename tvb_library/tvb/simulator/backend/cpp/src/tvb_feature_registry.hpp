@@ -216,9 +216,12 @@ class FeatureRegistry {
     };
     for (const auto &kv : aliases_) {
       alias_targets_[kv.first] = kv.second;
-      const auto it = by_name_.find(kv.second);
-      if (it != by_name_.end()) {
-        by_alias_[kv.first] = it->second;
+      // FitOnly specs keep distinct find() metadata while canonicalize() resolves them.
+      if (by_name_.find(kv.first) == by_name_.end()) {
+        const auto it = by_name_.find(kv.second);
+        if (it != by_name_.end()) {
+          by_alias_[kv.first] = it->second;
+        }
       }
     }
   }

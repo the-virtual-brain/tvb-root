@@ -20,17 +20,15 @@ from .priors import BasePrior, GaussianPrior
 
 def _extract_1d_marginals(prior: Any) -> List[Any]:
     """Flatten a ``tvb.inference`` prior (scalar or ``ProductPrior``) into 1D marginals."""
-    from tvb.inference.priors import ProductPrior, _PriorBase
+    from tvb.inference.priors import _PriorBase, _prior_1d_from_spec_dict
 
     if not isinstance(prior, _PriorBase):
         raise TypeError(
             f"Expected a tvb.inference prior instance, got {type(prior).__name__}."
         )
-    if isinstance(prior, ProductPrior):
-        return list(prior.marginals)
-    if prior.dim == 1:
+    if prior.dim == 1 and not hasattr(prior, "marginals"):
         return [prior]
-    return list(ProductPrior([prior]).marginals)
+    return [_prior_1d_from_spec_dict(sd) for sd in prior._to_spec_dicts()]
 
 
 def _invert_prior_transform_1d(tkind: str, phys: np.ndarray) -> np.ndarray:
@@ -76,7 +74,6 @@ class InferencePrior(BasePrior):
             )
         if not np.isfinite(self.weight) or float(self.weight) < 0.0:
             raise ValueError(f"InferencePrior.weight must be finite >= 0, got {self.weight!r}")
-        self._tkind = str(self.marginal.transforms[0])
         self._cpp_spec = None
         self._cpp_spec_key = None
         self._get_active_cpp_spec()
@@ -114,11 +111,13 @@ class InferencePrior(BasePrior):
         th = np.asarray(theta_slice, dtype=np.float64)
         flat = th.ravel()
         w = float(self.weight)
+        if not math.isfinite(w) or w < 0.0:
+            raise ValueError(f"InferencePrior.weight must be finite >= 0, got {self.weight!r}")
+        if flat.size == 0:
+            return 0.0, np.zeros(th.shape, dtype=np.float64), None
 
         spec = self._get_active_cpp_spec()
         if spec is not None:
-            if flat.size == 0:
-                return 0.0, np.zeros(th.shape, dtype=np.float64), None
             if flat.size == 1:
                 nll_val, grad_val = spec.physical_nll_and_grad(float(flat[0]), w)
                 if not (math.isfinite(nll_val) and math.isfinite(grad_val)):
@@ -139,7 +138,7 @@ class InferencePrior(BasePrior):
         if not np.all(np.isfinite(flat)):
             return float("inf"), np.zeros_like(th, dtype=np.float64), None
 
-        tk = self._tkind
+        tk = str(self.marginal.transforms[0])
         if tk == "identity":
             vartheta = flat
             log_jac_inv = np.zeros_like(flat)

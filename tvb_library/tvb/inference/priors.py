@@ -41,6 +41,7 @@ Parameter space convention:
 from __future__ import annotations
 
 import math
+import sys
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -61,6 +62,14 @@ _HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
 
 
 def _get_cpp_infer():
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
+        )
+    ):
+        return None
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -586,8 +595,18 @@ class BoxUniform(_PriorBase):
         self.high = np.array(high, dtype=np.float64, copy=True).reshape(-1)
         if self.low.shape != self.high.shape or self.low.size == 0:
             raise ValueError("low and high must be non-empty arrays with the same shape.")
-        if np.any(~np.isfinite(self.low)) or np.any(~np.isfinite(self.high)) or np.any(self.high <= self.low):
-            raise ValueError("BoxUniform requires finite low < high in every dimension.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            span_finite = bool(np.all(np.isfinite(self.high - self.low)))
+        if (
+            np.any(~np.isfinite(self.low))
+            or np.any(~np.isfinite(self.high))
+            or not span_finite
+            or np.any(self.high <= self.low)
+            or not np.all(np.nextafter(self.low, self.high) < self.high)
+        ):
+            raise ValueError(
+                "BoxUniform requires finite low < high with finite span and non-empty interior in every dimension."
+            )
         self.low.setflags(write=False)
         self.high.setflags(write=False)
         self.dim = int(self.low.size)
@@ -1066,15 +1085,21 @@ class TruncatedNormal(_PriorBase):
         self.high = np.array(high, dtype=np.float64, copy=True).reshape(-1)
         if not (self.mu.shape == self.sigma.shape == self.low.shape == self.high.shape) or self.mu.size == 0:
             raise ValueError("mu, sigma, low, high must be non-empty arrays with the same shape.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            span_finite = bool(np.all(np.isfinite(self.high - self.low)))
         if (
             np.any(~np.isfinite(self.mu))
             or np.any(~np.isfinite(self.sigma))
             or np.any(self.sigma <= 0.0)
             or np.any(~np.isfinite(self.low))
             or np.any(~np.isfinite(self.high))
+            or not span_finite
             or np.any(self.high <= self.low)
+            or not np.all(np.nextafter(self.low, self.high) < self.high)
         ):
-            raise ValueError("TruncatedNormal requires finite mu, sigma > 0, and finite low < high.")
+            raise ValueError(
+                "TruncatedNormal requires finite mu, sigma > 0, and finite low < high with finite span and non-empty interior."
+            )
         self.mu.setflags(write=False)
         self.sigma.setflags(write=False)
         self.low.setflags(write=False)
@@ -1228,17 +1253,12 @@ class TruncatedNormal(_PriorBase):
 
 
 def _flatten_marginals(marginals: Sequence[_PriorBase]) -> List[_PriorBase]:
-    """Expand any multi-D or nested ProductPrior marginals into scalar 1D priors."""
+    """Expand and clone any 1D, multi-D, or nested ProductPrior marginals into 1D priors."""
     flat: List[_PriorBase] = []
     for m in marginals:
-        if isinstance(m, ProductPrior):
-            flat.extend(m.marginals)
-        elif isinstance(m, _PriorBase):
-            if m.dim == 1:
-                flat.append(m)
-            else:
-                for sd in m._to_spec_dicts():
-                    flat.append(_prior_1d_from_spec_dict(sd))
+        if isinstance(m, _PriorBase):
+            for sd in m._to_spec_dicts():
+                flat.append(_prior_1d_from_spec_dict(sd))
         else:
             raise TypeError(
                 f"Expected a TVB inference prior instance, got {type(m).__name__}."
@@ -1387,9 +1407,13 @@ class ProductPrior(_PriorBase):
         return specs
 
     def _to_spec_dicts(self) -> List[dict]:
-        out = []
-        for m in self.marginals:
-            out.extend(m._to_spec_dicts())
+        out: List[dict] = []
+        for j, m in enumerate(self.marginals):
+            for sd in m._to_spec_dicts():
+                d = dict(sd)
+                d["name"] = str(self.names[j])
+                d["transform"] = str(self.transforms[j])
+                out.append(d)
         return out
 
 

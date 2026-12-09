@@ -1819,7 +1819,7 @@ def test_cpp_feature_registry_and_from_options_parity():
             "window_step": 10,
             "fs": 500.0,
         },
-        features=["band_power"],
+        features=["band_coherence"],
     )
     assert fp_alias.has_band is True
     assert fp_alias.lo == pytest.approx(8.0)
@@ -1879,3 +1879,415 @@ def test_cpp_feature_registry_and_from_options_parity():
         fd = (nll_p - nll_m) / (2.0 * eps)
         np.testing.assert_allclose(grad[0], fd, rtol=1e-6, atol=1e-7)
         assert np.isfinite(nll)
+
+
+def test_import_order_sys_modules_monkeypatch_and_has_band_parity(monkeypatch):
+    """Regression checks for lazy cpp.__init__, import isolation, MonkeyPatch, sys.modules=None, and has_band."""
+    import subprocess
+    import sys
+    import textwrap
+
+    for lead_import, block_fw in (
+        ("import tvb.simulator.backend.feature_schema as lead_mod", False),
+        ("import tvb.inference as lead_mod", True),
+    ):
+        block_snippet = (
+            "class _BlockFw:\n"
+            "    def find_spec(self, fullname, path, target=None):\n"
+            "        if fullname in ('tvb.interfaces', 'tvb.core') or fullname.startswith(('tvb.interfaces.', 'tvb.core.')):\n"
+            "            raise ImportError(fullname)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _BlockFw())\n"
+            if block_fw
+            else ""
+        )
+        script = textwrap.dedent(
+            f"""
+            import sys
+            import pytest
+
+            """
+        ) + block_snippet + textwrap.dedent(
+            f"""
+            {lead_import}
+
+            forbidden = (
+                "tvb.simulator.backend.cpp.backend",
+                "tvb.simulator.backend.cpp.ir_adapters",
+                "tvb.simulator.mosaic",
+                "tvb.simulator.fit",
+                "tvb.interfaces",
+                "tvb.core",
+                "matplotlib",
+                "torch",
+                "sbi",
+                "emcee",
+                "tqdm",
+                "tvb_storage",
+            )
+            leaked = [
+                m for m in sys.modules
+                if any(m == b or m.startswith(b + ".") for b in forbidden)
+            ]
+            assert not leaked, f"Leaked forbidden modules on import: {{leaked}}"
+
+            import tvb.simulator.backend.cpp as cpp_pkg
+            assert hasattr(cpp_pkg, "_cpp"), "cpp package must bind _cpp attribute"
+            import tvb.simulator.backend.cpp._cpp
+            assert tvb.simulator.backend.cpp._cpp is cpp_pkg._cpp
+            assert tvb.simulator.backend.cpp._cpp is sys.modules["tvb.simulator.backend.cpp._cpp"]
+
+            # Lazy exports remain 100% compatible without triggering backend/ir_adapters before access
+            assert "tvb.simulator.backend.cpp.backend" not in sys.modules
+            assert "tvb.simulator.backend.cpp.ir_adapters" not in sys.modules
+
+            mp = pytest.MonkeyPatch()
+            called = []
+            orig_cf = cpp_pkg._cpp.compute_features
+
+            def _fake_cf(*args, **kwargs):
+                called.append(True)
+                return orig_cf(*args, **kwargs)
+
+            mp.setattr("tvb.simulator.backend.cpp._cpp.compute_features", _fake_cf)
+            assert cpp_pkg._cpp.compute_features is _fake_cf
+            mp.undo()
+            assert cpp_pkg._cpp.compute_features is orig_cf
+
+            for attr in ("CppBackend", "CompiledCppSim", "SweepResult", "eval_model_dfun"):
+                assert attr in cpp_pkg.__all__
+                assert hasattr(cpp_pkg, attr)
+            try:
+                getattr(cpp_pkg, "_nonexistent_cpp_attr")
+            except AttributeError:
+                pass
+            else:
+                raise AssertionError("Expected AttributeError for unknown cpp attribute")
+            """
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    from tvb.inference import features_pipeline as fp_mod
+    from tvb.simulator.backend import feature_schema as fs_mod
+
+    # Blocking tvb.simulator.backend.cpp or ._cpp in sys.modules triggers pure-Python fallbacks cleanly
+    _, ts_4d = _make_oscillatory_4d(T=64, N=3, fs=250.0, seed=13)
+    for blocked_key in ("tvb.simulator.backend.cpp", "tvb.simulator.backend.cpp._cpp"):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, blocked_key, None)
+            assert fs_mod._get_cpp_ir() is None
+            assert fp_mod._get_cpp() is None
+            assert feat_mod._get_cpp_ir() is None
+            assert feat_mod._get_cpp_compute_features() is None
+            assert feat_mod._get_cpp_compute_features_v2() is None
+            fb = dict(
+                feat_mod.compute_features(
+                    ts_4d,
+                    ["mean", "welch_psd", "band_coherence"],
+                    fs=250.0,
+                    lo=5.0,
+                    hi=30.0,
+                    welch_nperseg=16,
+                    welch_noverlap=8,
+                )
+            )
+            assert set(fb) == {"mean", "welch_psd", "band_coherence"}
+            assert all(np.all(np.isfinite(v)) for v in fb.values())
+
+    # Pure-Python has_band parity: has_band=False disables lo/hi filtering; has_band=True requires both lo and hi
+    base_kw = dict(use_cpp=False, fs=250.0, welch_nperseg=16, welch_noverlap=8)
+    full_res = dict(
+        feat_mod.compute_features(
+            ts_4d, ["welch_psd", "band_coherence", "spectrum_auc"], **base_kw
+        )
+    )
+    noband_res = dict(
+        feat_mod.compute_features(
+            ts_4d,
+            ["welch_psd", "band_coherence", "spectrum_auc"],
+            lo=5.0,
+            hi=25.0,
+            has_band=False,
+            **base_kw,
+        )
+    )
+    for fname in ("welch_psd", "band_coherence", "spectrum_auc"):
+        np.testing.assert_allclose(noband_res[fname], full_res[fname], rtol=1e-12, atol=1e-12)
+
+    for use_cpp_flag in (True, False):
+        for bad_band_kw in ({"has_band": True}, {"has_band": True, "lo": 5.0}):
+            with pytest.raises(ValueError, match="has_band"):
+                feat_mod.compute_features(
+                    ts_4d,
+                    ["welch_psd"],
+                    use_cpp=use_cpp_flag,
+                    fs=250.0,
+                    welch_nperseg=16,
+                    welch_noverlap=8,
+                    **bad_band_kw,
+                )
+
+    # _estimate_spec_dim returns -1 for unknown names and aliases / non-pipeline features
+    class _DummyCm:
+        n_voi = 1
+        n_space = 3
+        n_out_modes = 1
+
+    pipe_dim = FeaturePipeline(["mean"])
+    for bad_name in (
+        "unknown_feature_xyz",
+        "mean_abs_dev",
+        "kuramoto",
+        "coherence",
+        "fc_corrcoef_tril",
+        "surrogates",
+    ):
+        assert pipe_dim._estimate_spec_dim(_DummyCm(), [bad_name], None) == -1
+
+
+def test_multidt_sweep_order_stats_chunk3_retain_traces_and_offline_parity():
+    """Verify multi-dt CppBackend.sweep order stats with chunk_size=3 and retain_traces=False vs True & NumPy."""
+    from tvb.simulator.backend.cpp import CppBackend
+
+    w_sc = sp.csr_matrix(
+        np.array([[0.0, 0.3, 0.15], [0.25, 0.0, 0.2], [0.1, 0.35, 0.0]], dtype=np.float64)
+    )
+    l_sc = sp.csr_matrix(
+        (np.full(w_sc.nnz, 4.0), w_sc.indices, w_sc.indptr), shape=w_sc.shape
+    )
+    sn_fast = Subnetwork(
+        name="fast",
+        nnodes=3,
+        model=models.Generic2dOscillator(a=np.array([-0.4])),
+        scheme=integrators.HeunStochastic(
+            dt=0.5, noise=noise.Additive(nsig=np.array([0.05]), noise_seed=17)
+        ),
+        projections=[
+            IntraProjection(
+                weights=w_sc,
+                lengths=l_sc,
+                cv=4.0,
+                dt=0.5,
+                cfun=mosaic_coupling.Linear(a=np.array([0.1])),
+                source_cvar=np.r_[0],
+                target_cvar=np.r_[0],
+            )
+        ],
+    ).configure()
+    sn_slow = Subnetwork(
+        name="slow",
+        nnodes=3,
+        model=models.Generic2dOscillator(a=np.array([-0.4])),
+        scheme=integrators.HeunStochastic(
+            dt=1.0, noise=noise.Additive(nsig=np.array([0.05]), noise_seed=29)
+        ),
+        projections=[
+            IntraProjection(
+                weights=w_sc.copy(),
+                lengths=l_sc.copy(),
+                cv=4.0,
+                dt=1.0,
+                cfun=mosaic_coupling.Linear(a=np.array([0.1])),
+                source_cvar=np.r_[0],
+                target_cvar=np.r_[0],
+            )
+        ],
+    ).configure()
+    ns = NetworkSet(subnets=[sn_fast, sn_slow], projections=[]).configure()
+    ic = [
+        np.full((2, 3, 1), 0.15, dtype=np.float32),
+        np.full((2, 3, 1), -0.15, dtype=np.float32),
+    ]
+    pgrid = {"fast.a": [-0.4, -0.2]}
+    order_feats = ["median", "mad", "median_abs_dev", "iqr", "entropy"]
+
+    cb_drop = CppBackend().sweep(
+        ns,
+        pgrid,
+        nstep=60,
+        chunk_size=3,
+        retain_traces=False,
+        features=order_feats,
+        initial_states=ic,
+        seed=77,
+        width=4,
+    )
+    cb_keep = CppBackend().sweep(
+        ns,
+        pgrid,
+        nstep=60,
+        chunk_size=3,
+        retain_traces=True,
+        features=order_feats,
+        initial_states=ic,
+        seed=77,
+        width=4,
+    )
+    assert not cb_drop.tavg
+    t_ms = np.asarray(cb_keep.times, dtype=np.float64)
+
+    for sname in ("fast", "slow"):
+        tr = np.asarray(cb_keep.tavg[sname], dtype=np.float64)
+        assert tr.shape == (2, 20, 1, 3, 1)
+        for k in order_feats:
+            onl_drop = np.asarray(cb_drop.online_features[sname][k], dtype=np.float64)
+            onl_keep = np.asarray(cb_keep.online_features[sname][k], dtype=np.float64)
+            np.testing.assert_allclose(onl_drop, onl_keep, rtol=1e-5, atol=1e-5)
+
+            offline_rows = []
+            for si in range(tr.shape[0]):
+                val_si = dict(
+                    feat_mod.compute_features(
+                        tr[si], [k], use_cpp=False, times_ms=t_ms
+                    )
+                )[k]
+                arr_si = np.asarray(val_si, dtype=np.float64)
+                if arr_si.shape[-1] == 1:
+                    arr_si = arr_si[..., 0]
+                offline_rows.append(arr_si)
+            offline_ref = np.stack(offline_rows, axis=0)
+            assert onl_drop.shape == offline_ref.shape
+            assert np.all(np.isfinite(onl_drop))
+            np.testing.assert_allclose(onl_drop, offline_ref, rtol=1e-5, atol=1e-5)
+
+        assert not np.allclose(
+            cb_drop.online_features[sname]["mad"],
+            cb_drop.online_features[sname]["median_abs_dev"],
+        )
+
+
+def test_shared_marginal_product_prior_mutation_isolation_and_bounds():
+    """Verify ProductPrior clones marginals, syncs to_dict() after names mutation, and validates spans."""
+    from tvb.inference.priors import prior_from_dict
+
+    u = BoxUniform([-1.0], [1.0], names=["orig"], transforms=["identity"])
+    pp = ProductPrior([u, u], names=["a", "b"], transforms=["identity", "exp"])
+
+    # Original caller-owned marginal and sibling marginals remain isolated
+    assert u.names == ["orig"] and u.transforms == ["identity"]
+    assert pp.marginals[0] is not u and pp.marginals[1] is not u
+    assert pp.marginals[0] is not pp.marginals[1]
+    assert pp.marginals[0].names == ["a"] and pp.marginals[0].transforms == ["identity"]
+    assert pp.marginals[1].names == ["b"] and pp.marginals[1].transforms == ["exp"]
+
+    fp, fpriors = fit_params_from_prior(pp)
+    assert [p.path for p in fp] == ["a", "b"]
+    assert isinstance(fp[0].bijector, SigmoidBox)
+    assert fp[0].bijector.lo == pytest.approx(-1.0)
+    assert fp[0].bijector.hi == pytest.approx(1.0)
+    assert isinstance(fp[1].bijector, SigmoidBox)
+    assert fp[1].bijector.lo == pytest.approx(np.exp(-1.0))
+    assert fp[1].bijector.hi == pytest.approx(np.exp(1.0))
+    assert [pr.param for pr in fpriors] == ["a", "b"]
+    assert fpriors[0].marginal.transforms == ["identity"]
+    assert fpriors[1].marginal.transforms == ["exp"]
+
+    # Mutate pp.names after construction -> to_dict(), prior_from_dict(), and fit_params_from_prior() stay in sync
+    pp.names = ["alpha", "beta"]
+    d = pp.to_dict()
+    assert d["names"] == ["alpha", "beta"]
+    assert [sd["name"] for sd in d["dims"]] == ["alpha", "beta"]
+    assert [sd["transform"] for sd in d["dims"]] == ["identity", "exp"]
+    pp_rt = prior_from_dict(d)
+    assert pp_rt.names == ["alpha", "beta"] and pp_rt.transforms == ["identity", "exp"]
+    fp_mut, fpriors_mut = fit_params_from_prior(pp)
+    assert [p.path for p in fp_mut] == ["alpha", "beta"]
+    assert [pr.param for pr in fpriors_mut] == ["alpha", "beta"]
+
+    # Overflowing spans and adjacent float64 endpoints raise ValueError upfront
+    for bad_lo, bad_hi in [
+        ([-1e308], [1e308]),
+        ([1.0], [float(np.nextafter(1.0, 2.0))]),
+    ]:
+        with pytest.raises(ValueError):
+            BoxUniform(bad_lo, bad_hi)
+        with pytest.raises(ValueError):
+            TruncatedNormal(0.0, 1.0, bad_lo, bad_hi)
+
+
+def test_inference_prior_nll_and_grad_edge_cases_cpp_numpy_parity(monkeypatch):
+    """Verify InferencePrior.nll_and_grad parity for weight=0, 2D/empty slices, dynamic transform, and pickle/deepcopy."""
+    import copy
+    import pickle
+
+    marg = BoxUniform([0.1], [2.0], names=["g"], transforms=["identity"])
+    ip_w0 = InferencePrior(param="g", marginal=marg, weight=0.0)
+    assert ip_w0._cpp_spec is not None
+
+    # 1. weight=0.0 parity (in-support -> 0, out-of-support -> inf)
+    for slice_arr, exp_inf in [
+        (np.array([0.8], dtype=np.float64), False),
+        (np.array([-0.5], dtype=np.float64), True),
+        (np.array([[0.5, 1.1], [0.7, 1.4]], dtype=np.float64), False),
+        (np.array([[0.5, 1.1], [0.7, 3.0]], dtype=np.float64), True),
+    ]:
+        nll_c, g_c, _ = ip_w0.nll_and_grad(slice_arr)
+        with monkeypatch.context() as mp:
+            mp.setattr("tvb.inference.priors._get_cpp_infer", lambda: None)
+            nll_p, g_p, _ = ip_w0.nll_and_grad(slice_arr)
+        assert bool(np.isinf(nll_c)) is exp_inf
+        assert bool(np.isinf(nll_p)) is exp_inf
+        assert g_c.shape == slice_arr.shape and g_p.shape == slice_arr.shape
+        np.testing.assert_array_equal(g_c, 0.0)
+        np.testing.assert_array_equal(g_p, 0.0)
+        if not exp_inf:
+            assert nll_c == 0.0 and nll_p == 0.0
+
+    # 2. 2D and empty theta_slice parity with weight != 0
+    ip_w = InferencePrior(
+        param="g",
+        marginal=Normal(0.0, 0.5, name="g", transform="exp"),
+        weight=1.4,
+    )
+    th_2d = np.array([[0.5, 0.8], [1.1, 1.4]], dtype=np.float64)
+    nll_2d_c, g_2d_c, _ = ip_w.nll_and_grad(th_2d)
+    with monkeypatch.context() as mp:
+        mp.setattr("tvb.inference.priors._get_cpp_infer", lambda: None)
+        nll_2d_p, g_2d_p, _ = ip_w.nll_and_grad(th_2d)
+    assert g_2d_c.shape == (2, 2) and g_2d_p.shape == (2, 2)
+    assert nll_2d_c == pytest.approx(nll_2d_p, rel=1e-12, abs=1e-12)
+    np.testing.assert_allclose(g_2d_c, g_2d_p, rtol=1e-12, atol=1e-12)
+
+    for empty_arr in (
+        np.empty((0,), dtype=np.float64),
+        np.empty((0, 2), dtype=np.float64),
+    ):
+        nll_ec, g_ec, _ = ip_w.nll_and_grad(empty_arr)
+        with monkeypatch.context() as mp:
+            mp.setattr("tvb.inference.priors._get_cpp_infer", lambda: None)
+            nll_ep, g_ep, _ = ip_w.nll_and_grad(empty_arr)
+        assert nll_ec == 0.0 and nll_ep == 0.0
+        assert g_ec.shape == empty_arr.shape and g_ep.shape == empty_arr.shape
+
+    # 3. Dynamic transform sync when marginal.transforms is mutated after construction
+    dyn_m = Normal(0.0, 0.5, name="g", transform="identity")
+    ip_dyn = InferencePrior(param="g", marginal=dyn_m, weight=1.4)
+    x_probe = np.array([0.75], dtype=np.float64)
+    nll_before, g_before, _ = ip_dyn.nll_and_grad(x_probe)
+    dyn_m.transforms = ["exp"]
+
+    nll_dyn_c, g_dyn_c, _ = ip_dyn.nll_and_grad(x_probe)
+    with monkeypatch.context() as mp:
+        mp.setattr("tvb.inference.priors._get_cpp_infer", lambda: None)
+        nll_dyn_p, g_dyn_p, _ = ip_dyn.nll_and_grad(x_probe)
+    assert nll_dyn_c != pytest.approx(nll_before)
+    assert not np.allclose(g_dyn_c, g_before)
+    assert nll_dyn_c == pytest.approx(ip_w.nll_and_grad(x_probe)[0], rel=1e-12)
+    assert nll_dyn_c == pytest.approx(nll_dyn_p, rel=1e-12, abs=1e-12)
+    np.testing.assert_allclose(g_dyn_c, g_dyn_p, rtol=1e-12, atol=1e-12)
+
+    # 4. pickle and deepcopy roundtrips
+    ip_pkl = pickle.loads(pickle.dumps(ip_dyn))
+    ip_dc = copy.deepcopy(ip_dyn)
+    for ip_rt in (ip_pkl, ip_dc):
+        nll_rt_c, g_rt_c, _ = ip_rt.nll_and_grad(x_probe)
+        assert nll_rt_c == pytest.approx(nll_dyn_c, rel=1e-12, abs=1e-12)
+        np.testing.assert_allclose(g_rt_c, g_dyn_c, rtol=1e-12, atol=1e-12)
+        with monkeypatch.context() as mp:
+            mp.setattr("tvb.inference.priors._get_cpp_infer", lambda: None)
+            nll_rt_p, g_rt_p, _ = ip_rt.nll_and_grad(x_probe)
+        assert nll_rt_p == pytest.approx(nll_dyn_p, rel=1e-12, abs=1e-12)
+        np.testing.assert_allclose(g_rt_p, g_dyn_p, rtol=1e-12, atol=1e-12)

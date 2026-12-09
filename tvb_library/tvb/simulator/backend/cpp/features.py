@@ -45,6 +45,7 @@ vendor": Java/JIDT-backed ``calc_te``/``calc_mi``, ``catch22``, ``hmm_stat``.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import sys
 
 import numpy as np
 
@@ -887,12 +888,25 @@ _PY_NODE_OR_COH_MULTI_FEATURES = frozenset({
 })
 
 
-def _get_cpp_ir():
+def _get_cpp_ext():
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
+        )
+    ):
+        return None
     try:
-        from . import _cpp
-        return getattr(_cpp, "ir", None)
+        from tvb.simulator.backend.cpp import _cpp
+
+        return _cpp
     except Exception:
         return None
+
+
+def _get_cpp_ir():
+    return getattr(_get_cpp_ext(), "ir", None)
 
 
 def _load_feature_groups():
@@ -944,19 +958,11 @@ _EXTENDED_PARAM_KEYS = frozenset({
 
 
 def _get_cpp_compute_features():
-    try:
-        from . import _cpp
-        return getattr(_cpp, "compute_features", None)
-    except Exception:
-        return None
+    return getattr(_get_cpp_ext(), "compute_features", None)
 
 
 def _get_cpp_compute_features_v2():
-    try:
-        from . import _cpp
-        return getattr(_cpp, "compute_features_v2", None)
-    except Exception:
-        return None
+    return getattr(_get_cpp_ext(), "compute_features_v2", None)
 
 
 def _accepted(fn, params):
@@ -1088,6 +1094,22 @@ def _pad_window_axis(win_raw, axis):
     return padded
 
 
+def _resolve_band_bounds(params):
+    """Resolve effective ``(lo, hi)`` honoring ``has_band`` consistently with C++."""
+    has_band = params.get("has_band", None)
+    lo_raw = params.get("lo", None)
+    hi_raw = params.get("hi", None)
+    if has_band is not None:
+        if not bool(has_band):
+            return None, None
+        if lo_raw is None or hi_raw is None:
+            raise ValueError("has_band=True requires both 'lo' and 'hi' frequency bounds.")
+        return float(lo_raw), float(hi_raw)
+    if lo_raw is not None and hi_raw is not None:
+        return float(lo_raw), float(hi_raw)
+    return None, None
+
+
 def _compute_features_py(ts, features, **params):
     """Pure NumPy/SciPy path with single-Welch and extended feature support."""
     from ..feature_schema import (
@@ -1103,6 +1125,15 @@ def _compute_features_py(ts, features, **params):
 
     feat_list = list(features)
     params = validate_feature_options(params, features=feat_list)
+    lo, hi = _resolve_band_bounds(params)
+    if (
+        params.get("has_band") is not None
+        and not bool(params.get("has_band"))
+        and ("lo" in params or "hi" in params)
+    ):
+        params = dict(params)
+        params["lo"] = None
+        params["hi"] = None
     use_extended = any(
         isinstance(k, str) and k in EXTENDED_FEATURES for k in feat_list
     ) or any(k in _EXTENDED_PARAM_KEYS for k in params)
@@ -1129,8 +1160,7 @@ def _compute_features_py(ts, features, **params):
                     elif k == "spectrum_stats":
                         val = _spectrum_stats_from_spec(freqs, psd)
                     elif k == "spectrum_auc":
-                        val = _spectrum_auc_from_spec(
-                            freqs, psd, lo=params.get("lo"), hi=params.get("hi"))
+                        val = _spectrum_auc_from_spec(freqs, psd, lo=lo, hi=hi)
                     else:  # spectrum_moments
                         val = _spectrum_moments_from_spec(
                             freqs, psd, order=int(_opt_val(params, "order", 4)))
@@ -1153,8 +1183,6 @@ def _compute_features_py(ts, features, **params):
     fs = float(_opt_val(params, "fs", 1.0))
     bins = int(_opt_val(params, "bins", 20))
     order = int(_opt_val(params, "order", 4))
-    lo = params.get("lo", None)
-    hi = params.get("hi", None)
     peak_thr = float(_opt_val(params, "peak_threshold", 0.0))
     peak_dist = float(_opt_val(params, "peak_min_distance_ms", 10.0))
     sc_tril = params.get("sc_tril", None)
@@ -1386,19 +1414,7 @@ def _build_cpp_feature_params(params):
     from_opts = getattr(fp_cls, "from_options", None)
     if from_opts is None:
         return None
-    opts = params
-    if isinstance(params, Mapping) and isinstance(params.get("spatial_reduction"), str):
-        sr_raw = params["spatial_reduction"]
-        sr_low = sr_raw.strip().lower()
-        if sr_low not in (
-            "", "none", "mean", "region_mean", "regionmean",
-            "mean_std", "region_mean_std", "regionmeanstd",
-            "roi_subset", "roisubset",
-        ):
-            sr_norm = _normalize_spatial_reduction(sr_raw)
-            opts = dict(params)
-            opts["spatial_reduction"] = None if sr_norm == "none" else sr_norm
-    return from_opts(opts)
+    return from_opts(params)
 
 
 def _try_compute_features_cpp(ts, feat_list, params):
@@ -1412,6 +1428,7 @@ def _try_compute_features_cpp(ts, feat_list, params):
     if bins <= 0 or order < 0 or ("moments" in feat_list and order > 4):
         return None
 
+    lo, hi = _resolve_band_bounds(params)
     use_v2 = any(k in EXTENDED_FEATURES for k in feat_list) or any(
         k in _EXTENDED_PARAM_KEYS for k in params
     )
@@ -1439,8 +1456,6 @@ def _try_compute_features_cpp(ts, feat_list, params):
         flat = np.ascontiguousarray(moved, dtype=dtype).reshape(n_series, n_time)
 
         fs = float(_opt_val(params, "fs", 1.0))
-        lo = params.get("lo", None)
-        hi = params.get("hi", None)
         raw = cpp_fn(flat, feat_list, fs=fs, bins=bins, order=order, lo=lo, hi=hi)
         raw_map = dict(raw) if not isinstance(raw, dict) else raw
 

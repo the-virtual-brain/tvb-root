@@ -35,6 +35,7 @@ import copy
 import io
 import json
 import math
+import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -80,6 +81,14 @@ _CANONICAL_EST_NAMES = {
 
 
 def _get_cpp():
+    if (
+        ("tvb.simulator.backend.cpp" in sys.modules and sys.modules["tvb.simulator.backend.cpp"] is None)
+        or (
+            "tvb.simulator.backend.cpp._cpp" in sys.modules
+            and sys.modules["tvb.simulator.backend.cpp._cpp"] is None
+        )
+    ):
+        return None
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -426,6 +435,12 @@ class NPE:
         cls = _ESTIMATOR_CLASSES[self.estimator_kind.upper()]
         return cls(pdim, fdim, backend="numpy", **kw)
 
+    def _check_attn_bias_supported(self, attn_bias: Optional[np.ndarray]) -> None:
+        if attn_bias is not None and self.estimator_kind != "AttnMAF":
+            raise ValueError(
+                f"attn_bias is only supported for AttnMAF NPE, not {self.estimator_kind!r}."
+            )
+
     def fit(
         self,
         prior_or_theta: Any,
@@ -436,6 +451,8 @@ class NPE:
         config: Any = None,
         **train_kwargs: Any,
     ) -> "NPE":
+        self._check_attn_bias_supported(attn_bias)
+        self._check_attn_bias_supported(self._attn_bias)
         if x is None:
             if self.prior is None:
                 raise ValueError("NPE.fit requires `(prior, theta, x)` when prior was not set in __init__.")
@@ -629,6 +646,7 @@ class NPE:
         *,
         rng: Optional[np.random.Generator] = None,
     ) -> np.ndarray:
+        self._check_attn_bias_supported(attn_bias)
         self._check_trained()
         n_samp = int(n_samples)
         if n_samp <= 0:
@@ -686,6 +704,7 @@ class NPE:
         x_obs: np.ndarray,
         attn_bias: Optional[np.ndarray] = None,
     ) -> np.ndarray:
+        self._check_attn_bias_supported(attn_bias)
         self._check_trained()
         th = np.asarray(theta, dtype=np.float64)
         if th.ndim == 1:
@@ -734,6 +753,7 @@ class NPE:
         x_obs: np.ndarray,
         attn_bias: Optional[np.ndarray] = None,
     ) -> np.ndarray:
+        self._check_attn_bias_supported(attn_bias)
         self._check_trained()
         th = np.asarray(theta, dtype=np.float64)
         single = th.ndim == 1
@@ -802,6 +822,7 @@ class NPE:
         seed: int = 0,
         attn_bias: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
+        self._check_attn_bias_supported(attn_bias)
         self._check_trained()
         if theta_samples is None:
             th = self.sample(x_obs, n_samples=n_samples, seed=seed, attn_bias=attn_bias)

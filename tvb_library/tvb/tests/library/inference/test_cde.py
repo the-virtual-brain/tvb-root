@@ -367,3 +367,309 @@ def test_attn_maf_runtime_attn_bias_cpp_and_numpy(backend):
     )
     assert report.sbc_ranks.shape == (6, d)
     assert np.all(np.isfinite(report.ks_pvalues))
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_attn_bias_rejected_on_non_attn_estimators_and_npe(backend):
+    from tvb.inference import BoxUniform, NPE
+
+    rng = np.random.default_rng(203)
+    n, d, f = 20, 2, 3
+    x = rng.normal(size=(n, f))
+    theta = rng.uniform(-1.0, 1.0, size=(n, d))
+    bias = np.zeros((f, f), dtype=np.float64)
+
+    for est in (
+        MDNEstimator(d, f, n_components=2, hidden_dims=(10, 10), backend=backend),
+        MAFEstimator(d, f, n_blocks=2, hidden_dims=(10, 10), context_units=4, backend=backend),
+        NSFEstimator(d, f, n_blocks=2, hidden_dims=(10, 10), context_units=4, n_bins=4, backend=backend),
+    ):
+        with pytest.raises(ValueError, match="AttnMAFEstimator"):
+            est.fit(theta, x, attn_bias=bias, n_epochs=2, batch_size=10)
+        est.fit(theta, x, n_epochs=2, batch_size=10, seed=1)
+        with pytest.raises(ValueError, match="AttnMAFEstimator"):
+            est.log_prob(theta[:2], x[:2], attn_bias=bias)
+        with pytest.raises(ValueError, match="AttnMAFEstimator"):
+            est.grad_log_prob_theta(theta[:2], x[:2], attn_bias=bias)
+        with pytest.raises(ValueError, match="AttnMAFEstimator"):
+            est.sample(x[0], n_samples=4, attn_bias=bias)
+
+    prior = BoxUniform([-1.5, -1.5], [1.5, 1.5], names=["a", "b"])
+    npe_bad_init = NPE("MAF", estimator_kwargs={"hidden_dims": (10, 10), "attn_bias": bias}, backend=backend)
+    with pytest.raises(ValueError, match="AttnMAF"):
+        npe_bad_init.fit(prior, theta, x, n_epochs=2, batch_size=10)
+
+    npe_maf = NPE("MAF", estimator_kwargs={"hidden_dims": (10, 10)}, backend=backend)
+    with pytest.raises(ValueError, match="AttnMAF"):
+        npe_maf.fit(prior, theta, x, attn_bias=bias, n_epochs=2, batch_size=10)
+    npe_maf.fit(prior, theta, x, n_epochs=2, batch_size=10, seed=1)
+    with pytest.raises(ValueError, match="AttnMAF"):
+        npe_maf.sample(x[0], n_samples=4, attn_bias=bias)
+    with pytest.raises(ValueError, match="AttnMAF"):
+        npe_maf.log_prob(theta[:2], x[:2], attn_bias=bias)
+    with pytest.raises(ValueError, match="AttnMAF"):
+        npe_maf.grad_log_prob(theta[:2], x[:2], attn_bias=bias)
+    with pytest.raises(ValueError, match="AttnMAF"):
+        npe_maf.active_subspace(x[0], n_samples=8, attn_bias=bias)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_attn_maf_and_npe_causal_neg_inf_mask_and_refit_attributes(backend):
+    from tvb.inference import BoxUniform, NPE
+
+    rng = np.random.default_rng(211)
+    n, d, seq_len, token_dim = 24, 2, 4, 3
+    x_seq = rng.normal(scale=0.7, size=(n, seq_len, token_dim))
+    theta = rng.uniform(-0.8, 0.8, size=(n, d))
+    causal_bias = np.triu(np.full((seq_len, seq_len), -np.inf, dtype=np.float64), k=1)
+
+    est = AttnMAFEstimator(
+        d,
+        seq_len,
+        token_dim,
+        d_model=8,
+        n_heads=2,
+        enc_blocks=1,
+        ffn_mult=2,
+        flow_blocks=2,
+        hidden_dims=(10, 10),
+        attn_type="softmax",
+        backend=backend,
+    )
+    # Initial fit without bias, then re-fit with causal -inf attn_bias updates est.attn_bias
+    est.fit(theta, x_seq, n_epochs=3, batch_size=12, seed=2)
+    assert est.attn_bias is None
+    est.fit(theta, x_seq, attn_bias=causal_bias, n_epochs=4, batch_size=12, seed=3)
+    assert est.attn_bias is not None
+    np.testing.assert_array_equal(est.attn_bias, causal_bias)
+    assert np.all(np.isfinite(est.loss_history))
+
+    th_t = theta[:4].copy()
+    x_t = x_seq[:4].copy()
+    lp = est.log_prob(th_t, x_t)
+    ag = est.grad_log_prob_theta(th_t, x_t)
+    assert np.all(np.isfinite(lp)) and np.all(np.isfinite(ag))
+    eps = 1e-3 if backend == "cpp" else 1e-6
+    tol = 2.5e-2 if backend == "cpp" else 1e-6
+    for j in range(d):
+        tp, tm = th_t.copy(), th_t.copy()
+        tp[:, j] += eps
+        tm[:, j] -= eps
+        fd = (est.log_prob(tp, x_t) - est.log_prob(tm, x_t)) / (2.0 * eps)
+        np.testing.assert_allclose(ag[:, j], fd, rtol=tol, atol=tol)
+
+    # from_bytes preserves n_heads and attn_type attributes on AttnMAFEstimator
+    for atype in ("softmax", "linear"):
+        ab_use = causal_bias if atype == "softmax" else None
+        est_at = AttnMAFEstimator(
+            d,
+            seq_len,
+            token_dim,
+            d_model=8,
+            n_heads=2,
+            enc_blocks=1,
+            flow_blocks=2,
+            hidden_dims=(10, 10),
+            attn_type=atype,
+            attn_bias=ab_use,
+            backend=backend,
+        )
+        est_at.fit(theta, x_seq, n_epochs=2, batch_size=12, seed=5)
+        restored = AttnMAFEstimator.from_bytes(est_at.to_bytes(), backend=backend)
+        assert restored.n_heads == est_at.n_heads == 2
+        assert restored.attn_type == est_at.attn_type == atype
+
+    # NPE("AttnMAF") with causal -inf mask in fit / log_prob / grad_log_prob
+    prior = BoxUniform([-1.5, -1.5], [1.5, 1.5], names=["p0", "p1"])
+    npe = NPE(
+        "AttnMAF",
+        ensemble_size=1,
+        estimator_kwargs={
+            "seq_len": seq_len,
+            "token_dim": token_dim,
+            "d_model": 8,
+            "n_heads": 2,
+            "enc_blocks": 1,
+            "flow_blocks": 2,
+            "hidden_dims": (10, 10),
+            "attn_type": "softmax",
+        },
+        backend=backend,
+    )
+    npe.fit(prior, theta, x_seq, attn_bias=causal_bias, n_epochs=4, batch_size=12, seed=4)
+    lp_npe = npe.log_prob(th_t, x_t)
+    ag_npe = npe.grad_log_prob(th_t, x_t)
+    assert np.all(np.isfinite(lp_npe)) and np.all(np.isfinite(ag_npe))
+    eps_n = 1e-4 if backend == "cpp" else 1e-6
+    tol_n = 3e-2 if backend == "cpp" else 1e-5
+    for j in range(d):
+        tp, tm = th_t.copy(), th_t.copy()
+        tp[:, j] += eps_n
+        tm[:, j] -= eps_n
+        fd = (npe.log_prob(tp, x_t) - npe.log_prob(tm, x_t)) / (2.0 * eps_n)
+        np.testing.assert_allclose(ag_npe[:, j], fd, rtol=tol_n, atol=tol_n)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_attn_maf_2member_roundtrip_runtime_bias_and_calibration_edges(backend, monkeypatch):
+    from tvb.inference import (
+        BoxUniform,
+        NPE,
+        active_subspace,
+        calibration as cal_mod,
+        central_coverage,
+        evaluate_calibration,
+        hpd_coverage,
+        sbc_ranks,
+        shrinkage_zscore,
+    )
+
+    rng = np.random.default_rng(307)
+    n, d, seq_len, token_dim = 28, 2, 4, 3
+    x_seq = rng.normal(scale=0.8, size=(n, seq_len, token_dim))
+    prior = BoxUniform([-1.5, -1.5], [1.5, 1.5], names=["p0", "p1"])
+    th_pr = prior.sample(n, seed=19)
+    bias_rt = rng.normal(scale=0.6, size=(2, seq_len, seq_len))
+
+    # 1. 2-member NPE("AttnMAF") round-tripped via to_bytes/from_bytes & to_datatype/from_datatype
+    npe = NPE(
+        "AttnMAF",
+        ensemble_size=2,
+        estimator_kwargs={
+            "seq_len": seq_len,
+            "token_dim": token_dim,
+            "d_model": 8,
+            "n_heads": 2,
+            "enc_blocks": 1,
+            "flow_blocks": 2,
+            "hidden_dims": (10, 10),
+            "attn_type": "softmax",
+        },
+        backend=backend,
+    )
+    npe.fit(prior, th_pr, x_seq, n_epochs=3, batch_size=14, seed=5)
+
+    npe_b = NPE.from_bytes(npe.to_bytes(), backend=backend)
+    dt = npe.to_datatype(feature_names=[f"f{i}" for i in range(seq_len * token_dim)])
+    npe_dt = NPE.from_datatype(dt, backend=backend)
+
+    th_t = th_pr[:4].copy()
+    x_t = x_seq[:4].copy()
+    lp_orig = npe.log_prob(th_t, x_t, attn_bias=bias_rt)
+    lp_none = npe.log_prob(th_t, x_t)
+    assert not np.allclose(lp_orig, lp_none)
+
+    g_orig = npe.grad_log_prob(th_t, x_t, attn_bias=bias_rt)
+    s_orig = npe.sample(x_seq[0], n_samples=10, seed=11, attn_bias=bias_rt)
+    ev_orig, evec_orig = npe.active_subspace(x_seq[0], n_samples=20, seed=13, attn_bias=bias_rt)
+
+    for rt_npe in (npe_b, npe_dt):
+        np.testing.assert_allclose(rt_npe.log_prob(th_t, x_t, attn_bias=bias_rt), lp_orig, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(rt_npe.grad_log_prob(th_t, x_t, attn_bias=bias_rt), g_orig, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(rt_npe.sample(x_seq[0], n_samples=10, seed=11, attn_bias=bias_rt), s_orig, rtol=1e-6, atol=1e-6)
+        ev_rt, evec_rt = rt_npe.active_subspace(x_seq[0], n_samples=20, seed=13, attn_bias=bias_rt)
+        np.testing.assert_allclose(ev_rt, ev_orig, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.abs(evec_rt), np.abs(evec_orig), rtol=1e-5, atol=1e-5)
+
+        rep = evaluate_calibration(
+            rt_npe,
+            prior,
+            th_pr[:6],
+            x_seq[:6],
+            n_posterior_samples=12,
+            seed=9,
+            attn_bias=bias_rt,
+            backend=backend,
+        )
+        assert rep.sbc_ranks.shape == (6, d)
+        assert np.all(np.isfinite(rep.shrinkage)) and np.all(np.isfinite(rep.zscore))
+        assert np.all(np.isfinite(rep.ks_pvalues))
+
+    # 2. seq_len=1, n_cal=1 flattened 2D x_cal across sbc_ranks, hpd_coverage, evaluate_calibration
+    x_seq1 = rng.normal(scale=0.8, size=(n, 1, 4))
+    npe1 = NPE(
+        "AttnMAF",
+        ensemble_size=1,
+        estimator_kwargs={
+            "seq_len": 1,
+            "token_dim": 4,
+            "d_model": 8,
+            "n_heads": 2,
+            "enc_blocks": 1,
+            "flow_blocks": 2,
+            "hidden_dims": (10, 10),
+        },
+        backend=backend,
+    )
+    npe1.fit(prior, th_pr, x_seq1, n_epochs=2, batch_size=14, seed=3)
+    x_cal_2d = x_seq1[:1].reshape(1, 4)
+    th_cal_1 = th_pr[:1]
+
+    rk_1 = sbc_ranks(npe1, th_cal_1, x_cal_2d, n_posterior_samples=10, seed=2, backend=backend)
+    hc_1 = hpd_coverage(npe1, th_cal_1, x_cal_2d, levels=(0.5, 0.9), n_samples=10, seed=2, backend=backend)
+    rep_1 = evaluate_calibration(npe1, prior, th_cal_1, x_cal_2d, n_posterior_samples=10, seed=2, backend=backend)
+    assert rk_1.shape == (1, d)
+    assert hc_1.shape == (2,)
+    assert rep_1.sbc_ranks.shape == (1, d)
+    assert np.all(np.isfinite(rep_1.hpd_coverage)) and np.all(np.isfinite(rep_1.shrinkage))
+
+    # 3. Empty N_cal == 0 raises ValueError upfront in all calibration routines
+    th_empty = np.empty((0, d), dtype=np.float64)
+    x_empty = np.empty((0, 1, 4), dtype=np.float64)
+    samp_empty = np.empty((0, 10, d), dtype=np.float64)
+    rk_empty = np.empty((0, d), dtype=np.int64)
+    with pytest.raises(ValueError):
+        sbc_ranks(npe1, th_empty, x_empty, n_posterior_samples=10, backend=backend)
+    with pytest.raises(ValueError):
+        central_coverage(rk_empty, 10)
+    with pytest.raises(ValueError):
+        central_coverage(samp_empty, th_empty)
+    with pytest.raises(ValueError):
+        hpd_coverage(npe1, th_empty, x_empty, levels=(0.5,), n_samples=10, backend=backend)
+    with pytest.raises(ValueError):
+        shrinkage_zscore(samp_empty, th_empty, np.ones(d))
+    with pytest.raises(ValueError):
+        evaluate_calibration(npe1, prior, th_empty, x_empty, n_posterior_samples=10, backend=backend)
+
+    # Invalid backend rejected cleanly
+    for fn_call in (
+        lambda: sbc_ranks(npe1, th_cal_1, x_cal_2d, n_posterior_samples=10, backend="invalid"),
+        lambda: hpd_coverage(npe1, th_cal_1, x_cal_2d, n_samples=10, backend="invalid"),
+        lambda: active_subspace(npe1, x_seq1[0], n_samples=8, backend="invalid"),
+        lambda: evaluate_calibration(npe1, prior, th_cal_1, x_cal_2d, n_posterior_samples=10, backend="invalid"),
+    ):
+        with pytest.raises(ValueError, match="Unsupported backend"):
+            fn_call()
+
+    # 4. Passing backend="numpy" on a C++ NPE honors the NumPy single-draw path without calling cpp_infer.*
+    if backend == "cpp":
+        real_get_cpp = cal_mod._get_cpp_infer()
+        assert real_get_cpp is not None
+
+        class _ForbiddenCppInfer:
+            def __getattr__(self, name):
+                raise AssertionError(f"cpp_infer.{name} must not be called when backend='numpy'")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cal_mod, "_get_cpp_infer", lambda: _ForbiddenCppInfer())
+            rep_np_override = evaluate_calibration(
+                npe,
+                prior,
+                th_pr[:6],
+                x_seq[:6],
+                n_posterior_samples=12,
+                seed=9,
+                attn_bias=bias_rt,
+                backend="numpy",
+            )
+            assert rep_np_override.sbc_ranks.shape == (6, d)
+            assert np.all(np.isfinite(rep_np_override.shrinkage))
+            assert np.all(np.isfinite(rep_np_override.hpd_coverage))
+            rk_np_override = sbc_ranks(
+                npe, th_pr[:4], x_seq[:4], n_posterior_samples=10, seed=3, attn_bias=bias_rt, backend="numpy"
+            )
+            assert rk_np_override.shape == (4, d)
+            hc_np_override = hpd_coverage(
+                npe, th_pr[:4], x_seq[:4], levels=(0.5, 0.9), n_samples=10, seed=3, attn_bias=bias_rt, backend="numpy"
+            )
+            assert hc_np_override.shape == (2,)
