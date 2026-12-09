@@ -500,6 +500,13 @@ function hybridSubmitTo(currentForm, url) {
                 return;
             }
 
+            // the step was accepted, so field errors left from an earlier refused submit no longer apply
+            _hybridStepForms(currentForm).forEach(function (stepForm) {
+                stepForm.querySelectorAll("dd > p.errorMessage").forEach(function (message) {
+                    message.textContent = "";
+                });
+            });
+
             _lockHybridForm(currentForm);
             _appendHybridFragment(fragment);
 
