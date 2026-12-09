@@ -642,6 +642,7 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_dual.hpp
   tvb/simulator/backend/cpp/src/tvb_equations.hpp
   tvb/simulator/backend/cpp/src/tvb_isa_dispatch.hpp
+  tvb/simulator/backend/cpp/src/tvb_feature_registry.hpp
   tvb/simulator/backend/cpp/src/tvb_model_registry.hpp
   tvb/simulator/backend/cpp/src/tvb_model_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_ir_specs.hpp

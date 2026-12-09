@@ -46,17 +46,23 @@ from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Uni
 import numpy as np
 
 from tvb.simulator.backend.cpp import dfungen
-
 try:
-    from tvb.simulator.backend.cpp._cpp import ir
+    from tvb.simulator.backend.cpp._cpp import balloon_windkessel_nominal_params, ir
 except ImportError:
     class _MissingIr:
         def __getattr__(self, name: str):
             raise RuntimeError(
                 "tvb.simulator.backend.cpp._cpp is required for C++ IR execution "
                 f"(accessed '_cpp.ir.{name}'), which is not available in this Python environment "
-                "(requires Python >= 3.12 with the C++ extension built)."
+                "(requires Python >= 3.11 with the C++ extension built)."
             )
+
+    def balloon_windkessel_nominal_params(*args, **kwargs):
+        raise RuntimeError(
+            "tvb.simulator.backend.cpp._cpp is required for C++ IR execution "
+            "(accessed 'balloon_windkessel_nominal_params'), which is not available in this Python environment "
+            "(requires Python >= 3.11 with the C++ extension built)."
+        )
 
     ir = _MissingIr()
 from tvb.simulator.backend.mosaic_common import (
@@ -116,76 +122,14 @@ _MODEL_DERIVED_PARAM_SLOTS = {
     ),
 }
 
-# Exact slot mapping for all 17 tvb.datatypes.equations classes matching tvb_equations.hpp.
+# Exact slot mapping for all 17 tvb.datatypes.equations classes derived from C++ IR.
 _EQUATION_PARAM_TABLE = {
-    "Linear": ("Linear", ("a", "b"), (1.0, 0.0)),
-    "RescaleInterval": (
-        "RescaleInterval",
-        ("newMin", "newMax", "oldMin", "oldMax"),
-        (0.0, 1.0, 0.0, 1.0),
-    ),
-    "Absolute": ("Absolute", (), ()),
-    "Identity": ("Identity", (), ()),
-    "Logarithm": ("Logarithm", (), ()),
-    "Gaussian": (
-        "Gaussian",
-        ("amp", "sigma", "midpoint", "offset"),
-        (1.0, 1.0, 0.0, 0.0),
-    ),
-    "DoubleGaussian": (
-        "DoubleGaussian",
-        ("amp_1", "sigma_1", "midpoint_1", "amp_2", "sigma_2", "midpoint_2"),
-        (0.5, 20.0, 0.0, 1.0, 10.0, 0.0),
-    ),
-    "Sigmoid": (
-        "Sigmoid",
-        ("amp", "radius", "sigma", "offset"),
-        (1.0, 5.0, 1.0, 0.0),
-    ),
-    "GeneralizedSigmoid": (
-        "GeneralizedSigmoid",
-        ("low", "high", "midpoint", "sigma"),
-        (0.0, 1.0, 1.0, 0.3),
-    ),
-    "Sinusoid": ("Sinusoid", ("amp", "frequency"), (1.0, 0.01)),
-    "Cosine": ("Cosine", ("amp", "frequency"), (1.0, 0.01)),
-    "Alpha": ("Alpha", ("onset", "alpha", "beta"), (0.5, 13.0, 42.0)),
-    "PulseTrain": (
-        "PulseTrain",
-        ("T", "tau", "amp", "onset"),
-        (42.0, 13.0, 1.0, 30.0),
-    ),
-    "Gamma": ("Gamma", ("tau", "n", "factorial", "a"), (1.08, 3.0, 2.0, 0.1)),
-    "DoubleExponential": (
-        "DoubleExponential",
-        ("tau_1", "f_1", "amp_1", "tau_2", "f_2", "amp_2", "a", "pi"),
-        (7.22, 0.03, 0.1, 7.4, 0.12, 0.1, 0.1, math.pi),
-    ),
-    "FirstOrderVolterra": (
-        "FirstOrderVolterra",
-        ("tau_s", "tau_f", "k_1", "V_0"),
-        (0.8, 0.4, 5.6, 0.02),
-    ),
-    "MixtureOfGammas": (
-        "MixtureOfGammas",
-        ("a_1", "a_2", "l", "c", "gamma_a_1", "gamma_a_2"),
-        (6.0, 13.0, 1.0, 0.4, 1.0, 1.0),
-    ),
+    eq.name: (eq.name, tuple(eq.param_names), tuple(eq.param_defaults))
+    for eq in ir.list_equations()
 }
 
-# Nominal Balloon-Windkessel parameter attributes matching tvb_balloon_windkessel.hpp.
-_BW_PARAM_DEFAULTS = (
-    ("signal_decay_s", 0.65),
-    ("flow_feedback_s2", 0.41),
-    ("transit_time_s", 0.98),
-    ("grubb_exponent", 0.32),
-    ("resting_extraction", 0.4),
-    ("intravascular_ratio", 0.5),
-    ("frequency_offset_hz", 40.3),
-    ("relaxation_rate_per_s", 25.0),
-    ("echo_time_s", 0.04),
-    ("resting_blood_volume", 0.04),
-)
+# Nominal Balloon-Windkessel parameter attributes derived from C++ defaults.
+_BW_PARAM_DEFAULTS = tuple(balloon_windkessel_nominal_params().items())
 
 _CLASSIC_STOCK_MONITOR_KIND_NAMES = (
     "TemporalAverage",
@@ -5404,33 +5348,14 @@ def _normalize_sweep_feature_dict(
     return out
 
 
+_ONLINE_FEATURE_SPECS = tuple(
+    sp for sp in ir.list_features() if sp.supports_online
+)
 _FS_DEPENDENT_FEATURES = frozenset(
-    {
-        "auc_trapz",
-        "psd_raw",
-        "spectrum_stats",
-        "spectrum_auc",
-        "spectrum_moments",
-        "stft_tokens",
-        "welch_psd",
-        "spectral_centroid",
-        "soft_peak_freq",
-        "spectral_coherence",
-        "band_coherence",
-    }
+    sp.canonical_name for sp in _ONLINE_FEATURE_SPECS if sp.scales_with_fs
 )
 _WELCH_FEATURES = frozenset(
-    {
-        "psd_raw",
-        "spectrum_stats",
-        "spectrum_auc",
-        "spectrum_moments",
-        "welch_psd",
-        "spectral_centroid",
-        "soft_peak_freq",
-        "spectral_coherence",
-        "band_coherence",
-    }
+    sp.canonical_name for sp in _ONLINE_FEATURE_SPECS if (sp.is_welch or sp.is_coherence)
 )
 
 
@@ -6210,69 +6135,8 @@ def _parse_subnet_param_key(raw_param: str) -> Tuple[str, int]:
 def _lower_feature_params(
     feature_params: Optional[Union[ir.FeatureParams, Mapping[str, object]]],
 ) -> ir.FeatureParams:
-    """Normalize ``feature_params`` (``ir.FeatureParams``, ``dict``, or ``None``)."""
-    if feature_params is None:
-        return ir.FeatureParams()
-    if isinstance(feature_params, ir.FeatureParams):
-        return feature_params
-    if isinstance(feature_params, Mapping):
-        from tvb.simulator.backend.feature_schema import (
-            DEFAULT_FCD_STEP_SAMPLES,
-            DEFAULT_FCD_WIN_SAMPLES,
-            DEFAULT_FC_SHRINKAGE,
-            DEFAULT_SOFT_PEAK_TEMP,
-            DEFAULT_WELCH_LOG,
-            DEFAULT_WELCH_NOVERLAP,
-            DEFAULT_WELCH_NPERSEG,
-            normalize_feature_options,
-        )
-
-        opt = normalize_feature_options(feature_params)
-
-        def _opt(key: str, default):
-            val = opt.get(key)
-            return default if val is None else val
-
-        lo_raw = opt.get("lo", None)
-        hi_raw = opt.get("hi", None)
-        has_band_raw = opt.get("has_band", None)
-        has_band = bool(
-            (lo_raw is not None and hi_raw is not None)
-            if has_band_raw is None
-            else has_band_raw
-        )
-        sc_raw = opt.get("sc_tril", None)
-        roi_raw = opt.get("roi_indices", None)
-        sr_raw = opt.get("spatial_reduction", None)
-        return ir.FeatureParams(
-            fs=float(_opt("fs", 1.0)),
-            bins=int(_opt("bins", 20)),
-            order=int(_opt("order", 4)),
-            has_band=has_band,
-            lo=0.0 if lo_raw is None else float(lo_raw),
-            hi=0.0 if hi_raw is None else float(hi_raw),
-            burn_in_ms=float(_opt("burn_in_ms", 0.0)),
-            windows_ms=opt.get("windows_ms", None),
-            peak_threshold=float(_opt("peak_threshold", 0.0)),
-            peak_min_distance_ms=float(_opt("peak_min_distance_ms", 10.0)),
-            sc_tril=sc_raw,
-            fcd_win_samples=int(_opt("fcd_win_samples", DEFAULT_FCD_WIN_SAMPLES)),
-            fcd_step_samples=int(_opt("fcd_step_samples", DEFAULT_FCD_STEP_SAMPLES)),
-            stft_win_samples=int(_opt("stft_win_samples", 64)),
-            stft_hop_samples=int(_opt("stft_hop_samples", 32)),
-            stft_f_max_hz=float(_opt("stft_f_max_hz", 60.0)),
-            fc_shrinkage=float(_opt("fc_shrinkage", DEFAULT_FC_SHRINKAGE)),
-            welch_nperseg=int(_opt("welch_nperseg", DEFAULT_WELCH_NPERSEG)),
-            welch_noverlap=int(_opt("welch_noverlap", DEFAULT_WELCH_NOVERLAP)),
-            welch_log=bool(_opt("welch_log", DEFAULT_WELCH_LOG)),
-            soft_peak_temp=float(_opt("soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP)),
-            spatial_reduction=sr_raw,
-            roi_indices=roi_raw,
-        )
-    raise TypeError(
-        "feature_params must be ir.FeatureParams, dict, or None; "
-        f"got {type(feature_params).__name__}."
-    )
+    """Normalize ``feature_params`` (``ir.FeatureParams``, mapping, or ``None``)."""
+    return ir.FeatureParams.from_options(feature_params)
 
 
 def lower_sweep_overrides(
@@ -7662,32 +7526,10 @@ def _clone_feature_params_with_fs(
     eff_fp: ir.FeatureParams,
     fs: float,
 ) -> ir.FeatureParams:
-    """Clone an ``ir.FeatureParams`` preserving all 23 fields while overriding ``fs``."""
-    return _lower_feature_params({
-        "fs": float(fs),
-        "bins": int(eff_fp.bins),
-        "order": int(eff_fp.order),
-        "has_band": bool(eff_fp.has_band),
-        "lo": float(eff_fp.lo),
-        "hi": float(eff_fp.hi),
-        "burn_in_ms": float(eff_fp.burn_in_ms),
-        "windows_ms": list(eff_fp.windows_ms),
-        "peak_threshold": float(eff_fp.peak_threshold),
-        "peak_min_distance_ms": float(eff_fp.peak_min_distance_ms),
-        "sc_tril": list(eff_fp.sc_tril),
-        "fcd_win_samples": int(eff_fp.fcd_win_samples),
-        "fcd_step_samples": int(eff_fp.fcd_step_samples),
-        "stft_win_samples": int(eff_fp.stft_win_samples),
-        "stft_hop_samples": int(eff_fp.stft_hop_samples),
-        "stft_f_max_hz": float(eff_fp.stft_f_max_hz),
-        "fc_shrinkage": float(eff_fp.fc_shrinkage),
-        "welch_nperseg": int(eff_fp.welch_nperseg),
-        "welch_noverlap": int(eff_fp.welch_noverlap),
-        "welch_log": bool(eff_fp.welch_log),
-        "soft_peak_temp": float(eff_fp.soft_peak_temp),
-        "spatial_reduction": eff_fp.spatial_reduction,
-        "roi_indices": list(eff_fp.roi_indices),
-    })
+    """Clone an ``ir.FeatureParams`` preserving all fields while overriding ``fs``."""
+    cloned = ir.FeatureParams.from_options(eff_fp)
+    cloned.fs = float(fs)
+    return cloned
 
 
 def _recompute_banded_welch_from_trace(

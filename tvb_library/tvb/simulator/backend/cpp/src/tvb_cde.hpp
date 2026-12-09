@@ -3425,6 +3425,30 @@ class AttnEncoder {
       attn_bias_heads_ = old_heads;
       throw;
     }
+    if (attn_bias_heads_ > 0) {
+      if (bias_scale_.empty()) bias_scale_ = {T(1)};
+    } else {
+      bias_scale_.clear();
+    }
+  }
+
+  void validate_override_bias(const T *override_bias,
+                            int override_bias_heads) const {
+    if (override_bias == nullptr) {
+      if (override_bias_heads != 0) {
+        throw std::invalid_argument(
+            "AttnEncoder: non-zero override_bias_heads with null override_bias");
+      }
+      return;
+    }
+    if (attn_type_ == AttnType::Linear) {
+      throw std::invalid_argument(
+          "AttnEncoder: attn_bias requires attn_type=Softmax");
+    }
+    if (override_bias_heads != 1 && override_bias_heads != n_heads_) {
+      throw std::invalid_argument(
+          "AttnEncoder: override_bias_heads must be 1 or n_heads");
+    }
   }
 
   void init(PhiloxRng &rng) {
@@ -3524,11 +3548,16 @@ class AttnEncoder {
   struct Cache {
     int64_t N = 0;
     const T *tokens = nullptr;
+    const T *eff_bias_ptr = nullptr;
+    int eff_bias_heads = 0;
     std::vector<BlockCache> blocks;
     std::vector<T> hn, lnf_xhat, lnf_rstd;
   };
 
-  void forward(int64_t N, const T *tokens, T *out_ctx, Cache &cache) const {
+  void forward(int64_t N, const T *tokens, T *out_ctx, Cache &cache,
+               const T *override_bias = nullptr,
+               int override_bias_heads = 0) const {
+    validate_override_bias(override_bias, override_bias_heads);
     const int TS = n_tokens_;
     const int F = token_dim_;
     const int d = d_model_;
@@ -3540,8 +3569,16 @@ class AttnEncoder {
         "AttnEncoder: NT");
     const T scale = static_cast<T>(1.0 / std::sqrt(static_cast<double>(dh)));
 
+    const T *eff_bias =
+        override_bias ? override_bias
+                      : (!attn_bias_.empty() ? attn_bias_.data() : nullptr);
+    const int eff_bias_heads =
+        override_bias ? override_bias_heads : attn_bias_heads_;
+
     cache.N = N;
     cache.tokens = tokens;
+    cache.eff_bias_ptr = eff_bias;
+    cache.eff_bias_heads = eff_bias_heads;
 
     std::vector<T> h(static_cast<size_t>(NT) * d);
     linalg::gemm_nn<T>(NT, d, F, tokens, Win_.data(), h.data(), bin_.data());
@@ -3552,8 +3589,9 @@ class AttnEncoder {
       }
     }
 
-    const bool has_bias = (attn_bias_heads_ > 0 && !attn_bias_.empty());
-    const T bscale = has_bias ? bias_scale_[0] : T(0);
+    const bool has_bias = (eff_bias != nullptr && eff_bias_heads > 0);
+    const T bscale =
+        has_bias ? (!bias_scale_.empty() ? bias_scale_[0] : T(1)) : T(0);
 
     cache.blocks.resize(static_cast<size_t>(n_blocks_));
     std::vector<T> qkv(static_cast<size_t>(NT) * 3 * d);
@@ -3615,8 +3653,8 @@ class AttnEncoder {
             linalg::gemm_nt<T>(TS, TS, dh, qh_p, dh, kh_p, dh, logits.data(),
                                TS, scale, T(0));
             if (has_bias) {
-              const int bh = (attn_bias_heads_ == 1) ? 0 : head;
-              const T *bptr = attn_bias_.data() + static_cast<size_t>(bh) * TS * TS;
+              const int bh = (eff_bias_heads == 1) ? 0 : head;
+              const T *bptr = eff_bias + static_cast<size_t>(bh) * TS * TS;
               const size_t tt = static_cast<size_t>(TS) * TS;
               #pragma omp simd
               for (size_t i = 0; i < tt; ++i) logits[i] += bscale * bptr[i];
@@ -3803,9 +3841,6 @@ class AttnEncoder {
       bar_zsum.resize(static_cast<size_t>(dh));
     }
 
-    const bool has_bias = (attn_bias_heads_ > 0 && !attn_bias_.empty());
-    const T bscale = has_bias ? bias_scale_[0] : T(0);
-
     for (int l = n_blocks_ - 1; l >= 0; --l) {
       const auto &bw = blocks_[static_cast<size_t>(l)];
       const auto &bc = cache.blocks[static_cast<size_t>(l)];
@@ -3875,9 +3910,12 @@ class AttnEncoder {
               for (int j = 0; j < TS; ++j) dot += bp_i[j] * pr_i[j];
               for (int j = 0; j < TS; ++j) dl_i[j] = pr_i[j] * (bp_i[j] - dot);
             }
-            if (has_bias && compute_weight_grads && dbias_scale != nullptr) {
-              const int bh = (attn_bias_heads_ == 1) ? 0 : head;
-              const T *bptr = attn_bias_.data() + static_cast<size_t>(bh) * TS * TS;
+            if (cache.eff_bias_ptr != nullptr && cache.eff_bias_heads > 0 &&
+                compute_weight_grads && dbias_scale != nullptr &&
+                !bias_scale_.empty()) {
+              const int bh = (cache.eff_bias_heads == 1) ? 0 : head;
+              const T *bptr =
+                  cache.eff_bias_ptr + static_cast<size_t>(bh) * TS * TS;
               T acc = T(0);
               const size_t tt = static_cast<size_t>(TS) * TS;
               for (size_t i = 0; i < tt; ++i) acc += d_logits[i] * bptr[i];
@@ -3887,7 +3925,6 @@ class AttnEncoder {
                                bar_q.data(), dh, scale, T(0));
             linalg::gemm_tn<T>(TS, dh, TS, d_logits.data(), TS, qh_p, dh,
                                bar_k.data(), dh, scale, T(0));
-            (void)bscale;
           } else {
             const T *qp_p = bc.qp.data() + nh * TS * dh;
             const T *kp_p = bc.kp.data() + nh * TS * dh;
@@ -3978,7 +4015,8 @@ class AttnEncoder {
     }
   }
 
-  void serialize_into(std::vector<uint8_t> &out) const {
+  void serialize_into(std::vector<uint8_t> &out,
+                      bool write_weights = true) const {
     serde_detail::append_i32(out, static_cast<int32_t>(d_model_));
     serde_detail::append_i32(out, static_cast<int32_t>(n_heads_));
     serde_detail::append_i32(out, static_cast<int32_t>(n_blocks_));
@@ -3987,6 +4025,7 @@ class AttnEncoder {
     serde_detail::append_i32(out, static_cast<int32_t>(attn_bias_heads_));
     serde_detail::append_fp_vec(out, attn_bias_);
 
+    if (!write_weights) return;
     serde_detail::append_fp_vec(out, Win_);
     serde_detail::append_fp_vec(out, bin_);
     serde_detail::append_fp_vec(out, pos_);
@@ -4218,6 +4257,10 @@ class AttnMafEstimator {
   int feature_dim() const { return seq_len_ * token_dim_; }
   int seq_len() const { return seq_len_; }
   int token_dim() const { return token_dim_; }
+  int n_heads() const { return encoder_.n_heads(); }
+  AttnType attn_type() const { return encoder_.attn_type(); }
+  int attn_bias_heads() const { return encoder_.attn_bias_heads(); }
+  const std::vector<T> &attn_bias() const { return encoder_.attn_bias(); }
   const AttnEncoder<T> &encoder() const { return encoder_; }
   const MafEstimator<T> &flow() const { return flow_; }
   bool is_trained() const { return is_trained_; }
@@ -4256,7 +4299,31 @@ class AttnMafEstimator {
   }
 
   TrainHistory fit(const T *theta, const T *x_seq, int64_t N,
-                   const TrainConfig &cfg = TrainConfig{}) {
+                   const TrainConfig &cfg = TrainConfig{},
+                   const T *override_bias = nullptr,
+                   int override_bias_heads = 0) {
+    encoder_.validate_override_bias(override_bias, override_bias_heads);
+    if (override_bias != nullptr) {
+      auto old_bias = encoder_.attn_bias();
+      const int old_heads = encoder_.attn_bias_heads();
+      const bool old_trained = is_trained_;
+      const size_t expected = serde_detail::checked_mul(
+          static_cast<size_t>(override_bias_heads),
+          serde_detail::checked_mul(static_cast<size_t>(seq_len_),
+                                    static_cast<size_t>(seq_len_),
+                                    "AttnMafEstimator::fit: T*T"),
+          "AttnMafEstimator::fit: attn_bias");
+      std::vector<T> ab(override_bias, override_bias + expected);
+      set_attn_bias(std::move(ab), override_bias_heads);
+      try {
+        return train_detail::fit_estimator_loop(*this, theta, x_seq, N,
+                                                feature_dim(), cfg);
+      } catch (...) {
+        set_attn_bias(std::move(old_bias), old_heads);
+        is_trained_ = old_trained;
+        throw;
+      }
+    }
     return train_detail::fit_estimator_loop(*this, theta, x_seq, N,
                                               feature_dim(), cfg);
   }
@@ -4292,33 +4359,42 @@ class AttnMafEstimator {
     return flow_.eval_loss_flat(theta, ctx.data(), N);
   }
 
-  void log_prob(const T *theta, const T *x_seq, int64_t N, T *out_lp) const {
+  void log_prob(const T *theta, const T *x_seq, int64_t N, T *out_lp,
+                const T *override_bias = nullptr,
+                int override_bias_heads = 0) const {
     ensure_ready();
     const int d = encoder_.d_model();
     std::vector<T> ctx(static_cast<size_t>(N) * d);
     typename AttnEncoder<T>::Cache enc_cache;
-    encoder_.forward(N, x_seq, ctx.data(), enc_cache);
+    encoder_.forward(N, x_seq, ctx.data(), enc_cache, override_bias,
+                     override_bias_heads);
     flow_.log_prob(theta, ctx.data(), N, out_lp);
   }
 
   void log_prob_and_grad_theta(const T *theta, const T *x_seq, int64_t N,
-                               T *out_lp, T *out_grad_theta) const {
+                               T *out_lp, T *out_grad_theta,
+                               const T *override_bias = nullptr,
+                               int override_bias_heads = 0) const {
     ensure_ready();
     const int d = encoder_.d_model();
     std::vector<T> ctx(static_cast<size_t>(N) * d);
     typename AttnEncoder<T>::Cache enc_cache;
-    encoder_.forward(N, x_seq, ctx.data(), enc_cache);
+    encoder_.forward(N, x_seq, ctx.data(), enc_cache, override_bias,
+                     override_bias_heads);
     flow_.log_prob_and_grad_theta(theta, ctx.data(), N, out_lp, out_grad_theta);
   }
 
   void log_prob_and_grad_theta_x(const T *theta, const T *x_seq, int64_t N,
                                  T *out_lp, T *out_grad_theta,
-                                 T *out_grad_x_seq) const {
+                                 T *out_grad_x_seq,
+                                 const T *override_bias = nullptr,
+                                 int override_bias_heads = 0) const {
     ensure_ready();
     const int d = encoder_.d_model();
     std::vector<T> ctx(static_cast<size_t>(N) * d);
     typename AttnEncoder<T>::Cache enc_cache;
-    encoder_.forward(N, x_seq, ctx.data(), enc_cache);
+    encoder_.forward(N, x_seq, ctx.data(), enc_cache, override_bias,
+                     override_bias_heads);
     std::vector<T> bar_ctx(static_cast<size_t>(N) * d);
     flow_.log_prob_and_grad_theta_x(theta, ctx.data(), N, out_lp,
                                     out_grad_theta, bar_ctx.data());
@@ -4327,15 +4403,19 @@ class AttnMafEstimator {
   }
 
   void sample(const T *x_seq_cond, int64_t n_cond, int64_t n_samples,
-              uint64_t seed, T *out_samples) const {
+              uint64_t seed, T *out_samples,
+              const T *override_bias = nullptr,
+              int override_bias_heads = 0) const {
     ensure_ready();
+    encoder_.validate_override_bias(override_bias, override_bias_heads);
     if (n_cond <= 0 || n_samples <= 0) return;
     const int d = encoder_.d_model();
     std::vector<T> ctx(serde_detail::checked_mul(
         static_cast<size_t>(n_cond), static_cast<size_t>(d),
         "AttnMafEstimator::sample: ctx"));
     typename AttnEncoder<T>::Cache enc_cache;
-    encoder_.forward(n_cond, x_seq_cond, ctx.data(), enc_cache);
+    encoder_.forward(n_cond, x_seq_cond, ctx.data(), enc_cache, override_bias,
+                     override_bias_heads);
     flow_.sample(ctx.data(), n_cond, n_samples, seed, out_samples);
   }
 
@@ -4345,7 +4425,7 @@ class AttnMafEstimator {
                                      feature_dim(), seq_len_, token_dim_,
                                      static_cast<uint32_t>(sizeof(T)),
                                      is_trained_);
-    encoder_.serialize_into(out);
+    encoder_.serialize_into(out, is_trained_);
     const std::vector<uint8_t> flow_bytes = flow_.to_bytes();
     serde_detail::append_u64(out, static_cast<uint64_t>(flow_bytes.size()));
     out.insert(out.end(), flow_bytes.begin(), flow_bytes.end());
@@ -4474,6 +4554,30 @@ class CdeModel {
         },
         var_);
   }
+  int n_heads() const {
+    return std::visit(
+        [](const auto &m) -> int {
+          using M = std::decay_t<decltype(m)>;
+          if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
+            return m.n_heads();
+          } else {
+            return 0;
+          }
+        },
+        var_);
+  }
+  AttnType attn_type() const {
+    return std::visit(
+        [](const auto &m) -> AttnType {
+          using M = std::decay_t<decltype(m)>;
+          if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
+            return m.attn_type();
+          } else {
+            return AttnType::Softmax;
+          }
+        },
+        var_);
+  }
   bool is_trained() const {
     return std::visit([](const auto &m) { return m.is_trained(); }, var_);
   }
@@ -4486,22 +4590,82 @@ class CdeModel {
                    const TrainConfig &cfg = TrainConfig{}) {
     return std::visit([&](auto &m) { return m.fit(theta, x, N, cfg); }, var_);
   }
-  void log_prob(const T *theta, const T *x, int64_t N, T *out_lp) const {
-    std::visit([&](const auto &m) { m.log_prob(theta, x, N, out_lp); }, var_);
-  }
-  void log_prob_and_grad_theta(const T *theta, const T *x, int64_t N,
-                               T *out_lp, T *out_grad_theta) const {
+  void log_prob(const T *theta, const T *x, int64_t N, T *out_lp,
+                const T *override_bias = nullptr,
+                int override_bias_heads = 0) const {
     std::visit(
         [&](const auto &m) {
-          m.log_prob_and_grad_theta(theta, x, N, out_lp, out_grad_theta);
+          using M = std::decay_t<decltype(m)>;
+          if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
+            m.log_prob(theta, x, N, out_lp, override_bias, override_bias_heads);
+          } else {
+            if (override_bias != nullptr || override_bias_heads != 0) {
+              throw std::invalid_argument(
+                  "CdeModel::log_prob: attn_bias is only supported for AttnMAF");
+            }
+            m.log_prob(theta, x, N, out_lp);
+          }
+        },
+        var_);
+  }
+  void log_prob_and_grad_theta(const T *theta, const T *x, int64_t N,
+                               T *out_lp, T *out_grad_theta,
+                               const T *override_bias = nullptr,
+                               int override_bias_heads = 0) const {
+    std::visit(
+        [&](const auto &m) {
+          using M = std::decay_t<decltype(m)>;
+          if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
+            m.log_prob_and_grad_theta(theta, x, N, out_lp, out_grad_theta,
+                                      override_bias, override_bias_heads);
+          } else {
+            if (override_bias != nullptr || override_bias_heads != 0) {
+              throw std::invalid_argument(
+                  "CdeModel::log_prob_and_grad_theta: attn_bias is only supported for AttnMAF");
+            }
+            m.log_prob_and_grad_theta(theta, x, N, out_lp, out_grad_theta);
+          }
+        },
+        var_);
+  }
+  void log_prob_and_grad_theta_x(const T *theta, const T *x, int64_t N,
+                                 T *out_lp, T *out_grad_theta, T *out_grad_x,
+                                 const T *override_bias = nullptr,
+                                 int override_bias_heads = 0) const {
+    std::visit(
+        [&](const auto &m) {
+          using M = std::decay_t<decltype(m)>;
+          if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
+            m.log_prob_and_grad_theta_x(theta, x, N, out_lp, out_grad_theta,
+                                        out_grad_x, override_bias,
+                                        override_bias_heads);
+          } else {
+            if (override_bias != nullptr || override_bias_heads != 0) {
+              throw std::invalid_argument(
+                  "CdeModel::log_prob_and_grad_theta_x: attn_bias is only supported for AttnMAF");
+            }
+            m.log_prob_and_grad_theta_x(theta, x, N, out_lp, out_grad_theta,
+                                        out_grad_x);
+          }
         },
         var_);
   }
   void sample(const T *x_cond, int64_t n_cond, int64_t n_samples, uint64_t seed,
-              T *out_samples) const {
+              T *out_samples, const T *override_bias = nullptr,
+              int override_bias_heads = 0) const {
     std::visit(
         [&](const auto &m) {
-          m.sample(x_cond, n_cond, n_samples, seed, out_samples);
+          using M = std::decay_t<decltype(m)>;
+          if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
+            m.sample(x_cond, n_cond, n_samples, seed, out_samples,
+                     override_bias, override_bias_heads);
+          } else {
+            if (override_bias != nullptr || override_bias_heads != 0) {
+              throw std::invalid_argument(
+                  "CdeModel::sample: attn_bias is only supported for AttnMAF");
+            }
+            m.sample(x_cond, n_cond, n_samples, seed, out_samples);
+          }
         },
         var_);
   }

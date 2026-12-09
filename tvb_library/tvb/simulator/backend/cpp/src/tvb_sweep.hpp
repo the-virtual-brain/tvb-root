@@ -664,20 +664,30 @@ inline uint32_t mix_mt_seed(uint64_t base_seed, uint64_t row,
 }
 
 inline bool is_tier1_feature(const std::string &name) {
-  return tvb::OnlineFeatureAccum<1>::is_online_feature(name) ||
-         tvb::detail::is_peak_feature(name) ||
-         tvb::detail::is_fc_feature(name);
+  const FeatureSpec *sp = FeatureRegistry::instance().find(name);
+  if (sp == nullptr || !sp->supports_online || sp->canonical_name != name) {
+    return false;
+  }
+  return sp->tier == FeatureTier::Tier1Scalar ||
+         sp->tier == FeatureTier::Tier1Moments ||
+         sp->tier == FeatureTier::Tier1Peak ||
+         sp->tier == FeatureTier::Tier1Fc;
 }
 
 inline bool is_tier2_feature(const std::string &name) {
-  return tvb::detail::is_order_feature(name) ||
-         tvb::detail::is_welch_feature(name) ||
-         tvb::detail::is_coherence_feature(name) ||
-         tvb::detail::is_tier2_sbi_feature(name);
+  const FeatureSpec *sp = FeatureRegistry::instance().find(name);
+  if (sp == nullptr || !sp->supports_online || sp->canonical_name != name) {
+    return false;
+  }
+  return sp->tier == FeatureTier::Tier2Order ||
+         sp->tier == FeatureTier::Tier2Welch ||
+         sp->tier == FeatureTier::Tier2Coherence ||
+         sp->tier == FeatureTier::Tier2Sbi;
 }
 
 inline bool is_known_feature(const std::string &name) {
-  return is_tier1_feature(name) || is_tier2_feature(name);
+  const FeatureSpec *sp = FeatureRegistry::instance().find(name);
+  return sp != nullptr && sp->supports_online && sp->canonical_name == name;
 }
 
 inline bool is_multi_component_feature(const std::string &name) {

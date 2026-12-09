@@ -69,6 +69,14 @@ def _get_cpp_infer():
         return None
 
 
+def _cpp_transform_map(cpp_inf) -> dict:
+    return {
+        "identity": cpp_inf.ParamTransformKind.Identity,
+        "exp": cpp_inf.ParamTransformKind.Exp,
+        "softplus": cpp_inf.ParamTransformKind.Softplus,
+    }
+
+
 def _normalize_transform(t: Optional[str]) -> str:
     if t is None:
         return "identity"
@@ -327,6 +335,135 @@ class _PriorBase:
             return a, False
         raise ValueError(f"{name} must be 1D (D,) or 2D (N, D), got shape {a.shape}.")
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_cpp_prior_cache", None)
+        return state
+
+    def _get_cached_cpp_prior(self, *, require_f32_interior: bool = False):
+        cpp_inf = _get_cpp_infer()
+        if cpp_inf is None:
+            return None
+        key = (
+            id(cpp_inf),
+            bool(require_f32_interior),
+            tuple(self.names),
+            tuple(self.transforms),
+        )
+        cache = getattr(self, "_cpp_prior_cache", None)
+        if cache is None:
+            cache = {}
+            self._cpp_prior_cache = cache
+        cached = cache.get(key)
+        if cached is None:
+            specs = self._to_cpp_specs(require_f32_interior=bool(require_f32_interior))
+            cached = cpp_inf.ProductPrior(
+                specs, require_f32_interior=bool(require_f32_interior)
+            )
+            cache[key] = cached
+        return cached
+
+    def _delegate_cpp_or_numpy(
+        self,
+        arr,
+        cpp_method: str,
+        numpy_method: str,
+        *,
+        preserve_1d: bool,
+        name: str = "theta",
+    ) -> np.ndarray:
+        th2, was_1d = self._check_shape(arr, name)
+        cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+        if cpp_prior is not None:
+            out = np.asarray(
+                getattr(cpp_prior, cpp_method)(np.ascontiguousarray(th2, dtype=np.float64)),
+                dtype=np.float64,
+            )
+        else:
+            out = getattr(self, numpy_method)(th2)
+        return (out[0] if was_1d else out) if preserve_1d else out
+
+    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
+        th2, was_single = self._check_shape(theta, "theta")
+        cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+        if cpp_prior is not None:
+            ok = np.asarray(
+                cpp_prior.in_support(
+                    np.ascontiguousarray(th2, dtype=np.float64), strict=bool(strict)
+                ),
+                dtype=bool,
+            )
+        else:
+            ok = self._in_support_2d_numpy(th2, strict=bool(strict))
+        return bool(ok[0]) if was_single else ok
+
+    def log_prob(self, theta) -> np.ndarray:
+        return self._delegate_cpp_or_numpy(
+            theta, "log_prob", "_log_prob_2d_numpy", preserve_1d=False
+        )
+
+    def grad_log_prob(self, theta) -> np.ndarray:
+        return self._delegate_cpp_or_numpy(
+            theta, "grad_log_prob", "_grad_log_prob_2d_numpy", preserve_1d=True
+        )
+
+    def to_unconstrained(self, theta) -> np.ndarray:
+        th2, was_1d = self._check_shape(theta, "theta")
+        th_prep = self._prepare_to_unconstrained(th2)
+        cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+        if cpp_prior is not None:
+            out = np.asarray(
+                cpp_prior.to_unconstrained(
+                    np.ascontiguousarray(th_prep, dtype=np.float64)
+                ),
+                dtype=np.float64,
+            )
+        else:
+            out = self._to_unconstrained_2d_numpy(th_prep)
+        return out[0] if was_1d else out
+
+    def from_unconstrained(self, u) -> np.ndarray:
+        u2, was_1d = self._check_shape(u, "u")
+        self._validate_from_unconstrained(u2)
+        cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+        if cpp_prior is not None and np.all(np.isfinite(u2)):
+            out = np.asarray(
+                cpp_prior.from_unconstrained(
+                    np.ascontiguousarray(u2, dtype=np.float64)
+                ),
+                dtype=np.float64,
+            )
+        else:
+            out = self._from_unconstrained_2d_numpy(u2)
+        return out[0] if was_1d else out
+
+    def du_dtheta(self, theta) -> np.ndarray:
+        return self._delegate_cpp_or_numpy(
+            theta, "du_dtheta", "_du_dtheta_2d_numpy", preserve_1d=True
+        )
+
+    def log_abs_det_jacobian(self, theta) -> np.ndarray:
+        return self._delegate_cpp_or_numpy(
+            theta,
+            "log_abs_det_jacobian",
+            "_log_abs_det_jacobian_2d_numpy",
+            preserve_1d=False,
+        )
+
+    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
+        return self._delegate_cpp_or_numpy(
+            theta,
+            "d_log_abs_det_jacobian_dtheta",
+            "_d_log_abs_det_jacobian_dtheta_2d_numpy",
+            preserve_1d=True,
+        )
+
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
+        return th2
+
+    def _validate_from_unconstrained(self, u2: np.ndarray) -> None:
+        return None
+
     def to_unbounded(self, theta):
         """Alias for :meth:`to_unconstrained`."""
         return self.to_unconstrained(theta)
@@ -351,7 +488,14 @@ class _PriorBase:
         """
         arr = np.asarray(theta, dtype=np.float64)
         th2, was_1d = self._check_shape(arr, "theta")
-        out = self._apply_transform_2d(th2)
+        cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+        if cpp_prior is not None:
+            out = np.asarray(
+                cpp_prior.apply_transform(np.ascontiguousarray(th2, dtype=np.float64)),
+                dtype=np.float64,
+            )
+        else:
+            out = self._apply_transform_2d(th2)
         if arr.ndim == 0:
             return float(out[0, 0])
         return out[0] if was_1d else out
@@ -362,6 +506,14 @@ class _PriorBase:
         in prior-support space to physical simulator overrides of shape ``(N, dim)``.
         """
         th2, _ = self._check_shape(theta, "theta")
+        cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+        if cpp_prior is not None:
+            return np.asarray(
+                cpp_prior.apply_transform_batch(
+                    np.ascontiguousarray(th2, dtype=np.float64)
+                ),
+                dtype=np.float64,
+            )
         return self._apply_transform_2d(th2)
 
     def _resolve_rng_or_seed(self, seed=None, rng=None):
@@ -380,26 +532,26 @@ class _PriorBase:
             raise ValueError(f"n must be >= 0, got {n_int}.")
         rng_obj, seed_int = self._resolve_rng_or_seed(seed=seed, rng=rng)
         if rng_obj is None:
-            cpp_inf = _get_cpp_infer()
-            if cpp_inf is not None:
-                return np.asarray(self.to_cpp().sample(n_int, int(seed_int)), dtype=np.float64)
+            cpp_prior = self._get_cached_cpp_prior(require_f32_interior=False)
+            if cpp_prior is not None:
+                return np.asarray(cpp_prior.sample(n_int, int(seed_int)), dtype=np.float64)
             rng_obj = np.random.default_rng(int(seed_int))
         return self._sample_numpy(n_int, rng_obj)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         raise NotImplementedError
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
         raise NotImplementedError
 
-    def to_cpp(self):
+    def to_cpp(self, *, require_f32_interior: bool = False):
         """Convert this prior into a C++ ``_cpp.infer.ProductPrior``."""
-        cpp_inf = _get_cpp_infer()
-        if cpp_inf is None:
+        cached = self._get_cached_cpp_prior(require_f32_interior=require_f32_interior)
+        if cached is None:
             raise ImportError(
                 "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
             )
-        return cpp_inf.ProductPrior(self._to_cpp_specs())
+        return cached
 
     def _to_spec_dicts(self) -> List[dict]:
         raise NotImplementedError
@@ -430,12 +582,14 @@ class BoxUniform(_PriorBase):
         names: Optional[Sequence[str]] = None,
         transforms: Optional[Sequence[str]] = None,
     ):
-        self.low = np.asarray(low, dtype=np.float64).reshape(-1)
-        self.high = np.asarray(high, dtype=np.float64).reshape(-1)
+        self.low = np.array(low, dtype=np.float64, copy=True).reshape(-1)
+        self.high = np.array(high, dtype=np.float64, copy=True).reshape(-1)
         if self.low.shape != self.high.shape or self.low.size == 0:
             raise ValueError("low and high must be non-empty arrays with the same shape.")
         if np.any(~np.isfinite(self.low)) or np.any(~np.isfinite(self.high)) or np.any(self.high <= self.low):
             raise ValueError("BoxUniform requires finite low < high in every dimension.")
+        self.low.setflags(write=False)
+        self.high.setflags(write=False)
         self.dim = int(self.low.size)
         self.names = _normalize_names(self.dim, names=names)
         self.transforms = _normalize_transforms(self.dim, transforms=transforms)
@@ -448,54 +602,44 @@ class BoxUniform(_PriorBase):
     def std(self) -> np.ndarray:
         return (self.high - self.low) / math.sqrt(12.0)
 
-    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
-        th2, was_single = self._check_shape(theta, "theta")
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
         if strict:
-            ok = np.all((th2 > self.low) & (th2 < self.high) & np.isfinite(th2), axis=-1)
-        else:
-            ok = np.all((th2 >= self.low) & (th2 <= self.high) & np.isfinite(th2), axis=-1)
-        return bool(ok[0]) if was_single else ok
+            return np.all((th2 > self.low) & (th2 < self.high) & np.isfinite(th2), axis=-1)
+        return np.all((th2 >= self.low) & (th2 <= self.high) & np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         return rng.uniform(self.low, self.high, size=(n, self.dim)).astype(np.float64)
 
-    def log_prob(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        inside = self.in_support(th2, strict=False)
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        inside = self._in_support_2d_numpy(th2, strict=False)
         lp_val = -float(np.sum(np.log(self.high - self.low)))
         return np.where(inside, lp_val, -np.inf)
 
-    def grad_log_prob(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
-        out = np.where(ok[:, None], np.zeros_like(th2, dtype=np.float64), np.nan)
-        return out[0] if was_1d else out
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
+        return np.where(ok, np.zeros_like(th2, dtype=np.float64), np.nan)
 
-    def to_unconstrained(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
         if np.any((th2 < self.low) | (th2 > self.high) | ~np.isfinite(th2)):
             raise ValueError("BoxUniform.to_unconstrained: theta outside support [low, high].")
+        return _clamp_strict_open(th2, self.low, self.high)
+
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         th_c = _clamp_strict_open(th2, self.low, self.high)
-        u = np.log(th_c - self.low) - np.log(self.high - th_c)
-        return u[0] if was_1d else u
+        return np.log(th_c - self.low) - np.log(self.high - th_c)
 
-    def from_unconstrained(self, u) -> np.ndarray:
-        u2, was_1d = self._check_shape(u, "u")
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
         s = special.expit(u2)
-        th = _clamp_strict_open(self.low + (self.high - self.low) * s, self.low, self.high)
-        return th[0] if was_1d else th
+        return _clamp_strict_open(self.low + (self.high - self.low) * s, self.low, self.high)
 
-    def du_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = (self.high - self.low) / ((th2 - self.low) * (self.high - th2))
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def log_abs_det_jacobian(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         th_c = _clamp_strict_open(th2, self.low, self.high)
         val = np.sum(
             np.log(self.high - self.low)
@@ -505,27 +649,26 @@ class BoxUniform(_PriorBase):
         )
         return np.where(ok, val, np.nan)
 
-    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = -1.0 / (th2 - self.low) + 1.0 / (self.high - th2)
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
         cpp_inf = _get_cpp_infer()
-        tk_map = {
-            "identity": cpp_inf.ParamTransformKind.Identity,
-            "exp": cpp_inf.ParamTransformKind.Exp,
-            "softplus": cpp_inf.ParamTransformKind.Softplus,
-        }
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        tk_map = _cpp_transform_map(cpp_inf)
         return [
             cpp_inf.PriorSpec1D.box_uniform(
                 float(self.low[j]),
                 float(self.high[j]),
                 name=self.names[j],
                 transform_kind=tk_map[self.transforms[j]],
+                require_f32_interior=bool(require_f32_interior),
             )
             for j in range(self.dim)
         ]
@@ -555,8 +698,8 @@ class Gamma(_PriorBase):
         names: Optional[Sequence[str]] = None,
         transforms: Optional[Sequence[str]] = None,
     ):
-        self.shape = np.asarray(shape, dtype=np.float64).reshape(-1)
-        self.rate = np.asarray(rate, dtype=np.float64).reshape(-1)
+        self.shape = np.array(shape, dtype=np.float64, copy=True).reshape(-1)
+        self.rate = np.array(rate, dtype=np.float64, copy=True).reshape(-1)
         if self.shape.shape != self.rate.shape or self.shape.size == 0:
             raise ValueError("shape and rate must be non-empty arrays with the same shape.")
         if (
@@ -566,6 +709,8 @@ class Gamma(_PriorBase):
             or np.any(self.rate <= 0.0)
         ):
             raise ValueError("Gamma requires finite shape > 0 and rate > 0.")
+        self.shape.setflags(write=False)
+        self.rate.setflags(write=False)
         self.dim = int(self.shape.size)
         self.names = _normalize_names(self.dim, name=name, names=names)
         self.transforms = _normalize_transforms(
@@ -580,17 +725,15 @@ class Gamma(_PriorBase):
     def std(self) -> np.ndarray:
         return np.sqrt(self.shape) / self.rate
 
-    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
-        th2, was_single = self._check_shape(theta, "theta")
-        ok = np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
-        return bool(ok[0]) if was_single else ok
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
+        _ = strict
+        return np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         return rng.gamma(self.shape, 1.0 / self.rate, size=(n, self.dim)).astype(np.float64)
 
-    def log_prob(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         with np.errstate(divide="ignore", invalid="ignore"):
             lp = np.sum(
                 self.shape * np.log(self.rate)
@@ -601,56 +744,49 @@ class Gamma(_PriorBase):
             )
         return np.where(ok, lp, -np.inf)
 
-    def grad_log_prob(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > 0.0) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = (self.shape - 1.0) / th2 - self.rate
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def to_unconstrained(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        if not np.all(self.in_support(th2, strict=True)):
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
+        if np.any((th2 <= 0.0) | ~np.isfinite(th2)):
             raise ValueError("Gamma.to_unconstrained: theta must be finite and > 0.")
-        u = np.log(th2)
-        return u[0] if was_1d else u
+        return th2
 
-    def from_unconstrained(self, u) -> np.ndarray:
-        u2, was_1d = self._check_shape(u, "u")
-        th = np.exp(np.clip(u2, -700.0, 700.0))
-        return th[0] if was_1d else th
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.log(th2)
 
-    def du_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return np.exp(np.clip(u2, -700.0, 700.0))
+
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > 0.0) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = 1.0 / th2
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def log_abs_det_jacobian(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = -np.sum(np.log(th2), axis=-1)
         return np.where(ok, val, np.nan)
 
-    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > 0.0) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = -1.0 / th2
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
+        _ = require_f32_interior
         cpp_inf = _get_cpp_infer()
-        tk_map = {
-            "identity": cpp_inf.ParamTransformKind.Identity,
-            "exp": cpp_inf.ParamTransformKind.Exp,
-            "softplus": cpp_inf.ParamTransformKind.Softplus,
-        }
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        tk_map = _cpp_transform_map(cpp_inf)
         return [
             cpp_inf.PriorSpec1D.gamma(
                 float(self.shape[j]),
@@ -686,8 +822,8 @@ class LogNormal(_PriorBase):
         names: Optional[Sequence[str]] = None,
         transforms: Optional[Sequence[str]] = None,
     ):
-        self.mu = np.asarray(mu, dtype=np.float64).reshape(-1)
-        self.sigma = np.asarray(sigma, dtype=np.float64).reshape(-1)
+        self.mu = np.array(mu, dtype=np.float64, copy=True).reshape(-1)
+        self.sigma = np.array(sigma, dtype=np.float64, copy=True).reshape(-1)
         if self.mu.shape != self.sigma.shape or self.mu.size == 0:
             raise ValueError("mu and sigma must be non-empty arrays with the same shape.")
         if (
@@ -696,6 +832,8 @@ class LogNormal(_PriorBase):
             or np.any(self.sigma <= 0.0)
         ):
             raise ValueError("LogNormal requires finite mu and sigma > 0.")
+        self.mu.setflags(write=False)
+        self.sigma.setflags(write=False)
         self.dim = int(self.mu.size)
         self.names = _normalize_names(self.dim, name=name, names=names)
         self.transforms = _normalize_transforms(
@@ -711,18 +849,16 @@ class LogNormal(_PriorBase):
         s2 = self.sigma ** 2
         return np.sqrt((np.exp(s2) - 1.0) * np.exp(2.0 * self.mu + s2))
 
-    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
-        th2, was_single = self._check_shape(theta, "theta")
-        ok = np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
-        return bool(ok[0]) if was_single else ok
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
+        _ = strict
+        return np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         z = rng.standard_normal((n, self.dim))
         return np.exp(np.clip(self.mu + self.sigma * z, -700.0, 700.0)).astype(np.float64)
 
-    def log_prob(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         with np.errstate(divide="ignore", invalid="ignore"):
             z = (np.log(th2) - self.mu) / self.sigma
             lp = np.sum(
@@ -731,57 +867,50 @@ class LogNormal(_PriorBase):
             )
         return np.where(ok, lp, -np.inf)
 
-    def grad_log_prob(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > 0.0) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             z = (np.log(th2) - self.mu) / self.sigma
             val = -(1.0 + z / self.sigma) / th2
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def to_unconstrained(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        if not np.all(self.in_support(th2, strict=True)):
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
+        if np.any((th2 <= 0.0) | ~np.isfinite(th2)):
             raise ValueError("LogNormal.to_unconstrained: theta must be finite and > 0.")
-        u = np.log(th2)
-        return u[0] if was_1d else u
+        return th2
 
-    def from_unconstrained(self, u) -> np.ndarray:
-        u2, was_1d = self._check_shape(u, "u")
-        th = np.exp(np.clip(u2, -700.0, 700.0))
-        return th[0] if was_1d else th
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.log(th2)
 
-    def du_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return np.exp(np.clip(u2, -700.0, 700.0))
+
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > 0.0) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = 1.0 / th2
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def log_abs_det_jacobian(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = -np.sum(np.log(th2), axis=-1)
         return np.where(ok, val, np.nan)
 
-    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > 0.0) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = -1.0 / th2
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
+        _ = require_f32_interior
         cpp_inf = _get_cpp_infer()
-        tk_map = {
-            "identity": cpp_inf.ParamTransformKind.Identity,
-            "exp": cpp_inf.ParamTransformKind.Exp,
-            "softplus": cpp_inf.ParamTransformKind.Softplus,
-        }
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        tk_map = _cpp_transform_map(cpp_inf)
         return [
             cpp_inf.PriorSpec1D.log_normal(
                 float(self.mu[j]),
@@ -817,8 +946,8 @@ class Normal(_PriorBase):
         names: Optional[Sequence[str]] = None,
         transforms: Optional[Sequence[str]] = None,
     ):
-        self.mu = np.asarray(mu, dtype=np.float64).reshape(-1)
-        self.sigma = np.asarray(sigma, dtype=np.float64).reshape(-1)
+        self.mu = np.array(mu, dtype=np.float64, copy=True).reshape(-1)
+        self.sigma = np.array(sigma, dtype=np.float64, copy=True).reshape(-1)
         if self.mu.shape != self.sigma.shape or self.mu.size == 0:
             raise ValueError("mu and sigma must be non-empty arrays with the same shape.")
         if (
@@ -827,6 +956,8 @@ class Normal(_PriorBase):
             or np.any(self.sigma <= 0.0)
         ):
             raise ValueError("Normal requires finite mu and sigma > 0.")
+        self.mu.setflags(write=False)
+        self.sigma.setflags(write=False)
         self.dim = int(self.mu.size)
         self.names = _normalize_names(self.dim, name=name, names=names)
         self.transforms = _normalize_transforms(
@@ -841,64 +972,57 @@ class Normal(_PriorBase):
     def std(self) -> np.ndarray:
         return self.sigma.copy()
 
-    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
-        th2, was_single = self._check_shape(theta, "theta")
-        ok = np.all(np.isfinite(th2), axis=-1)
-        return bool(ok[0]) if was_single else ok
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
+        _ = strict
+        return np.all(np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         return (self.mu + self.sigma * rng.standard_normal((n, self.dim))).astype(np.float64)
 
-    def log_prob(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         z = (th2 - self.mu) / self.sigma
         lp = np.sum(-np.log(self.sigma) - _HALF_LOG_2PI - 0.5 * z ** 2, axis=-1)
         return np.where(ok, lp, -np.inf)
 
-    def grad_log_prob(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = np.isfinite(th2)
         val = -(th2 - self.mu) / (self.sigma ** 2)
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def to_unconstrained(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
         if not np.all(np.isfinite(th2)):
             raise ValueError("Normal.to_unconstrained: theta must be finite.")
-        return th2[0].copy() if was_1d else th2.copy()
+        return th2
 
-    def from_unconstrained(self, u) -> np.ndarray:
-        u2, was_1d = self._check_shape(u, "u")
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return th2.copy()
+
+    def _validate_from_unconstrained(self, u2: np.ndarray) -> None:
         if not np.all(np.isfinite(u2)):
             raise ValueError("Normal.from_unconstrained: u must be finite.")
-        return u2[0].copy() if was_1d else u2.copy()
 
-    def du_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
-        out = np.where(ok[:, None], 1.0, np.nan)
-        return out[0] if was_1d else out
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return u2.copy()
 
-    def log_abs_det_jacobian(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(th2), 1.0, np.nan)
+
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         return np.where(ok, 0.0, np.nan)
 
-    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
-        out = np.where(ok[:, None], 0.0, np.nan)
-        return out[0] if was_1d else out
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(th2), 0.0, np.nan)
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
+        _ = require_f32_interior
         cpp_inf = _get_cpp_infer()
-        tk_map = {
-            "identity": cpp_inf.ParamTransformKind.Identity,
-            "exp": cpp_inf.ParamTransformKind.Exp,
-            "softplus": cpp_inf.ParamTransformKind.Softplus,
-        }
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        tk_map = _cpp_transform_map(cpp_inf)
         return [
             cpp_inf.PriorSpec1D.normal(
                 float(self.mu[j]),
@@ -936,10 +1060,10 @@ class TruncatedNormal(_PriorBase):
         names: Optional[Sequence[str]] = None,
         transforms: Optional[Sequence[str]] = None,
     ):
-        self.mu = np.asarray(mu, dtype=np.float64).reshape(-1)
-        self.sigma = np.asarray(sigma, dtype=np.float64).reshape(-1)
-        self.low = np.asarray(low, dtype=np.float64).reshape(-1)
-        self.high = np.asarray(high, dtype=np.float64).reshape(-1)
+        self.mu = np.array(mu, dtype=np.float64, copy=True).reshape(-1)
+        self.sigma = np.array(sigma, dtype=np.float64, copy=True).reshape(-1)
+        self.low = np.array(low, dtype=np.float64, copy=True).reshape(-1)
+        self.high = np.array(high, dtype=np.float64, copy=True).reshape(-1)
         if not (self.mu.shape == self.sigma.shape == self.low.shape == self.high.shape) or self.mu.size == 0:
             raise ValueError("mu, sigma, low, high must be non-empty arrays with the same shape.")
         if (
@@ -951,6 +1075,10 @@ class TruncatedNormal(_PriorBase):
             or np.any(self.high <= self.low)
         ):
             raise ValueError("TruncatedNormal requires finite mu, sigma > 0, and finite low < high.")
+        self.mu.setflags(write=False)
+        self.sigma.setflags(write=False)
+        self.low.setflags(write=False)
+        self.high.setflags(write=False)
         self.dim = int(self.mu.size)
         self.names = _normalize_names(self.dim, name=name, names=names)
         self.transforms = _normalize_transforms(
@@ -962,6 +1090,9 @@ class TruncatedNormal(_PriorBase):
             [_log_norm_cdf_diff(float(self._alpha[j]), float(self._beta[j])) for j in range(self.dim)],
             dtype=np.float64,
         )
+        self._alpha.setflags(write=False)
+        self._beta.setflags(write=False)
+        self._log_norm_z.setflags(write=False)
 
     @property
     def mean(self) -> np.ndarray:
@@ -977,13 +1108,10 @@ class TruncatedNormal(_PriorBase):
             dtype=np.float64,
         ).reshape(self.dim)
 
-    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
-        th2, was_single = self._check_shape(theta, "theta")
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
         if strict:
-            ok = np.all((th2 > self.low) & (th2 < self.high) & np.isfinite(th2), axis=-1)
-        else:
-            ok = np.all((th2 >= self.low) & (th2 <= self.high) & np.isfinite(th2), axis=-1)
-        return bool(ok[0]) if was_single else ok
+            return np.all((th2 > self.low) & (th2 < self.high) & np.isfinite(th2), axis=-1)
+        return np.all((th2 >= self.low) & (th2 <= self.high) & np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         out = np.empty((n, self.dim), dtype=np.float64)
@@ -1000,9 +1128,8 @@ class TruncatedNormal(_PriorBase):
             )
         return _clamp_strict_open(out, self.low, self.high)
 
-    def log_prob(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=False)
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=False)
         lp = np.zeros(th2.shape[0], dtype=np.float64)
         for j in range(self.dim):
             z = (th2[:, j] - self.mu[j]) / self.sigma[j]
@@ -1024,38 +1151,32 @@ class TruncatedNormal(_PriorBase):
                 lp += col_lp
         return np.where(ok, lp, -np.inf)
 
-    def grad_log_prob(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         val = -(th2 - self.mu) / (self.sigma ** 2)
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def to_unconstrained(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
         if np.any((th2 < self.low) | (th2 > self.high) | ~np.isfinite(th2)):
             raise ValueError("TruncatedNormal.to_unconstrained: theta outside support [low, high].")
+        return _clamp_strict_open(th2, self.low, self.high)
+
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         th_c = _clamp_strict_open(th2, self.low, self.high)
-        u = np.log(th_c - self.low) - np.log(self.high - th_c)
-        return u[0] if was_1d else u
+        return np.log(th_c - self.low) - np.log(self.high - th_c)
 
-    def from_unconstrained(self, u) -> np.ndarray:
-        u2, was_1d = self._check_shape(u, "u")
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
         s = special.expit(u2)
-        th = _clamp_strict_open(self.low + (self.high - self.low) * s, self.low, self.high)
-        return th[0] if was_1d else th
+        return _clamp_strict_open(self.low + (self.high - self.low) * s, self.low, self.high)
 
-    def du_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = (self.high - self.low) / ((th2 - self.low) * (self.high - th2))
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def log_abs_det_jacobian(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
         th_c = _clamp_strict_open(th2, self.low, self.high)
         val = np.sum(
             np.log(self.high - self.low)
@@ -1065,21 +1186,19 @@ class TruncatedNormal(_PriorBase):
         )
         return np.where(ok, val, np.nan)
 
-    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        ok = self.in_support(th2, strict=True)
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
             val = -1.0 / (th2 - self.low) + 1.0 / (self.high - th2)
-        out = np.where(ok[:, None], val, np.nan)
-        return out[0] if was_1d else out
+        return np.where(ok, val, np.nan)
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
         cpp_inf = _get_cpp_infer()
-        tk_map = {
-            "identity": cpp_inf.ParamTransformKind.Identity,
-            "exp": cpp_inf.ParamTransformKind.Exp,
-            "softplus": cpp_inf.ParamTransformKind.Softplus,
-        }
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        tk_map = _cpp_transform_map(cpp_inf)
         return [
             cpp_inf.PriorSpec1D.truncated_normal(
                 float(self.mu[j]),
@@ -1088,6 +1207,7 @@ class TruncatedNormal(_PriorBase):
                 float(self.high[j]),
                 name=self.names[j],
                 transform_kind=tk_map[self.transforms[j]],
+                require_f32_interior=bool(require_f32_interior),
             )
             for j in range(self.dim)
         ]
@@ -1190,70 +1310,80 @@ class ProductPrior(_PriorBase):
                 vals.append(np.inf)
         return np.array(vals, dtype=np.float64)
 
-    def in_support(self, theta, strict: bool = False) -> Union[bool, np.ndarray]:
-        th2, was_single = self._check_shape(theta, "theta")
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
         ok = np.ones(th2.shape[0], dtype=bool)
         for j, m in enumerate(self.marginals):
-            ok &= m.in_support(th2[:, j : j + 1], strict=strict)
-        return bool(ok[0]) if was_single else ok
-
-    def apply_transform_batch(self, theta) -> np.ndarray:
-        """
-        Map a batch of prior-support parameters ``theta`` to physical
-        simulator overrides of shape ``(N, dim)``.
-        """
-        th2, _ = self._check_shape(theta, "theta")
-        return self._apply_transform_2d(th2)
+            ok &= m._in_support_2d_numpy(th2[:, j : j + 1], strict=strict)
+        return ok
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
         cols = [m._sample_numpy(n, rng) for m in self.marginals]
         return np.hstack(cols).astype(np.float64)
 
-    def log_prob(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         lp = np.zeros(th2.shape[0], dtype=np.float64)
         for j, m in enumerate(self.marginals):
-            lp += m.log_prob(th2[:, j : j + 1])
+            lp += m._log_prob_2d_numpy(th2[:, j : j + 1])
         return lp
 
-    def grad_log_prob(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        out = np.hstack([m.grad_log_prob(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
-        return out[0] if was_1d else out
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.hstack(
+            [m._grad_log_prob_2d_numpy(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+        )
 
-    def to_unconstrained(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        out = np.hstack([m.to_unconstrained(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
-        return out[0] if was_1d else out
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
+        return np.hstack(
+            [m._prepare_to_unconstrained(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+        )
 
-    def from_unconstrained(self, u) -> np.ndarray:
-        u2, was_1d = self._check_shape(u, "u")
-        out = np.hstack([m.from_unconstrained(u2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
-        return out[0] if was_1d else out
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.hstack(
+            [m._to_unconstrained_2d_numpy(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+        )
 
-    def du_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        out = np.hstack([m.du_dtheta(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)])
-        return out[0] if was_1d else out
+    def _validate_from_unconstrained(self, u2: np.ndarray) -> None:
+        if np.all(np.isfinite(u2)):
+            return
+        for j, m in enumerate(self.marginals):
+            m._validate_from_unconstrained(u2[:, j : j + 1])
 
-    def log_abs_det_jacobian(self, theta) -> np.ndarray:
-        th2, _ = self._check_shape(theta, "theta")
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return np.hstack(
+            [m._from_unconstrained_2d_numpy(u2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+        )
+
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.hstack(
+            [m._du_dtheta_2d_numpy(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+        )
+
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         acc = np.zeros(th2.shape[0], dtype=np.float64)
         for j, m in enumerate(self.marginals):
-            acc += m.log_abs_det_jacobian(th2[:, j : j + 1])
+            acc += m._log_abs_det_jacobian_2d_numpy(th2[:, j : j + 1])
         return acc
 
-    def d_log_abs_det_jacobian_dtheta(self, theta) -> np.ndarray:
-        th2, was_1d = self._check_shape(theta, "theta")
-        out = np.hstack(
-            [m.d_log_abs_det_jacobian_dtheta(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.hstack(
+            [
+                m._d_log_abs_det_jacobian_dtheta_2d_numpy(th2[:, j : j + 1])
+                for j, m in enumerate(self.marginals)
+            ]
         )
-        return out[0] if was_1d else out
 
-    def _to_cpp_specs(self) -> list:
+    def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
+        cpp_inf = _get_cpp_infer()
+        if cpp_inf is None:
+            raise ImportError(
+                "C++ extension '_cpp.infer' is unavailable; cannot convert prior to C++."
+            )
+        tk_map = _cpp_transform_map(cpp_inf)
         specs = []
-        for m in self.marginals:
-            specs.extend(m._to_cpp_specs())
+        for j, m in enumerate(self.marginals):
+            for sp in m._to_cpp_specs(require_f32_interior=bool(require_f32_interior)):
+                sp.name = str(self.names[j])
+                sp.transform_kind = tk_map[self.transforms[j]]
+                specs.append(sp)
         return specs
 
     def _to_spec_dicts(self) -> List[dict]:

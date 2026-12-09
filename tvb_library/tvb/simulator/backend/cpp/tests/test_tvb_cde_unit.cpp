@@ -1390,6 +1390,572 @@ TEST(step1_numerics_attention_ensemble_and_diagnostics) {
   }
 }
 
+// ===========================================================================
+// 7. Tier 1b + 1c: Float64 Priors, Physical NLL, Runtime AttnBias & Single-Pass Cal
+// ===========================================================================
+
+TEST(priors_f64_validation_and_batched_methods) {
+  // 1) Float32 vs Float64 interval validation.
+  CHECK_THROWS(
+      PriorSpec1D::truncated_normal(0.0, 1.0, 1e8, 1e8 + 1e-3, "tn_f32_fail",
+                                    ParamTransformKind::Identity, true),
+      std::invalid_argument);
+  CHECK_THROWS(
+      PriorSpec1D::box_uniform(1.0, 1.0 + 1e-12, "u_f32_fail",
+                               ParamTransformKind::Identity, true),
+      std::invalid_argument);
+
+  const PriorSpec1D tn_f64 = PriorSpec1D::truncated_normal(
+      0.0, 1.0, 1e8, 1e8 + 1e-3, "tn_f64", ParamTransformKind::Identity, false);
+  tn_f64.validate(false);
+  CHECK_THROWS(tn_f64.validate(true), std::invalid_argument);
+  CHECK_THROWS(tn_f64.validate_f32_support(), std::invalid_argument);
+
+  ProductPrior pp_f64;
+  pp_f64.dims = {tn_f64};
+  pp_f64.validate(false);
+  CHECK_THROWS(pp_f64.validate_f32_support(), std::invalid_argument);
+
+  std::vector<double> draws_f64(16);
+  pp_f64.sample_batch(16, 42u, draws_f64.data());
+  for (double v : draws_f64) {
+    CHECK(std::isfinite(v));
+    CHECK(v > 1e8 && v < 1e8 + 1e-3);
+    CHECK(std::isfinite(tn_f64.log_prob(v)));
+  }
+
+  std::vector<float> draws_f32(16);
+  CHECK_THROWS(pp_f64.sample_batch(16, 42u, draws_f32.data()),
+               std::invalid_argument);
+
+  const auto ser = pp_f64.serialize();
+  const auto pp_roundtrip = ProductPrior::deserialize(ser.data(), ser.size());
+  CHECK(pp_roundtrip.dim() == 1);
+  std::vector<double> draws_f64_rt(16);
+  pp_roundtrip.sample_batch(16, 42u, draws_f64_rt.data());
+  for (size_t i = 0; i < 16u; ++i) CHECK(draws_f64[i] == draws_f64_rt[i]);
+
+  // 2) Batched ProductPrior methods & edge cases across all 5 families x 3 transforms.
+  ProductPrior pp;
+  pp.dims = {
+      PriorSpec1D::box_uniform(-1.5, 2.5, "u", ParamTransformKind::Identity),
+      PriorSpec1D::gamma(2.5, 1.5, "g", ParamTransformKind::Exp),
+      PriorSpec1D::log_normal(-0.3, 0.5, "ln", ParamTransformKind::Softplus),
+      PriorSpec1D::normal(0.4, 0.8, "n", ParamTransformKind::Identity),
+      PriorSpec1D::truncated_normal(0.5, 0.7, -1.0, 2.0, "tn",
+                                    ParamTransformKind::Softplus),
+  };
+  const int D = pp.dim();
+  const int64_t N = 4;
+  // Row 0: interior
+  // Row 1: BoxUniform closed boundary (-1.5) -> in_support(strict=false)=1, strict=true=0
+  // Row 2: Gamma boundary (0.0) -> in_support=0
+  // Row 3: high Softplus (> 32.0) on Normal(38.0) tested separately; here interior
+  std::vector<double> th = {
+      0.5, 1.2, 0.9, 0.2, 0.4,
+      -1.5, 1.1, 0.8, -0.3, 1.5,
+      0.2, 0.0, 1.0, 0.1, 0.3,
+      2.1, 2.4, 35.0, -1.2, 1.9,
+  };
+  std::vector<uint8_t> m_loose(N), m_strict(N);
+  pp.in_support_batch(N, th.data(), m_loose.data(), false);
+  pp.in_support_batch(N, th.data(), m_strict.data(), true);
+  CHECK(m_loose[0] == 1u && m_strict[0] == 1u);
+  CHECK(m_loose[1] == 1u && m_strict[1] == 0u);
+  CHECK(m_loose[2] == 0u && m_strict[2] == 0u);
+  CHECK(m_loose[3] == 1u && m_strict[3] == 1u);
+
+  std::vector<double> lp(N), glp(N * D), du(N * D), ladj(N), dladj(N * D),
+      phys(N * D), u_vec(N * D);
+  pp.log_prob_batch(N, th.data(), lp.data());
+  pp.grad_log_prob_batch(N, th.data(), glp.data());
+  pp.du_dtheta_batch(N, th.data(), du.data());
+  pp.log_abs_det_jacobian_batch(N, th.data(), ladj.data());
+  pp.d_log_abs_det_jacobian_dtheta_batch(N, th.data(), dladj.data());
+  pp.apply_transform_batch(N, th.data(), phys.data());
+
+  // Out-of-support row checks matching priors.py
+  CHECK(std::isfinite(lp[0]));
+  CHECK(std::isfinite(lp[1]));
+  CHECK(lp[2] == -std::numeric_limits<double>::infinity());
+  CHECK(std::isnan(glp[1 * D + 0]));
+  CHECK(std::isfinite(glp[1 * D + 1]));
+  CHECK(std::isnan(ladj[1]));
+  CHECK(std::isnan(ladj[2]));
+  CHECK(std::isnan(du[2 * D + 1]));
+  CHECK(std::isnan(dladj[2 * D + 1]));
+
+  // Row 3 softplus > 32.0 check
+  CHECK_NEAR(phys[3 * D + 2], 35.0, 1e-12);
+  CHECK_NEAR(phys[0 * D + 1], std::exp(th[1]), 1e-12);
+  CHECK_NEAR(phys[0 * D + 2], std::log1p(std::exp(th[2])), 1e-12);
+
+  // FD verification on interior Row 0
+  const double h = 1e-6;
+  std::vector<double> row0(th.begin(), th.begin() + D);
+  pp.to_unconstrained_batch(1, row0.data(), u_vec.data());
+  double ladj_sum_ref = 0.0;
+  for (int j = 0; j < D; ++j) {
+    ladj_sum_ref += std::log(du[j]);
+    std::vector<double> tp = row0, tm = row0;
+    tp[static_cast<size_t>(j)] += h;
+    tm[static_cast<size_t>(j)] -= h;
+    double lpp = 0.0, lpm = 0.0;
+    pp.log_prob_batch(1, tp.data(), &lpp);
+    pp.log_prob_batch(1, tm.data(), &lpm);
+    CHECK_NEAR(glp[j], (lpp - lpm) / (2.0 * h), 1e-6);
+
+    std::vector<double> up(D), um(D);
+    pp.to_unconstrained_batch(1, tp.data(), up.data());
+    pp.to_unconstrained_batch(1, tm.data(), um.data());
+    CHECK_NEAR(du[j], (up[j] - um[j]) / (2.0 * h), 1e-6);
+
+    double jp = 0.0, jm = 0.0;
+    pp.log_abs_det_jacobian_batch(1, tp.data(), &jp);
+    pp.log_abs_det_jacobian_batch(1, tm.data(), &jm);
+    CHECK_NEAR(dladj[j], (jp - jm) / (2.0 * h), 1e-6);
+  }
+  CHECK_NEAR(ladj[0], ladj_sum_ref, 1e-12);
+}
+
+TEST(prior_physical_nll_and_grad_fd) {
+  const ParamTransformKind transforms[3] = {
+      ParamTransformKind::Identity,
+      ParamTransformKind::Exp,
+      ParamTransformKind::Softplus,
+  };
+
+  auto check_fd = [](const PriorSpec1D &sp, double phys, double weight) {
+    double nll = 0.0, grad = 0.0;
+    sp.physical_nll_and_grad(phys, weight, nll, grad);
+    CHECK(std::isfinite(nll) && std::isfinite(grad));
+    const double h = (phys > 20.0) ? 1e-5 : 1e-6;
+    double nll_p = 0.0, nll_m = 0.0, g_tmp = 0.0;
+    sp.physical_nll_and_grad(phys + h, weight, nll_p, g_tmp);
+    sp.physical_nll_and_grad(phys - h, weight, nll_m, g_tmp);
+    const double fd = (nll_p - nll_m) / (2.0 * h);
+    CHECK_NEAR(grad, fd, 1e-5);
+  };
+
+  // Moderate regime across all 5 families x 3 transforms
+  for (ParamTransformKind tk : transforms) {
+    const std::vector<std::pair<PriorSpec1D, double>> cases = {
+        {PriorSpec1D::box_uniform(-1.5, 2.5, "u", tk), 0.7},
+        {PriorSpec1D::gamma(2.5, 1.5, "g", tk), 1.2},
+        {PriorSpec1D::log_normal(-0.3, 0.5, "ln", tk), 0.9},
+        {PriorSpec1D::normal(0.4, 0.8, "n", tk), 0.2},
+        {PriorSpec1D::truncated_normal(0.5, 0.7, -1.0, 2.0, "tn", tk), 0.3},
+    };
+    for (const auto &[sp, theta] : cases) {
+      const double phys = sp.apply_transform(theta);
+      check_fd(sp, phys, 1.7);
+    }
+  }
+
+  // High softplus regime (phys > 35.0) across all 5 families
+  const std::vector<std::pair<PriorSpec1D, double>> hi_cases = {
+      {PriorSpec1D::box_uniform(34.0, 45.0, "u_hi", ParamTransformKind::Softplus), 38.0},
+      {PriorSpec1D::gamma(40.0, 1.0, "g_hi", ParamTransformKind::Softplus), 38.0},
+      {PriorSpec1D::log_normal(std::log(38.0), 0.2, "ln_hi", ParamTransformKind::Softplus), 38.0},
+      {PriorSpec1D::normal(50.0, 10.0, "n_hi", ParamTransformKind::Softplus), 80.0},
+      {PriorSpec1D::truncated_normal(38.0, 2.0, 34.0, 45.0, "tn_hi", ParamTransformKind::Softplus), 38.0},
+  };
+  for (const auto &[sp, phys] : hi_cases) {
+    check_fd(sp, phys, 1.25);
+  }
+
+  // Out-of-support, non-finite, and weight == 0.0 edge cases
+  const PriorSpec1D u_exp =
+      PriorSpec1D::box_uniform(-1.0, 1.0, "u_exp", ParamTransformKind::Exp);
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  for (double bad_phys : {-1.0, 0.0, std::exp(-1.0), std::exp(1.0), inf, -inf, nan_v}) {
+    double nll = 0.0, grad = 1.0;
+    u_exp.physical_nll_and_grad(bad_phys, 1.5, nll, grad);
+    CHECK(nll == inf && grad == 0.0);
+    // weight == 0.0 at OOB MUST return (+inf, 0.0), never NaN
+    u_exp.physical_nll_and_grad(bad_phys, 0.0, nll, grad);
+    CHECK(nll == inf && grad == 0.0);
+  }
+  // weight == 0.0 at valid point returns (0.0, 0.0)
+  {
+    double nll = 1.0, grad = 1.0;
+    u_exp.physical_nll_and_grad(1.0, 0.0, nll, grad);
+    CHECK(nll == 0.0 && grad == 0.0);
+  }
+  // Invalid weight throws
+  {
+    double nll = 0.0, grad = 0.0;
+    CHECK_THROWS(u_exp.physical_nll_and_grad(1.0, -0.1, nll, grad),
+                 std::invalid_argument);
+    CHECK_THROWS(u_exp.physical_nll_and_grad(1.0, inf, nll, grad),
+                 std::invalid_argument);
+  }
+}
+
+TEST(attn_maf_runtime_bias_and_npe_bias) {
+  PhiloxRng rng(991u, 1u);
+  const int64_t N = 5;
+  const int D = 2;
+  const int TS = 4;
+  const int FT = 3;
+  const int H = 2;
+
+  std::vector<double> th(static_cast<size_t>(N) * D);
+  std::vector<double> x_seq(static_cast<size_t>(N) * TS * FT);
+  for (double &v : th) v = rng.normal();
+  for (double &v : x_seq) v = rng.normal();
+
+  std::vector<double> bias_1h(static_cast<size_t>(TS) * TS);
+  std::vector<double> bias_mh(static_cast<size_t>(H) * TS * TS);
+  for (double &v : bias_1h) v = rng.normal();
+  for (double &v : bias_mh) v = rng.normal();
+
+  auto scramble = [&](AttnMafEstimator<double> &est, uint64_t seed) {
+    est.init_weights(seed);
+    std::vector<double *> ps;
+    std::vector<size_t> szs;
+    est.collect_params(ps, szs);
+    for (size_t ti = 0; ti < ps.size(); ++ti) {
+      for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.25;
+    }
+  };
+
+  auto check_fd_theta_x = [&](const AttnMafEstimator<double> &est,
+                              const double *ob, int ob_heads) {
+    std::vector<double> th_mut = th;
+    std::vector<double> x_mut = x_seq;
+    std::vector<double> lp0(static_cast<size_t>(N));
+    std::vector<double> gth(static_cast<size_t>(N) * D);
+    std::vector<double> gx(static_cast<size_t>(N) * TS * FT);
+    est.log_prob_and_grad_theta_x(th_mut.data(), x_mut.data(), N, lp0.data(),
+                                  gth.data(), gx.data(), ob, ob_heads);
+
+    const double h = 1e-6;
+    std::vector<double> lpp(static_cast<size_t>(N)), lpm(static_cast<size_t>(N));
+    double max_th_err = 0.0;
+    for (int64_t r = 0; r < N; ++r) {
+      for (int d = 0; d < D; ++d) {
+        const size_t idx = static_cast<size_t>(r) * D + d;
+        const double orig = th_mut[idx];
+        th_mut[idx] = orig + h;
+        est.log_prob(th_mut.data(), x_mut.data(), N, lpp.data(), ob, ob_heads);
+        th_mut[idx] = orig - h;
+        est.log_prob(th_mut.data(), x_mut.data(), N, lpm.data(), ob, ob_heads);
+        th_mut[idx] = orig;
+        const double fd =
+            (lpp[static_cast<size_t>(r)] - lpm[static_cast<size_t>(r)]) /
+            (2.0 * h);
+        max_th_err = std::max(max_th_err, std::fabs(gth[idx] - fd));
+      }
+    }
+    CHECK(max_th_err < 1e-5);
+
+    double max_x_err = 0.0;
+    for (int64_t r = 0; r < N; ++r) {
+      for (int f = 0; f < TS * FT; ++f) {
+        const size_t idx = static_cast<size_t>(r) * TS * FT + f;
+        const double orig = x_mut[idx];
+        x_mut[idx] = orig + h;
+        est.log_prob(th_mut.data(), x_mut.data(), N, lpp.data(), ob, ob_heads);
+        x_mut[idx] = orig - h;
+        est.log_prob(th_mut.data(), x_mut.data(), N, lpm.data(), ob, ob_heads);
+        x_mut[idx] = orig;
+        const double fd =
+            (lpp[static_cast<size_t>(r)] - lpm[static_cast<size_t>(r)]) /
+            (2.0 * h);
+        max_x_err = std::max(max_x_err, std::fabs(gx[idx] - fd));
+      }
+    }
+    CHECK(max_x_err < 1e-5);
+  };
+
+  // 1) Estimator WITHOUT construction-time attn_bias
+  {
+    AttnMafEstimator<double> est(D, TS, FT, 8, H, 2, 2, 2, {8},
+                                 AttnType::Softmax);
+    scramble(est, 12u);
+
+    std::vector<double> lp_none(N), lp_1h(N), lp_mh(N), lp_none2(N);
+    est.log_prob(th.data(), x_seq.data(), N, lp_none.data());
+    est.log_prob(th.data(), x_seq.data(), N, lp_1h.data(), bias_1h.data(), 1);
+    est.log_prob(th.data(), x_seq.data(), N, lp_mh.data(), bias_mh.data(), H);
+    est.log_prob(th.data(), x_seq.data(), N, lp_none2.data());
+    CHECK(std::fabs(lp_none[0] - lp_1h[0]) > 1e-4);
+    CHECK(std::fabs(lp_1h[0] - lp_mh[0]) > 1e-4);
+    for (int64_t i = 0; i < N; ++i) CHECK_NEAR(lp_none[i], lp_none2[i], 1e-12);
+
+    check_fd_theta_x(est, bias_mh.data(), H);
+
+    std::vector<double> s_none(10 * D), s_bias(10 * D);
+    est.sample(x_seq.data(), 1, 10, 55u, s_none.data());
+    est.sample(x_seq.data(), 1, 10, 55u, s_bias.data(), bias_mh.data(), H);
+    for (double v : s_bias) CHECK(std::isfinite(v));
+    CHECK(std::fabs(s_none[0] - s_bias[0]) > 1e-4);
+  }
+
+  // 2) Estimator WITH construction-time attn_bias overridden at runtime
+  {
+    AttnMafEstimator<double> est(D, TS, FT, 8, H, 2, 2, 2, {8},
+                                 AttnType::Softmax, bias_1h, 1);
+    scramble(est, 13u);
+
+    std::vector<double> lp_ctor(N), lp_eq(N), lp_rt(N), lp_ctor2(N);
+    est.log_prob(th.data(), x_seq.data(), N, lp_ctor.data());
+    est.log_prob(th.data(), x_seq.data(), N, lp_eq.data(), bias_1h.data(), 1);
+    est.log_prob(th.data(), x_seq.data(), N, lp_rt.data(), bias_mh.data(), H);
+    est.log_prob(th.data(), x_seq.data(), N, lp_ctor2.data());
+    for (int64_t i = 0; i < N; ++i) {
+      CHECK_NEAR(lp_ctor[i], lp_eq[i], 1e-12);
+      CHECK_NEAR(lp_ctor[i], lp_ctor2[i], 1e-12);
+    }
+    CHECK(std::fabs(lp_ctor[0] - lp_rt[0]) > 1e-4);
+    check_fd_theta_x(est, bias_mh.data(), H);
+  }
+
+  // 3) fit(..., override_bias) + serde round-trip on AttnMafEstimator<float>
+  {
+    AttnMafEstimator<float> est(D, TS, FT, 8, H, 1, 2, 2, {8}, AttnType::Softmax);
+    std::vector<float> th_f(static_cast<size_t>(N) * 4 * D);
+    std::vector<float> x_f(static_cast<size_t>(N) * 4 * TS * FT);
+    std::vector<float> b_f(bias_mh.size());
+    for (float &v : th_f) v = static_cast<float>(rng.normal());
+    for (float &v : x_f) v = static_cast<float>(rng.normal());
+    for (size_t i = 0; i < b_f.size(); ++i) b_f[i] = static_cast<float>(bias_mh[i]);
+
+    TrainConfig cfg;
+    cfg.n_epochs = 4;
+    cfg.batch_size = 10;
+    cfg.validation_fraction = 0.2;
+    cfg.seed = 21u;
+    est.fit(th_f.data(), x_f.data(), N * 4, cfg, b_f.data(), H);
+    CHECK(est.is_trained());
+    CHECK(est.attn_bias_heads() == H);
+
+    const auto blob = est.to_bytes();
+    const auto loaded = AttnMafEstimator<float>::from_bytes(blob.data(), blob.size());
+    float lp1 = 0.0f, lp2 = 0.0f;
+    est.log_prob(th_f.data(), x_f.data(), 1, &lp1);
+    loaded.log_prob(th_f.data(), x_f.data(), 1, &lp2);
+    CHECK_NEAR(lp1, lp2, 1e-6);
+  }
+
+  // 4) log_prob_and_grad_theta consistency & error checks for Linear / non-AttnMAF
+  {
+    AttnMafEstimator<double> est_pos(D, TS, FT, 8, H, 1, 2, 2, {8},
+                                     AttnType::Softmax);
+    est_pos.init_weights(33u);
+    std::vector<double> lp_a(N), gth_a(N * D);
+    std::vector<double> lp_b(N), gth_b(N * D), gx_b(N * TS * FT);
+    est_pos.log_prob_and_grad_theta(th.data(), x_seq.data(), N, lp_a.data(),
+                                    gth_a.data(), bias_1h.data(), 1);
+    est_pos.log_prob_and_grad_theta_x(th.data(), x_seq.data(), N, lp_b.data(),
+                                      gth_b.data(), gx_b.data(), bias_1h.data(),
+                                      1);
+    for (int64_t i = 0; i < N; ++i) {
+      CHECK(std::fabs(lp_a[i] - lp_b[i]) < 1e-12);
+      for (int d = 0; d < D; ++d) {
+        CHECK(std::fabs(gth_a[i * D + d] - gth_b[i * D + d]) < 1e-12);
+      }
+    }
+
+    AttnMafEstimator<double> est_lin(D, TS, FT, 8, H, 1, 2, 2, {8},
+                                     AttnType::Linear);
+    est_lin.init_weights(31u);
+    std::vector<double> lp(N), gth(N * D), gx(N * TS * FT), smp(4 * D);
+    CHECK_THROWS(est_lin.log_prob(th.data(), x_seq.data(), N, lp.data(),
+                                  bias_1h.data(), 1),
+                 std::invalid_argument);
+    CHECK_THROWS(est_lin.log_prob_and_grad_theta(
+                     th.data(), x_seq.data(), N, lp.data(), gth.data(),
+                     bias_1h.data(), 1),
+                 std::invalid_argument);
+    CHECK_THROWS(est_lin.log_prob_and_grad_theta_x(
+                     th.data(), x_seq.data(), N, lp.data(), gth.data(),
+                     gx.data(), bias_1h.data(), 1),
+                 std::invalid_argument);
+    CHECK_THROWS(est_lin.sample(x_seq.data(), 1, 4, 1u, smp.data(),
+                                bias_1h.data(), 1),
+                 std::invalid_argument);
+
+    MafEstimator<double> maf_raw(D, TS * FT, 2, {8});
+    maf_raw.init_weights(32u);
+    CdeModel<double> maf_model(std::move(maf_raw));
+    CHECK_THROWS(maf_model.log_prob(th.data(), x_seq.data(), N, lp.data(),
+                                    bias_1h.data(), 1),
+                 std::invalid_argument);
+    CHECK_THROWS(maf_model.log_prob_and_grad_theta(
+                     th.data(), x_seq.data(), N, lp.data(), gth.data(),
+                     bias_1h.data(), 1),
+                 std::invalid_argument);
+    CHECK_THROWS(maf_model.log_prob_and_grad_theta_x(
+                     th.data(), x_seq.data(), N, lp.data(), gth.data(),
+                     gx.data(), bias_1h.data(), 1),
+                 std::invalid_argument);
+    CHECK_THROWS(maf_model.sample(x_seq.data(), 1, 4, 1u, smp.data(),
+                                  bias_1h.data(), 1),
+                 std::invalid_argument);
+  }
+
+  // 5) NpePosterior ensemble + runtime attn_bias FD + sbc_ranks/hpd_coverage/eval_cal_core
+  {
+    ProductPrior prior;
+    prior.dims = {
+        PriorSpec1D::box_uniform(-2.0, 2.0, "a"),
+        PriorSpec1D::normal(0.0, 1.0, "b"),
+    };
+    const int64_t N_tr = 36;
+    std::vector<double> th_tr(static_cast<size_t>(N_tr) * D);
+    prior.sample_batch(N_tr, 101u, th_tr.data());
+    std::vector<double> x_tr(static_cast<size_t>(N_tr) * TS * FT);
+    for (double &v : x_tr) v = rng.normal();
+
+    NpePosterior post;
+    EstimatorParams ep;
+    ep.seq_len = TS;
+    ep.token_dim = FT;
+    ep.d_model = 8;
+    ep.n_heads = H;
+    ep.enc_n_blocks = 1;
+    ep.n_blocks = 2;
+    ep.hidden_dims = {8};
+    ep.ensemble_size = 2;
+    TrainConfig tcfg;
+    tcfg.n_epochs = 4;
+    tcfg.batch_size = 18;
+    tcfg.seed = 15u;
+    post.fit(prior, th_tr.data(), x_tr.data(), N_tr, TS * FT, CdeKind::AttnMAF,
+             ep, tcfg);
+
+    const double th_q[2] = {0.3, -0.4};
+    std::vector<double> x_q(static_cast<size_t>(TS) * FT);
+    for (double &v : x_q) v = rng.normal();
+
+    double lp_no = 0.0, lp_b = 0.0;
+    post.log_prob(th_q, x_q.data(), 1, true, &lp_no);
+    post.log_prob(th_q, x_q.data(), 1, true, &lp_b, bias_mh.data(), H);
+    CHECK(std::isfinite(lp_no) && std::isfinite(lp_b));
+    CHECK(std::fabs(lp_no - lp_b) > 1e-5);
+
+    double g_an[2] = {}, lp_sc = 0.0;
+    post.log_prob_and_score(th_q, x_q.data(), 1, true, &lp_sc, g_an,
+                            bias_mh.data(), H);
+    CHECK_NEAR(lp_sc, lp_b, 1e-12);
+    const double h = 1e-4;
+    for (int d = 0; d < D; ++d) {
+      double tp[2] = {th_q[0], th_q[1]}, tm[2] = {th_q[0], th_q[1]};
+      tp[d] += h;
+      tm[d] -= h;
+      double lpp = 0.0, lpm = 0.0;
+      post.log_prob(tp, x_q.data(), 1, true, &lpp, bias_mh.data(), H);
+      post.log_prob(tm, x_q.data(), 1, true, &lpm, bias_mh.data(), H);
+      CHECK_NEAR(g_an[d], (lpp - lpm) / (2.0 * h), 5e-3);
+    }
+
+    std::vector<double> smp_b(20 * D);
+    post.sample(x_q.data(), 1, 20, 7u, smp_b.data(), bias_mh.data(), H);
+    std::vector<double> H_mat, evals, evecs;
+    post.active_subspace_matrix(x_q.data(), smp_b.data(), 20, H_mat, evals,
+                                evecs, bias_mh.data(), H);
+    CHECK(evals[0] >= evals[1]);
+
+    const double lvls[2] = {0.5, 0.9};
+    const double pstd[2] = {4.0 / std::sqrt(12.0), 1.0};
+    const auto r_b = sbc_ranks_parallel(post, th_tr.data(), x_tr.data(), 6, 12,
+                                        33u, 2, bias_mh.data(), H);
+    const auto cal_b = evaluate_calibration_core(
+        post, th_tr.data(), x_tr.data(), 6, lvls, 2, 12, pstd, 33u, 2,
+        bias_mh.data(), H);
+    CHECK(cal_b.sbc_ranks == r_b);
+  }
+}
+
+TEST(evaluate_calibration_core_consistency) {
+  PhiloxRng rng(404u, 1u);
+  ProductPrior prior;
+  prior.dims = {
+      PriorSpec1D::box_uniform(-2.0, 2.0, "a"),
+      PriorSpec1D::gamma(2.5, 1.5, "b"),
+  };
+  const int D = prior.dim();
+  const int64_t N_tr = 300;
+  std::vector<double> th_tr(static_cast<size_t>(N_tr) * D);
+  prior.sample_batch(N_tr, 1001u, th_tr.data());
+  std::vector<double> x_tr(static_cast<size_t>(N_tr) * 2);
+  for (int64_t i = 0; i < N_tr; ++i) {
+    x_tr[static_cast<size_t>(i) * 2 + 0] =
+        th_tr[static_cast<size_t>(i) * D + 0] + 0.3 * rng.normal();
+    x_tr[static_cast<size_t>(i) * 2 + 1] =
+        th_tr[static_cast<size_t>(i) * D + 1] + 0.3 * rng.normal();
+  }
+
+  NpePosterior post;
+  EstimatorParams ep;
+  ep.n_blocks = 2;
+  ep.hidden_dims = {16, 16};
+  TrainConfig tcfg;
+  tcfg.n_epochs = 25;
+  tcfg.batch_size = 64;
+  tcfg.learning_rate = 5e-3;
+  tcfg.seed = 44u;
+  post.fit(prior, th_tr.data(), x_tr.data(), N_tr, 2, CdeKind::MAF, ep, tcfg);
+
+  const int64_t n_cal = 24;
+  const int64_t n_samples = 45;
+  std::vector<double> th_cal(static_cast<size_t>(n_cal) * D);
+  prior.sample_batch(n_cal, 2002u, th_cal.data());
+  std::vector<double> x_cal(static_cast<size_t>(n_cal) * 2);
+  for (int64_t i = 0; i < n_cal; ++i) {
+    x_cal[static_cast<size_t>(i) * 2 + 0] =
+        th_cal[static_cast<size_t>(i) * D + 0] + 0.3 * rng.normal();
+    x_cal[static_cast<size_t>(i) * 2 + 1] =
+        th_cal[static_cast<size_t>(i) * D + 1] + 0.3 * rng.normal();
+  }
+
+  const double levels[2] = {0.5, 0.9};
+  const double prior_std[2] = {4.0 / std::sqrt(12.0), std::sqrt(2.5) / 1.5};
+  const uint64_t cal_seed = 777u;
+
+  const auto res1 = evaluate_calibration_core(
+      post, th_cal.data(), x_cal.data(), n_cal, levels, 2, n_samples, prior_std,
+      cal_seed, 1);
+  const auto res4 = evaluate_calibration_core(
+      post, th_cal.data(), x_cal.data(), n_cal, levels, 2, n_samples, prior_std,
+      cal_seed, 4);
+
+  CHECK(res1.sbc_ranks == res4.sbc_ranks);
+  CHECK(res1.central_coverage == res4.central_coverage);
+  CHECK(res1.hpd_coverage == res4.hpd_coverage);
+  CHECK(res1.shrinkage == res4.shrinkage);
+  CHECK(res1.zscore == res4.zscore);
+
+  const auto ranks_ref = sbc_ranks_parallel(
+      post, th_cal.data(), x_cal.data(), n_cal, n_samples, cal_seed, 2);
+  CHECK(res1.sbc_ranks == ranks_ref);
+
+  const auto cc_ref = central_coverage_from_ranks(
+      ranks_ref.data(), n_cal, D, n_samples, levels, 2);
+  CHECK(res1.central_coverage == cc_ref);
+
+  // Reconstruct the exact row_seed = philox4x32_sweep_key(seed, i + 1) draws
+  // and verify bit-identical shrinkage & zscore against shrinkage_zscore().
+  std::vector<double> all_draws(static_cast<size_t>(n_cal) * n_samples * D);
+  for (int64_t i = 0; i < n_cal; ++i) {
+    const uint64_t row_seed =
+        tvb::philox4x32_sweep_key(cal_seed, static_cast<uint64_t>(i) + 1ull);
+    post.sample(x_cal.data() + static_cast<size_t>(i) * 2, 1, n_samples,
+                row_seed, all_draws.data() + static_cast<size_t>(i) * n_samples * D);
+  }
+  std::vector<double> shr_ref, zs_ref;
+  shrinkage_zscore(all_draws.data(), th_cal.data(), prior_std, n_cal, n_samples,
+                   D, shr_ref, zs_ref);
+  CHECK(res1.shrinkage.size() == shr_ref.size());
+  for (size_t k = 0; k < shr_ref.size(); ++k) {
+    CHECK_NEAR(res1.shrinkage[k], shr_ref[k], 1e-14);
+    CHECK_NEAR(res1.zscore[k], zs_ref[k], 1e-14);
+  }
+}
+
 }  // namespace
 
 int main() {

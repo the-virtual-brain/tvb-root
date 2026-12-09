@@ -235,3 +235,135 @@ def test_numpy_mdn_full_cov_recovery():
     assert s.shape == (1500, 2)
     corr = float(np.corrcoef(s[:, 0], s[:, 1])[0, 1])
     assert corr > 0.65, f"Expected full-covariance NumPy MDN correlation > 0.65, got {corr}"
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpp"])
+def test_attn_maf_runtime_attn_bias_cpp_and_numpy(backend):
+    if backend == "cpp" and not _has_cpp_cde():
+        pytest.skip("C++ extension '_cpp.cde' unavailable")
+
+    from tvb.inference import BoxUniform, NPE, evaluate_calibration
+
+    rng = np.random.default_rng(101)
+    n, d, seq_len, token_dim = 28, 2, 4, 3
+    x_seq = rng.normal(scale=0.8, size=(n, seq_len, token_dim))
+    theta = rng.normal(scale=0.6, size=(n, d))
+    bias_a = rng.normal(scale=0.6, size=(2, seq_len, seq_len))
+    bias_b = rng.normal(scale=0.6, size=(seq_len, seq_len))
+
+    # 1. Construction without attn_bias + runtime attn_bias in log_prob, grad_log_prob_theta, sample
+    est = AttnMAFEstimator(
+        d,
+        seq_len,
+        token_dim,
+        d_model=8,
+        n_heads=2,
+        enc_blocks=1,
+        ffn_mult=2,
+        flow_blocks=2,
+        hidden_dims=(10, 10),
+        attn_type="softmax",
+        attn_bias=None,
+        backend=backend,
+    )
+    est.fit(theta, x_seq, n_epochs=3, batch_size=14, seed=5)
+
+    th_t = theta[:4].copy()
+    x_t = x_seq[:4].copy()
+    lp_none = est.log_prob(th_t, x_t)
+    lp_a = est.log_prob(th_t, x_t, attn_bias=bias_a)
+    lp_b = est.log_prob(th_t, x_t, attn_bias=bias_b)
+    assert not np.allclose(lp_none, lp_a)
+    assert not np.allclose(lp_a, lp_b)
+
+    grad_a = est.grad_log_prob_theta(th_t, x_t, attn_bias=bias_a)
+    eps = 1e-3 if backend == "cpp" else 1e-6
+    tol = 2.5e-2 if backend == "cpp" else 1e-6
+    for j in range(d):
+        tp = th_t.copy()
+        tp[:, j] += eps
+        tm = th_t.copy()
+        tm[:, j] -= eps
+        fd = (est.log_prob(tp, x_t, attn_bias=bias_a) - est.log_prob(tm, x_t, attn_bias=bias_a)) / (2.0 * eps)
+        np.testing.assert_allclose(grad_a[:, j], fd, rtol=tol, atol=tol)
+
+    s1 = est.sample(x_seq[0], n_samples=6, seed=11, attn_bias=bias_a)
+    s2 = est.sample(x_seq[0], n_samples=6, seed=11, attn_bias=bias_a)
+    s3 = est.sample(x_seq[0], n_samples=6, seed=11, attn_bias=bias_b)
+    assert s1.shape == (6, d)
+    np.testing.assert_allclose(s1, s2, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(s1, s3)
+
+    # 2. Override construction-time bias cleanly + reject linear attention
+    est_fit_bias = AttnMAFEstimator(
+        d,
+        seq_len,
+        token_dim,
+        d_model=8,
+        n_heads=2,
+        enc_blocks=1,
+        ffn_mult=2,
+        flow_blocks=2,
+        hidden_dims=(10, 10),
+        attn_type="softmax",
+        attn_bias=bias_a,
+        backend=backend,
+    )
+    est_fit_bias.fit(theta, x_seq, n_epochs=2, batch_size=14, seed=6)
+    assert not np.allclose(
+        est_fit_bias.log_prob(th_t, x_t),
+        est_fit_bias.log_prob(th_t, x_t, attn_bias=np.zeros((seq_len, seq_len))),
+    )
+
+    est_lin = AttnMAFEstimator(
+        d,
+        seq_len,
+        token_dim,
+        d_model=8,
+        n_heads=2,
+        enc_blocks=1,
+        attn_type="linear",
+        backend=backend,
+    )
+    est_lin.fit(theta, x_seq, n_epochs=2, batch_size=14, seed=7)
+    with pytest.raises(ValueError, match="(?i)softmax"):
+        est_lin.log_prob(th_t, x_t, attn_bias=bias_b)
+
+    # 3. NPE + active_subspace + evaluate_calibration with runtime attn_bias
+    prior = BoxUniform([-1.5, -1.5], [1.5, 1.5], names=["p0", "p1"])
+    th_pr = prior.sample(n, seed=12)
+    npe = NPE(
+        "AttnMAF",
+        ensemble_size=1,
+        estimator_kwargs={
+            "seq_len": seq_len,
+            "token_dim": token_dim,
+            "d_model": 8,
+            "n_heads": 2,
+            "enc_blocks": 1,
+            "flow_blocks": 2,
+            "hidden_dims": (10, 10),
+            "attn_type": "softmax",
+        },
+        backend=backend,
+    )
+    npe.fit(prior, th_pr, x_seq, n_epochs=2, batch_size=14, seed=3)
+
+    lp_npe_a = npe.log_prob(th_pr[:4], x_t, attn_bias=bias_a)
+    lp_npe_b = npe.log_prob(th_pr[:4], x_t, attn_bias=bias_b)
+    assert not np.allclose(lp_npe_a, lp_npe_b)
+    assert npe.sample(x_seq[0], n_samples=8, seed=4, attn_bias=bias_a).shape == (8, d)
+    evals, evecs = npe.active_subspace(x_seq[0], n_samples=16, seed=4, attn_bias=bias_a)
+    assert evals.shape == (d,) and evecs.shape == (d, d)
+
+    report = evaluate_calibration(
+        npe,
+        prior,
+        th_pr[:6],
+        x_seq[:6],
+        n_posterior_samples=20,
+        seed=9,
+        attn_bias=bias_a,
+    )
+    assert report.sbc_ranks.shape == (6, d)
+    assert np.all(np.isfinite(report.ks_pvalues))

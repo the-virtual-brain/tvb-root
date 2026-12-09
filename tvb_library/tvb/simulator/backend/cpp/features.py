@@ -44,6 +44,8 @@ vendor": Java/JIDT-backed ``calc_te``/``calc_mi``, ``catch22``, ``hmm_stat``.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 __all__ = [
@@ -468,7 +470,7 @@ def _normalize_spatial_reduction(spatial_reduction) -> str:
     if spatial_reduction is None:
         return "none"
     s = str(spatial_reduction)
-    low = s.lower()
+    low = s.strip().lower()
     if low in ("none", "spatialreduction.none", "0"):
         return "none"
     if low in ("mean", "regionmean", "region_mean", "spatialreduction.mean", "1"):
@@ -869,16 +871,66 @@ EXTENDED_FEATURES = {
 
 ALL_FEATURES = {**FEATURES, **EXTENDED_FEATURES}
 
-_SPECTRAL_FEATURES = frozenset({
+_PY_SPECTRAL_FEATURES = frozenset({
     "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments",
     "welch_psd", "spectral_centroid", "soft_peak_freq",
 })
-_ENSEMBLE_MULTI_FEATURES = frozenset({
+_PY_ENSEMBLE_MULTI_FEATURES = frozenset({
     "fc_summary", "fcd_summary", "kuramoto_sync",
 })
-_PAIR_FEATURES = frozenset({
+_PY_PAIR_FEATURES = frozenset({
     "fc_tril", "fc_fisher_z", "band_coherence",
 })
+_PY_NODE_OR_COH_MULTI_FEATURES = frozenset({
+    "moments", "temporal_moments", "spectrum_stats",
+    "spectrum_moments", "welch_psd", "spectral_coherence",
+})
+
+
+def _get_cpp_ir():
+    try:
+        from . import _cpp
+        return getattr(_cpp, "ir", None)
+    except Exception:
+        return None
+
+
+def _load_feature_groups():
+    ir_mod = _get_cpp_ir()
+    if ir_mod is not None and hasattr(ir_mod, "list_features"):
+        online = [sp for sp in ir_mod.list_features() if sp.supports_online]
+        spectral = frozenset(sp.canonical_name for sp in online if sp.is_welch)
+        ensemble_multi = frozenset(
+            sp.canonical_name
+            for sp in online
+            if sp.is_multi_component and sp.min_space >= 2 and not sp.is_pair_feature
+        )
+        pair = frozenset(
+            sp.canonical_name
+            for sp in online
+            if sp.is_pair_feature and not sp.is_multi_component
+        )
+        node_or_coh_multi = frozenset(
+            sp.canonical_name
+            for sp in online
+            if sp.is_multi_component and (sp.min_space < 2 or sp.is_pair_feature)
+        )
+        return spectral, ensemble_multi, pair, node_or_coh_multi
+    return (
+        _PY_SPECTRAL_FEATURES,
+        _PY_ENSEMBLE_MULTI_FEATURES,
+        _PY_PAIR_FEATURES,
+        _PY_NODE_OR_COH_MULTI_FEATURES,
+    )
+
+
+(
+    _SPECTRAL_FEATURES,
+    _ENSEMBLE_MULTI_FEATURES,
+    _PAIR_FEATURES,
+    _NODE_OR_COH_MULTI_FEATURES,
+) = _load_feature_groups()
+
 _EXTENDED_PARAM_KEYS = frozenset({
     "burn_in_ms", "windows_ms", "peak_threshold", "peak_min_distance_ms",
     "sc_tril", "fcd_win_samples", "fcd_step_samples",
@@ -979,14 +1031,7 @@ def _reshape_nd_feature_out(
     arr = np.asarray(raw_val, dtype=np.float64)
     w_off = 1 if has_windows else 0
     win_sh = arr.shape[:w_off]
-    if k in (
-        "moments",
-        "temporal_moments",
-        "spectrum_stats",
-        "spectrum_moments",
-        "welch_psd",
-        "spectral_coherence",
-    ):
+    if k in _NODE_OR_COH_MULTI_FEATURES:
         n_comp = arr.shape[w_off]
         n_sp_out = arr.shape[w_off + 2]
         n_m = arr.shape[w_off + 3]
@@ -1336,62 +1381,24 @@ def _compute_features_py(ts, features, **params):
 
 
 def _build_cpp_feature_params(params):
-    from . import _cpp
-    from ..feature_schema import (
-        DEFAULT_FCD_STEP_SAMPLES,
-        DEFAULT_FCD_WIN_SAMPLES,
-        DEFAULT_FC_SHRINKAGE,
-        DEFAULT_SOFT_PEAK_TEMP,
-        DEFAULT_WELCH_LOG,
-        DEFAULT_WELCH_NOVERLAP,
-        DEFAULT_WELCH_NPERSEG,
-        normalize_feature_options,
-    )
-
-    ir_mod = getattr(_cpp, "ir", None)
+    ir_mod = _get_cpp_ir()
     fp_cls = getattr(ir_mod, "FeatureParams", None)
-    if fp_cls is None:
+    from_opts = getattr(fp_cls, "from_options", None)
+    if from_opts is None:
         return None
-    opt = normalize_feature_options(params)
-    lo = opt.get("lo", None)
-    hi = opt.get("hi", None)
-    has_band = lo is not None and hi is not None
-    sr = _normalize_spatial_reduction(opt.get("spatial_reduction", None))
-    sr_enum = getattr(ir_mod, "SpatialReduction", None)
-    sr_val = sr
-    if sr_enum is not None:
-        sr_map = {
-            "none": getattr(sr_enum, "None"),
-            "mean": sr_enum.Mean,
-            "mean_std": sr_enum.MeanStd,
-            "roi_subset": sr_enum.RoiSubset,
-        }
-        sr_val = sr_map[sr]
-    return fp_cls(
-        fs=float(_opt_val(opt, "fs", 1.0)),
-        bins=int(_opt_val(opt, "bins", 20)),
-        order=int(_opt_val(opt, "order", 4)),
-        has_band=bool(has_band),
-        lo=0.0 if lo is None else float(lo),
-        hi=0.0 if hi is None else float(hi),
-        burn_in_ms=float(_opt_val(opt, "burn_in_ms", 0.0)),
-        windows_ms=opt.get("windows_ms", None),
-        peak_threshold=float(_opt_val(opt, "peak_threshold", 0.0)),
-        peak_min_distance_ms=float(_opt_val(opt, "peak_min_distance_ms", 10.0)),
-        sc_tril=opt.get("sc_tril", None),
-        fcd_win_samples=int(_opt_val(opt, "fcd_win_samples", DEFAULT_FCD_WIN_SAMPLES)),
-        fcd_step_samples=int(_opt_val(opt, "fcd_step_samples", DEFAULT_FCD_STEP_SAMPLES)),
-        stft_win_samples=int(_opt_val(opt, "stft_win_samples", 64)),
-        stft_hop_samples=int(_opt_val(opt, "stft_hop_samples", 32)),
-        stft_f_max_hz=float(_opt_val(opt, "stft_f_max_hz", 60.0)),
-        fc_shrinkage=float(_opt_val(opt, "fc_shrinkage", DEFAULT_FC_SHRINKAGE)),
-        welch_nperseg=int(_opt_val(opt, "welch_nperseg", DEFAULT_WELCH_NPERSEG)),
-        welch_noverlap=int(_opt_val(opt, "welch_noverlap", DEFAULT_WELCH_NOVERLAP)),
-        welch_log=bool(_opt_val(opt, "welch_log", DEFAULT_WELCH_LOG)),
-        soft_peak_temp=float(_opt_val(opt, "soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP)),
-        spatial_reduction=sr_val,
-        roi_indices=opt.get("roi_indices", None),
-    )
+    opts = params
+    if isinstance(params, Mapping) and isinstance(params.get("spatial_reduction"), str):
+        sr_raw = params["spatial_reduction"]
+        sr_low = sr_raw.strip().lower()
+        if sr_low not in (
+            "", "none", "mean", "region_mean", "regionmean",
+            "mean_std", "region_mean_std", "regionmeanstd",
+            "roi_subset", "roisubset",
+        ):
+            sr_norm = _normalize_spatial_reduction(sr_raw)
+            opts = dict(params)
+            opts["spatial_reduction"] = None if sr_norm == "none" else sr_norm
+    return from_opts(opts)
 
 
 def _try_compute_features_cpp(ts, feat_list, params):

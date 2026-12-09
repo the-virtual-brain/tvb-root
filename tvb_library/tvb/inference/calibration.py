@@ -106,18 +106,20 @@ def sbc_ranks(
     cpp_infer = _get_cpp_infer()
     if (
         cpp_infer is not None
-        and attn_bias is None
         and isinstance(npe, NPE)
         and npe.backend == "cpp"
         and npe._cpp_post is not None
     ):
+        ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+        x_arr = None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64)
         ranks = cpp_infer.sbc_ranks(
             npe._cpp_post,
             np.ascontiguousarray(th, dtype=np.float64),
-            np.ascontiguousarray(x_obs, dtype=np.float64),
+            x_arr,
             n_samp,
             actual_seed,
             int(n_threads),
+            attn_bias=ab,
         )
         return np.asarray(ranks, dtype=np.int64)
 
@@ -257,19 +259,21 @@ def hpd_coverage(
     cpp_infer = _get_cpp_infer()
     if (
         cpp_infer is not None
-        and attn_bias is None
         and isinstance(npe, NPE)
         and npe.backend == "cpp"
         and npe._cpp_post is not None
     ):
+        ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+        x_arr = None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64)
         cov = cpp_infer.hpd_coverage(
             npe._cpp_post,
             np.ascontiguousarray(th, dtype=np.float64),
-            np.ascontiguousarray(x_obs, dtype=np.float64),
+            x_arr,
             np.ascontiguousarray(lvls, dtype=np.float64),
             eff_n_samples,
             actual_seed,
             int(n_threads),
+            attn_bias=ab,
         )
         return np.asarray(cov, dtype=np.float64)
 
@@ -406,6 +410,10 @@ def evaluate_calibration(
     lvls = np.asarray(levels, dtype=np.float64)
     n_cal, dim = th.shape
     n_samp = int(n_posterior_samples)
+    if n_samp <= 0:
+        raise ValueError(f"n_posterior_samples must be positive, got {n_samp}.")
+    if lvls.ndim != 1 or lvls.size == 0 or np.any((lvls <= 0.0) | (lvls >= 1.0)):
+        raise ValueError(f"levels must contain values strictly in (0, 1), got {levels!r}.")
 
     if isinstance(posterior, AmortizedPosterior) and posterior.param_names:
         pnames = list(posterior.param_names)
@@ -414,39 +422,68 @@ def evaluate_calibration(
     else:
         pnames = [f"theta_{d}" for d in range(dim)]
 
-    ranks = sbc_ranks(
-        npe,
-        th,
-        x_cal,
-        n_posterior_samples=n_samp,
-        seed=seed,
-        n_threads=n_threads,
-        attn_bias=attn_bias,
-    )
-    if isinstance(npe, NPE):
-        cal_samples = npe.sample(
-            x_cal, n_samples=n_samp, seed=seed, attn_bias=attn_bias
-        )
-    else:
-        cal_samples = npe.sample(x_cal, n_samples=n_samp, seed=seed)
-
-    cc = central_coverage(ranks, n_samp, lvls)
-    hc = hpd_coverage(
-        npe,
-        th,
-        x_cal,
-        levels=lvls,
-        n_samples=n_samp,
-        seed=seed,
-        n_threads=n_threads,
-        attn_bias=attn_bias,
-    )
-    prior_std = (
+    prior_std = np.broadcast_to(
         np.asarray(eff_prior.std, dtype=np.float64)
         if eff_prior is not None and hasattr(eff_prior, "std")
-        else np.std(th, axis=0, ddof=0)
+        else np.std(th, axis=0, ddof=0),
+        (dim,),
     )
-    sh, zs = shrinkage_zscore(cal_samples, th, prior_std)
+
+    cpp_infer = _get_cpp_infer()
+    if (
+        cpp_infer is not None
+        and hasattr(cpp_infer, "evaluate_calibration_core")
+        and isinstance(npe, NPE)
+        and npe.backend == "cpp"
+        and npe._cpp_post is not None
+    ):
+        ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+        x_arr = None if x_cal is None else np.ascontiguousarray(x_cal, dtype=np.float64)
+        core = cpp_infer.evaluate_calibration_core(
+            npe._cpp_post,
+            np.ascontiguousarray(th, dtype=np.float64),
+            x_arr,
+            levels=np.ascontiguousarray(lvls, dtype=np.float64),
+            n_samples=n_samp,
+            prior_std=np.ascontiguousarray(prior_std, dtype=np.float64),
+            seed=int(seed),
+            n_threads=int(n_threads),
+            attn_bias=ab,
+        )
+        ranks = np.asarray(core["sbc_ranks"], dtype=np.int64)
+        cc = np.asarray(core["central_coverage"], dtype=np.float64)
+        hc = np.asarray(core["hpd_coverage"], dtype=np.float64)
+        sh = np.asarray(core["shrinkage"], dtype=np.float64)
+        zs = np.asarray(core["zscore"], dtype=np.float64)
+    else:
+        ranks = sbc_ranks(
+            npe,
+            th,
+            x_cal,
+            n_posterior_samples=n_samp,
+            seed=seed,
+            n_threads=n_threads,
+            attn_bias=attn_bias,
+        )
+        if isinstance(npe, NPE):
+            cal_samples = npe.sample(
+                x_cal, n_samples=n_samp, seed=seed, attn_bias=attn_bias
+            )
+        else:
+            cal_samples = npe.sample(x_cal, n_samples=n_samp, seed=seed)
+
+        cc = central_coverage(ranks, n_samp, lvls)
+        hc = hpd_coverage(
+            npe,
+            th,
+            x_cal,
+            levels=lvls,
+            n_samples=n_samp,
+            seed=seed,
+            n_threads=n_threads,
+            attn_bias=attn_bias,
+        )
+        sh, zs = shrinkage_zscore(cal_samples, th, prior_std)
     ks_p = ks_uniformity_pvalues(ranks, n_samp)
 
     return PosteriorCalibrationReport(

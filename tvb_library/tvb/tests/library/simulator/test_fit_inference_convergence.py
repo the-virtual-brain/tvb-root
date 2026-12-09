@@ -1741,3 +1741,141 @@ def test_group5_proj_cv_broadcast_tiny_cv_and_extra_targets():
     assert np.any(bank_def_cpp.valid_mask[2:])
     assert bank_def_cpp.features.shape == (12, 6)
     assert np.all(np.isfinite(bank_def_cpp.features[bank_def_cpp.valid_mask]))
+
+
+def test_cpp_feature_registry_and_from_options_parity():
+    """Verify Tier 1a/1b C++ FeatureRegistry, FeatureParams.from_options, list_equations, and InferencePrior parity."""
+    from tvb.inference import features_pipeline as fp_mod
+    from tvb.simulator.backend import feature_schema as fs_mod
+    from tvb.simulator.backend.cpp import CppBackend, ir_adapters
+
+    ir = _cpp.ir
+
+    # 1. 1:1 parity across FeatureSpec schema fields and canonical aliases
+    cpp_specs = {sp.canonical_name: sp for sp in ir.list_features()}
+    py_specs = fs_mod._PY_FEATURE_SPECS
+    assert set(cpp_specs) == set(py_specs)
+    assert len(cpp_specs) == 52
+    for name, py_sp in py_specs.items():
+        c_sp = cpp_specs[name]
+        assert bool(c_sp.supports_pipeline) == bool(py_sp.supports_pipeline)
+        assert bool(c_sp.supports_fit_target) == bool(py_sp.supports_fit_target)
+        assert bool(c_sp.is_differentiable) == bool(py_sp.is_differentiable)
+        assert int(c_sp.min_space) == int(py_sp.min_space)
+        assert c_sp.differentiable_alternative == py_sp.differentiable_alternative
+        assert c_sp.name == c_sp.canonical_name
+
+    assert dict(ir.feature_aliases()) == dict(fs_mod._PY_CANONICAL_ALIASES)
+    assert set(fs_mod._PY_CANONICAL_ALIASES) == {
+        "mean_abs_dev",
+        "kuramoto",
+        "coherence",
+        "fc_corrcoef_tril",
+    }
+
+    # Check derived Python registries stay exact
+    expected_online = frozenset(
+        sp.canonical_name for sp in cpp_specs.values() if sp.supports_online
+    )
+    assert CppBackend._ONLINE_FEATURE_NAMES == expected_online
+    assert len(expected_online) == 44
+    assert ir_adapters._WELCH_FEATURES == frozenset(
+        sp.canonical_name
+        for sp in cpp_specs.values()
+        if sp.supports_online and (sp.is_welch or sp.is_coherence)
+    )
+    assert ir_adapters._FS_DEPENDENT_FEATURES == frozenset(
+        sp.canonical_name
+        for sp in cpp_specs.values()
+        if sp.supports_online and sp.scales_with_fs
+    )
+    assert fp_mod._SCALAR_FEATURES == fp_mod._PY_SCALAR_FEATURES
+
+    # Welch window C++ <-> Python parity
+    for n_time in (1, 16, 128, 256, 1000):
+        for nperseg in (32, 256, 512):
+            for noverlap in (-1, 0, 15, 300):
+                assert ir.resolve_welch_window(
+                    n_time, nperseg, noverlap
+                ) == fs_mod._py_resolve_welch_window(n_time, nperseg, noverlap)
+
+    # 2. FeatureParams.from_options parity & validation
+    fp_def = ir.FeatureParams.from_options()
+    assert fp_def.fc_shrinkage == pytest.approx(DEFAULT_FC_SHRINKAGE)
+    assert fp_def.welch_nperseg == fs_mod.DEFAULT_WELCH_NPERSEG
+    assert fp_def.welch_noverlap == fs_mod.DEFAULT_WELCH_NOVERLAP
+    assert fp_def.welch_log is fs_mod.DEFAULT_WELCH_LOG
+    assert fp_def.soft_peak_temp == pytest.approx(fs_mod.DEFAULT_SOFT_PEAK_TEMP)
+
+    fp_alias = ir.FeatureParams.from_options(
+        {
+            "band": (8.0, 12.0),
+            "shrinkage": 0.12,
+            "nperseg": 128,
+            "noverlap": 64,
+            "log_psd": True,
+            "temp": 0.25,
+            "window_len": 40,
+            "window_step": 10,
+            "fs": 500.0,
+        },
+        features=["band_power"],
+    )
+    assert fp_alias.has_band is True
+    assert fp_alias.lo == pytest.approx(8.0)
+    assert fp_alias.hi == pytest.approx(12.0)
+    assert fp_alias.fc_shrinkage == pytest.approx(0.12)
+    assert fp_alias.welch_nperseg == 128
+    assert fp_alias.welch_noverlap == 64
+    assert fp_alias.welch_log is True
+    assert fp_alias.soft_peak_temp == pytest.approx(0.25)
+    assert fp_alias.fcd_win_samples == 40
+    assert fp_alias.fcd_step_samples == 10
+    assert fp_alias.fs == pytest.approx(500.0)
+
+    # Surrogates does not map `temp` -> `soft_peak_temp`
+    fp_surr = ir.FeatureParams.from_options(
+        {"feature": "surrogates", "temp": 2.0, "soft_peak_temp": 0.35},
+        features=["surrogates"],
+    )
+    assert fp_surr.soft_peak_temp == pytest.approx(0.35)
+
+    # Conflicts & validation errors
+    with pytest.raises(ValueError, match="Conflicting feature options"):
+        ir.FeatureParams.from_options({"fc_shrinkage": 0.05, "shrinkage": 0.2})
+    with pytest.raises(ValueError, match="Conflicting feature options"):
+        ir.FeatureParams.from_options({"welch_nperseg": 128, "nperseg": 256})
+    with pytest.raises(ValueError, match="fs must be finite and > 0"):
+        ir.FeatureParams.from_options({"fs": 0.0}, features=["welch_psd"])
+    with pytest.raises(TypeError):
+        ir.FeatureParams.from_options("invalid")
+
+    # 3. list_equations() & Balloon-Windkessel nominal defaults
+    eq_list = ir.list_equations()
+    assert len(eq_list) == 17
+    assert len(ir_adapters._EQUATION_PARAM_TABLE) == 17
+    for eq in eq_list:
+        nm, pnames, pdefs = ir_adapters._EQUATION_PARAM_TABLE[eq.name]
+        assert nm == eq.name
+        assert pnames == tuple(eq.param_names)
+        assert pdefs == tuple(eq.param_defaults)
+    assert dict(ir_adapters._BW_PARAM_DEFAULTS) == dict(
+        _cpp.balloon_windkessel_nominal_params()
+    )
+
+    # 4. InferencePrior C++ physical_nll_and_grad parity across transforms vs FD
+    priors_to_check = [
+        ("identity", TruncatedNormal(0.4, 0.3, -1.0, 2.0, name="g", transform="identity"), 0.55),
+        ("exp", Normal(-0.5, 0.6, name="g", transform="exp"), 0.72),
+        ("softplus", BoxUniform([-1.5], [1.5], names=["g"], transforms=["softplus"]), 0.85),
+    ]
+    eps = 1e-6
+    for _tk, marg, x0 in priors_to_check:
+        ip = InferencePrior(param="g", marginal=marg, weight=1.7)
+        assert ip._cpp_spec is not None
+        nll, grad, _ = ip.nll_and_grad(np.array([x0], dtype=np.float64))
+        nll_p, _, _ = ip.nll_and_grad(np.array([x0 + eps], dtype=np.float64))
+        nll_m, _, _ = ip.nll_and_grad(np.array([x0 - eps], dtype=np.float64))
+        fd = (nll_p - nll_m) / (2.0 * eps)
+        np.testing.assert_allclose(grad[0], fd, rtol=1e-6, atol=1e-7)
+        assert np.isfinite(nll)
