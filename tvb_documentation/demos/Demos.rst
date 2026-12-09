@@ -157,6 +157,7 @@ examples.
 .. _Forward-Mode Model Jacobians and Optional JAX Bridge: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_model_jacobians_and_jax_bridge.ipynb
 .. _Multi-Start Global Basin Search from SIMD Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
 .. _Classic Simulator Evoked Stimulus and Excitability Gradient Fit: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_classic_evoked_and_heterogeneity.ipynb
+.. _Hybrid SBI Global Exploration and Gradient MAP Refinement: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sbi_global_to_local_refinement.ipynb
 .. _SBI Evoked Montbrio Ridge Breaking: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_montbrio_evoked.ipynb
 .. _SBI Jansen-Rit CDE Comparison: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_jansen_rit_cde_comparison.ipynb
 .. _SBI Mosaic Whole-Brain BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_mosaic_whole_brain_bold.ipynb
@@ -547,6 +548,14 @@ Parameter Fitting and Autodiff
       :target: `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
 
       `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
+
+
+.. figure:: figures/fit_sbi_global_to_local_refinement.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Hybrid SBI Global Exploration and Gradient MAP Refinement`_
+
+      `Hybrid SBI Global Exploration and Gradient MAP Refinement`_
 
 
 Simulation-Based Inference

@@ -14,6 +14,7 @@ import numpy as np
 from ._ext import HAS_CPP, _cpp
 from tvb.simulator.backend.cpp.ir_adapters import _BW_PARAM_DEFAULTS, _IR_CFUN_ATTR_TO_IDX
 from tvb.simulator.backend.mosaic_common import _NAMED_PARAM_ALIASES
+from tvb.simulator.backend.params_catalog import ParamsCatalog
 
 _ir = _cpp.ir
 _fit = _cpp.fit
@@ -311,6 +312,17 @@ def _coerce_theta_with_bijector(
     return init_theta
 
 
+def _resolve_cv_min(fp: "FitParameter", cv0: float, default_cv_min: float) -> float:
+    """Determine minimum conduction speed bound for delay buffer sizing."""
+    if fp.cv_min is not None:
+        return float(fp.cv_min)
+    if fp.bounds is not None and fp.bounds[0] > 0:
+        return float(fp.bounds[0])
+    if isinstance(fp.bijector, (SigmoidBox, Softplus, SoftplusSigma)) and fp.bijector.lo > 0:
+        return float(fp.bijector.lo)
+    return float(min(default_cv_min, 0.25 * cv0))
+
+
 def _sanitize_gain_base(ms: Any, compiled_plan: Optional[Any], mi: int) -> np.ndarray:
     n_sens = int(ms.n_sensors)
     if compiled_plan is not None:
@@ -529,14 +541,14 @@ class ParamLayout:
         self.horseshoe_aux_specs: List[Tuple[str, Any, _ResolvedSlot]] = []
         for pr_obj in priors:
             if getattr(pr_obj, "mode", None) == "joint" and hasattr(pr_obj, "aux_dim"):
-                if pr_obj.param not in self.slot_by_path:
+                tgt_slot = self.find_slot(pr_obj.param)
+                if tgt_slot is None:
                     raise ValueError(
                         f"Prior target param {pr_obj.param!r} not found in FitProblem params"
                     )
-                tgt_slot = self.slot_by_path[pr_obj.param]
                 t_dim = tgt_slot.z_stop - tgt_slot.z_start
                 a_dim = int(pr_obj.aux_dim(t_dim))
-                aux_path = f"__hs_aux__.{pr_obj.param}"
+                aux_path = f"__hs_aux__.{tgt_slot.spec.path}"
                 if aux_path in self.slot_by_path:
                     raise ValueError(
                         f"Duplicate RegularizedHorseshoePrior on param {pr_obj.param!r}"
@@ -818,12 +830,7 @@ class ParamLayout:
                 for pi_t in target_pis:
                     pr_t = projs_list[pi_t]
                     pr_t.delay_interp = _ir.DelayInterp.CubicHermite
-                    if fp.cv_min is not None:
-                        pr_t.cv_min = float(fp.cv_min)
-                    elif fp.bounds is not None and fp.bounds[0] > 0:
-                        pr_t.cv_min = float(fp.bounds[0])
-                    else:
-                        pr_t.cv_min = float(min(default_cv_min, 0.25 * cv0))
+                    pr_t.cv_min = _resolve_cv_min(fp, cv0, default_cv_min)
                     projs_list[pi_t] = pr_t
                 self.net_spec.projections = projs_list
             return _ResolvedSlot(
@@ -868,13 +875,32 @@ class ParamLayout:
                     f"specify '<proj>.{alias_attr}' explicitly."
                 )
             else:
-                raise ValueError(
-                    f"No projection coupling supports {path!r} (attribute {alias_attr!r})."
+                sn0 = self.net_spec.subnets[0] if len(self.net_spec.subnets) == 1 else None
+                minfo0 = (
+                    (
+                        _ir.find_model_by_id(sn0.model_id)
+                        if sn0.model_id >= 0
+                        else _ir.find_model_by_name(sn0.model_name)
+                    )
+                    if (sn0 is not None and sn0.name == "classic")
+                    else None
                 )
+                if minfo0 is not None and path in list(minfo0.parm_names):
+                    path_eff = f"classic.{path}"
+                else:
+                    raise ValueError(
+                        f"No projection coupling supports {path!r} (attribute {alias_attr!r})."
+                    )
         elif path.startswith("model.") and len(self.net_spec.subnets) == 1:
             path_eff = f"{self.net_spec.subnets[0].name}.{path[6:]}"
         elif path.startswith("coupling.") and len(self.net_spec.projections) == 1:
             path_eff = f"{self.net_spec.projections[0].name}.{path[9:]}"
+        elif (
+            "." not in path
+            and len(self.net_spec.subnets) == 1
+            and self.net_spec.subnets[0].name == "classic"
+        ):
+            path_eff = f"classic.{path}"
         else:
             path_eff = path
 
@@ -1066,12 +1092,7 @@ class ParamLayout:
                 cv0 = float(pr.cv) if pr.cv > 0 else 1.0
                 if mutate_net_spec:
                     pr.delay_interp = _ir.DelayInterp.CubicHermite
-                    if fp.cv_min is not None:
-                        pr.cv_min = float(fp.cv_min)
-                    elif fp.bounds is not None and fp.bounds[0] > 0:
-                        pr.cv_min = float(fp.bounds[0])
-                    else:
-                        pr.cv_min = float(min(default_cv_min, 0.25 * cv0))
+                    pr.cv_min = _resolve_cv_min(fp, cv0, default_cv_min)
                     projs_list = list(self.net_spec.projections)
                     projs_list[pi] = pr
                     self.net_spec.projections = projs_list
@@ -1193,6 +1214,41 @@ class ParamLayout:
             return (sl.kind, sl.index, sl.sub_idx, sl.node_idx)
         except ValueError:
             return None
+
+    def find_slot(self, key: str) -> Optional[_ResolvedSlot]:
+        """Look up a non-auxiliary slot matching *key* directly or via canonical alias."""
+        k_str = str(key)
+        if k_str in self.slot_by_path:
+            sl = self.slot_by_path[k_str]
+            if sl.kind != "horseshoe_aux":
+                return sl
+        if k_str in ("cv", "conduction_speed"):
+            cands = [s for s in self.slots if s.kind == "proj_cv"]
+            if not cands:
+                return None
+            if len(cands) == 1:
+                return cands[0]
+            bcast = [s for s in cands if s.spec.path in ("cv", "conduction_speed")]
+            if len(bcast) == 1:
+                return bcast[0]
+            raise ValueError(
+                f"Ambiguous parameter {k_str!r} across multiple projection cv slots "
+                f"{[s.spec.path for s in cands]}; specify '<proj>.cv' explicitly."
+            )
+        canon = self.resolve_key_canon(k_str)
+        if canon is None:
+            return None
+        ckind, cidx, csub, cnode = canon
+        for s in self.slots:
+            if s.kind == "horseshoe_aux":
+                continue
+            if ckind == "proj_cv" and s.kind == "proj_cv":
+                if cidx in (s.proj_indices or (s.index,)):
+                    return s
+                continue
+            if (s.kind, s.index, s.sub_idx) == (ckind, cidx, csub) and s.node_idx == cnode:
+                return s
+        return None
 
     def z_from_param_values(
         self,
@@ -1600,15 +1656,8 @@ class ParamLayout:
         return out
 
 
-class FitParamsCatalog(dict):
-    """Dict of differentiable parameter paths with structured, annotated pretty-printing.
-
-    Subclasses :class:`dict` so ``catalog['model']``, key membership, and dict
-    unpacking continue to yield plain parameter-path lists, while ``str(catalog)``,
-    ``print(catalog)``, ``catalog.pretty()``, and Jupyter cell display render a
-    grouped catalog with parenthetical notes (e.g. ``CubicHermite delays``,
-    ``sparse CSR edges``, ``derived recompute``, or ``FitProblem only``).
-    """
+class FitParamsCatalog(ParamsCatalog):
+    """Structured parameter catalog for ``tvb.simulator.fit`` (alias of :class:`ParamsCatalog`)."""
 
     def __init__(
         self,
@@ -1618,51 +1667,12 @@ class FitParamsCatalog(dict):
         section_notes: Optional[Mapping[str, str]] = None,
         title: str = "Available fit parameters",
     ):
-        super().__init__({str(k): list(v) for k, v in data.items()})
-        self._annotations: Dict[str, str] = dict(annotations or {})
-        self._section_notes: Dict[str, str] = dict(section_notes or {})
-        self._title: str = str(title)
-
-    def pretty(self, *, width: int = 88, annotate: bool = True) -> str:
-        """Render a multi-line human-readable parameter catalog."""
-        label_w = 15
-        indent = " " * (2 + label_w + 1)
-        lines: List[str] = [f"{self._title}:"]
-        max_w = max(40, int(width))
-
-        for cat, paths in self.items():
-            sec_note = self._section_notes.get(cat, "") if annotate else ""
-            if not paths:
-                empty_msg = sec_note if sec_note else "(none)"
-                lines.append(f"  {cat:<{label_w}} {empty_msg}")
-                continue
-
-            tokens: List[str] = []
-            for p in paths:
-                ann = self._annotations.get(p) if annotate else None
-                tokens.append(f"{p} ({ann})" if ann else p)
-
-            cur = f"  {cat:<{label_w}} "
-            for idx, tok in enumerate(tokens):
-                sep = "," if idx < len(tokens) - 1 else ""
-                item = tok + sep
-                if idx == 0:
-                    cur += item
-                elif len(cur) + 1 + len(item) <= max_w:
-                    cur += " " + item
-                else:
-                    lines.append(cur)
-                    cur = indent + item
-            lines.append(cur)
-            if sec_note:
-                lines.append(f"{indent}{sec_note}")
-        return "\n".join(lines)
-
-    def __str__(self) -> str:
-        return self.pretty()
-
-    def _repr_pretty_(self, p, cycle: bool) -> None:
-        p.text("{...}" if cycle else self.pretty())
+        super().__init__(
+            data,
+            annotations=annotations,
+            section_notes=section_notes,
+            title=title,
+        )
 
 
 def available_fit_params(

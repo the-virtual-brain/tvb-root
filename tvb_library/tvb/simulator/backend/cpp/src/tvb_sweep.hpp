@@ -672,6 +672,7 @@ inline bool is_tier1_feature(const std::string &name) {
 inline bool is_tier2_feature(const std::string &name) {
   return tvb::detail::is_order_feature(name) ||
          tvb::detail::is_welch_feature(name) ||
+         tvb::detail::is_coherence_feature(name) ||
          tvb::detail::is_tier2_sbi_feature(name);
 }
 
@@ -680,9 +681,7 @@ inline bool is_known_feature(const std::string &name) {
 }
 
 inline bool is_multi_component_feature(const std::string &name) {
-  return name == "moments" || name == "spectrum_stats" ||
-         name == "spectrum_moments" || name == "fc_summary" ||
-         name == "fcd_summary" || name == "kuramoto_sync";
+  return tvb::detail::is_multi_component_feature(name);
 }
 
 inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
@@ -762,6 +761,7 @@ struct SweepPrecomputed {
   std::vector<int> feature_monitor_indices;
   std::vector<std::vector<size_t>> mon_to_feat_slots;
   std::vector<int> feat_mon_n_freq;
+  std::vector<int> feat_mon_n_welch_sel;
   std::vector<int> feat_mon_n_space_eff;
   std::vector<std::pair<int, int>> feat_mon_stft_shapes;
   std::vector<int> feat_mon_stft_n_f_tok;
@@ -778,6 +778,8 @@ struct SweepPrecomputed {
   bool has_order = false;
   bool needs_tier2 = false;
   bool has_welch = false;
+  bool has_welch_psd = false;
+  bool has_coh = false;
   bool has_psd_raw = false;
   bool has_stft = false;
   int max_t1_components = 1;
@@ -3610,7 +3612,8 @@ class SweepWorkerState {
               if (win_elems > 0u) {
                 cov_accums_[slot][wi].finalize_lane_into(
                     fo.name, l, fo.data.data() + row * row_elems + wi * win_elems,
-                    cfg_.feature_params.sc_tril);
+                    cfg_.feature_params.sc_tril,
+                    cfg_.feature_params.fc_shrinkage);
               }
             }
           }
@@ -4224,6 +4227,11 @@ class SweepRunner {
     h.update_i32(static_cast<int32_t>(cfg_.feature_params.stft_win_samples));
     h.update_i32(static_cast<int32_t>(cfg_.feature_params.stft_hop_samples));
     h.update_f64(cfg_.feature_params.stft_f_max_hz);
+    h.update_f64(cfg_.feature_params.fc_shrinkage);
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.welch_nperseg));
+    h.update_i32(static_cast<int32_t>(cfg_.feature_params.welch_noverlap));
+    h.update_u32(cfg_.feature_params.welch_log ? 1u : 0u);
+    h.update_f64(cfg_.feature_params.soft_peak_temp);
     h.update_i32(static_cast<int32_t>(cfg_.feature_params.spatial_reduction));
     h.update_u64(static_cast<uint64_t>(cfg_.feature_params.roi_indices.size()));
     for (int32_t ridx : cfg_.feature_params.roi_indices) h.update_i32(ridx);
@@ -4732,10 +4740,16 @@ class SweepRunner {
             slot_temp = sweep_detail::checked_add(
                 slot_temp, ord_b, "SweepRunner: budget slot_temp");
           }
-          if (pre_.has_welch && ns_batch > 0u && n_emit > 0u) {
+          if (pre_.has_welch_psd && ns_batch > 0u && n_emit > 0u) {
             const size_t nf =
                 static_cast<size_t>(std::max(0, pre_.feat_mon_n_freq[slot]));
-            const size_t psd_copies = pre_.has_psd_raw ? size_t{2u} : size_t{1u};
+            const size_t n_sel = static_cast<size_t>(
+                std::max(0, pre_.feat_mon_n_welch_sel[slot]));
+            const size_t psd_copies =
+                pre_.has_psd_raw ? sweep_detail::checked_add(
+                                       size_t{1u}, n_win,
+                                       "SweepRunner: budget psd_raw copies")
+                                 : size_t{1u};
             const size_t psd_b = sweep_detail::checked_add(
                 detail::checked_mul(
                     detail::checked_mul(
@@ -4746,8 +4760,19 @@ class SweepRunner {
                 ns_batch, "SweepRunner: budget welch nf");
             slot_temp = sweep_detail::checked_add(
                 slot_temp, psd_b, "SweepRunner: budget slot_temp");
-            for (const std::string &fn : cfg_.feature_names) {
-              if (fn == "spectrum_moments") {
+            for (const std::string &fn : pre_.unique_feature_names) {
+              if (fn == "welch_psd") {
+                const size_t wpsd_b = detail::checked_mul(
+                    n_win,
+                    detail::checked_mul(
+                        detail::checked_mul(n_sel, ns_batch,
+                                            "SweepRunner: budget welch_psd outs"),
+                        sizeof(double),
+                        "SweepRunner: budget welch_psd outs bytes"),
+                    "SweepRunner: budget welch_psd outs win");
+                slot_temp = sweep_detail::checked_add(
+                    slot_temp, wpsd_b, "SweepRunner: budget slot_temp welch_psd");
+              } else if (fn == "spectrum_moments") {
                 const size_t sm_comp =
                     static_cast<size_t>(cfg_.feature_params.order) + 1u;
                 const size_t sm_b = detail::checked_mul(
@@ -4757,9 +4782,68 @@ class SweepRunner {
                     "SweepRunner: budget spectrum_moments bytes");
                 slot_temp = sweep_detail::checked_add(
                     slot_temp, sm_b, "SweepRunner: budget slot_temp sm");
-                break;
               }
             }
+          }
+          if (pre_.has_coh && n_sp_eff >= 2 && ns_batch > 0u && n_emit > 0u) {
+            const size_t np_eff =
+                detail::checked_mul(static_cast<size_t>(n_sp_eff),
+                                    static_cast<size_t>(n_sp_eff - 1),
+                                    "SweepRunner: budget coh np_eff") /
+                2u;
+            const size_t ng = detail::checked_mul(
+                static_cast<size_t>(fm.n_voi),
+                static_cast<size_t>(fm.n_out_modes),
+                "SweepRunner: budget coh ng");
+            const size_t n_sel = static_cast<size_t>(
+                std::max(0, pre_.feat_mon_n_welch_sel[slot]));
+            const size_t coh_traces = detail::checked_mul(
+                static_cast<size_t>(n_sp_eff), n_emit,
+                "SweepRunner: budget coh traces");
+            const size_t coh_pair_sel = detail::checked_mul(
+                np_eff, n_sel, "SweepRunner: budget coh pair*sel");
+            const size_t coh_grp = detail::checked_mul(
+                ng, coh_pair_sel, "SweepRunner: budget coh all_coh_grp");
+            // Streaming per-segment buffers in compute_welch_coherence_group:
+            // seg_re + seg_im + pxx (3 * n_sp_eff * n_sel) + pxy_re + pxy_im (2 * np_eff * n_sel).
+            const size_t coh_stream = sweep_detail::checked_add(
+                detail::checked_mul(
+                    size_t{3u},
+                    detail::checked_mul(static_cast<size_t>(n_sp_eff), n_sel,
+                                        "SweepRunner: budget coh sp*sel"),
+                    "SweepRunner: budget coh seg+pxx"),
+                detail::checked_mul(size_t{2u}, coh_pair_sel,
+                                    "SweepRunner: budget coh pxy_re+im"),
+                "SweepRunner: budget coh stream");
+            size_t coh_outs = 0u;
+            for (const std::string &fn : pre_.unique_feature_names) {
+              if (fn == "spectral_coherence") {
+                coh_outs = sweep_detail::checked_add(
+                    coh_outs,
+                    detail::checked_mul(n_win, coh_grp,
+                                        "SweepRunner: budget spectral_coherence outs"),
+                    "SweepRunner: budget coh outs");
+              } else if (fn == "band_coherence") {
+                coh_outs = sweep_detail::checked_add(
+                    coh_outs,
+                    detail::checked_mul(
+                        n_win,
+                        detail::checked_mul(ng, np_eff,
+                                            "SweepRunner: budget band_coherence ng*np"),
+                        "SweepRunner: budget band_coherence outs"),
+                    "SweepRunner: budget coh outs");
+              }
+            }
+            const size_t coh_elems = sweep_detail::checked_add(
+                sweep_detail::checked_add(coh_traces, coh_grp,
+                                          "SweepRunner: budget coh sum1"),
+                sweep_detail::checked_add(coh_stream, coh_outs,
+                                          "SweepRunner: budget coh sum2"),
+                "SweepRunner: budget coh total");
+            const size_t coh_b = detail::checked_mul(
+                coh_elems, sizeof(double), "SweepRunner: budget coh bytes");
+            slot_temp = sweep_detail::checked_add(
+                slot_temp, coh_b, "SweepRunner: budget slot_temp coh");
           }
           if (pre_.has_stft && ns_batch > 0u && n_emit > 0u) {
             const auto &sh = pre_.feat_mon_stft_shapes[slot];
@@ -5242,6 +5326,7 @@ class SweepRunner {
     pre_.unique_feature_names.clear();
     pre_.feature_monitor_indices.clear();
     pre_.feat_mon_n_freq.clear();
+    pre_.feat_mon_n_welch_sel.clear();
     pre_.feat_mon_n_space_eff.clear();
     pre_.feat_mon_stft_shapes.clear();
     pre_.feat_mon_stft_n_f_tok.clear();
@@ -5258,6 +5343,8 @@ class SweepRunner {
     pre_.has_order = false;
     pre_.needs_tier2 = false;
     pre_.has_welch = false;
+    pre_.has_welch_psd = false;
+    pre_.has_coh = false;
     pre_.has_psd_raw = false;
     pre_.has_stft = false;
     pre_.max_t1_components = 1;
@@ -5334,8 +5421,8 @@ class SweepRunner {
         if (tvb::OnlineFeatureAccum<1>::is_online_feature(fn)) {
           pre_.has_t1_stats = true;
           pre_.has_tier1 = true;
-          const int nc =
-              (fn == "moments") ? (cfg_.feature_params.order + 1) : 1;
+          const int nc = tvb::OnlineFeatureAccum<1>::feature_components(
+              fn, cfg_.feature_params.order);
           if (nc > pre_.max_t1_components) pre_.max_t1_components = nc;
         }
         if (tvb::detail::is_peak_feature(fn)) {
@@ -5352,13 +5439,20 @@ class SweepRunner {
         if (tvb::detail::is_order_feature(fn)) {
           pre_.has_order = true;
         }
-        if (tvb::detail::is_welch_feature(fn)) {
+        if (tvb::detail::is_welch_feature(fn) ||
+            tvb::detail::is_coherence_feature(fn)) {
           if (!std::isfinite(cfg_.feature_params.fs) ||
               cfg_.feature_params.fs <= 0.0) {
             throw std::invalid_argument(
                 "SweepRunner: spectral features require finite fs > 0");
           }
           pre_.has_welch = true;
+          if (tvb::detail::is_welch_feature(fn)) {
+            pre_.has_welch_psd = true;
+          }
+          if (tvb::detail::is_coherence_feature(fn)) {
+            pre_.has_coh = true;
+          }
         }
         if (fn == "psd_raw") {
           pre_.has_psd_raw = true;
@@ -5389,6 +5483,7 @@ class SweepRunner {
 
       const size_t n_fslots = pre_.feature_monitor_indices.size();
       pre_.feat_mon_n_freq.assign(n_fslots, 0);
+      pre_.feat_mon_n_welch_sel.assign(n_fslots, 0);
       pre_.feat_mon_n_space_eff.assign(n_fslots, 0);
       pre_.feat_mon_stft_shapes.assign(n_fslots, {0, 0});
       pre_.feat_mon_stft_n_f_tok.assign(n_fslots, 0);
@@ -5433,19 +5528,29 @@ class SweepRunner {
 
         if (pre_.has_welch) {
           int max_nf = 0;
+          int max_nsel = 0;
           std::vector<double> freqs_w;
           for (int wi = 0; wi < pre_.n_windows; ++wi) {
             const int T_w = win_counts[static_cast<size_t>(wi)];
             if (T_w > 0) {
               tvb::detail::WelchPlan wp;
-              wp.init(T_w, cfg_.feature_params.fs);
+              wp.init(T_w, cfg_.feature_params.fs,
+                      cfg_.feature_params.welch_nperseg,
+                      cfg_.feature_params.welch_noverlap);
               if (wp.n_freq > max_nf) {
                 max_nf = wp.n_freq;
-                freqs_w = std::move(wp.freqs);
+                freqs_w = wp.freqs;
+              }
+              const auto sel = wp.selected_freq_indices(
+                  cfg_.feature_params.has_band, cfg_.feature_params.lo,
+                  cfg_.feature_params.hi);
+              if (static_cast<int>(sel.size()) > max_nsel) {
+                max_nsel = static_cast<int>(sel.size());
               }
             }
           }
           pre_.feat_mon_n_freq[slot] = max_nf;
+          pre_.feat_mon_n_welch_sel[slot] = max_nsel;
           planned_mon_freqs[slot] = std::move(freqs_w);
         }
 
@@ -5558,15 +5663,16 @@ class SweepRunner {
           throw std::overflow_error(
               "SweepRunner: n_pairs_eff exceeds INT_MAX");
         }
-        const int n_pairs_eff = static_cast<int>(n_pairs_sz);
         const size_t n_series_eff = detail::checked_mul(
             detail::checked_mul(static_cast<size_t>(fm.n_voi),
                                 static_cast<size_t>(n_sp_eff),
                                 "SweepRunner: feat n_series_eff"),
             static_cast<size_t>(fm.n_out_modes),
             "SweepRunner: feat n_series_eff");
-        const size_t ng = static_cast<size_t>(fm.n_voi) *
-                          static_cast<size_t>(fm.n_out_modes);
+        const size_t ng = detail::checked_mul(
+            static_cast<size_t>(fm.n_voi),
+            static_cast<size_t>(fm.n_out_modes),
+            "SweepRunner: feat ng");
 
         auto &slot_feats = result_.monitor_features[slot];
         slot_feats.resize(pre_.unique_feature_names.size());
@@ -5579,64 +5685,23 @@ class SweepRunner {
           fo.n_modes = fm.n_out_modes;
           fo.n_windows = pre_.n_windows;
           fo.has_windows = pre_.has_windows;
-          fo.is_psd_raw = (fn == "psd_raw");
-          fo.is_stft_tokens = (fn == "stft_tokens");
-          fo.is_multi_component = sweep_detail::is_multi_component_feature(fn);
-
-          size_t per_win = 0u;
-          if (fo.is_psd_raw) {
-            fo.n_space = n_sp_eff;
-            fo.n_components = 1;
-            fo.n_freq = pre_.feat_mon_n_freq[slot];
-            per_win = detail::checked_mul(n_series_eff,
-                                          static_cast<size_t>(fo.n_freq),
-                                          "SweepRunner: psd_raw win elems");
-          } else if (fo.is_stft_tokens) {
-            fo.n_space = n_sp_eff;
-            fo.n_components = 1;
-            fo.n_freq = pre_.feat_mon_stft_n_f_tok[slot];
-            fo.n_tokens = pre_.feat_mon_stft_shapes[slot].first;
-            fo.d_tok = pre_.feat_mon_stft_shapes[slot].second;
-            per_win = detail::checked_mul(static_cast<size_t>(fo.n_tokens),
-                                          static_cast<size_t>(fo.d_tok),
-                                          "SweepRunner: stft win elems");
-          } else if (fn == "fc_tril" || fn == "fc_fisher_z") {
-            fo.n_space = n_pairs_eff;
-            fo.n_components = 1;
-            fo.n_freq = 0;
-            per_win = detail::checked_mul(ng, static_cast<size_t>(n_pairs_eff),
-                                          "SweepRunner: fc_tril win elems");
-          } else if (fn == "fc_sc_corr") {
-            fo.n_space = 1;
-            fo.n_components = 1;
-            fo.n_freq = 0;
-            per_win = ng;
-          } else if (fn == "fc_summary" || fn == "fcd_summary") {
-            fo.n_space = 1;
-            fo.n_components = 5;
-            fo.n_freq = 0;
-            per_win = detail::checked_mul(size_t{5u}, ng,
-                                          "SweepRunner: fc_summary win elems");
-          } else if (fn == "kuramoto_sync") {
-            fo.n_space = 1;
-            fo.n_components = 2;
-            fo.n_freq = 0;
-            per_win = detail::checked_mul(size_t{2u}, ng,
-                                          "SweepRunner: kuramoto win elems");
-          } else if (fo.is_multi_component) {
-            fo.n_space = n_sp_eff;
-            fo.n_components =
-                (fn == "spectrum_stats") ? 3 : (cfg_.feature_params.order + 1);
-            fo.n_freq = 0;
-            per_win = detail::checked_mul(static_cast<size_t>(fo.n_components),
-                                          n_series_eff,
-                                          "SweepRunner: multi-comp win elems");
-          } else {
-            fo.n_space = n_sp_eff;
-            fo.n_components = 1;
-            fo.n_freq = 0;
-            per_win = n_series_eff;
-          }
+          const tvb::detail::FeatureLayout fl =
+              tvb::detail::resolve_feature_layout(
+                  fn, cfg_.feature_params.order, n_sp_eff, n_pairs_sz,
+                  n_series_eff, ng, pre_.feat_mon_n_freq[slot],
+                  pre_.feat_mon_n_welch_sel[slot],
+                  pre_.feat_mon_stft_n_f_tok[slot],
+                  pre_.feat_mon_stft_shapes[slot].first,
+                  pre_.feat_mon_stft_shapes[slot].second);
+          fo.is_psd_raw = fl.is_psd_raw;
+          fo.is_stft_tokens = fl.is_stft_tokens;
+          fo.is_multi_component = fl.is_multi_component;
+          fo.n_space = fl.n_space_out;
+          fo.n_components = fl.n_components;
+          fo.n_freq = fl.n_freq;
+          fo.n_tokens = fl.n_tokens;
+          fo.d_tok = fl.d_tok;
+          const size_t per_win = fl.per_win;
           const size_t total = detail::checked_mul(
               detail::checked_mul(static_cast<size_t>(cfg_.n_sweep), n_win,
                                   "SweepRunner: feat n_sweep*n_win"),

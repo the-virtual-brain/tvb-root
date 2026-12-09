@@ -1317,17 +1317,39 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
 
   // Monte Carlo prior sampler bindings
   nb::class_<McOverrideTarget>(inf_m, "McOverrideTarget")
-      .def(nb::init<>())
-      .def(nb::init<tvb::ir::OverrideTarget, int32_t, int32_t, int32_t,
-                    int32_t>(),
-           nb::arg("target") = tvb::ir::OverrideTarget::SubnetParam,
-           nb::arg("target_idx") = 0, nb::arg("param_idx") = -1,
-           nb::arg("node_idx") = -1, nb::arg("stim_idx") = -1)
+      .def(
+          "__init__",
+          [](McOverrideTarget *self, tvb::ir::OverrideTarget target,
+             int32_t target_idx, int32_t param_idx, int32_t node_idx,
+             int32_t stim_idx, nb::object extra_target_indices) {
+            McOverrideTarget tmp;
+            tmp.target = target;
+            tmp.target_idx = target_idx;
+            tmp.param_idx = param_idx;
+            tmp.node_idx = node_idx;
+            tmp.stim_idx = stim_idx;
+            if (!extra_target_indices.is_none()) {
+              tmp.extra_target_indices = extract_i32_vec(extra_target_indices);
+            }
+            new (self) McOverrideTarget(std::move(tmp));
+          },
+          nb::arg("target") = tvb::ir::OverrideTarget::SubnetParam,
+          nb::arg("target_idx") = 0, nb::arg("param_idx") = -1,
+          nb::arg("node_idx") = -1, nb::arg("stim_idx") = -1,
+          nb::arg("extra_target_indices") = nb::none())
       .def_rw("target", &McOverrideTarget::target)
       .def_rw("target_idx", &McOverrideTarget::target_idx)
       .def_rw("param_idx", &McOverrideTarget::param_idx)
       .def_rw("node_idx", &McOverrideTarget::node_idx)
-      .def_rw("stim_idx", &McOverrideTarget::stim_idx);
+      .def_rw("stim_idx", &McOverrideTarget::stim_idx)
+      .def_prop_rw(
+          "extra_target_indices",
+          [](const McOverrideTarget &t) { return t.extra_target_indices; },
+          [](McOverrideTarget &t, nb::handle v) {
+            t.extra_target_indices =
+                v.is_none() ? std::vector<int32_t>{} : extract_i32_vec(v);
+          },
+          nb::for_setter(nb::arg("value").none()));
 
   nb::class_<McFeatureSpec>(inf_m, "McFeatureSpec")
       .def(nb::init<>())

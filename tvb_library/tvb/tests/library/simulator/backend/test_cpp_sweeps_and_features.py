@@ -4240,3 +4240,176 @@ def test_step2_sweep_retain_traces_false_extended_online_features_and_non_finite
     )
     assert r_div.had_non_finite.tolist() == [False, True]
 
+
+def test_multi_dt_spectral_coherence_and_online_feature_parity():
+    """Verify Phase 0 multi-dt scaling/rerun & CppBackend._ONLINE_FEATURE_NAMES."""
+    from tvb.simulator.backend.cpp import CppBackend, features as feat, ir_adapters
+
+    w_sc = sp.csr_matrix(
+        np.array([[0.0, 0.4, 0.2], [0.4, 0.0, 0.5], [0.2, 0.5, 0.0]], dtype=np.float64)
+    )
+    l_sc = sp.csr_matrix(
+        (np.full(w_sc.nnz, 4.0), w_sc.indices, w_sc.indptr), shape=w_sc.shape
+    )
+    sn_fast = Subnetwork(
+        name="fast",
+        nnodes=3,
+        model=models.Generic2dOscillator(a=np.array([-0.5])),
+        scheme=HeunStochastic(
+            dt=0.5, noise=noise.Additive(nsig=np.array([0.02]), noise_seed=11)
+        ),
+        projections=[
+            IntraProjection(
+                weights=w_sc,
+                lengths=l_sc,
+                cv=4.0,
+                dt=0.5,
+                cfun=mosaic_coupling.Linear(a=np.array([0.1])),
+                source_cvar=np.r_[0],
+                target_cvar=np.r_[0],
+            )
+        ],
+    ).configure()
+    sn_slow = Subnetwork(
+        name="slow",
+        nnodes=3,
+        model=models.Generic2dOscillator(a=np.array([-0.5])),
+        scheme=HeunStochastic(
+            dt=1.0, noise=noise.Additive(nsig=np.array([0.02]), noise_seed=22)
+        ),
+        projections=[
+            IntraProjection(
+                weights=w_sc,
+                lengths=l_sc,
+                cv=4.0,
+                dt=1.0,
+                cfun=mosaic_coupling.Linear(a=np.array([0.1])),
+                source_cvar=np.r_[0],
+                target_cvar=np.r_[0],
+            )
+        ],
+    ).configure()
+    ns = NetworkSet(subnets=[sn_fast, sn_slow], projections=[]).configure()
+    ic = [
+        np.full((2, 3, 1), 0.1, dtype=np.float32),
+        np.full((2, 3, 1), -0.1, dtype=np.float32),
+    ]
+    pg = {"fast.a": [-0.5, -0.3]}
+    feat_list = [
+        "welch_psd",
+        "spectral_centroid",
+        "soft_peak_freq",
+        "spectral_coherence",
+        "band_coherence",
+    ]
+    assert set(feat_list).issubset(CppBackend._ONLINE_FEATURE_NAMES)
+
+    for has_band, welch_log in [(False, False), (False, True), (True, True)]:
+        fp_kw = {
+            "welch_nperseg": 16,
+            "welch_noverlap": 8,
+            "welch_log": welch_log,
+            "soft_peak_temp": 0.25,
+            "burn_in_ms": 10.0,
+        }
+        if has_band:
+            fp_kw.update({"lo": 0.05, "hi": 0.4})
+
+        # 1) Verify CppBackend.sweep (master_clock_local=True) accepts all new _ONLINE_FEATURE_NAMES
+        cb_keep = CppBackend().sweep(
+            ns,
+            pg,
+            nstep=128,
+            monitor="raw",
+            retain_traces=True,
+            features=feat_list,
+            feature_params=fp_kw,
+            initial_states=ic,
+            seed=99,
+            width=4,
+        )
+        cb_drop = CppBackend().sweep(
+            ns,
+            pg,
+            nstep=128,
+            monitor="raw",
+            retain_traces=False,
+            features=feat_list,
+            feature_params=fp_kw,
+            initial_states=ic,
+            seed=99,
+            width=4,
+        )
+        for sname in ("fast", "slow"):
+            for k in feat_list:
+                np.testing.assert_allclose(
+                    np.asarray(cb_drop.online_features[sname][k], dtype=np.float64),
+                    np.asarray(cb_keep.online_features[sname][k], dtype=np.float64),
+                    rtol=1e-5,
+                    atol=1e-5,
+                    equal_nan=True,
+                )
+
+        # 2) Verify UnifiedV2 native per-subnet dt scaling / rerun paths (master_clock_local=False)
+        r_keep = ir_adapters.run_ir_sweep_result(
+            ns,
+            128,
+            pg,
+            monitor="raw",
+            retain_traces=True,
+            master_grid_zoh=False,
+            features=feat_list,
+            feature_params=fp_kw,
+            rng_mode="philox",
+            initial_states=ic,
+            seed=99,
+            width=4,
+        )
+        r_drop = ir_adapters.run_ir_sweep_result(
+            ns,
+            128,
+            pg,
+            monitor="raw",
+            retain_traces=False,
+            features=feat_list,
+            feature_params=fp_kw,
+            rng_mode="philox",
+            initial_states=ic,
+            seed=99,
+            width=4,
+        )
+        for sname, fs_true in [("fast", 2.0), ("slow", 1.0)]:
+            onl_k = r_keep.online_features[sname]
+            onl_d = r_drop.online_features[sname]
+            tr = np.asarray(r_keep.raw[sname], dtype=np.float64)
+            t_ms = np.asarray(r_keep.raw_times_by_subnet[sname], dtype=np.float64)
+            for k in feat_list:
+                a_k = np.asarray(onl_k[k], dtype=np.float64)
+                a_d = np.asarray(onl_d[k], dtype=np.float64)
+                assert a_k.shape == a_d.shape
+                np.testing.assert_allclose(a_d, a_k, rtol=1e-5, atol=1e-5, equal_nan=True)
+                v_ref = np.stack(
+                    [
+                        np.asarray(
+                            dict(
+                                feat.compute_features(
+                                    tr[si],
+                                    [k],
+                                    times_ms=t_ms,
+                                    fs=fs_true,
+                                    **fp_kw,
+                                )
+                            )[k],
+                            dtype=np.float64,
+                        )
+                        for si in range(tr.shape[0])
+                    ],
+                    axis=0,
+                )
+                if v_ref.shape[-1] == 1:
+                    v_ref = v_ref[..., 0]
+                assert a_k.shape == v_ref.shape
+                assert np.all(np.isfinite(a_k))
+                np.testing.assert_allclose(a_k, v_ref, rtol=1e-5, atol=1e-5)
+
+

@@ -74,6 +74,11 @@ struct FeatureParams {
   int stft_win_samples = 64;
   int stft_hop_samples = 32;
   double stft_f_max_hz = 60.0;
+  double fc_shrinkage = 0.05;
+  int welch_nperseg = 256;
+  int welch_noverlap = -1;
+  bool welch_log = false;
+  double soft_peak_temp = 1.0;
   SpatialReduction spatial_reduction = SpatialReduction::None;
   std::vector<int32_t> roi_indices;
 };
@@ -81,13 +86,14 @@ struct FeatureParams {
 struct BatchFeatureOutput {
   std::string name;
   int n_components = 1;
-  int n_freq = 0;             // > 0 for "psd_raw" (and n_f_tok for "stft_tokens")
-  std::vector<double> freqs;  // length n_freq for "psd_raw" / "stft_tokens"
+  int n_freq = 0;             // > 0 for spectral/stft outputs
+  std::vector<double> freqs;  // length n_freq for spectral/stft outputs
   int n_space_out = -1;       // >= 0 overrides caller n_space when != caller n_space
   int n_tokens = 0;           // > 0 when "stft_tokens" produces frames
   int d_tok = 0;              // token width for "stft_tokens"
   int n_windows = 1;
   bool has_windows = false;
+  bool is_multi_component = false;
   bool is_stft_tokens = false;
   bool is_pair_feature = false;
   // Layout:
@@ -123,9 +129,11 @@ inline size_t pair_count_tril(int N) {
 inline bool is_tier1_scalar_feature(const std::string &name) {
   return name == "mean" || name == "var" || name == "std" || name == "min" ||
          name == "max" || name == "rms" || name == "abs_energy" ||
-         name == "average_power" || name == "auc" || name == "auc_trapz" ||
-         name == "zero_crossing" || name == "burstiness" ||
-         name == "skewness" || name == "kurtosis" || name == "centroid";
+         name == "average_power" || name == "log_power" || name == "auc" ||
+         name == "auc_trapz" || name == "zero_crossing" ||
+         name == "burstiness" || name == "skewness" ||
+         name == "kurtosis" || name == "centroid" ||
+         name == "temporal_centroid";
 }
 
 inline bool is_peak_feature(const std::string &name) {
@@ -135,12 +143,130 @@ inline bool is_peak_feature(const std::string &name) {
 
 inline bool is_fc_feature(const std::string &name) {
   return name == "fc_tril" || name == "fc_fisher_z" ||
-         name == "fc_summary" || name == "fc_sc_corr";
+         name == "fc_summary" || name == "fc_sc_corr" ||
+         name == "fc_eigenspectrum";
+}
+
+inline bool is_coherence_feature(const std::string &name) {
+  return name == "spectral_coherence" || name == "band_coherence";
+}
+
+inline bool is_multi_component_feature(const std::string &name) {
+  return name == "moments" || name == "temporal_moments" ||
+         name == "spectrum_stats" || name == "spectrum_moments" ||
+         name == "fc_summary" || name == "fcd_summary" ||
+         name == "kuramoto_sync" || name == "welch_psd" ||
+         name == "spectral_coherence";
 }
 
 inline bool is_tier2_sbi_feature(const std::string &name) {
   return name == "fcd_summary" || name == "kuramoto_sync" ||
          name == "stft_tokens";
+}
+
+struct FeatureLayout {
+  int n_components = 1;
+  int n_freq = 0;
+  int n_space_out = 0;
+  int n_tokens = 0;
+  int d_tok = 0;
+  bool is_multi_component = false;
+  bool is_psd_raw = false;
+  bool is_stft_tokens = false;
+  bool is_pair_feature = false;
+  size_t per_win = 0u;
+};
+
+inline FeatureLayout resolve_feature_layout(
+    const std::string &name, int order, int n_sp_eff, size_t n_pairs_eff,
+    size_t ns_eff, size_t ng, int max_welch_nfreq, int max_welch_nsel,
+    int stft_n_f_tok, int max_stft_tokens, int d_tok) {
+  FeatureLayout fl;
+  fl.is_multi_component = is_multi_component_feature(name);
+  fl.is_psd_raw = (name == "psd_raw");
+  fl.is_stft_tokens = (name == "stft_tokens");
+  if (name == "moments") {
+    fl.n_components = order + 1;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = checked_mul(static_cast<size_t>(fl.n_components), ns_eff,
+                             "resolve_feature_layout: moments per_win");
+  } else if (name == "temporal_moments") {
+    fl.n_components = 5;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = checked_mul(size_t{5u}, ns_eff,
+                             "resolve_feature_layout: temporal_moments per_win");
+  } else if (name == "spectrum_stats") {
+    fl.n_components = 3;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = checked_mul(size_t{3u}, ns_eff,
+                             "resolve_feature_layout: spectrum_stats per_win");
+  } else if (name == "spectrum_moments") {
+    fl.n_components = order + 1;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = checked_mul(static_cast<size_t>(fl.n_components), ns_eff,
+                             "resolve_feature_layout: spectrum_moments per_win");
+  } else if (name == "psd_raw") {
+    fl.n_components = 1;
+    fl.n_freq = max_welch_nfreq;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = checked_mul(ns_eff, static_cast<size_t>(max_welch_nfreq),
+                             "resolve_feature_layout: psd_raw per_win");
+  } else if (name == "welch_psd") {
+    fl.n_components = max_welch_nsel;
+    fl.n_freq = max_welch_nsel;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = checked_mul(static_cast<size_t>(max_welch_nsel), ns_eff,
+                             "resolve_feature_layout: welch_psd per_win");
+  } else if (name == "spectral_coherence") {
+    fl.n_components = max_welch_nsel;
+    fl.n_freq = max_welch_nsel;
+    fl.n_space_out = static_cast<int>(n_pairs_eff);
+    fl.is_pair_feature = true;
+    fl.per_win = checked_mul(
+        static_cast<size_t>(max_welch_nsel),
+        checked_mul(ng, n_pairs_eff,
+                    "resolve_feature_layout: spectral_coherence ng*pairs"),
+        "resolve_feature_layout: spectral_coherence per_win");
+  } else if (name == "fc_tril" || name == "fc_fisher_z" ||
+             name == "band_coherence") {
+    fl.n_components = 1;
+    fl.n_space_out = static_cast<int>(n_pairs_eff);
+    fl.is_pair_feature = true;
+    fl.per_win = checked_mul(ng, n_pairs_eff,
+                             "resolve_feature_layout: pair feat per_win");
+  } else if (name == "fc_eigenspectrum") {
+    fl.n_components = 1;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = ns_eff;
+  } else if (name == "fc_summary" || name == "fcd_summary") {
+    fl.n_components = 5;
+    fl.n_space_out = 1;
+    fl.per_win = checked_mul(size_t{5u}, ng,
+                             "resolve_feature_layout: fc/fcd_summary per_win");
+  } else if (name == "kuramoto_sync") {
+    fl.n_components = 2;
+    fl.n_space_out = 1;
+    fl.per_win = checked_mul(size_t{2u}, ng,
+                             "resolve_feature_layout: kuramoto_sync per_win");
+  } else if (name == "fc_sc_corr") {
+    fl.n_components = 1;
+    fl.n_space_out = 1;
+    fl.per_win = ng;
+  } else if (name == "stft_tokens") {
+    fl.n_components = 1;
+    fl.n_freq = stft_n_f_tok;
+    fl.n_space_out = n_sp_eff;
+    fl.n_tokens = max_stft_tokens;
+    fl.d_tok = d_tok;
+    fl.per_win = checked_mul(static_cast<size_t>(max_stft_tokens),
+                             static_cast<size_t>(d_tok),
+                             "resolve_feature_layout: stft_tokens per_win");
+  } else {
+    fl.n_components = 1;
+    fl.n_space_out = n_sp_eff;
+    fl.per_win = ns_eff;
+  }
+  return fl;
 }
 
 }  // namespace detail
@@ -202,6 +328,23 @@ inline void validate_feature_params(const FeatureParams &params,
   if (!std::isfinite(params.stft_f_max_hz) || params.stft_f_max_hz <= 0.0) {
     throw std::invalid_argument(
         "FeatureParams: stft_f_max_hz must be finite and > 0");
+  }
+  if (!std::isfinite(params.fc_shrinkage) || params.fc_shrinkage < 0.0 ||
+      params.fc_shrinkage >= 1.0) {
+    throw std::invalid_argument(
+        "FeatureParams: fc_shrinkage must be finite and in [0, 1)");
+  }
+  if (params.welch_nperseg < 1) {
+    throw std::invalid_argument("FeatureParams: welch_nperseg must be >= 1");
+  }
+  if (params.welch_noverlap < -1 ||
+      params.welch_noverlap >= params.welch_nperseg) {
+    throw std::invalid_argument(
+        "FeatureParams: welch_noverlap must be -1 or in [0, welch_nperseg)");
+  }
+  if (!std::isfinite(params.soft_peak_temp) || params.soft_peak_temp <= 0.0) {
+    throw std::invalid_argument(
+        "FeatureParams: soft_peak_temp must be finite and > 0");
   }
   const int sr_raw = static_cast<int>(params.spatial_reduction);
   if (sr_raw < 0 || sr_raw > 3) {
@@ -413,13 +556,16 @@ struct OnlineFeatureAccum {
   static bool is_online_feature(const std::string &name) {
     return name == "mean" || name == "var" || name == "std" ||
            name == "min" || name == "max" || name == "rms" ||
-           name == "abs_energy" || name == "average_power" || name == "auc" ||
-           name == "auc_trapz" || name == "zero_crossing" ||
-           name == "burstiness" || name == "moments" ||
-           name == "skewness" || name == "kurtosis" || name == "centroid";
+           name == "abs_energy" || name == "average_power" ||
+           name == "log_power" || name == "auc" || name == "auc_trapz" ||
+           name == "zero_crossing" || name == "burstiness" ||
+           name == "moments" || name == "temporal_moments" ||
+           name == "skewness" || name == "kurtosis" ||
+           name == "centroid" || name == "temporal_centroid";
   }
 
   static int feature_components(const std::string &name, int order = 4) {
+    if (name == "temporal_moments") return 5;
     if (name == "moments") {
       if (order < 0 || order > 4) {
         throw std::invalid_argument(
@@ -434,6 +580,32 @@ struct OnlineFeatureAccum {
                      int order = 4) const {
     const size_t total = num_series();
     const double nan_v = quiet_nan();
+    if (name == "temporal_moments") {
+      if (n == 0) {
+        std::fill(out, out + size_t{5u} * total, nan_v);
+        return;
+      }
+      const double inv_n = 1.0 / static_cast<double>(n);
+      constexpr double kEps2 = 1e-12;
+      for (size_t idx = 0; idx < total; ++idx) {
+        if (nonfinite[idx]) {
+          for (int k = 0; k < 5; ++k) out[static_cast<size_t>(k) * total + idx] = nan_v;
+          continue;
+        }
+        const double m2 = M2[idx] * inv_n;
+        const double m3 = M3[idx] * inv_n;
+        const double m4 = M4[idx] * inv_n;
+        const double v_reg = m2 + kEps2;
+        const double sig = std::sqrt(v_reg);
+        const double pwr = sum_sq[idx] * inv_n;
+        out[idx] = mean[idx];
+        out[total + idx] = sig;
+        out[2 * total + idx] = m3 / (v_reg * sig);
+        out[3 * total + idx] = m4 / (v_reg * v_reg) - 3.0;
+        out[4 * total + idx] = std::log(pwr + kEps2);
+      }
+      return;
+    }
     if (name == "moments") {
       if (order < 0 || order > 4) {
         throw std::invalid_argument(
@@ -497,6 +669,9 @@ struct OnlineFeatureAccum {
     } else if (name == "average_power") {
       for (size_t i = 0; i < total; ++i)
         out[i] = nonfinite[i] ? nan_v : (sum_sq[i] * inv_n);
+    } else if (name == "log_power") {
+      for (size_t i = 0; i < total; ++i)
+        out[i] = nonfinite[i] ? nan_v : std::log(sum_sq[i] * inv_n + 1e-12);
     } else if (name == "auc_trapz") {
       for (size_t i = 0; i < total; ++i)
         out[i] = nonfinite[i] ? nan_v : sum_trapz[i];
@@ -537,7 +712,7 @@ struct OnlineFeatureAccum {
         const double thr = kSciPyRes * mean[i];
         out[i] = (m2 <= thr * thr) ? nan_v : (m4 / (m2 * m2) - 3.0);
       }
-    } else if (name == "centroid") {
+    } else if (name == "centroid" || name == "temporal_centroid") {
       for (size_t i = 0; i < total; ++i) {
         if (nonfinite[i]) {
           out[i] = nan_v;
@@ -714,16 +889,15 @@ struct OnlinePeakAccum {
 
 namespace detail {
 
-inline double max_symmetric_eigenvalue_jacobi(double *A, int N) {
-  if (N <= 0) return quiet_nan();
-  if (N == 1) return A[0];
+inline void jacobi_diagonalize_symmetric(double *A, int N,
+                                         int max_sweeps = 64) {
+  if (N <= 1) return;
   double diag_scale = 0.0;
   for (int i = 0; i < N; ++i) {
     diag_scale = std::max(diag_scale, std::fabs(A[i * N + i]));
   }
   const double tol = 1e-12 * std::max(1.0, diag_scale);
-  constexpr int kMaxSweeps = 64;
-  for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
+  for (int sweep = 0; sweep < max_sweeps; ++sweep) {
     double max_off = 0.0;
     for (int p = 0; p < N - 1; ++p) {
       for (int q = p + 1; q < N; ++q) {
@@ -759,6 +933,12 @@ inline double max_symmetric_eigenvalue_jacobi(double *A, int N) {
     }
     if (max_off <= tol) break;
   }
+}
+
+inline double max_symmetric_eigenvalue_jacobi(double *A, int N) {
+  if (N <= 0) return quiet_nan();
+  if (N == 1) return A[0];
+  jacobi_diagonalize_symmetric(A, N, 64);
   double lam_max = A[0];
   for (int i = 1; i < N; ++i) {
     if (A[i * N + i] > lam_max) lam_max = A[i * N + i];
@@ -877,18 +1057,49 @@ inline void compute_fc_tril_from_cov(int N, uint64_t n, const double *M2,
 }
 
 inline void fc_tril_to_fisher_z(const double *fc_tril, size_t n_pairs,
-                                double *out_z) {
+                                double *out_z, double shrinkage = 0.05) {
   const double nan_v = quiet_nan();
-  constexpr double kClip = 1.0 - 1e-7;
+  constexpr double kClip = 0.999999;
+  const double scale = 1.0 - shrinkage;
   for (size_t p = 0; p < n_pairs; ++p) {
     const double r = fc_tril[p];
     if (!std::isfinite(r)) {
       out_z[p] = nan_v;
     } else {
-      const double rc = (r > kClip) ? kClip : ((r < -kClip) ? -kClip : r);
+      const double raw = scale * r;
+      const double rc = (raw > kClip) ? kClip : ((raw < -kClip) ? -kClip : raw);
       out_z[p] = std::atanh(rc);
     }
   }
+}
+
+inline void fc_tril_to_eigenspectrum(int N, const double *fc_tril,
+                                     double *out_evals) {
+  const double nan_v = quiet_nan();
+  if (N <= 0) return;
+  for (int i = 0; i < N; ++i) out_evals[i] = nan_v;
+  if (N < 2) return;
+  const size_t M = static_cast<size_t>(N) * static_cast<size_t>(N - 1) / 2u;
+  for (size_t p = 0; p < M; ++p) {
+    if (!std::isfinite(fc_tril[p])) return;
+  }
+  std::vector<double> R(static_cast<size_t>(N) * static_cast<size_t>(N), 1.0);
+  size_t p = 0u;
+  for (int i = 1; i < N; ++i) {
+    for (int j = 0; j < i; ++j, ++p) {
+      const double rij = fc_tril[p];
+      R[static_cast<size_t>(i) * static_cast<size_t>(N) +
+        static_cast<size_t>(j)] = rij;
+      R[static_cast<size_t>(j) * static_cast<size_t>(N) +
+        static_cast<size_t>(i)] = rij;
+    }
+  }
+  jacobi_diagonalize_symmetric(R.data(), N, 100);
+  for (int i = 0; i < N; ++i) {
+    out_evals[i] = R[static_cast<size_t>(i) * static_cast<size_t>(N) +
+                     static_cast<size_t>(i)];
+  }
+  std::sort(out_evals, out_evals + N);
 }
 
 inline void fc_tril_to_summary(int N, const double *fc_tril,
@@ -1116,10 +1327,12 @@ struct OnlineCovAccum {
 
   // Writes feature for lane `lane` (0 <= lane < W) in row layout:
   //   fc_tril / fc_fisher_z: (n_voi, n_pairs, n_modes)
+  //   fc_eigenspectrum:      (n_voi, n_space, n_modes)
   //   fc_summary:            (5, n_voi, 1, n_modes)
   //   fc_sc_corr:            (n_voi, 1, n_modes)
   void finalize_lane_into(const std::string &name, int lane, double *out,
-                          const std::vector<double> &sc_tril) const {
+                          const std::vector<double> &sc_tril,
+                          double fc_shrinkage = 0.05) const {
     if (lane < 0 || lane >= W) {
       throw std::out_of_range("OnlineCovAccum::finalize_lane_into: bad lane");
     }
@@ -1151,12 +1364,24 @@ struct OnlineCovAccum {
         } else if (name == "fc_fisher_z") {
           std::vector<double> z_buf(np, quiet_nan());
           if (np > 0u) {
-            detail::fc_tril_to_fisher_z(tril_buf.data(), np, z_buf.data());
+            detail::fc_tril_to_fisher_z(tril_buf.data(), np, z_buf.data(),
+                                        fc_shrinkage);
           }
           for (size_t p = 0; p < np; ++p) {
             out[(static_cast<size_t>(v) * np + p) *
                     static_cast<size_t>(n_modes) +
                 static_cast<size_t>(m)] = z_buf[p];
+          }
+        } else if (name == "fc_eigenspectrum") {
+          std::vector<double> evals_buf(N, quiet_nan());
+          if (N > 0u) {
+            detail::fc_tril_to_eigenspectrum(n_space, tril_buf.data(),
+                                             evals_buf.data());
+          }
+          for (size_t i = 0; i < N; ++i) {
+            out[(static_cast<size_t>(v) * N + i) *
+                    static_cast<size_t>(n_modes) +
+                static_cast<size_t>(m)] = evals_buf[i];
           }
         } else if (name == "fc_summary") {
           double sum5[5];
@@ -1719,7 +1944,8 @@ struct WelchPlan {
   std::vector<double> spec_im;
   ArbitraryRealDftPlan dft;
 
-  void init(int n_time, double fs_) {
+  void init(int n_time, double fs_, int req_nperseg = 256,
+            int req_noverlap = -1) {
     if (n_time <= 0) {
       throw std::invalid_argument("WelchPlan: n_time must be > 0");
     }
@@ -1727,8 +1953,14 @@ struct WelchPlan {
       throw std::invalid_argument("WelchPlan: fs must be finite and > 0");
     }
     fs = fs_;
-    nperseg = (n_time < 256) ? n_time : 256;
-    noverlap = nperseg / 2;
+    const int base_np = (req_nperseg > 0) ? req_nperseg : 256;
+    nperseg = (n_time < base_np) ? n_time : base_np;
+    if (nperseg < 1) nperseg = 1;
+    if (req_noverlap < 0) {
+      noverlap = nperseg / 2;
+    } else {
+      noverlap = std::min(req_noverlap, std::max(0, nperseg - 1));
+    }
     step = nperseg - noverlap;
     if (step < 1) step = 1;
     n_freq = nperseg / 2 + 1;
@@ -1797,7 +2029,122 @@ struct WelchPlan {
       }
     }
   }
+
+  std::vector<int> selected_freq_indices(bool has_band, double lo,
+                                         double hi) const {
+    std::vector<int> sel;
+    if (!has_band) {
+      sel.resize(static_cast<size_t>(n_freq));
+      for (int k = 0; k < n_freq; ++k) sel[static_cast<size_t>(k)] = k;
+      return sel;
+    }
+    for (int k = 0; k < n_freq; ++k) {
+      const double fk = freqs[static_cast<size_t>(k)];
+      if (fk >= lo - 1e-12 && fk <= hi + 1e-12) sel.push_back(k);
+    }
+    return sel;
+  }
 };
+
+// Computes magnitude-squared Welch coherence for selected frequencies
+// `sel[0..n_sel-1]` over `(n_space, n_time)` traces. Writes `(n_sel, n_pairs)`
+// row-major (`ci * n_pairs + p`).
+inline void compute_welch_coherence_group(const double *node_traces,
+                                          int n_space, int n_time,
+                                          WelchPlan &wp,
+                                          const std::vector<int> &sel,
+                                          double *out_coh_sel) {
+  const double nan_v = quiet_nan();
+  const size_t n_pairs = pair_count_tril(n_space);
+  const size_t n_sel = sel.size();
+  const size_t out_elems =
+      checked_mul(n_sel, n_pairs, "compute_welch_coherence_group: out_elems");
+  std::fill(out_coh_sel, out_coh_sel + out_elems, nan_v);
+  if (n_space < 2 || n_time < 1 || n_sel == 0u || wp.nperseg > n_time) {
+    return;
+  }
+  for (int i = 0; i < n_space; ++i) {
+    const double *row =
+        node_traces + static_cast<size_t>(i) * static_cast<size_t>(n_time);
+    for (int t = 0; t < n_time; ++t) {
+      if (!std::isfinite(row[t])) return;
+    }
+  }
+
+  const int n_seg = (n_time - wp.nperseg) / wp.step + 1;
+  if (n_seg < 1) return;
+  const size_t nf_sel = n_sel;
+  const size_t N = static_cast<size_t>(n_space);
+  const size_t n_nf =
+      checked_mul(N, nf_sel, "compute_welch_coherence_group: seg spec");
+  const size_t np_nf =
+      checked_mul(n_pairs, nf_sel, "compute_welch_coherence_group: pxy");
+  std::vector<double> seg_re(n_nf, 0.0);
+  std::vector<double> seg_im(n_nf, 0.0);
+  std::vector<double> pxx(n_nf, 0.0);
+  std::vector<double> pxy_re(np_nf, 0.0);
+  std::vector<double> pxy_im(np_nf, 0.0);
+
+  for (int s = 0; s < n_seg; ++s) {
+    const int t0 = s * wp.step;
+    for (int c = 0; c < n_space; ++c) {
+      const double *src =
+          node_traces + static_cast<size_t>(c) * static_cast<size_t>(n_time) + t0;
+      for (int j = 0; j < wp.nperseg; ++j) {
+        wp.seg_buf[static_cast<size_t>(j)] =
+            src[j] * wp.win[static_cast<size_t>(j)];
+      }
+      wp.dft.rfft(wp.seg_buf.data(), wp.spec_re.data(), wp.spec_im.data());
+      double *s_re = seg_re.data() + static_cast<size_t>(c) * nf_sel;
+      double *s_im = seg_im.data() + static_cast<size_t>(c) * nf_sel;
+      double *pxx_c = pxx.data() + static_cast<size_t>(c) * nf_sel;
+      for (size_t ci = 0; ci < nf_sel; ++ci) {
+        const size_t k = static_cast<size_t>(sel[ci]);
+        const double re = wp.spec_re[k];
+        const double im = wp.spec_im[k];
+        s_re[ci] = re;
+        s_im[ci] = im;
+        pxx_c[ci] += re * re + im * im;
+      }
+    }
+    size_t p = 0u;
+    for (int i = 1; i < n_space; ++i) {
+      const double *ri_row = seg_re.data() + static_cast<size_t>(i) * nf_sel;
+      const double *ii_row = seg_im.data() + static_cast<size_t>(i) * nf_sel;
+      for (int j = 0; j < i; ++j, ++p) {
+        const double *rj_row = seg_re.data() + static_cast<size_t>(j) * nf_sel;
+        const double *ij_row = seg_im.data() + static_cast<size_t>(j) * nf_sel;
+        double *pre_row = pxy_re.data() + p * nf_sel;
+        double *pim_row = pxy_im.data() + p * nf_sel;
+        for (size_t ci = 0; ci < nf_sel; ++ci) {
+          const double ri = ri_row[ci], ii = ii_row[ci];
+          const double rj = rj_row[ci], ij = ij_row[ci];
+          pre_row[ci] += ri * rj + ii * ij;
+          pim_row[ci] += ii * rj - ri * ij;
+        }
+      }
+    }
+  }
+
+  constexpr double kEps2 = 1e-24;
+  size_t p = 0u;
+  for (int i = 1; i < n_space; ++i) {
+    const double *pxx_i = pxx.data() + static_cast<size_t>(i) * nf_sel;
+    for (int j = 0; j < i; ++j, ++p) {
+      const double *pxx_j = pxx.data() + static_cast<size_t>(j) * nf_sel;
+      const double *pre_row = pxy_re.data() + p * nf_sel;
+      const double *pim_row = pxy_im.data() + p * nf_sel;
+      for (size_t ci = 0; ci < nf_sel; ++ci) {
+        const double re_acc = pre_row[ci];
+        const double im_acc = pim_row[ci];
+        const double num = re_acc * re_acc + im_acc * im_acc;
+        const double pi_reg = pxx_i[ci] + kEps2;
+        const double pj_reg = pxx_j[ci] + kEps2;
+        out_coh_sel[ci * n_pairs + p] = num / (pi_reg * pj_reg);
+      }
+    }
+  }
+}
 
 }  // namespace detail
 
@@ -1809,7 +2156,8 @@ struct WelchPsdResult {
 
 template <typename T>
 WelchPsdResult compute_welch_psd(const T *ts, int n_series, int n_time,
-                                 double fs = 1.0) {
+                                 double fs = 1.0, int req_nperseg = 256,
+                                 int req_noverlap = -1) {
   if (n_series < 0 || n_time < 0) {
     throw std::invalid_argument("compute_welch_psd: negative dimensions");
   }
@@ -1818,7 +2166,7 @@ WelchPsdResult compute_welch_psd(const T *ts, int n_series, int n_time,
     return res;
   }
   detail::WelchPlan plan;
-  plan.init(n_time, fs);
+  plan.init(n_time, fs, req_nperseg, req_noverlap);
   res.n_freq = plan.n_freq;
   res.freqs = plan.freqs;
   res.psd.assign(static_cast<size_t>(n_series) *
@@ -1845,8 +2193,10 @@ WelchPsdResult compute_welch_psd(const T *ts, int n_series, int n_time,
 namespace detail {
 
 inline bool is_welch_feature(const std::string &name) {
-  return name == "psd_raw" || name == "spectrum_stats" ||
-         name == "spectrum_auc" || name == "spectrum_moments";
+  return name == "psd_raw" || name == "welch_psd" ||
+         name == "spectrum_stats" || name == "spectrum_auc" ||
+         name == "spectrum_moments" || name == "spectral_centroid" ||
+         name == "soft_peak_freq";
 }
 
 inline bool is_order_feature(const std::string &name) {
@@ -1858,7 +2208,7 @@ inline bool is_known_feature(const std::string &name) {
   return OnlineFeatureAccum<1>::is_online_feature(name) ||
          is_peak_feature(name) || is_fc_feature(name) ||
          is_order_feature(name) || is_welch_feature(name) ||
-         is_tier2_sbi_feature(name);
+         is_coherence_feature(name) || is_tier2_sbi_feature(name);
 }
 
 // Compute strict lower-triangle Pearson correlation vector
@@ -2327,7 +2677,8 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
   bool need_peaks = false;
   bool need_fc = false;
   uint32_t order_mask = 0;
-  bool need_welch = false;
+  bool need_welch_psd = false;
+  bool need_coh = false;
   bool need_fcd = false;
   bool need_kura = false;
   bool need_stft = false;
@@ -2348,7 +2699,8 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
       throw std::invalid_argument(
           "compute_batch_features_nd: entropy bins must be > 0");
     }
-    if ((detail::is_welch_feature(name) || name == "stft_tokens") &&
+    if ((detail::is_welch_feature(name) || detail::is_coherence_feature(name) ||
+         name == "stft_tokens") &&
         (!(params.fs > 0.0) || !std::isfinite(params.fs))) {
       throw std::invalid_argument(
           "compute_batch_features_nd: spectral/stft features require fs > 0");
@@ -2377,7 +2729,9 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
     } else if (name == "entropy") {
       order_mask |= ORDER_ENTROPY;
     } else if (detail::is_welch_feature(name)) {
-      need_welch = true;
+      need_welch_psd = true;
+    } else if (detail::is_coherence_feature(name)) {
+      need_coh = true;
     } else if (name == "fcd_summary") {
       need_fcd = true;
     } else if (name == "kuramoto_sync") {
@@ -2386,6 +2740,7 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
       need_stft = true;
     }
   }
+  const bool need_welch = need_welch_psd || need_coh;
 
   const bool has_windows = !params.windows_ms.empty();
   const int n_win =
@@ -2425,17 +2780,30 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
 
   // Determine uniform Welch n_freq and STFT token dimensions across windows.
   int max_welch_nfreq = 0;
+  int max_welch_nsel = 0;
   std::vector<double> master_welch_freqs;
+  std::vector<double> master_welch_sel_freqs;
+  std::vector<std::vector<int>> win_welch_sel(static_cast<size_t>(n_win));
   if (need_welch) {
     for (int w = 0; w < n_win; ++w) {
       const int T_w = static_cast<int>(win_indices[static_cast<size_t>(w)].size());
-      if (T_w > 0 && ns_eff > 0u) {
+      if (T_w > 0) {
         detail::WelchPlan wp;
-        wp.init(T_w, params.fs);
+        wp.init(T_w, params.fs, params.welch_nperseg, params.welch_noverlap);
         if (wp.n_freq > max_welch_nfreq) {
           max_welch_nfreq = wp.n_freq;
-          master_welch_freqs = std::move(wp.freqs);
+          master_welch_freqs = wp.freqs;
         }
+        auto sel = wp.selected_freq_indices(params.has_band, params.lo, params.hi);
+        if (static_cast<int>(sel.size()) > max_welch_nsel) {
+          max_welch_nsel = static_cast<int>(sel.size());
+          master_welch_sel_freqs.clear();
+          master_welch_sel_freqs.reserve(sel.size());
+          for (int k : sel) {
+            master_welch_sel_freqs.push_back(wp.freqs[static_cast<size_t>(k)]);
+          }
+        }
+        win_welch_sel[static_cast<size_t>(w)] = std::move(sel);
       }
     }
   }
@@ -2472,61 +2840,27 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
     out.name = name;
     out.has_windows = has_windows;
     out.n_windows = n_win;
-    size_t per_win = 0u;
-    if (name == "moments") {
-      out.n_components = params.order + 1;
-      out.n_space_out = n_sp_eff;
-      per_win = static_cast<size_t>(out.n_components) * ns_eff;
-    } else if (name == "spectrum_stats") {
-      out.n_components = 3;
-      out.n_space_out = n_sp_eff;
-      per_win = 3u * ns_eff;
-    } else if (name == "spectrum_moments") {
-      out.n_components = params.order + 1;
-      out.n_space_out = n_sp_eff;
-      per_win = static_cast<size_t>(out.n_components) * ns_eff;
-    } else if (name == "psd_raw") {
-      out.n_components = 1;
-      out.n_freq = max_welch_nfreq;
+    const detail::FeatureLayout fl = detail::resolve_feature_layout(
+        name, params.order, n_sp_eff, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+        max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok);
+    out.is_multi_component = fl.is_multi_component;
+    out.is_stft_tokens = fl.is_stft_tokens;
+    out.is_pair_feature = fl.is_pair_feature;
+    out.n_components = fl.n_components;
+    out.n_freq = fl.n_freq;
+    out.n_space_out = fl.n_space_out;
+    out.n_tokens = fl.n_tokens;
+    out.d_tok = fl.d_tok;
+    if (fl.is_psd_raw) {
       out.freqs = master_welch_freqs;
-      out.n_space_out = n_sp_eff;
-      per_win = ns_eff * static_cast<size_t>(max_welch_nfreq);
-    } else if (name == "fc_tril" || name == "fc_fisher_z") {
-      out.n_components = 1;
-      out.n_space_out = static_cast<int>(n_pairs_eff);
-      out.is_pair_feature = true;
-      per_win = ng * n_pairs_eff;
-    } else if (name == "fc_summary" || name == "fcd_summary") {
-      out.n_components = 5;
-      out.n_space_out = 1;
-      per_win = 5u * ng;
-    } else if (name == "kuramoto_sync") {
-      out.n_components = 2;
-      out.n_space_out = 1;
-      per_win = 2u * ng;
-    } else if (name == "fc_sc_corr") {
-      out.n_components = 1;
-      out.n_space_out = 1;
-      per_win = ng;
-    } else if (name == "stft_tokens") {
-      out.n_components = 1;
-      out.n_freq = stft_n_f_tok;
+    } else if (name == "welch_psd" || name == "spectral_coherence") {
+      out.freqs = master_welch_sel_freqs;
+    } else if (fl.is_stft_tokens) {
       out.freqs = stft_freqs;
-      out.n_space_out = n_sp_eff;
-      out.n_tokens = max_stft_tokens;
-      out.d_tok = d_tok;
-      out.is_stft_tokens = true;
-      per_win = detail::checked_mul(
-          static_cast<size_t>(max_stft_tokens), static_cast<size_t>(d_tok),
-          "compute_batch_features_nd: stft per_win");
-    } else {
-      out.n_components = 1;
-      out.n_space_out = n_sp_eff;
-      per_win = ns_eff;
     }
-    win_strides[fi] = per_win;
+    win_strides[fi] = fl.per_win;
     const size_t total_elems = detail::checked_mul(
-        static_cast<size_t>(n_win), per_win,
+        static_cast<size_t>(n_win), fl.per_win,
         "compute_batch_features_nd: output elems");
     out.data.assign(total_elems, nan_v);
   }
@@ -2694,9 +3028,49 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
 
     // 2b. Welch PSD
     WelchPsdResult welch_res;
-    if (need_welch && ns_eff > 0u) {
-      welch_res =
-          compute_welch_psd(wptr, static_cast<int>(ns_eff), T_w, params.fs);
+    if (need_welch_psd && ns_eff > 0u) {
+      welch_res = compute_welch_psd(wptr, static_cast<int>(ns_eff), T_w,
+                                    params.fs, params.welch_nperseg,
+                                    params.welch_noverlap);
+    }
+
+    // 2b-coh. Welch cross-spectral coherence (reused by spectral_coherence & band_coherence)
+    const auto &sel_w = win_welch_sel[static_cast<size_t>(w)];
+    std::vector<double> all_coh_grp;
+    if (need_coh && n_sp_eff >= 2 && n_pairs_eff > 0u && !sel_w.empty()) {
+      detail::WelchPlan coh_wp;
+      coh_wp.init(T_w, params.fs, params.welch_nperseg, params.welch_noverlap);
+      const size_t n_sel_w = sel_w.size();
+      const size_t grp_coh_elems = detail::checked_mul(
+          n_sel_w, n_pairs_eff, "compute_batch_features_nd: grp_coh_elems");
+      all_coh_grp.assign(
+          detail::checked_mul(ng, grp_coh_elems,
+                              "compute_batch_features_nd: all_coh_grp"),
+          nan_v);
+      group_traces.resize(detail::checked_mul(
+          static_cast<size_t>(n_sp_eff), static_cast<size_t>(T_w),
+          "compute_batch_features_nd: coh group_traces"));
+      for (int o = 0; o < n_outer; ++o) {
+        for (int m = 0; m < n_modes; ++m) {
+          for (int i = 0; i < n_sp_eff; ++i) {
+            const size_t s =
+                (static_cast<size_t>(o) * static_cast<size_t>(n_sp_eff) +
+                 static_cast<size_t>(i)) *
+                    static_cast<size_t>(n_modes) +
+                static_cast<size_t>(m);
+            std::memcpy(group_traces.data() +
+                            static_cast<size_t>(i) * static_cast<size_t>(T_w),
+                        wptr + s * static_cast<size_t>(T_w),
+                        static_cast<size_t>(T_w) * sizeof(double));
+          }
+          const size_t g =
+              static_cast<size_t>(o) * static_cast<size_t>(n_modes) +
+              static_cast<size_t>(m);
+          detail::compute_welch_coherence_group(
+              group_traces.data(), n_sp_eff, T_w, coh_wp, sel_w,
+              all_coh_grp.data() + g * grp_coh_elems);
+        }
+      }
     }
 
     // 2c. Kuramoto DFT plan reuse across (outer, mode)
@@ -2713,7 +3087,25 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
       double *w_out =
           out.data.data() + static_cast<size_t>(w) * win_strides[fi];
 
-      if (name == "moments") {
+      if (name == "temporal_moments") {
+        if (ns_eff > 0u) {
+          constexpr double kEps2 = 1e-12;
+          for (size_t i = 0; i < ns_eff; ++i) {
+            if (s_nf[i]) continue;
+            const double m2 = s_M2[i] * inv_n;
+            const double m3 = s_M3[i] * inv_n;
+            const double m4 = s_M4[i] * inv_n;
+            const double v_reg = m2 + kEps2;
+            const double sig = std::sqrt(v_reg);
+            const double pwr = s_sq[i] * inv_n;
+            w_out[i] = s_mean[i];
+            w_out[ns_eff + i] = sig;
+            w_out[2 * ns_eff + i] = m3 / (v_reg * sig);
+            w_out[3 * ns_eff + i] = m4 / (v_reg * v_reg) - 3.0;
+            w_out[4 * ns_eff + i] = std::log(pwr + kEps2);
+          }
+        }
+      } else if (name == "moments") {
         if (ns_eff > 0u) {
           for (size_t i = 0; i < ns_eff; ++i) {
             if (s_nf[i]) continue;
@@ -2754,6 +3146,9 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
           } else if (name == "average_power") {
             for (size_t i = 0; i < ns_eff; ++i)
               if (!s_nf[i]) w_out[i] = s_sq[i] * inv_n;
+          } else if (name == "log_power") {
+            for (size_t i = 0; i < ns_eff; ++i)
+              if (!s_nf[i]) w_out[i] = std::log(s_sq[i] * inv_n + 1e-12);
           } else if (name == "auc_trapz") {
             for (size_t i = 0; i < ns_eff; ++i)
               if (!s_nf[i]) w_out[i] = s_trapz[i];
@@ -2796,7 +3191,7 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
                 }
               }
             }
-          } else if (name == "centroid") {
+          } else if (name == "centroid" || name == "temporal_centroid") {
             for (size_t i = 0; i < ns_eff; ++i) {
               if (!s_nf[i]) {
                 const double sabs = s_abs[i];
@@ -2845,11 +3240,32 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
                   static_cast<size_t>(o) * static_cast<size_t>(n_modes) +
                   static_cast<size_t>(m);
               detail::fc_tril_to_fisher_z(all_fc_tril.data() + g * n_pairs_eff,
-                                          n_pairs_eff, z_tmp.data());
+                                          n_pairs_eff, z_tmp.data(),
+                                          params.fc_shrinkage);
               for (size_t p = 0; p < n_pairs_eff; ++p) {
                 w_out[(static_cast<size_t>(o) * n_pairs_eff + p) *
                           static_cast<size_t>(n_modes) +
                       static_cast<size_t>(m)] = z_tmp[p];
+              }
+            }
+          }
+        }
+      } else if (name == "fc_eigenspectrum") {
+        if (n_sp_eff >= 2 && n_pairs_eff > 0u) {
+          std::vector<double> eig_tmp(static_cast<size_t>(n_sp_eff));
+          for (int o = 0; o < n_outer; ++o) {
+            for (int m = 0; m < n_modes; ++m) {
+              const size_t g =
+                  static_cast<size_t>(o) * static_cast<size_t>(n_modes) +
+                  static_cast<size_t>(m);
+              detail::fc_tril_to_eigenspectrum(
+                  n_sp_eff, all_fc_tril.data() + g * n_pairs_eff,
+                  eig_tmp.data());
+              for (int i = 0; i < n_sp_eff; ++i) {
+                w_out[(static_cast<size_t>(o) * static_cast<size_t>(n_sp_eff) +
+                       static_cast<size_t>(i)) *
+                          static_cast<size_t>(n_modes) +
+                      static_cast<size_t>(m)] = eig_tmp[static_cast<size_t>(i)];
               }
             }
           }
@@ -2891,6 +3307,133 @@ std::vector<BatchFeatureOutput> compute_batch_features_nd(
                 w_out + s * static_cast<size_t>(max_welch_nfreq),
                 welch_res.psd.data() + s * static_cast<size_t>(nf),
                 static_cast<size_t>(nf) * sizeof(double));
+          }
+        }
+      } else if (name == "welch_psd") {
+        const int nf = welch_res.n_freq;
+        if (nf > 0 && ns_eff > 0u && !sel_w.empty()) {
+          for (size_t s = 0; s < ns_eff; ++s) {
+            const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
+            bool all_finite = true;
+            for (int k = 0; k < nf; ++k) {
+              if (!std::isfinite(p[k])) {
+                all_finite = false;
+                break;
+              }
+            }
+            if (!all_finite) continue;
+            for (size_t ci = 0; ci < sel_w.size(); ++ci) {
+              const double pv = p[static_cast<size_t>(sel_w[ci])];
+              w_out[ci * ns_eff + s] =
+                  params.welch_log ? std::log(pv + 1e-12) : pv;
+            }
+          }
+        }
+      } else if (name == "spectral_centroid") {
+        const int nf = welch_res.n_freq;
+        if (nf > 0 && ns_eff > 0u && !sel_w.empty()) {
+          for (size_t s = 0; s < ns_eff; ++s) {
+            const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
+            bool all_finite = true;
+            for (int k = 0; k < nf; ++k) {
+              if (!std::isfinite(p[k])) {
+                all_finite = false;
+                break;
+              }
+            }
+            if (!all_finite) continue;
+            double total = 0.0, fsum = 0.0;
+            for (int k : sel_w) {
+              const double pk = p[static_cast<size_t>(k)];
+              total += pk;
+              fsum += welch_res.freqs[static_cast<size_t>(k)] * pk;
+            }
+            if (!std::isfinite(total) || !std::isfinite(fsum)) continue;
+            const double val = (total == 0.0) ? 0.0 : (fsum / total);
+            if (std::isfinite(val)) {
+              w_out[s] = val;
+            }
+          }
+        }
+      } else if (name == "soft_peak_freq") {
+        const int nf = welch_res.n_freq;
+        if (nf > 0 && ns_eff > 0u && !sel_w.empty()) {
+          for (size_t s = 0; s < ns_eff; ++s) {
+            const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
+            bool all_finite = true;
+            for (int k = 0; k < nf; ++k) {
+              if (!std::isfinite(p[k])) {
+                all_finite = false;
+                break;
+              }
+            }
+            if (!all_finite) continue;
+            double max_p = p[static_cast<size_t>(sel_w[0])];
+            for (size_t ci = 1; ci < sel_w.size(); ++ci) {
+              max_p = std::max(max_p, p[static_cast<size_t>(sel_w[ci])]);
+            }
+            double w_sum = 0.0, f_sum = 0.0;
+            for (int k : sel_w) {
+              const double wk = std::exp(
+                  (p[static_cast<size_t>(k)] - max_p) / params.soft_peak_temp);
+              w_sum += wk;
+              f_sum += wk * welch_res.freqs[static_cast<size_t>(k)];
+            }
+            if (w_sum > 0.0 && std::isfinite(f_sum)) {
+              w_out[s] = f_sum / w_sum;
+            }
+          }
+        }
+      } else if (name == "spectral_coherence") {
+        const size_t n_sel_w = sel_w.size();
+        if (n_pairs_eff > 0u && n_sel_w > 0u && !all_coh_grp.empty()) {
+          for (int o = 0; o < n_outer; ++o) {
+            for (int m = 0; m < n_modes; ++m) {
+              const size_t g =
+                  static_cast<size_t>(o) * static_cast<size_t>(n_modes) +
+                  static_cast<size_t>(m);
+              const double *src =
+                  all_coh_grp.data() + g * (n_sel_w * n_pairs_eff);
+              for (size_t ci = 0; ci < n_sel_w; ++ci) {
+                for (size_t p = 0; p < n_pairs_eff; ++p) {
+                  w_out[ci * (ng * n_pairs_eff) +
+                        (static_cast<size_t>(o) * n_pairs_eff + p) *
+                            static_cast<size_t>(n_modes) +
+                        static_cast<size_t>(m)] = src[ci * n_pairs_eff + p];
+                }
+              }
+            }
+          }
+        }
+      } else if (name == "band_coherence") {
+        const size_t n_sel_w = sel_w.size();
+        if (n_pairs_eff > 0u && n_sel_w > 0u && !all_coh_grp.empty()) {
+          const double inv_sel = 1.0 / static_cast<double>(n_sel_w);
+          for (int o = 0; o < n_outer; ++o) {
+            for (int m = 0; m < n_modes; ++m) {
+              const size_t g =
+                  static_cast<size_t>(o) * static_cast<size_t>(n_modes) +
+                  static_cast<size_t>(m);
+              const double *src =
+                  all_coh_grp.data() + g * (n_sel_w * n_pairs_eff);
+              for (size_t p = 0; p < n_pairs_eff; ++p) {
+                bool ok = true;
+                double acc = 0.0;
+                for (size_t ci = 0; ci < n_sel_w; ++ci) {
+                  const double v = src[ci * n_pairs_eff + p];
+                  if (!std::isfinite(v)) {
+                    ok = false;
+                    break;
+                  }
+                  acc += v;
+                }
+                if (ok) {
+                  w_out[(static_cast<size_t>(o) * n_pairs_eff + p) *
+                            static_cast<size_t>(n_modes) +
+                        static_cast<size_t>(m)] = acc * inv_sel;
+                }
+              }
+            }
           }
         }
       } else if (name == "spectrum_stats") {

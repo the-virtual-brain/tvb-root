@@ -23,6 +23,7 @@ from tvb.simulator.backend.mosaic_common import (
     _validate_multi_dt,
 )
 
+from .inference_bridge import coerce_fit_priors
 from .params import FitParameter, ParamLayout, _CODIM3_ARC_NAMES, _sanitize_gain_base
 from .priors import BasePrior
 from .result import FitEvalResult
@@ -139,7 +140,7 @@ class FitProblem:
 
         self.source = model_or_sim
         self.targets = list(targets)
-        self.priors = list(priors)
+        self.priors = coerce_fit_priors(priors)
         self.segment_length = int(segment_length)
         self.max_checkpoints = int(max_checkpoints)
         self.worker_scratch_budget_bytes = int(worker_scratch_budget_bytes)
@@ -488,15 +489,18 @@ class FitProblem:
         prior_loss = 0.0
         grad_theta = np.zeros(self.dim, dtype=np.float64)
         for pr in self.priors:
-            if pr.param not in self.layout.slot_by_path:
+            sl = self.layout.find_slot(pr.param)
+            if sl is None:
                 raise ValueError(f"Prior parameter {pr.param!r} not in layout")
-            sl = self.layout.slot_by_path[pr.param]
             theta_sl = theta[sl.z_start : sl.z_stop].reshape(sl.shape)
             aux = None
             aux_slot = None
-            aux_key = f"__hs_aux__.{pr.param}"
+            aux_key = f"__hs_aux__.{sl.spec.path}"
             if aux_key in self.layout.slot_by_path:
                 aux_slot = self.layout.slot_by_path[aux_key]
+                aux = theta[aux_slot.z_start : aux_slot.z_stop]
+            elif f"__hs_aux__.{pr.param}" in self.layout.slot_by_path:
+                aux_slot = self.layout.slot_by_path[f"__hs_aux__.{pr.param}"]
                 aux = theta[aux_slot.z_start : aux_slot.z_stop]
             nll, g_th, g_aux = pr.nll_and_grad(theta_sl, aux)
             prior_loss += float(nll)
@@ -955,3 +959,90 @@ class FitProblem:
             "best_z": top_z[0] if top_z else None,
             "top_z": top_z,
         }
+
+    def z_from_prior_samples(
+        self,
+        prior: Any,
+        samples: np.ndarray,
+        *,
+        clamp_bounds: bool = True,
+    ) -> np.ndarray:
+        """Convert 1D ``(D,)`` or 2D ``(K, D)`` samples in *prior* support space into unconstrained ``z``."""
+        arr = np.asarray(samples, dtype=np.float64)
+        if arr.ndim == 1:
+            arr2 = arr.reshape(1, -1)
+            was_1d = True
+        elif arr.ndim == 2:
+            arr2 = arr
+            was_1d = False
+        else:
+            raise ValueError(
+                f"z_from_prior_samples expected 1D or 2D samples array, got shape {arr.shape}."
+            )
+        pnames = [str(n) for n in prior.names]
+        if int(arr2.shape[1]) != len(pnames):
+            raise ValueError(
+                f"Sample column count ({arr2.shape[1]}) must match prior.dim ({len(pnames)})."
+            )
+        phys_2d = np.asarray(prior.apply_transform_batch(arr2), dtype=np.float64)
+        z_rows = np.empty((int(arr2.shape[0]), self.dim), dtype=np.float64)
+        clamped_params: Set[str] = set()
+        for r_i in range(int(arr2.shape[0])):
+            z_rows[r_i] = self.layout.z_from_param_values(
+                list(zip(pnames, phys_2d[r_i])),
+                clamp_bounds=clamp_bounds,
+                clamped_out=clamped_params,
+            )
+        if clamped_params:
+            warnings.warn(
+                f"z_from_prior_samples clamped boundary values into bijector interior for "
+                f"parameters {sorted(clamped_params)}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return z_rows[0] if was_1d else z_rows
+
+    def prior_samples_from_z(
+        self,
+        prior: Any,
+        z: np.ndarray,
+    ) -> np.ndarray:
+        """Convert unconstrained ``z`` (``(dim,)`` or ``(K, dim)``) into *prior* support space."""
+        from .inference_bridge import _invert_prior_transform_1d
+
+        z_arr = np.asarray(z, dtype=np.float64)
+        if z_arr.ndim == 1:
+            z2 = z_arr.reshape(1, -1)
+            was_1d = True
+        elif z_arr.ndim == 2:
+            z2 = z_arr
+            was_1d = False
+        else:
+            raise ValueError(
+                f"prior_samples_from_z expected 1D or 2D z array, got shape {z_arr.shape}."
+            )
+        if int(z2.shape[1]) != self.dim:
+            raise ValueError(
+                f"Unconstrained vector width ({z2.shape[1]}) must match FitProblem.dim ({self.dim})."
+            )
+
+        pnames = [str(n) for n in prior.names]
+        transforms = [str(t) for t in prior.transforms]
+        matched_slots = []
+        for pname in pnames:
+            sl = self.layout.find_slot(pname)
+            if sl is None:
+                raise ValueError(f"Prior parameter {pname!r} not found in FitProblem layout.")
+            if (sl.z_stop - sl.z_start) != 1:
+                raise ValueError(
+                    f"Prior parameter {pname!r} maps to non-scalar FitParameter slot of size {sl.z_stop - sl.z_start}."
+                )
+            matched_slots.append(sl)
+
+        out = np.empty((int(z2.shape[0]), len(pnames)), dtype=np.float64)
+        for r_i in range(int(z2.shape[0])):
+            th = self.layout.unpack(z2[r_i])["theta"]
+            for d_i, (sl, tk) in enumerate(zip(matched_slots, transforms)):
+                phys_val = np.array([float(th[sl.z_start])], dtype=np.float64)
+                out[r_i, d_i] = float(_invert_prior_transform_1d(tk, phys_val)[0])
+        return out[0] if was_1d else out

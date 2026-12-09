@@ -53,14 +53,16 @@ __all__ = [
     "compute_feature",
     "compute_features",
     "feature_table",
-    "abs_energy", "average_power", "auc", "auc_trapz", "calc_var", "calc_std",
-    "calc_mean", "calc_centroid", "calc_kurtosis", "calc_skewness",
+    "abs_energy", "average_power", "log_power", "auc", "auc_trapz", "calc_var", "calc_std",
+    "calc_mean", "calc_centroid", "temporal_centroid", "spectral_centroid",
+    "calc_kurtosis", "calc_skewness",
     "calc_max", "calc_min", "calc_median", "mean_abs_dev",
     "median_abs_dev", "rms", "interq_range", "zero_crossing",
-    "calc_entropy", "calc_moments", "burstiness",
+    "calc_entropy", "calc_moments", "temporal_moments", "burstiness",
     "spectrum_stats", "spectrum_auc", "spectrum_moments", "psd_raw",
+    "welch_psd", "soft_peak_freq", "spectral_coherence", "band_coherence",
     "n_peaks", "first_peak_time", "mean_ibi",
-    "fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr",
+    "fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr", "fc_eigenspectrum",
     "fcd_summary", "kuramoto_sync", "stft_tokens",
 ]
 
@@ -256,6 +258,29 @@ def calc_centroid(c):
     return np.nansum(idx * c, axis=-1) / np.where(s == 0, 1, s)
 
 
+@_safe
+def log_power(c):
+    """Logarithm of regularized mean squared amplitude ``log(mean(x^2) + 1e-12)``."""
+    return np.log(np.nanmean(c ** 2, axis=-1) + 1e-12)
+
+
+@_safe(component_axis=0)
+def temporal_moments(c):
+    """Differentiable 5-component moments ``[mean, std, skewness, kurtosis, log_power]``."""
+    eps2 = 1e-12
+    mu = np.mean(c, axis=-1)
+    diff = c - mu[..., None]
+    m2 = np.mean(diff * diff, axis=-1)
+    m3 = np.mean((diff * diff) * diff, axis=-1)
+    m4 = np.mean((diff * diff) ** 2, axis=-1)
+    v_reg = m2 + eps2
+    sig = np.sqrt(v_reg)
+    skew = m3 / (v_reg * sig)
+    kurt = m4 / (v_reg * v_reg) - 3.0
+    lpwr = np.log(np.mean(c * c, axis=-1) + eps2)
+    return np.stack([mu, sig, skew, kurt, lpwr], axis=0)
+
+
 @_safe(component_axis=0)
 def calc_moments(c, order=4):
     """Central moments up to *order* (stacked on a new leading axis)."""
@@ -304,14 +329,60 @@ def _entropy_of_bins(idxs):
 # ------------------------------------------------------------------ #
 # frequency-domain  (scipy welch)
 # ------------------------------------------------------------------ #
-def _spec(c, fs):
+def _spec(c, fs, nperseg=256, noverlap=-1):
     from scipy import signal
+    from ..feature_schema import resolve_welch_window
     c_clean, bad = _sanitize_series(c)
-    freqs, psd = signal.welch(c_clean, fs=fs, nperseg=min(256, c.shape[-1]), detrend=False)
+    eff_np, eff_nov = resolve_welch_window(c.shape[-1], nperseg, noverlap)
+    if c_clean.size == 0:
+        freqs = np.arange(eff_np // 2 + 1, dtype=np.float64) * (float(fs) / float(eff_np))
+        psd = np.empty(c_clean.shape[:-1] + (freqs.shape[0],), dtype=np.float64)
+    elif eff_np == 1:
+        freqs = np.array([0.0], dtype=np.float64)
+        psd = np.mean(c_clean * c_clean, axis=-1, keepdims=True) / float(fs)
+    else:
+        freqs, psd = signal.welch(
+            c_clean, fs=fs, nperseg=eff_np, noverlap=eff_nov, detrend=False
+        )
     if bad is not None:
         psd = np.array(psd, dtype=np.float64, copy=True)
         psd[bad, :] = np.nan
     return freqs, psd  # psd: (leading..., n_freq)
+
+
+def _compute_welch_coherence_2d(mat_n_t, fs, nperseg, noverlap, sel):
+    """Compute Welch magnitude-squared coherence matching C++ ``compute_welch_coherence_group``."""
+    N, T_w = mat_n_t.shape
+    n_pairs = N * (N - 1) // 2 if N >= 2 else 0
+    n_sel = len(sel)
+    out = np.full((n_sel, n_pairs), np.nan, dtype=np.float64)
+    if N < 2 or T_w < 1 or n_sel == 0 or not np.all(np.isfinite(mat_n_t)):
+        return out
+    from ..feature_schema import resolve_welch_window
+    eff_np, eff_nov = resolve_welch_window(T_w, nperseg, noverlap)
+    step = max(1, eff_np - eff_nov)
+    n_seg = (T_w - eff_np) // step + 1
+    if n_seg < 1:
+        return out
+    if eff_np == 1:
+        win = np.ones(1, dtype=np.float64)
+    else:
+        win = 0.5 - 0.5 * np.cos(
+            2.0 * np.pi * np.arange(eff_np, dtype=np.float64) / float(eff_np)
+        )
+    sel_arr = np.asarray(sel, dtype=np.intp)
+    specs = np.empty((n_seg, N, n_sel), dtype=np.complex128)
+    for s_idx in range(n_seg):
+        t0 = s_idx * step
+        seg = mat_n_t[:, t0 : t0 + eff_np] * win[None, :]
+        specs[s_idx] = np.fft.rfft(seg, axis=1)[:, sel_arr]
+    pxx = np.sum(specs.real ** 2 + specs.imag ** 2, axis=0)
+    idx_i, idx_j = np.tril_indices(N, -1)
+    pxy = np.sum(specs[:, idx_i, :] * np.conj(specs[:, idx_j, :]), axis=0)
+    eps2 = 1e-24
+    num = pxy.real ** 2 + pxy.imag ** 2
+    denom = (pxx[idx_i, :] + eps2) * (pxx[idx_j, :] + eps2)
+    return (num / denom).T
 
 
 def _spec_apply(fn, ts, fs=1.0, indices=None):
@@ -456,11 +527,16 @@ def _unpack_time_first_layout(ts, indices=None, space_axis=None):
     return arr_4d, (() if was_1d else outer_shape), had_4d, was_3d
 
 
+def _opt_val(params, key, default):
+    val = params.get(key)
+    return default if val is None else val
+
+
 def _apply_window_and_spatial_reduction_4d(arr_4d, times_ms, params):
     """Extract per-window spatially reduced `(n_outer, n_space_eff, n_modes, T_w)` blocks."""
     n_outer, n_space, n_modes, n_time = arr_4d.shape
-    fs = float(params.get("fs", 1.0))
-    burn_in_ms = float(params.get("burn_in_ms", 0.0))
+    fs = float(_opt_val(params, "fs", 1.0))
+    burn_in_ms = float(_opt_val(params, "burn_in_ms", 0.0))
     if not np.isfinite(burn_in_ms) or burn_in_ms < 0.0:
         raise ValueError("burn_in_ms must be finite and >= 0")
 
@@ -728,9 +804,16 @@ fc_tril = _single_ext_wrapper("fc_tril")
 fc_fisher_z = _single_ext_wrapper("fc_fisher_z")
 fc_summary = _single_ext_wrapper("fc_summary")
 fc_sc_corr = _single_ext_wrapper("fc_sc_corr")
+fc_eigenspectrum = _single_ext_wrapper("fc_eigenspectrum")
 fcd_summary = _single_ext_wrapper("fcd_summary")
 kuramoto_sync = _single_ext_wrapper("kuramoto_sync")
 stft_tokens = _single_ext_wrapper("stft_tokens")
+temporal_centroid = _single_ext_wrapper("temporal_centroid")
+welch_psd = _single_ext_wrapper("welch_psd")
+spectral_centroid = _single_ext_wrapper("spectral_centroid")
+soft_peak_freq = _single_ext_wrapper("soft_peak_freq")
+spectral_coherence = _single_ext_wrapper("spectral_coherence")
+band_coherence = _single_ext_wrapper("band_coherence")
 
 
 # ------------------------------------------------------------------ #
@@ -762,6 +845,9 @@ FEATURES = {
 }
 
 EXTENDED_FEATURES = {
+    "log_power": log_power,
+    "temporal_moments": temporal_moments,
+    "temporal_centroid": temporal_centroid,
     "auc_trapz": auc_trapz,
     "n_peaks": n_peaks,
     "first_peak_time": first_peak_time,
@@ -770,26 +856,37 @@ EXTENDED_FEATURES = {
     "fc_fisher_z": fc_fisher_z,
     "fc_summary": fc_summary,
     "fc_sc_corr": fc_sc_corr,
+    "fc_eigenspectrum": fc_eigenspectrum,
     "fcd_summary": fcd_summary,
     "kuramoto_sync": kuramoto_sync,
     "stft_tokens": stft_tokens,
+    "welch_psd": welch_psd,
+    "spectral_centroid": spectral_centroid,
+    "soft_peak_freq": soft_peak_freq,
+    "spectral_coherence": spectral_coherence,
+    "band_coherence": band_coherence,
 }
 
 ALL_FEATURES = {**FEATURES, **EXTENDED_FEATURES}
 
 _SPECTRAL_FEATURES = frozenset({
     "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments",
+    "welch_psd", "spectral_centroid", "soft_peak_freq",
 })
 _ENSEMBLE_MULTI_FEATURES = frozenset({
     "fc_summary", "fcd_summary", "kuramoto_sync",
 })
 _PAIR_FEATURES = frozenset({
-    "fc_tril", "fc_fisher_z",
+    "fc_tril", "fc_fisher_z", "band_coherence",
 })
 _EXTENDED_PARAM_KEYS = frozenset({
     "burn_in_ms", "windows_ms", "peak_threshold", "peak_min_distance_ms",
     "sc_tril", "fcd_win_samples", "fcd_step_samples",
+    "window_len", "window_step",
     "stft_win_samples", "stft_hop_samples", "stft_f_max_hz",
+    "fc_shrinkage", "shrinkage", "welch_nperseg", "nperseg",
+    "welch_noverlap", "noverlap", "welch_log", "log_psd",
+    "soft_peak_temp", "temp", "band",
     "spatial_reduction", "roi_indices", "times_ms", "space_axis",
 })
 
@@ -882,7 +979,14 @@ def _reshape_nd_feature_out(
     arr = np.asarray(raw_val, dtype=np.float64)
     w_off = 1 if has_windows else 0
     win_sh = arr.shape[:w_off]
-    if k in ("moments", "spectrum_stats", "spectrum_moments"):
+    if k in (
+        "moments",
+        "temporal_moments",
+        "spectrum_stats",
+        "spectrum_moments",
+        "welch_psd",
+        "spectral_coherence",
+    ):
         n_comp = arr.shape[w_off]
         n_sp_out = arr.shape[w_off + 2]
         n_m = arr.shape[w_off + 3]
@@ -924,9 +1028,36 @@ def _compute_feature_py(ts, feature, **params):
     return np.asarray(fn(ts, **_accepted(fn, params)), dtype=np.float64)
 
 
+def _pad_window_axis(win_raw, axis):
+    """Pad variable-length window outputs along ``axis`` with NaNs up to max length."""
+    max_len = max(v.shape[axis] for v in win_raw)
+    padded = []
+    for v in win_raw:
+        cur = v.shape[axis]
+        if cur == max_len:
+            padded.append(v)
+        else:
+            pad_widths = [(0, 0)] * v.ndim
+            pad_widths[axis] = (0, max_len - cur)
+            padded.append(np.pad(v, pad_widths, mode="constant", constant_values=np.nan))
+    return padded
+
+
 def _compute_features_py(ts, features, **params):
     """Pure NumPy/SciPy path with single-Welch and extended feature support."""
+    from ..feature_schema import (
+        DEFAULT_FCD_STEP_SAMPLES,
+        DEFAULT_FCD_WIN_SAMPLES,
+        DEFAULT_FC_SHRINKAGE,
+        DEFAULT_SOFT_PEAK_TEMP,
+        DEFAULT_WELCH_LOG,
+        DEFAULT_WELCH_NOVERLAP,
+        DEFAULT_WELCH_NPERSEG,
+        validate_feature_options,
+    )
+
     feat_list = list(features)
+    params = validate_feature_options(params, features=feat_list)
     use_extended = any(
         isinstance(k, str) and k in EXTENDED_FEATURES for k in feat_list
     ) or any(k in _EXTENDED_PARAM_KEYS for k in params)
@@ -937,7 +1068,7 @@ def _compute_features_py(ts, features, **params):
             return [(k, _compute_feature_py(ts, k, **params)) for k in feat_list]
 
         indices = params.get("indices", None)
-        fs = params.get("fs", 1.0)
+        fs = float(_opt_val(params, "fs", 1.0))
         d = _as_timeremoved(ts, indices)
         spec_cache = None if d is None else _spec(d, fs)
 
@@ -957,7 +1088,7 @@ def _compute_features_py(ts, features, **params):
                             freqs, psd, lo=params.get("lo"), hi=params.get("hi"))
                     else:  # spectrum_moments
                         val = _spectrum_moments_from_spec(
-                            freqs, psd, order=params.get("order", 4))
+                            freqs, psd, order=int(_opt_val(params, "order", 4)))
                 out.append((k, np.asarray(val, dtype=np.float64)))
             else:
                 out.append((k, _compute_feature_py(ts, k, **params)))
@@ -974,19 +1105,24 @@ def _compute_features_py(ts, features, **params):
     blocks, has_windows = _apply_window_and_spatial_reduction_4d(
         arr_4d, params.get("times_ms", None), params
     )
-    fs = float(params.get("fs", 1.0))
-    bins = int(params.get("bins", 20))
-    order = int(params.get("order", 4))
+    fs = float(_opt_val(params, "fs", 1.0))
+    bins = int(_opt_val(params, "bins", 20))
+    order = int(_opt_val(params, "order", 4))
     lo = params.get("lo", None)
     hi = params.get("hi", None)
-    peak_thr = float(params.get("peak_threshold", 0.0))
-    peak_dist = float(params.get("peak_min_distance_ms", 10.0))
+    peak_thr = float(_opt_val(params, "peak_threshold", 0.0))
+    peak_dist = float(_opt_val(params, "peak_min_distance_ms", 10.0))
     sc_tril = params.get("sc_tril", None)
-    fcd_win = int(params.get("fcd_win_samples", 10))
-    fcd_step = int(params.get("fcd_step_samples", 2))
-    stft_win = int(params.get("stft_win_samples", 64))
-    stft_hop = int(params.get("stft_hop_samples", 32))
-    stft_fmax = float(params.get("stft_f_max_hz", 60.0))
+    fcd_win = int(_opt_val(params, "fcd_win_samples", DEFAULT_FCD_WIN_SAMPLES))
+    fcd_step = int(_opt_val(params, "fcd_step_samples", DEFAULT_FCD_STEP_SAMPLES))
+    stft_win = int(_opt_val(params, "stft_win_samples", 64))
+    stft_hop = int(_opt_val(params, "stft_hop_samples", 32))
+    stft_fmax = float(_opt_val(params, "stft_f_max_hz", 60.0))
+    fc_shrinkage = float(_opt_val(params, "fc_shrinkage", DEFAULT_FC_SHRINKAGE))
+    welch_np = int(_opt_val(params, "welch_nperseg", DEFAULT_WELCH_NPERSEG))
+    welch_nov = int(_opt_val(params, "welch_noverlap", DEFAULT_WELCH_NOVERLAP))
+    welch_log = bool(_opt_val(params, "welch_log", DEFAULT_WELCH_LOG))
+    soft_peak_temp = float(_opt_val(params, "soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP))
 
     if sc_tril is not None and len(sc_tril) > 0 and "fc_sc_corr" in feat_list:
         n_sp_eff = blocks[0][0].shape[1]
@@ -1024,10 +1160,12 @@ def _compute_features_py(ts, features, **params):
             elif k in ("n_peaks", "first_peak_time", "mean_ibi"):
                 npk, fpk, ibi = _peak_metrics_block(blk, t_w, peak_thr, peak_dist)
                 val = npk if k == "n_peaks" else (fpk if k == "first_peak_time" else ibi)
-            elif k in ("fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr"):
+            elif k in ("fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr", "fc_eigenspectrum"):
                 n_pairs = n_sp_eff * (n_sp_eff - 1) // 2 if n_sp_eff >= 2 else 0
                 if k in ("fc_tril", "fc_fisher_z"):
                     val = np.full((n_o, n_pairs, n_m), np.nan, dtype=np.float64)
+                elif k == "fc_eigenspectrum":
+                    val = np.full((n_o, n_sp_eff, n_m), np.nan, dtype=np.float64)
                 elif k == "fc_summary":
                     val = np.full((5, n_o, 1, n_m), np.nan, dtype=np.float64)
                 else:
@@ -1040,8 +1178,16 @@ def _compute_features_py(ts, features, **params):
                                 val[o, :, m] = tril
                         elif k == "fc_fisher_z":
                             if n_pairs > 0:
-                                clip_r = np.clip(tril, -1.0 + 1e-7, 1.0 - 1e-7)
+                                scale = 1.0 - fc_shrinkage
+                                clip_r = np.clip(scale * tril, -0.999999, 0.999999)
                                 val[o, :, m] = np.where(np.isfinite(tril), np.arctanh(clip_r), np.nan)
+                        elif k == "fc_eigenspectrum":
+                            if n_sp_eff >= 2 and np.all(np.isfinite(tril)):
+                                R = np.eye(n_sp_eff, dtype=np.float64)
+                                idx_tril = np.tril_indices(n_sp_eff, -1)
+                                R[idx_tril] = tril
+                                R[(idx_tril[1], idx_tril[0])] = tril
+                                val[o, :, m] = np.linalg.eigvalsh(R)
                         elif k == "fc_summary":
                             val[:, o, 0, m] = _fc_summary_from_tril(n_sp_eff, tril)
                         else:
@@ -1064,9 +1210,14 @@ def _compute_features_py(ts, features, **params):
                     if freqs_saved is None:
                         freqs_saved = np.empty(0, dtype=np.float64)
                 else:
-                    freqs_saved, psd = _spec(blk, fs)
+                    from ..feature_schema import resolve_welch_window
+                    eff_np, eff_nov = resolve_welch_window(T_w, welch_np, welch_nov)
+                    freqs_w, psd = _spec(blk, fs, nperseg=eff_np, noverlap=eff_nov)
+                    if freqs_saved is None or freqs_w.shape[0] > freqs_saved.shape[0]:
+                        freqs_saved = freqs_w
                     val = psd
             elif k in _SPECTRAL_FEATURES:
+                from ..feature_schema import resolve_welch_window, select_freq_band_mask
                 if T_w == 0:
                     val = (
                         np.full((3, n_o, n_sp_eff, n_m), np.nan)
@@ -1074,28 +1225,102 @@ def _compute_features_py(ts, features, **params):
                         else (
                             np.full((order + 1, n_o, n_sp_eff, n_m), np.nan)
                             if k == "spectrum_moments"
-                            else np.full((n_o, n_sp_eff, n_m), np.nan)
+                            else (
+                                np.full((0, n_o, n_sp_eff, n_m), np.nan)
+                                if k == "welch_psd"
+                                else np.full((n_o, n_sp_eff, n_m), np.nan)
+                            )
                         )
                     )
                 else:
-                    freqs_w, psd_w = _spec(blk, fs)
+                    eff_np, eff_nov = resolve_welch_window(T_w, welch_np, welch_nov)
+                    freqs_w, psd_w = _spec(blk, fs, nperseg=eff_np, noverlap=eff_nov)
+                    bmask = select_freq_band_mask(freqs_w, lo, hi)
+                    sel = np.where(bmask)[0] if bmask is not None else np.arange(freqs_w.shape[0])
                     if k == "spectrum_stats":
                         val = _spectrum_stats_from_spec(freqs_w, psd_w)
                     elif k == "spectrum_auc":
                         val = _spectrum_auc_from_spec(freqs_w, psd_w, lo=lo, hi=hi)
-                    else:
+                    elif k == "spectrum_moments":
                         val = _spectrum_moments_from_spec(freqs_w, psd_w, order=order)
+                    elif k == "welch_psd":
+                        p_s = psd_w[..., sel]
+                        if welch_log:
+                            p_s = np.log(p_s + 1e-12)
+                        val = np.moveaxis(p_s, -1, 0)
+                    elif k == "spectral_centroid":
+                        if sel.size == 0:
+                            val = np.full((n_o, n_sp_eff, n_m), np.nan)
+                        else:
+                            psd_clean, bad = _sanitize_series(psd_w)
+                            p_s = psd_clean[..., sel]
+                            f_s = freqs_w[sel]
+                            tot = np.sum(p_s, axis=-1)
+                            fsum = np.sum(f_s * p_s, axis=-1)
+                            res_sc = np.where(tot == 0.0, 0.0, fsum / np.where(tot == 0.0, 1.0, tot))
+                            val = _mask_nonfinite(res_sc, bad)
+                    else:  # soft_peak_freq
+                        if sel.size == 0:
+                            val = np.full((n_o, n_sp_eff, n_m), np.nan)
+                        else:
+                            psd_clean, bad = _sanitize_series(psd_w)
+                            p_s = psd_clean[..., sel]
+                            f_s = freqs_w[sel]
+                            max_p = np.max(p_s, axis=-1, keepdims=True)
+                            w_s = np.exp((p_s - max_p) / soft_peak_temp)
+                            res_pk = np.sum(w_s * f_s, axis=-1) / np.sum(w_s, axis=-1)
+                            val = _mask_nonfinite(res_pk, bad)
+            elif k in ("spectral_coherence", "band_coherence"):
+                from ..feature_schema import resolve_welch_window, select_freq_band_mask
+                n_pairs = n_sp_eff * (n_sp_eff - 1) // 2 if n_sp_eff >= 2 else 0
+                if T_w == 0:
+                    val = (
+                        np.full((0, n_o, n_pairs, n_m), np.nan)
+                        if k == "spectral_coherence"
+                        else np.full((n_o, n_pairs, n_m), np.nan)
+                    )
+                else:
+                    eff_np, eff_nov = resolve_welch_window(T_w, welch_np, welch_nov)
+                    freqs_c = np.arange(eff_np // 2 + 1, dtype=np.float64) * (fs / float(eff_np))
+                    bmask = select_freq_band_mask(freqs_c, lo, hi)
+                    sel = np.where(bmask)[0] if bmask is not None else np.arange(freqs_c.shape[0])
+                    if k == "spectral_coherence":
+                        val = np.full((len(sel), n_o, n_pairs, n_m), np.nan, dtype=np.float64)
+                    else:
+                        val = np.full((n_o, n_pairs, n_m), np.nan, dtype=np.float64)
+                    for o in range(n_o):
+                        for m in range(n_m):
+                            coh_sp = _compute_welch_coherence_2d(blk[o, :, m, :], fs, eff_np, eff_nov, sel)
+                            if k == "spectral_coherence":
+                                val[:, o, :, m] = coh_sp
+                            elif coh_sp.shape[0] > 0:
+                                val[o, :, m] = np.mean(coh_sp, axis=0)
+            elif k == "temporal_centroid":
+                if T_w == 0:
+                    val = np.full((n_o, n_sp_eff, n_m), np.nan)
+                else:
+                    w_tf = np.moveaxis(blk, -1, 0)
+                    val = np.asarray(calc_centroid(w_tf), dtype=np.float64)
             else:
                 if T_w == 0:
                     val = (
                         np.full((order + 1, n_o, n_sp_eff, n_m), np.nan)
                         if k == "moments"
-                        else np.full((n_o, n_sp_eff, n_m), np.nan)
+                        else (
+                            np.full((5, n_o, n_sp_eff, n_m), np.nan)
+                            if k == "temporal_moments"
+                            else np.full((n_o, n_sp_eff, n_m), np.nan)
+                        )
                     )
                 else:
                     w_tf = np.moveaxis(blk, -1, 0)  # (T_w, n_o, n_sp_eff, n_m)
-                    val = np.asarray(FEATURES[k](w_tf, **_accepted(FEATURES[k], params)), dtype=np.float64)
+                    val = np.asarray(ALL_FEATURES[k](w_tf, **_accepted(ALL_FEATURES[k], params)), dtype=np.float64)
             win_raw.append(val)
+
+        if has_windows and k in ("welch_psd", "spectral_coherence", "stft_tokens"):
+            win_raw = _pad_window_axis(win_raw, axis=0)
+        elif has_windows and k == "psd_raw":
+            win_raw = _pad_window_axis(win_raw, axis=-1)
 
         if k in ("psd_raw", "stft_tokens"):
             stacked = np.stack(win_raw, axis=0) if has_windows else win_raw[0]
@@ -1112,14 +1337,26 @@ def _compute_features_py(ts, features, **params):
 
 def _build_cpp_feature_params(params):
     from . import _cpp
+    from ..feature_schema import (
+        DEFAULT_FCD_STEP_SAMPLES,
+        DEFAULT_FCD_WIN_SAMPLES,
+        DEFAULT_FC_SHRINKAGE,
+        DEFAULT_SOFT_PEAK_TEMP,
+        DEFAULT_WELCH_LOG,
+        DEFAULT_WELCH_NOVERLAP,
+        DEFAULT_WELCH_NPERSEG,
+        normalize_feature_options,
+    )
+
     ir_mod = getattr(_cpp, "ir", None)
     fp_cls = getattr(ir_mod, "FeatureParams", None)
     if fp_cls is None:
         return None
-    lo = params.get("lo", None)
-    hi = params.get("hi", None)
+    opt = normalize_feature_options(params)
+    lo = opt.get("lo", None)
+    hi = opt.get("hi", None)
     has_band = lo is not None and hi is not None
-    sr = _normalize_spatial_reduction(params.get("spatial_reduction", None))
+    sr = _normalize_spatial_reduction(opt.get("spatial_reduction", None))
     sr_enum = getattr(ir_mod, "SpatialReduction", None)
     sr_val = sr
     if sr_enum is not None:
@@ -1131,24 +1368,29 @@ def _build_cpp_feature_params(params):
         }
         sr_val = sr_map[sr]
     return fp_cls(
-        fs=float(params.get("fs", 1.0)),
-        bins=int(params.get("bins", 20)),
-        order=int(params.get("order", 4)),
+        fs=float(_opt_val(opt, "fs", 1.0)),
+        bins=int(_opt_val(opt, "bins", 20)),
+        order=int(_opt_val(opt, "order", 4)),
         has_band=bool(has_band),
         lo=0.0 if lo is None else float(lo),
         hi=0.0 if hi is None else float(hi),
-        burn_in_ms=float(params.get("burn_in_ms", 0.0)),
-        windows_ms=params.get("windows_ms", None),
-        peak_threshold=float(params.get("peak_threshold", 0.0)),
-        peak_min_distance_ms=float(params.get("peak_min_distance_ms", 10.0)),
-        sc_tril=params.get("sc_tril", None),
-        fcd_win_samples=int(params.get("fcd_win_samples", 10)),
-        fcd_step_samples=int(params.get("fcd_step_samples", 2)),
-        stft_win_samples=int(params.get("stft_win_samples", 64)),
-        stft_hop_samples=int(params.get("stft_hop_samples", 32)),
-        stft_f_max_hz=float(params.get("stft_f_max_hz", 60.0)),
+        burn_in_ms=float(_opt_val(opt, "burn_in_ms", 0.0)),
+        windows_ms=opt.get("windows_ms", None),
+        peak_threshold=float(_opt_val(opt, "peak_threshold", 0.0)),
+        peak_min_distance_ms=float(_opt_val(opt, "peak_min_distance_ms", 10.0)),
+        sc_tril=opt.get("sc_tril", None),
+        fcd_win_samples=int(_opt_val(opt, "fcd_win_samples", DEFAULT_FCD_WIN_SAMPLES)),
+        fcd_step_samples=int(_opt_val(opt, "fcd_step_samples", DEFAULT_FCD_STEP_SAMPLES)),
+        stft_win_samples=int(_opt_val(opt, "stft_win_samples", 64)),
+        stft_hop_samples=int(_opt_val(opt, "stft_hop_samples", 32)),
+        stft_f_max_hz=float(_opt_val(opt, "stft_f_max_hz", 60.0)),
+        fc_shrinkage=float(_opt_val(opt, "fc_shrinkage", DEFAULT_FC_SHRINKAGE)),
+        welch_nperseg=int(_opt_val(opt, "welch_nperseg", DEFAULT_WELCH_NPERSEG)),
+        welch_noverlap=int(_opt_val(opt, "welch_noverlap", DEFAULT_WELCH_NOVERLAP)),
+        welch_log=bool(_opt_val(opt, "welch_log", DEFAULT_WELCH_LOG)),
+        soft_peak_temp=float(_opt_val(opt, "soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP)),
         spatial_reduction=sr_val,
-        roi_indices=params.get("roi_indices", None),
+        roi_indices=opt.get("roi_indices", None),
     )
 
 
@@ -1158,8 +1400,8 @@ def _try_compute_features_cpp(ts, feat_list, params):
         return None
     if any(not isinstance(k, str) or k not in ALL_FEATURES for k in feat_list):
         return None
-    order = int(params.get("order", 4))
-    bins = int(params.get("bins", 20))
+    order = int(_opt_val(params, "order", 4))
+    bins = int(_opt_val(params, "bins", 20))
     if bins <= 0 or order < 0 or ("moments" in feat_list and order > 4):
         return None
 
@@ -1189,7 +1431,7 @@ def _try_compute_features_cpp(ts, feat_list, params):
         dtype = np.float32 if arr.dtype == np.float32 else np.float64
         flat = np.ascontiguousarray(moved, dtype=dtype).reshape(n_series, n_time)
 
-        fs = float(params.get("fs", 1.0))
+        fs = float(_opt_val(params, "fs", 1.0))
         lo = params.get("lo", None)
         hi = params.get("hi", None)
         raw = cpp_fn(flat, feat_list, fs=fs, bins=bins, order=order, lo=lo, hi=hi)
@@ -1267,8 +1509,11 @@ def compute_features(ts, features, **params):
     Returns a list of ``(feature_name, array)`` where each array has the
     reduced per-(region, mode[, lane]) shape for the moved time axis.
     """
+    from ..feature_schema import validate_feature_options
+
     use_cpp = params.pop("use_cpp", True)
     feat_list = list(features)
+    params = validate_feature_options(params, features=feat_list)
     if use_cpp:
         cpp_out = _try_compute_features_cpp(ts, feat_list, params)
         if cpp_out is not None:
@@ -1309,14 +1554,21 @@ def feature_table(ts, features=None, **params):
             if v.ndim < 2 or v.shape[0] < 1:
                 raise ValueError(f"psd_raw returned {v.shape}; expected "
                                  "(1 + n_regions, ..., n_freq)")
-            v = v[1:].reshape(-1, v.shape[-1])   # (regions..., n_freq) columns
-        elif k in ("moments", "spectrum_stats", "spectrum_moments"):
+            v1 = v[1:]
+            v = v1.reshape(int(np.prod(v1.shape[:-1])), v1.shape[-1])   # (regions..., n_freq) columns
+        elif k in (
+            "moments",
+            "temporal_moments",
+            "spectrum_stats",
+            "spectrum_moments",
+            "welch_psd",
+        ):
             # these stack their components on a NEW axis 0:
             # (n_components, regions...) -> (regions..., n_components) columns
             if v.ndim < 2:
                 v = v.reshape(-1, 1)
             else:
-                v = v.reshape(v.shape[0], -1).T
+                v = v.reshape(v.shape[0], int(np.prod(v.shape[1:]))).T
         else:
             # scalar per region(-mode) element: the leading shape IS the
             # region-mode row space (time already reduced), so every
