@@ -919,7 +919,8 @@ class TestSimulator(BaseMosaicTest):
         ns = NetworkSet(subnets=[sn]).configure()
         sim_auto = MosaicSimulator(nets=ns, monitors=[monitors.Raw()], simulation_length=2.0, backend="auto")
         assert sim_auto.backend == "python"
-        with pytest.raises(ValueError, match="philox"):
+        expected_exc = ValueError if _has_cpp_backend() else ImportError
+        with pytest.raises(expected_exc, match="philox"):
             MosaicSimulator(
                 nets=ns, monitors=[monitors.Raw()], simulation_length=2.0, backend="auto", rng_mode="philox"
             )
@@ -960,9 +961,6 @@ class TestSimulator(BaseMosaicTest):
     def test_mosaic_and_sweep_adapter_review_regressions(self):
         from tvb.datatypes import connectivity, equations
         from tvb.simulator import coupling as sim_coupling, integrators, models as sim_models, monitors, simulator as classic_sim
-        from tvb.simulator.backend.cpp import notebook as nb
-        from tvb.simulator.backend.cpp.ir_adapters import lower_mosaic_network, lower_sweep_overrides
-        from tvb.simulator.backend.cpp import _cpp
         from tvb.simulator.mosaic import BaseProjection, MosaicSimulator, coupling as mosaic_coupling
         import scipy.sparse as sp
 
@@ -986,47 +984,54 @@ class TestSimulator(BaseMosaicTest):
         _, rec_samples = sn.monitors[0].to_arrays()
         assert rec_samples.shape[1] == 1  # single local VOI [1] preserved
 
-        # 2. nb.sweep(msim, ...) preserves msim.monitors & default_width works on classic Simulator
-        msim_gl = MosaicSimulator(
-            nets=NetworkSet(subnets=[
-                Subnetwork(name="g2d", model=m_g2d, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2).configure()
-            ]).configure(),
-            monitors=[monitors.TemporalAverage(period=1.0)],
-            simulation_length=2.0,
-            backend="python",
-        )
-        sw_pres = nb.sweep(msim_gl, width=1, workers=1, **{"g2d.a": [-2.0, -1.5]})
-        assert sw_pres.tavg["g2d"].shape[1] == 2
-        conn_cl = connectivity.Connectivity(
-            weights=np.zeros((2, 2)),
-            tract_lengths=np.zeros((2, 2)),
-            region_labels=np.array(["r0", "r1"]),
-            centres=np.zeros((2, 3)),
-            speed=np.array([np.inf]),
-        )
-        conn_cl.configure()
-        sim_cl = classic_sim.Simulator(
-            model=sim_models.Generic2dOscillator(),
-            connectivity=conn_cl,
-            coupling=sim_coupling.Linear(),
-            integrator=integrators.HeunDeterministic(dt=0.5),
-            monitors=(monitors.Raw(),),
-            simulation_length=2.0,
-        ).configure()
-        assert nb.default_width(sim_cl) >= 1
+        if _has_cpp_backend():
+            from tvb.simulator.backend.cpp import _cpp, notebook as nb
+            from tvb.simulator.backend.cpp.ir_adapters import (
+                lower_mosaic_network,
+                lower_sweep_overrides,
+            )
 
-        # 3. Whole-subnet + per-node override ordering & typo Unknown parameter vs Structural
-        nets_ov = NetworkSet(subnets=[
-            Subnetwork(name="g2d", model=m_g2d, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=3).configure()
-        ]).configure()
-        ns_ov, _ = lower_mosaic_network(nets_ov, nstep=4)
-        cn_ov = _cpp.ir.compile_network(ns_ov)
-        ovs = lower_sweep_overrides(
-            nets_ov, ns_ov, cn_ov, {"g2d.a[1]": [0.5, 0.7], "g2d.a": [-2.0, -1.5]}
-        )
-        assert [ov.node_idx for ov in ovs] == [-1, 1]
-        with pytest.raises(ValueError, match="Unknown parameter"):
-            lower_sweep_overrides(nets_ov, ns_ov, cn_ov, {"g2d.nonexistent_param": [0.1, 0.2]})
+            # 2. nb.sweep(msim, ...) preserves msim.monitors & default_width works on classic Simulator
+            msim_gl = MosaicSimulator(
+                nets=NetworkSet(subnets=[
+                    Subnetwork(name="g2d", model=m_g2d, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2).configure()
+                ]).configure(),
+                monitors=[monitors.TemporalAverage(period=1.0)],
+                simulation_length=2.0,
+                backend="python",
+            )
+            sw_pres = nb.sweep(msim_gl, width=1, workers=1, **{"g2d.a": [-2.0, -1.5]})
+            assert sw_pres.tavg["g2d"].shape[1] == 2
+            conn_cl = connectivity.Connectivity(
+                weights=np.zeros((2, 2)),
+                tract_lengths=np.zeros((2, 2)),
+                region_labels=np.array(["r0", "r1"]),
+                centres=np.zeros((2, 3)),
+                speed=np.array([np.inf]),
+            )
+            conn_cl.configure()
+            sim_cl = classic_sim.Simulator(
+                model=sim_models.Generic2dOscillator(),
+                connectivity=conn_cl,
+                coupling=sim_coupling.Linear(),
+                integrator=integrators.HeunDeterministic(dt=0.5),
+                monitors=(monitors.Raw(),),
+                simulation_length=2.0,
+            ).configure()
+            assert nb.default_width(sim_cl) >= 1
+
+            # 3. Whole-subnet + per-node override ordering & typo Unknown parameter vs Structural
+            nets_ov = NetworkSet(subnets=[
+                Subnetwork(name="g2d", model=m_g2d, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=3).configure()
+            ]).configure()
+            ns_ov, _ = lower_mosaic_network(nets_ov, nstep=4)
+            cn_ov = _cpp.ir.compile_network(ns_ov)
+            ovs = lower_sweep_overrides(
+                nets_ov, ns_ov, cn_ov, {"g2d.a[1]": [0.5, 0.7], "g2d.a": [-2.0, -1.5]}
+            )
+            assert [ov.node_idx for ov in ovs] == [-1, 1]
+            with pytest.raises(ValueError, match="Unknown parameter"):
+                lower_sweep_overrides(nets_ov, ns_ov, cn_ov, {"g2d.nonexistent_param": [0.1, 0.2]})
 
         # 4. BaseProjection.reset() zeroes buffer when horizon stays equal
         w = sp.csr_matrix([[0.0, 0.5], [0.5, 0.0]])
