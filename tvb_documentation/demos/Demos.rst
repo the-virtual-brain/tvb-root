@@ -150,6 +150,13 @@ examples.
 .. _C++ Balloon-Windkessel BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_balloon_windkessel.ipynb
 .. _C++ Multi-Rate Balloon-Windkessel Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_multirate_bw_sweep.ipynb
 .. _Simulate Gast-Solla-Kennedy Resting State: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_gast_solla_kennedy_resting_state.ipynb
+.. _Fit Resting-State FC FCD and PSD via Gradients: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_resting_state_fc_fcd.ipynb
+.. _Fit Conduction Velocity and CubicHermite Delays: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_conduction_velocity_and_delays.ipynb
+.. _Sparse Effective Connectivity with Regularized Horseshoe Prior: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_effective_connectivity_horseshoe.ipynb
+.. _Multimodal Mosaic BOLD EEG and Parallel Multiple Shooting: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_multimodal_mosaic_bold_eeg.ipynb
+.. _Forward-Mode Model Jacobians and Optional JAX Bridge: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_model_jacobians_and_jax_bridge.ipynb
+.. _Multi-Start Global Basin Search from SIMD Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
+.. _Classic Simulator Evoked Stimulus and Excitability Gradient Fit: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_classic_evoked_and_heterogeneity.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -478,6 +485,65 @@ Mosaic Simulation
       :target: `Simulate Gast-Solla-Kennedy Resting State`_
 
       `Simulate Gast-Solla-Kennedy Resting State`_
+
+
+Parameter Fitting and Autodiff
+------------------------------
+
+.. figure:: figures/fit_resting_state_fc_fcd.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Fit Resting-State FC FCD and PSD via Gradients`_
+
+      `Fit Resting-State FC FCD and PSD via Gradients`_
+
+
+.. figure:: figures/fit_conduction_velocity_and_delays.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Fit Conduction Velocity and CubicHermite Delays`_
+
+      `Fit Conduction Velocity and CubicHermite Delays`_
+
+
+.. figure:: figures/fit_effective_connectivity_horseshoe.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Sparse Effective Connectivity with Regularized Horseshoe Prior`_
+
+      `Sparse Effective Connectivity with Regularized Horseshoe Prior`_
+
+
+.. figure:: figures/fit_multimodal_mosaic_bold_eeg.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Multimodal Mosaic BOLD EEG and Parallel Multiple Shooting`_
+
+      `Multimodal Mosaic BOLD EEG and Parallel Multiple Shooting`_
+
+
+.. figure:: figures/fit_model_jacobians_and_jax_bridge.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Forward-Mode Model Jacobians and Optional JAX Bridge`_
+
+      `Forward-Mode Model Jacobians and Optional JAX Bridge`_
+
+
+.. figure:: figures/fit_sweep_warmstart_multistart.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Multi-Start Global Basin Search from SIMD Sweeps`_
+
+      `Multi-Start Global Basin Search from SIMD Sweeps`_
+
+
+.. figure:: figures/fit_classic_evoked_and_heterogeneity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
+
+      `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
 
 
 

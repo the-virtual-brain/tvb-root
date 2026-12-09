@@ -2033,6 +2033,9 @@ class IrRunner {
     const uint64_t Hm1 = static_cast<uint64_t>(src.H_cap - 1u);
     const uint32_t Ksrc = src.K;
     const bool interp = (!stage2) && (Ksrc > 1u) && (!p.is_intra);
+    const bool has_delay_interp =
+        (p.delay_interp != DelayInterp::Nearest && !p.lengths.empty() &&
+         p.cv > 0.0f && src.dt > 0.0);
     const uint64_t t1 = t_abs_cur + 1u;
 
     const int n_rows = p.n_csr_rows;
@@ -2110,6 +2113,38 @@ class IrRunner {
       return src_ring[base + slot];
     };
 
+    auto read_src_edge = [&](int src_node, int m, int raw_sv, int hslot,
+                             int nz) -> float {
+      if (!has_delay_interp) {
+        return read_src_val(
+            src_node, m, raw_sv, hslot,
+            static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]));
+      }
+      const double tau =
+          static_cast<double>(p.lengths[static_cast<size_t>(nz)]) /
+          (static_cast<double>(p.cv) * src.dt);
+      const int64_t k0 = static_cast<int64_t>(std::floor(tau));
+      const double a = tau - static_cast<double>(k0);
+      auto tap = [&](int64_t d_tap) -> float {
+        const uint32_t dc = (d_tap > 0) ? static_cast<uint32_t>(d_tap) : 0u;
+        return read_src_val(src_node, m, raw_sv, hslot, dc);
+      };
+      if (p.delay_interp == DelayInterp::Linear) {
+        return static_cast<float>((1.0 - a) * tap(k0) + a * tap(k0 + 1));
+      }
+      const float ym1 = tap(k0 - 1);
+      const float y0 = tap(k0);
+      const float y1 = tap(k0 + 1);
+      const float y2 = tap(k0 + 2);
+      const double a2 = a * a;
+      const double a3 = a2 * a;
+      const double wm1 = -0.5 * a + a2 - 0.5 * a3;
+      const double w0 = 1.0 - 2.5 * a2 + 1.5 * a3;
+      const double w1 = 0.5 * a + 2.0 * a2 - 1.5 * a3;
+      const double w2 = -0.5 * a2 + 0.5 * a3;
+      return static_cast<float>(wm1 * ym1 + w0 * y0 + w1 * y1 + w2 * y2);
+    };
+
     for (const CompiledChannel &ch : p.channels) {
       float *out = tgt_c + static_cast<size_t>(ch.tgt_cvar) *
                                static_cast<size_t>(nn_tgt) *
@@ -2136,14 +2171,12 @@ class IrRunner {
             const int i1 = p.indptr[static_cast<size_t>(j + 1)];
             for (int nz = i0; nz < i1; ++nz) {
               if (p.indices[static_cast<size_t>(nz)] == 0) {
-                const uint32_t d =
-                    static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
                 for (int m = 0; m < nms; ++m) {
                   ps_theta_col_buf_[static_cast<size_t>(j) *
                                         static_cast<size_t>(nms) +
                                     static_cast<size_t>(m)] =
-                      read_src_val(0, m, ch.src_cvars[1],
-                                   ch.hist_cvar_slots[1], d);
+                      read_src_edge(0, m, ch.src_cvars[1],
+                                    ch.hist_cvar_slots[1], nz);
                 }
                 break;
               }
@@ -2174,19 +2207,17 @@ class IrRunner {
           for (int nz = i0; nz < i1; ++nz) {
             const int j = p.indices[static_cast<size_t>(nz)];
             const float w = p.weights[static_cast<size_t>(nz)];
-            const uint32_t d =
-                static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
             for (int m = 0; m < nms; ++m) {
-              const double x0 = static_cast<double>(read_src_val(
-                  j, m, ch.src_cvars[0], ch.hist_cvar_slots[0], d));
+              const double x0 = static_cast<double>(read_src_edge(
+                  j, m, ch.src_cvars[0], ch.hist_cvar_slots[0], nz));
               const double thr =
                   globalT
                       ? static_cast<double>(
                             ps_theta_col_buf_[static_cast<size_t>(j) *
                                                   static_cast<size_t>(nms) +
                                               static_cast<size_t>(m)])
-                      : static_cast<double>(read_src_val(
-                            j, m, ch.src_cvars[1], ch.hist_cvar_slots[1], d));
+                      : static_cast<double>(read_src_edge(
+                            j, m, ch.src_cvars[1], ch.hist_cvar_slots[1], nz));
               const float a_ij =
                   static_cast<float>(H * (Q + std::tanh(G * (P * x0 - thr))));
               ps_c0_buf_[static_cast<size_t>(j) * static_cast<size_t>(nms) +
@@ -2285,12 +2316,10 @@ class IrRunner {
         if (nnz_total > 0) {
           for (int nz = 0; nz < nnz_total; ++nz) {
             const int src_node = p.indices[static_cast<size_t>(nz)];
-            const uint32_t d =
-                static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
             for (int m = 0; m < nms; ++m) {
               gthr_buf_[static_cast<size_t>(m)] +=
-                  read_src_val(src_node, m, ch.src_cvars[1],
-                               ch.hist_cvar_slots[1], d);
+                  read_src_edge(src_node, m, ch.src_cvars[1],
+                                ch.hist_cvar_slots[1], nz);
             }
           }
           const float inv = 1.0f / static_cast<float>(nnz_total);
@@ -2301,9 +2330,9 @@ class IrRunner {
       }
 
       // Fast path for the common case: single mode, no pre transform, 1 cvar,
-      // Ksrc == 1, !stage2.
-      if (!stage2 && nms == 1 && nmt == 1 && !p.has_pre && n_scv == 1u &&
-          Ksrc == 1u) {
+      // Ksrc == 1, !stage2, Nearest delay.
+      if (!stage2 && !has_delay_interp && nms == 1 && nmt == 1 && !p.has_pre &&
+          n_scv == 1u && Ksrc == 1u) {
         const float *sbuf =
             src_ring + static_cast<size_t>(ch.hist_cvar_slots[0]) *
                            static_cast<size_t>(n_src_ring) *
@@ -2408,14 +2437,12 @@ class IrRunner {
         const int i1 = p.indptr[static_cast<size_t>(j + 1)];
         for (int nz = i0; nz < i1; ++nz) {
           const int src_node = p.indices[static_cast<size_t>(nz)];
-          const uint32_t d =
-              static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
           const float wgt = p.weights[static_cast<size_t>(nz)];
           for (int m = 0; m < nms; ++m) {
             std::fill_n(v_buf_.data(), n_v, 0.0f);
             for (size_t cv = 0; cv < n_scv; ++cv) {
-              v_buf_[cv] = read_src_val(src_node, m, ch.src_cvars[cv],
-                                        ch.hist_cvar_slots[cv], d);
+              v_buf_[cv] = read_src_edge(src_node, m, ch.src_cvars[cv],
+                                         ch.hist_cvar_slots[cv], nz);
             }
             if (p.has_pre) {
               if (any_gT) {

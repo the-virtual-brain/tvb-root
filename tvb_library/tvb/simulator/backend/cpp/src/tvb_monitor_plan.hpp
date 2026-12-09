@@ -153,6 +153,7 @@ struct CompiledMonitor {
   std::vector<float> ref_vec;          // EEG only: empty or length n_sensors
   bool has_ref_vec = false;
   std::vector<uint8_t> finite_row_mask;  // length n_sensors: 1 iff finite & usable
+  std::vector<uint8_t> usable_row_mask;  // length n_sensors: 1 iff usable (not ClassicCompat reset)
   NoiseSpec obsnoise;
 
   // Bold / BoldRegionROI payload
@@ -564,6 +565,7 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
         cm.n_space = ms.n_sensors;
         cm.gain.resize(expected_gain, 0.0f);
         cm.finite_row_mask.assign(static_cast<size_t>(ms.n_sensors), 1u);
+        cm.usable_row_mask.assign(static_cast<size_t>(ms.n_sensors), 1u);
 
         for (int s = 0; s < ms.n_sensors; ++s) {
           const bool usable =
@@ -581,6 +583,7 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
               cm.gain[row_off + static_cast<size_t>(j)] = usable ? g : 0.0f;
             }
           }
+          cm.usable_row_mask[static_cast<size_t>(s)] = usable ? 1u : 0u;
           cm.finite_row_mask[static_cast<size_t>(s)] =
               (usable && all_finite) ? 1u : 0u;
         }
@@ -827,6 +830,10 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
     h.update_u64(static_cast<uint64_t>(cm.finite_row_mask.size()));
     if (!cm.finite_row_mask.empty()) {
       h.update_bytes(cm.finite_row_mask.data(), cm.finite_row_mask.size());
+    }
+    h.update_u64(static_cast<uint64_t>(cm.usable_row_mask.size()));
+    if (!cm.usable_row_mask.empty()) {
+      h.update_bytes(cm.usable_row_mask.data(), cm.usable_row_mask.size());
     }
     detail::hash_noise_spec(h, cm.obsnoise);
 

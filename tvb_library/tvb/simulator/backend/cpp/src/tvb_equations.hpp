@@ -394,3 +394,182 @@ inline void eval_equation_grid(const EquationSpec &eq, const double *xs,
 }
 
 }  // namespace tvb::ir
+
+#include "tvb_dual.hpp"
+
+namespace tvb::ir {
+
+// Forward-mode AD evaluation of stock EquationSpec for Scalar (double, float,
+// Dual<T, K>). For multiplicative noise (|x| > 250 clamped cleanly by caller)
+// and HRF kernel differentiation.
+template <typename Scalar>
+inline Scalar eval_equation_ad(const EquationSpec &eq, const Scalar &x) {
+  if constexpr (!::tvb::ad::DualTraits<std::decay_t<Scalar>>::is_dual) {
+    return static_cast<Scalar>(
+        eval_equation(eq, static_cast<double>(x)));
+  } else {
+    using Inner = ::tvb::ad::PromoteDoubleT<Scalar>;
+    using ::tvb::ad::tvb_ad_fabs;
+    using ::tvb::ad::tvb_ad_cos;
+    using ::tvb::ad::tvb_ad_exp;
+    using ::tvb::ad::tvb_ad_log;
+    using ::tvb::ad::tvb_ad_sin;
+    using ::tvb::ad::tvb_cast_scalar;
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kTwoPi = 6.283185307179586;
+    constexpr double kSigScale = 1.8137993642342178;
+    const auto &p = eq.params;
+    const Inner xd = tvb_cast_scalar<Inner>(x);
+    const double xp = static_cast<double>(::tvb::ad::tvb_primal(xd));
+    if (std::isnan(xp)) return tvb_cast_scalar<Scalar>(xd);
+
+    auto wrap_const = [&](double v) -> Scalar {
+      return tvb_cast_scalar<Scalar>(Inner(v));
+    };
+
+    switch (eq.kind) {
+      case EquationKind::Linear:
+        return tvb_cast_scalar<Scalar>(p[0] * xd + p[1]);
+      case EquationKind::RescaleInterval: {
+        const double denom = p[3] - p[2];
+        if (denom == 0.0 || !std::isfinite(denom)) {
+          return wrap_const(eval_equation(eq, xp));
+        }
+        return tvb_cast_scalar<Scalar>(
+            (xd - p[2]) * ((p[1] - p[0]) / denom) + p[0]);
+      }
+      case EquationKind::Absolute:
+        return tvb_cast_scalar<Scalar>(tvb_ad_fabs(xd));
+      case EquationKind::Identity:
+        return x;
+      case EquationKind::Logarithm:
+        return tvb_cast_scalar<Scalar>(tvb_ad_log(xd));
+      case EquationKind::Gaussian: {
+        const double denom = 2.0 * p[1] * p[1];
+        if (denom == 0.0) return wrap_const(eval_equation(eq, xp));
+        const Inner d = xd - p[2];
+        return tvb_cast_scalar<Scalar>(
+            p[0] * tvb_ad_exp(-(d * d) / denom) + p[3]);
+      }
+      case EquationKind::DoubleGaussian: {
+        const double denom1 = 2.0 * p[1] * p[1];
+        const double denom2 = 2.0 * p[4] * p[4];
+        const Inner d1 = xd - p[2];
+        const Inner d2 = xd - p[5];
+        const Inner g1 = (denom1 == 0.0)
+                             ? tvb_cast_scalar<Inner>((xp - p[2] == 0.0) ? p[0] : 0.0)
+                             : (p[0] * tvb_ad_exp(-(d1 * d1) / denom1));
+        const Inner g2 = (denom2 == 0.0)
+                             ? tvb_cast_scalar<Inner>((xp - p[5] == 0.0) ? p[3] : 0.0)
+                             : (p[3] * tvb_ad_exp(-(d2 * d2) / denom2));
+        return tvb_cast_scalar<Scalar>(g1 - g2);
+      }
+      case EquationKind::Sigmoid: {
+        if (p[2] == 0.0) return wrap_const(eval_equation(eq, xp));
+        const Inner expo = (-kSigScale / p[2]) * (p[1] - xd);
+        if (static_cast<double>(::tvb::ad::tvb_primal(expo)) > 0.0) {
+          const Inner en = tvb_ad_exp(-expo);
+          return tvb_cast_scalar<Scalar>(p[3] + p[0] * (en / (1.0 + en)));
+        }
+        return tvb_cast_scalar<Scalar>(
+            p[3] + p[0] / (1.0 + tvb_ad_exp(expo)));
+      }
+      case EquationKind::GeneralizedSigmoid: {
+        if (p[3] == 0.0) return wrap_const(eval_equation(eq, xp));
+        const Inner expo = (-kSigScale / p[3]) * (xd - p[2]);
+        if (static_cast<double>(::tvb::ad::tvb_primal(expo)) > 0.0) {
+          const Inner en = tvb_ad_exp(-expo);
+          return tvb_cast_scalar<Scalar>(
+              p[0] + (p[1] - p[0]) * (en / (1.0 + en)));
+        }
+        return tvb_cast_scalar<Scalar>(
+            p[0] + (p[1] - p[0]) / (1.0 + tvb_ad_exp(expo)));
+      }
+      case EquationKind::Sinusoid:
+        return tvb_cast_scalar<Scalar>(p[0] * tvb_ad_sin(kTwoPi * p[1] * xd));
+      case EquationKind::Cosine:
+        return tvb_cast_scalar<Scalar>(p[0] * tvb_ad_cos(kTwoPi * p[1] * xd));
+      case EquationKind::Alpha: {
+        const Inner dt = xd - p[0];
+        if (xp > p[0]) {
+          const double a = p[1], b = p[2];
+          if (std::abs(a - b) < 1e-12) {
+            return tvb_cast_scalar<Scalar>(a * a * dt * tvb_ad_exp(-a * dt));
+          }
+          return tvb_cast_scalar<Scalar>(
+              ((a * b) / (b - a)) *
+              (tvb_ad_exp(-a * dt) - tvb_ad_exp(-b * dt)));
+        }
+        return wrap_const(0.0);
+      }
+      case EquationKind::PulseTrain:
+        return wrap_const(eval_equation(eq, xp));
+      case EquationKind::Gamma: {
+        const double tau = p[0], n = p[1];
+        if (!std::isfinite(xp) || !std::isfinite(n) || !std::isfinite(tau) ||
+            tau <= 0.0 || n < 1.0 || xp <= 0.0) {
+          return wrap_const(0.0);
+        }
+        const Inner t = xd / tau;
+        const double pt = static_cast<double>(::tvb::ad::tvb_primal(t));
+        if (!std::isfinite(pt) || pt <= 0.0) {
+          return wrap_const(0.0);
+        }
+        return tvb_cast_scalar<Scalar>(
+            tvb_ad_exp((n - 1.0) * tvb_ad_log(t) - t - std::lgamma(n)) / tau);
+      }
+      case EquationKind::DoubleExponential: {
+        const double pi = (p[7] > 0.0) ? p[7] : kPi;
+        return tvb_cast_scalar<Scalar>(
+            (p[2] * tvb_ad_exp(-xd / p[0]) * tvb_ad_sin(2.0 * pi * p[1] * xd)) -
+            (p[5] * tvb_ad_exp(-xd / p[3]) * tvb_ad_sin(2.0 * pi * p[4] * xd)));
+      }
+      case EquationKind::FirstOrderVolterra: {
+        const double tau_s = p[0], tau_f = p[1];
+        if (!std::isfinite(xp) || !std::isfinite(tau_s) ||
+            !std::isfinite(tau_f) || xp < 0.0 || tau_s <= 0.0 || tau_f <= 0.0) {
+          return wrap_const(0.0);
+        }
+        const double disc = 1.0 / tau_f - 1.0 / (4.0 * tau_s * tau_s);
+        const Inner decay = (1.0 / 3.0) * tvb_ad_exp(-0.5 * (xd / tau_s));
+        if (std::abs(disc) < 1e-24) {
+          return tvb_cast_scalar<Scalar>(decay * xd);
+        }
+        if (disc < 0.0) {
+          const double beta = std::sqrt(-disc);
+          const double half_inv_ts = 0.5 / tau_s;
+          return tvb_cast_scalar<Scalar>(
+              (1.0 / (6.0 * beta)) *
+              (tvb_ad_exp((beta - half_inv_ts) * xd) -
+               tvb_ad_exp((-beta - half_inv_ts) * xd)));
+        }
+        const double omega = std::sqrt(disc);
+        if (std::abs(omega) < 1e-12) {
+          return tvb_cast_scalar<Scalar>(decay * xd);
+        }
+        return tvb_cast_scalar<Scalar>(decay * (tvb_ad_sin(omega * xd) / omega));
+      }
+      case EquationKind::MixtureOfGammas: {
+        const double a1 = p[0], a2 = p[1], l = p[2], c = p[3];
+        if (!std::isfinite(xp) || !std::isfinite(a1) || !std::isfinite(a2) ||
+            !std::isfinite(l) || !std::isfinite(c) || xp <= 0.0 || a1 <= 0.0 ||
+            a2 <= 0.0 || l <= 0.0) {
+          return wrap_const(0.0);
+        }
+        const Inner lx = l * xd;
+        const double plx = static_cast<double>(::tvb::ad::tvb_primal(lx));
+        if (!std::isfinite(plx) || plx <= 0.0) {
+          return wrap_const(0.0);
+        }
+        const Inner log_lx = tvb_ad_log(lx);
+        const Inner t1 = tvb_ad_exp((a1 - 1.0) * log_lx - lx - std::lgamma(a1));
+        const Inner t2 = tvb_ad_exp((a2 - 1.0) * log_lx - lx - std::lgamma(a2));
+        return tvb_cast_scalar<Scalar>(t1 - c * t2);
+      }
+    }
+    return wrap_const(eval_equation(eq, xp));
+  }
+}
+
+}  // namespace tvb::ir

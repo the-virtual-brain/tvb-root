@@ -478,6 +478,10 @@ struct ProjectionSpec {
   std::vector<int32_t> indices;
   std::vector<int32_t> indptr;
   std::vector<int32_t> idelays;
+  std::vector<float> lengths;
+  float cv = 0.0f;
+  float cv_min = 0.0f;
+  DelayInterp delay_interp = DelayInterp::Nearest;
   std::vector<ChannelSpec> channels;
   CouplingKind coupling_kind = CouplingKind::Linear;
   std::vector<float> coupling_params;

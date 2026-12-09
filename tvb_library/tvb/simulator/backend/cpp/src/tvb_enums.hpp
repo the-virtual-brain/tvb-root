@@ -111,4 +111,10 @@ enum class VoiOp : int {
   Diff = 2,
 };
 
+enum class DelayInterp : int {
+  Nearest = 0,
+  Linear = 1,
+  CubicHermite = 2,
+};
+
 }  // namespace tvb::ir

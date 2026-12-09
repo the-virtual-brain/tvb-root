@@ -53,6 +53,7 @@ from tvb.simulator.monitors import (
     Monitor,
     AfferentCoupling,
     AfferentCouplingTemporalAverage,
+    Projection,
 )
 
 from .recorder import Recorder
@@ -261,7 +262,7 @@ class Subnetwork(t.HasTraits):
             configured for a different subnetwork.
         """
         # NOTE default for list is a tuple
-        from tvb.simulator.monitors import Raw
+        from tvb.simulator.monitors import Raw, RawVoi
 
         is_raw_point = isinstance(monitor, Raw) and not isinstance(
             monitor, AfferentCouplingTemporalAverage
@@ -279,14 +280,35 @@ class Subnetwork(t.HasTraits):
         if is_raw_point:
             monitor.istep = 1
             monitor.period = float(self.scheme.dt)
+        is_afferent = isinstance(monitor, (AfferentCoupling, AfferentCouplingTemporalAverage))
+        max_voi = len(self.model.cvar) if is_afferent else len(self.model.variables_of_interest)
+        is_plain_raw = isinstance(monitor, Raw) and not isinstance(monitor, RawVoi) and not is_afferent
+        voi_src = getattr(monitor, "variables_of_interest", None)
+        if not is_plain_raw and voi_src is not None and np.asarray(voi_src).size > 0:
+            voi_idx = np.asarray(voi_src, dtype=np.intp).ravel().copy()
+            if np.any(voi_idx < 0) or np.any(voi_idx >= max_voi):
+                raise ValueError(
+                    f"Subnetwork.add_monitor({type(monitor).__name__}): variables_of_interest "
+                    f"{voi_idx.tolist()} out of range [0, {max_voi})."
+                )
+            monitor.voi = voi_idx
+        elif getattr(monitor, "voi", None) is None or isinstance(monitor.voi, slice):
+            monitor.voi = np.arange(max_voi, dtype=np.intp)
+        if isinstance(monitor, Projection):
+            if getattr(monitor, "_period_in_steps", None) is None:
+                monitor._period_in_steps = int(monitor.istep)
+            if getattr(monitor, "_state", None) is None:
+                try:
+                    gain_arr = monitor.gain
+                except AttributeError:
+                    gain_arr = getattr(monitor, "_gain", None)
+                if gain_arr is not None:
+                    n_sens = int(np.asarray(gain_arr).shape[0])
+                    monitor._state = np.zeros((n_sens, len(monitor.voi)))
         if hasattr(monitor, "_config_stock"):
             if hasattr(monitor, "compute_hrf") and monitor._interim_istep is None:
                 monitor.compute_hrf()
-            # AfferentCoupling monitors track coupling variables, not state variables
-            if isinstance(monitor, (AfferentCoupling, AfferentCouplingTemporalAverage)):
-                num_vars = len(self.model.cvar)
-            else:
-                num_vars = len(self.model.variables_of_interest)
+            num_vars = len(monitor.voi) if getattr(monitor, "voi", None) is not None else max_voi
             monitor._config_stock(
                 num_vars,
                 self.nnodes,
@@ -312,15 +334,20 @@ class Subnetwork(t.HasTraits):
         """
         return self.nnodes, self.model.number_of_modes
 
-    def zero_states(self) -> np.ndarray:
+    def zero_states(self, dtype=np.float64) -> np.ndarray:
         """Allocate a zeroed state array for this subnetwork.
+
+        Parameters
+        ----------
+        dtype : numpy dtype, default=np.float64
+            Element dtype of the allocated state array.
 
         Returns
         -------
         ndarray
             Zero array with shape ``(nvar, nnodes, modes)``.
         """
-        return np.zeros((self.model.nvar,) + self.var_shape)
+        return np.zeros((self.model.nvar,) + self.var_shape, dtype=dtype)
 
     def random_states(self, rng=None) -> np.ndarray:
         """Draw random initial conditions from each state variable's range.
@@ -346,15 +373,20 @@ class Subnetwork(t.HasTraits):
         history_shape = (1, self.model.nvar) + self.var_shape
         return self.model.initial(self.scheme.dt, history_shape, rng)[0]
 
-    def zero_cvars(self) -> np.ndarray:
+    def zero_cvars(self, dtype=np.float64) -> np.ndarray:
         """Allocate a zeroed coupling-variable array for this subnetwork.
+
+        Parameters
+        ----------
+        dtype : numpy dtype, default=np.float64
+            Element dtype of the allocated coupling-variable array.
 
         Returns
         -------
         ndarray
             Zero array with shape ``(ncvar, nnodes, modes)``.
         """
-        return np.zeros((self.model.cvar.size,) + self.var_shape)
+        return np.zeros((self.model.cvar.size,) + self.var_shape, dtype=dtype)
 
     def init_projection_buffers(self, x: np.ndarray):
         """Initialize history buffers of all intra-projections attached to this subnetwork.

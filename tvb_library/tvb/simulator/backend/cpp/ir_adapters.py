@@ -40,6 +40,7 @@ import copy
 import dataclasses
 import math
 import sys
+import warnings
 from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -49,10 +50,15 @@ from tvb.simulator.backend.cpp._cpp import ir
 from tvb.simulator.backend.mosaic_common import (
     _CFUN_PARAM_ATTRS,
     _NAMED_PARAM_ALIASES,
+    _is_classic_simulator,
+    _is_mosaic_simulator,
+    _resolve_sweep_steps,
+    _validate_multi_dt,
 )
 
 __all__ = [
     "_pack_model_params",
+    "pack_model_params",
     "eval_model_dfun",
     "_extract_voi_specs",
     "_pack_classic_coupling",
@@ -735,6 +741,11 @@ def _broadcast_nsig_array(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def pack_model_params(model, n_nodes: int = 1, model_info=None) -> np.ndarray:
+    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32."""
+    return _pack_model_params(model, int(n_nodes), model_info=model_info)
+
+
 def _lower_noise(
     noise,
     n_svar: int,
@@ -1107,6 +1118,11 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
                 )
 
     return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def pack_model_params(model, n_nodes: int = 1, model_info=None) -> np.ndarray:
+    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32."""
+    return _pack_model_params(model, int(n_nodes), model_info=model_info)
 
 
 def _extract_voi_specs(model) -> List[ir.VoiTerm]:
@@ -1841,6 +1857,7 @@ def _lower_monitor(
     dt_fallback: Optional[float] = None,
     rng_mode: str = "numpy",
     subnet_hint=None,
+    total_global_nodes: Optional[int] = None,
 ) -> ir.MonitorSpec:
     """Lower any supported TVB monitor instance to a typed ``ir.MonitorSpec``."""
     if isinstance(mon, ir.MonitorSpec):
@@ -1967,6 +1984,59 @@ def _lower_monitor(
             spec.kind = ir.MonitorKind.Projection
 
         gain_arr = _extract_projection_gain(mon)
+        if profile == ir.ScientificProfile.UnifiedV2:
+            expected_n = (
+                int(subnet_hint.nnodes)
+                if (scope == ir.MonitorScope.Local and subnet_hint is not None)
+                else (int(total_global_nodes) if total_global_nodes is not None else None)
+            )
+            did_rmap_pool = False
+            if expected_n is not None and int(gain_arr.shape[1]) != expected_n:
+                rmap = getattr(mon, "region_mapping", None)
+                if rmap is not None:
+                    rm_arr = np.asarray(
+                        getattr(rmap, "array_data", rmap), dtype=np.intp
+                    ).ravel()
+                    if rm_arr.size == int(gain_arr.shape[1]) and rm_arr.size > 0:
+                        valid_v = rm_arr >= 0
+                        n_mapped = (
+                            int(rm_arr[valid_v].max()) + 1 if np.any(valid_v) else 0
+                        )
+                        if n_mapped > 0:
+                            pooled = np.zeros(
+                                (int(gain_arr.shape[0]), n_mapped), dtype=np.float32
+                            )
+                            np.add.at(
+                                pooled.T, rm_arr[valid_v], gain_arr[:, valid_v].T
+                            )
+                            gain_arr = np.ascontiguousarray(pooled, dtype=np.float32)
+                            did_rmap_pool = True
+            if scope == ir.MonitorScope.Local and subnet_hint is not None:
+                nn_local = int(subnet_hint.nnodes)
+                if int(gain_arr.shape[1]) != nn_local:
+                    nidx = getattr(subnet_hint, "node_indices", None)
+                    if nidx is not None:
+                        nidx_arr = np.asarray(nidx, dtype=np.intp).ravel()
+                        if (
+                            nidx_arr.size == nn_local
+                            and nidx_arr.size > 0
+                            and int(nidx_arr.min()) >= 0
+                            and int(nidx_arr.max()) < int(gain_arr.shape[1])
+                        ):
+                            gain_arr = np.ascontiguousarray(
+                                gain_arr[:, nidx_arr], dtype=np.float32
+                            )
+            elif (
+                scope == ir.MonitorScope.Global
+                and expected_n is not None
+                and int(gain_arr.shape[1]) < expected_n
+                and did_rmap_pool
+            ):
+                padded = np.zeros(
+                    (int(gain_arr.shape[0]), expected_n), dtype=np.float32
+                )
+                padded[:, : int(gain_arr.shape[1])] = gain_arr
+                gain_arr = padded
         n_sensors = int(gain_arr.shape[0])
         voi_indices = _monitor_voi_indices(mon)
 
@@ -2406,6 +2476,26 @@ def lower_classic_simulator(
             f"got {int(model_info.n_cvar)} for {type(model).__name__}."
         )
     w_data, indices, indptr, idelays = _classic_history_to_csr(sim)
+    from tvb.simulator import coupling as tvb_coupling
+
+    lengths_data = np.empty(0, dtype=np.float32)
+    cv_val = 0.0
+    if not isinstance(sim.coupling, tvb_coupling.PreSigmoidal) or w_data.size > 0:
+        conn_obj = getattr(sim, "connectivity", None)
+        tl = getattr(conn_obj, "tract_lengths", None)
+        if tl is not None and tl.ndim == 2 and tl.shape[0] == n_rois and w_data.size > 0:
+            l_chunks = []
+            for r_idx in range(n_rois):
+                cols = indices[indptr[r_idx] : indptr[r_idx + 1]]
+                if cols.size:
+                    l_chunks.append(np.asarray(tl[r_idx, cols], dtype=np.float32))
+            if l_chunks:
+                lengths_data = np.ascontiguousarray(np.concatenate(l_chunks), dtype=np.float32)
+        sp_raw = getattr(conn_obj, "speed", None) if conn_obj is not None else None
+        if sp_raw is not None:
+            sp_val = float(np.asarray(sp_raw).ravel()[0])
+            if np.isfinite(sp_val) and sp_val > 0.0:
+                cv_val = sp_val
 
     channels: List[ir.ChannelSpec] = []
     if coupling_kind == ir.CouplingKind.PreSigmoidalClassicDynamic:
@@ -2440,6 +2530,9 @@ def lower_classic_simulator(
     proj.indices = indices
     proj.indptr = indptr
     proj.idelays = idelays
+    if lengths_data.size == w_data.size and lengths_data.size > 0 and np.any(lengths_data != 0):
+        proj.lengths = lengths_data
+    proj.cv = float(cv_val)
     proj.channels = channels
     proj.coupling_kind = coupling_kind
     proj.coupling_params = coupling_params
@@ -2471,6 +2564,7 @@ def lower_classic_simulator(
             sim=sim,
             dt_fallback=dt,
             rng_mode=rng_mode,
+            total_global_nodes=n_nodes,
         )
         for mon in (sim.monitors or ())
     ]
@@ -5650,6 +5744,32 @@ def lower_mosaic_network(
         pspec.indices = np.ascontiguousarray(weights_csr.indices, dtype=np.int32)
         pspec.indptr = np.ascontiguousarray(weights_csr.indptr, dtype=np.int32)
         pspec.idelays = idelays
+        p_lengths = getattr(p, "lengths", None)
+        if p_lengths is not None and weights_csr.nnz > 0:
+            lengths_vec = None
+            if (
+                getattr(p_lengths, "nnz", 0) == weights_csr.nnz
+                and np.array_equal(p_lengths.indptr, weights_csr.indptr)
+                and np.array_equal(p_lengths.indices, weights_csr.indices)
+            ):
+                lengths_vec = np.ascontiguousarray(p_lengths.data, dtype=np.float32)
+            elif getattr(p_lengths, "nnz", 0) == nz_mask.size and nz_mask.size > 0:
+                lengths_vec = np.ascontiguousarray(
+                    p_lengths.data[nz_mask], dtype=np.float32
+                )
+            elif getattr(p_lengths, "nnz", 0) > 0:
+                w_coo = weights_csr.tocoo()
+                lengths_vec = np.ascontiguousarray(
+                    np.asarray(p_lengths[w_coo.row, w_coo.col], dtype=np.float32).ravel(),
+                    dtype=np.float32,
+                )
+            if lengths_vec is not None and lengths_vec.size > 0 and np.any(lengths_vec != 0):
+                pspec.lengths = lengths_vec
+        p_cv = getattr(p, "cv", None)
+        if p_cv is not None:
+            cv_f = float(np.asarray(p_cv).ravel()[0])
+            if np.isfinite(cv_f) and cv_f > 0.0:
+                pspec.cv = cv_f
         pspec.channels = channels
         pspec.coupling_kind = coupling_kind
         pspec.coupling_params = coupling_params
@@ -5728,6 +5848,12 @@ def lower_mosaic_network(
         else ir.ModeReduction.Sum
     )
     is_mosaic_legacy = profile == ir.ScientificProfile.MosaicLegacy
+    if network_set._is_merged_mode():
+        total_global_nodes = (
+            max(int(ix) for sn in subnets_in for ix in sn.node_indices) + 1
+        )
+    else:
+        total_global_nodes = sum(int(sn.nnodes) for sn in subnets_in)
     mon_specs: List[ir.MonitorSpec] = []
     if monitors is None and subnet_monitors is None:
         for si in range(len(subnet_specs)):
@@ -5782,6 +5908,7 @@ def lower_mosaic_network(
                         dt_fallback=dt0,
                         rng_mode=rng_mode,
                         subnet_hint=default_sn,
+                        total_global_nodes=total_global_nodes,
                     )
                 )
         if subnet_monitors is not None:
@@ -5839,6 +5966,7 @@ def run_mosaic_slice(
         subnet_monitors=subnet_monitors,
         split_per_subnet=split_per_subnet,
     )
+
     compiled_net = ir.compile_network(net_spec)
     mon_plan = ir.plan_monitors(compiled_net, mon_specs)
     runner = ir.IrRunner(compiled_net, mon_plan)
@@ -5987,11 +6115,11 @@ def _set_model_param_scalar(model_clone, param_name: str, value: float) -> None:
     cur = getattr(model_clone, param_name, None)
     if isinstance(cur, np.ndarray):
         if np.issubdtype(cur.dtype, np.bool_):
-            arr = np.full(cur.shape, bool(value), dtype=cur.dtype)
+            arr = np.array([bool(value)], dtype=cur.dtype)
         elif np.issubdtype(cur.dtype, np.integer):
-            arr = np.full(cur.shape, int(round(float(value))), dtype=cur.dtype)
+            arr = np.array([int(round(float(value)))], dtype=cur.dtype)
         else:
-            arr = np.full(cur.shape, float(value), dtype=cur.dtype)
+            arr = np.array([float(value)], dtype=cur.dtype)
         setattr(model_clone, param_name, arr)
     else:
         setattr(model_clone, param_name, np.array([float(value)], dtype=np.float64))
@@ -6084,52 +6212,169 @@ def lower_sweep_overrides(
     if n_sweep is None or n_sweep == 0:
         return []
 
-    subnets_in = list(network_set.subnets)
-    subnet_index = {str(sn.name): si for si, sn in enumerate(subnets_in)}
+    import types
 
-    # Collect projections via the shared registry (exact lower_mosaic_network order).
-    from tvb.simulator.backend.mosaic_common import (
-        _build_projection_registry,
-        _lookup_projection_entry,
-    )
+    if _is_mosaic_simulator(network_set):
+        network_set = network_set.nets
 
-    proj_registry = _build_projection_registry(network_set)
-    if len(proj_registry) != len(net_spec.projections):
-        raise ValueError(
-            f"Projection count mismatch between NetworkSet ({len(proj_registry)}) "
-            f"and NetworkSpec ({len(net_spec.projections)})."
+    is_classic = _is_classic_simulator(network_set)
+    if is_classic:
+        m_cl = getattr(network_set, "model", None)
+        subnets_in = [types.SimpleNamespace(name="classic", model=m_cl)]
+        subnet_index = {"classic": 0}
+        if len(net_spec.projections) == 1:
+            pspec0 = net_spec.projections[0]
+            cfun_cl = getattr(network_set, "coupling", None)
+            lengths_cl = (
+                pspec0.lengths
+                if (
+                    len(pspec0.lengths) == len(pspec0.weights)
+                    and len(pspec0.lengths) > 0
+                    and bool(np.any(np.asarray(pspec0.lengths) != 0))
+                )
+                else None
+            )
+            proj_obj = types.SimpleNamespace(cfun=cfun_cl, lengths=lengths_cl)
+            aliases0 = {str(pspec0.name), "connectivity", "coupling"}
+            entry0 = {
+                "index": 0,
+                "proj": proj_obj,
+                "canonical": str(pspec0.name),
+                "aliases": aliases0,
+                "is_inter": True,
+            }
+            proj_registry = [entry0]
+            proj_lookup = [(0, proj_obj, pspec0, aliases0, True)]
+        else:
+            proj_registry = []
+            proj_lookup = []
+
+        def _find_projection(proj_key: str):
+            pk = str(proj_key)
+            for idx_e, entry in enumerate(proj_registry):
+                if pk == entry["canonical"] or pk in entry["aliases"]:
+                    return proj_lookup[idx_e]
+            return None
+    else:
+        subnets_in = list(network_set.subnets)
+        subnet_index = {str(sn.name): si for si, sn in enumerate(subnets_in)}
+
+        # Collect projections via the shared registry (exact lower_mosaic_network order).
+        from tvb.simulator.backend.mosaic_common import (
+            _build_projection_registry,
+            _lookup_projection_entry,
         )
 
-    proj_lookup = []
-    for entry in proj_registry:
-        pi = int(entry["index"])
-        p = entry["proj"]
-        pspec = net_spec.projections[pi]
-        aliases = set(entry["aliases"])
-        aliases.add(str(pspec.name))
-        proj_lookup.append((pi, p, pspec, aliases, bool(entry["is_inter"])))
+        proj_registry = _build_projection_registry(network_set)
+        if len(proj_registry) != len(net_spec.projections):
+            raise ValueError(
+                f"Projection count mismatch between NetworkSet ({len(proj_registry)}) "
+                f"and NetworkSpec ({len(net_spec.projections)})."
+            )
 
-    proj_lookup_inter_first = [e for e in proj_lookup if e[4]] + [
-        e for e in proj_lookup if not e[4]
-    ]
+        proj_lookup = []
+        for entry in proj_registry:
+            pi = int(entry["index"])
+            p = entry["proj"]
+            pspec = net_spec.projections[pi]
+            aliases = set(entry["aliases"])
+            aliases.add(str(pspec.name))
+            proj_lookup.append((pi, p, pspec, aliases, bool(entry["is_inter"])))
 
-    def _find_projection(proj_key: str):
-        entry = _lookup_projection_entry(proj_registry, proj_key)
-        if entry is None:
-            return None
-        return proj_lookup[int(entry["index"])]
+        def _find_projection(proj_key: str):
+            entry = _lookup_projection_entry(proj_registry, proj_key)
+            if entry is None:
+                return None
+            return proj_lookup[int(entry["index"])]
+
+    proj_lookup_inter = [e for e in proj_lookup if e[4]]
+    proj_lookup_intra = [e for e in proj_lookup if not e[4]]
+
+    raw_keys_only = [k for k, _ in parsed_grid]
+    if "cv" in raw_keys_only and "conduction_speed" in raw_keys_only:
+        raise ValueError(
+            "Cannot specify both 'cv' and 'conduction_speed' in the same sweep."
+        )
+    explicit_cv_pis = set()
+    for rk in raw_keys_only:
+        eff_rk = rk
+        if "." in eff_rk:
+            h_rk, t_rk = eff_rk.split(".", 1)
+            if (
+                h_rk == "coupling"
+                and "coupling" not in subnet_index
+                and _find_projection("coupling") is None
+                and len(proj_lookup) == 1
+            ):
+                eff_rk = f"{proj_registry[0]['canonical']}.{t_rk}"
+        if "." in eff_rk:
+            p_rk, a_rk = eff_rk.rsplit(".", 1)
+            if a_rk == "cv":
+                found_rk = _find_projection(p_rk)
+                if found_rk is not None:
+                    explicit_cv_pis.add(found_rk[0])
 
     overrides: List[ir.SweepOverrideSpec] = []
     subnet_lane_overrides: Dict[int, List[Tuple[str, np.ndarray, int]]] = {}
     subnet_derived_overrides: Dict[int, List[Tuple[str, np.ndarray]]] = {}
 
     for key, vals_f32 in parsed_grid:
-        # 1. Stimulus scale: "<subnet>.stim.<idx>.scale" or "<subnet>.stim.scale"
-        parts = key.split(".")
+        eff_key = key
+        # 1. Stimulus scale: "<subnet>.stim.<idx>.scale", "<subnet>.stim.scale",
+        #    or 1-subnet aliases "stimulus.scale", "stim.scale", "stim.<idx>.scale"
+        parts = eff_key.split(".")
+        if (
+            parts[-1] == "scale"
+            and (
+                (len(parts) == 2 and parts[0] in ("stim", "stimulus") and parts[0] not in subnet_index)
+                or (len(parts) == 3 and parts[0] in ("stim", "stimulus") and parts[0] not in subnet_index)
+            )
+        ):
+            if len(subnets_in) != 1:
+                raise ValueError(
+                    f"Ambiguous stimulus key {key!r} on multi-subnet network; "
+                    "use '<subnet>.stim.<idx>.scale'."
+                )
+            si = 0
+            n_stims = len(net_spec.subnets[si].stimuli)
+            if len(parts) == 3:
+                try:
+                    stim_idx = int(parts[1])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid stimulus index in sweep key {key!r}."
+                    ) from exc
+                if stim_idx < 0 or stim_idx >= n_stims:
+                    raise ValueError(
+                        f"Stimulus index {stim_idx} out of range for subnet {subnets_in[si].name!r} "
+                        f"(has {n_stims} stimuli)."
+                    )
+            else:
+                if n_stims == 0:
+                    raise ValueError(
+                        f"Subnet {subnets_in[si].name!r} has no stimuli for sweep key {key!r}."
+                    )
+                if n_stims != 1:
+                    raise ValueError(
+                        f"Ambiguous stimulus key {key!r} on subnet {subnets_in[si].name!r} "
+                        f"with {n_stims} stimuli; specify '{subnets_in[si].name}.stim.<idx>.scale'."
+                    )
+                stim_idx = 0
+            overrides.append(
+                ir.SweepOverrideSpec(
+                    target=ir.OverrideTarget.StimScale,
+                    index=si,
+                    param_idx=0,
+                    node_idx=-1,
+                    stim_idx=stim_idx,
+                    values=vals_f32,
+                )
+            )
+            continue
         if (
             len(parts) == 4
             and parts[0] in subnet_index
-            and parts[1] == "stim"
+            and parts[1] in ("stim", "stimulus")
             and parts[3] == "scale"
         ):
             si = subnet_index[parts[0]]
@@ -6160,7 +6405,7 @@ def lower_sweep_overrides(
         if (
             len(parts) == 3
             and parts[0] in subnet_index
-            and parts[1] == "stim"
+            and parts[1] in ("stim", "stimulus")
             and parts[2] == "scale"
         ):
             si = subnet_index[parts[0]]
@@ -6168,6 +6413,11 @@ def lower_sweep_overrides(
             if n_stims == 0:
                 raise ValueError(
                     f"Subnet {parts[0]!r} has no stimuli for sweep key {key!r}."
+                )
+            if n_stims != 1:
+                raise ValueError(
+                    f"Ambiguous stimulus key {key!r} on subnet {parts[0]!r} "
+                    f"with {n_stims} stimuli; specify '{parts[0]}.stim.<idx>.scale'."
                 )
             overrides.append(
                 ir.SweepOverrideSpec(
@@ -6181,41 +6431,165 @@ def lower_sweep_overrides(
             )
             continue
 
-        # 2. Legacy top-level coupling aliases ("coupling_scale", "coupling_a", ...)
-        if "." not in key and key in _NAMED_PARAM_ALIASES:
-            alias_attr = _NAMED_PARAM_ALIASES[key]["attr"]
-            matched = False
-            for pi, p, pspec, _aliases, _is_inter in proj_lookup_inter_first:
-                if p.cfun is None:
-                    continue
-                cfun_cls = type(p.cfun).__name__
-                if (cfun_cls, alias_attr) in _IR_CFUN_ATTR_TO_IDX:
-                    pidx = _IR_CFUN_ATTR_TO_IDX[(cfun_cls, alias_attr)]
-                    vals_use = vals_f32
-                    if (
-                        pspec.coupling_kind == ir.CouplingKind.SigmoidalJansenRitLegacy
-                        and pidx == 0
-                        and bool(np.asarray(getattr(p.cfun, "use_classic", 1)).ravel()[0])
-                    ):
-                        vals_use = np.ascontiguousarray(vals_f32 * vals_f32, dtype=np.float32)
-                    overrides.append(
-                        ir.SweepOverrideSpec(
-                            target=ir.OverrideTarget.CouplingParam,
-                            index=pi,
-                            param_idx=pidx,
-                            node_idx=-1,
-                            stim_idx=0,
-                            values=vals_use,
-                        )
+        # 2. Bare "cv" / "conduction_speed" broadcasts across all delayed projections
+        #    (explicit "<proj>.cv" overrides take precedence), and legacy coupling
+        #    aliases prefer inter-subnet projections when unambiguous.
+        if "." not in eff_key and eff_key in ("cv", "conduction_speed"):
+            all_delayed = [
+                e for e in proj_lookup
+                if (
+                    len(e[2].lengths) == len(e[2].weights)
+                    and len(e[2].lengths) > 0
+                    and bool(np.any(np.asarray(e[2].lengths) != 0))
+                    and getattr(e[1], "lengths", None) is not None
+                )
+            ]
+            if not all_delayed:
+                raise ValueError(
+                    f"Cannot sweep {key!r}: network has no projections with non-zero tract lengths."
+                )
+            targets = [e for e in all_delayed if e[0] not in explicit_cv_pis]
+            if not targets:
+                raise ValueError(
+                    f"Sweep key {key!r} has no remaining delayed projections because explicit "
+                    "'<proj>.cv' overrides already cover all delayed projections."
+                )
+            if len(all_delayed) > 1 or bool(explicit_cv_pis):
+                target_names = [net_spec.projections[e[0]].name for e in targets]
+                if explicit_cv_pis:
+                    ov_names = [
+                        net_spec.projections[pi].name for pi in sorted(explicit_cv_pis)
+                    ]
+                    warnings.warn(
+                        f"Sweep key {key!r} broadcasts conduction speed across delayed "
+                        f"projections {target_names} (explicit '<proj>.cv' takes precedence "
+                        f"for {ov_names}).",
+                        UserWarning,
+                        stacklevel=2,
                     )
-                    matched = True
-                    break
-            if matched:
-                continue
+                else:
+                    warnings.warn(
+                        f"Sweep key {key!r} broadcasts conduction speed across all delayed "
+                        f"projections {target_names}; specify '<proj>.cv' explicitly to "
+                        "target one projection.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            for e in targets:
+                overrides.append(
+                    ir.SweepOverrideSpec(
+                        target=ir.OverrideTarget.ProjectionCv,
+                        index=e[0],
+                        param_idx=0,
+                        node_idx=-1,
+                        stim_idx=0,
+                        values=vals_f32,
+                    )
+                )
+            continue
 
-        # 3. Projection overrides: "<proj>.scale" or "<proj>.<cfun_attr>"
-        if "." in key:
-            proj_key, attr = key.rsplit(".", 1)
+        if "." not in eff_key and eff_key in _NAMED_PARAM_ALIASES:
+            alias_attr = _NAMED_PARAM_ALIASES[eff_key]["attr"]
+            inter_cf = []
+            intra_cf = []
+            saw_static_global_t = False
+            for e in proj_lookup_inter:
+                p_e = e[1]
+                if getattr(p_e, "cfun", None) is None:
+                    continue
+                _, cfun_cls = _resolve_stock_coupling_base(p_e.cfun)
+                if (cfun_cls, alias_attr) in _IR_CFUN_ATTR_TO_IDX:
+                    pidx_e = _IR_CFUN_ATTR_TO_IDX[(cfun_cls, alias_attr)]
+                    if (
+                        cfun_cls == "PreSigmoidal"
+                        and pidx_e == 5
+                        and (
+                            e[2].coupling_kind == ir.CouplingKind.PreSigmoidal
+                            or pidx_e >= len(e[2].coupling_params)
+                        )
+                    ):
+                        saw_static_global_t = True
+                        continue
+                    inter_cf.append((e, pidx_e))
+            for e in proj_lookup_intra:
+                p_e = e[1]
+                if getattr(p_e, "cfun", None) is None:
+                    continue
+                _, cfun_cls = _resolve_stock_coupling_base(p_e.cfun)
+                if (cfun_cls, alias_attr) in _IR_CFUN_ATTR_TO_IDX:
+                    pidx_e = _IR_CFUN_ATTR_TO_IDX[(cfun_cls, alias_attr)]
+                    if (
+                        cfun_cls == "PreSigmoidal"
+                        and pidx_e == 5
+                        and (
+                            e[2].coupling_kind == ir.CouplingKind.PreSigmoidal
+                            or pidx_e >= len(e[2].coupling_params)
+                        )
+                    ):
+                        saw_static_global_t = True
+                        continue
+                    intra_cf.append((e, pidx_e))
+            matches = inter_cf if inter_cf else intra_cf
+            if not matches and saw_static_global_t:
+                raise ValueError(
+                    f"Cannot sweep {key!r}: PreSigmoidal.globalT requires dynamic=True."
+                )
+            if len(matches) == 1:
+                (pi, p, pspec, _aliases, _is_inter), pidx = matches[0]
+                vals_use = vals_f32
+                if (
+                    pspec.coupling_kind == ir.CouplingKind.SigmoidalJansenRitLegacy
+                    and pidx == 0
+                    and bool(np.asarray(getattr(p.cfun, "use_classic", 1)).ravel()[0])
+                ):
+                    vals_use = np.ascontiguousarray(vals_f32 * vals_f32, dtype=np.float32)
+                overrides.append(
+                    ir.SweepOverrideSpec(
+                        target=ir.OverrideTarget.CouplingParam,
+                        index=pi,
+                        param_idx=pidx,
+                        node_idx=-1,
+                        stim_idx=0,
+                        values=vals_use,
+                    )
+                )
+                continue
+            if len(matches) > 1:
+                cands = [f"{net_spec.projections[e[0]].name}.{alias_attr}" for e, _ in matches]
+                raise ValueError(
+                    f"Ambiguous coupling alias {key!r} across projections {cands}; "
+                    f"specify '<proj>.{alias_attr}' explicitly."
+                )
+
+        # Expand unambiguous 1-subnet 'model.<param>' and 1-projection 'coupling.<attr>' shorthands.
+        if "." in eff_key:
+            head_k, tail_k = eff_key.split(".", 1)
+            if (
+                head_k == "model"
+                and "model" not in subnet_index
+                and _find_projection("model") is None
+            ):
+                if len(subnets_in) != 1:
+                    raise ValueError(
+                        f"Ambiguous model sweep parameter {key!r} on multi-subnet network; "
+                        "use '<subnet>.<param>'."
+                    )
+                eff_key = f"{subnets_in[0].name}.{tail_k}"
+            elif (
+                head_k == "coupling"
+                and "coupling" not in subnet_index
+                and _find_projection("coupling") is None
+            ):
+                if len(proj_lookup) != 1:
+                    raise ValueError(
+                        f"Ambiguous coupling sweep parameter {key!r} across projections "
+                        f"{[e['canonical'] for e in proj_registry]}; use '<proj>.{tail_k}'."
+                    )
+                eff_key = f"{proj_registry[0]['canonical']}.{tail_k}"
+
+        # 3. Projection overrides: "<proj>.scale", "<proj>.cv", or "<proj>.<cfun_attr>"
+        if "." in eff_key:
+            proj_key, attr = eff_key.rsplit(".", 1)
             found_proj = _find_projection(proj_key)
             if found_proj is not None:
                 pi, p, pspec, _aliases, _is_inter = found_proj
@@ -6231,10 +6605,42 @@ def lower_sweep_overrides(
                         )
                     )
                     continue
+                if attr == "cv":
+                    if (
+                        len(pspec.lengths) != len(pspec.weights)
+                        or len(pspec.lengths) == 0
+                        or not bool(np.any(np.asarray(pspec.lengths) != 0))
+                    ):
+                        raise ValueError(
+                            f"Cannot sweep {key!r}: projection {proj_key!r} has no non-zero tract lengths matching weights."
+                        )
+                    overrides.append(
+                        ir.SweepOverrideSpec(
+                            target=ir.OverrideTarget.ProjectionCv,
+                            index=pi,
+                            param_idx=0,
+                            node_idx=-1,
+                            stim_idx=0,
+                            values=vals_f32,
+                        )
+                    )
+                    continue
                 if p.cfun is not None:
-                    cfun_cls = type(p.cfun).__name__
+                    _, cfun_cls = _resolve_stock_coupling_base(p.cfun)
                     if (cfun_cls, attr) in _IR_CFUN_ATTR_TO_IDX:
                         pidx = _IR_CFUN_ATTR_TO_IDX[(cfun_cls, attr)]
+                        if (
+                            cfun_cls == "PreSigmoidal"
+                            and pidx == 5
+                            and (
+                                pspec.coupling_kind == ir.CouplingKind.PreSigmoidal
+                                or pidx >= len(pspec.coupling_params)
+                            )
+                        ):
+                            raise ValueError(
+                                f"Cannot sweep {key!r}: PreSigmoidal.globalT requires dynamic=True "
+                                f"on projection {proj_key!r}."
+                            )
                         vals_use = vals_f32
                         if (
                             pspec.coupling_kind == ir.CouplingKind.SigmoidalJansenRitLegacy
@@ -6263,9 +6669,9 @@ def lower_sweep_overrides(
                     )
 
         # 4. Subnet model parameter: "<subnet>.<param>" or "<subnet>.<param>[<node>]"
-        if "." in key:
-            sname, raw_param = key.split(".", 1)
-            if sname in subnet_index:
+        if "." in eff_key:
+            sname, raw_param = eff_key.split(".", 1)
+            if sname in subnet_index and "." not in raw_param:
                 si = subnet_index[sname]
                 param, node_idx = _parse_subnet_param_key(raw_param)
                 n_nodes = int(compiled_net.subnets[si].n_nodes)
@@ -6276,6 +6682,11 @@ def lower_sweep_overrides(
                     )
                 model = subnets_in[si].model
                 model_name = type(model).__name__
+                base_attr = param.split(":", 1)[0]
+                if not hasattr(model, base_attr) and not hasattr(type(model), base_attr):
+                    raise ValueError(
+                        f"Unknown parameter {param!r} on model {model_name} (subnet {sname!r})."
+                    )
                 if ir.find_model_by_name(model_name) is not None:
                     pclass = ir.classify_sweep_param(model_name, param)
                 else:
@@ -6326,8 +6737,12 @@ def lower_sweep_overrides(
 
         lane_list = subnet_lane_overrides.get(si, [])
         derived_list = subnet_derived_overrides.get(si, [])
+        whole_lanes = [entry for entry in lane_list if entry[2] == -1]
+        node_lanes = [entry for entry in lane_list if entry[2] != -1]
 
-        for param, vals_f32, node_idx in lane_list:
+        # Emit whole-subnet overrides BEFORE per-node overrides and derived recomputes
+        # so node-specific slots are never overwritten by whole-subnet broadcasts.
+        for param, vals_f32, node_idx in whole_lanes:
             if param not in parm_to_idx:
                 raise ValueError(
                     f"Parameter {param!r} is not in compiled parameter table "
@@ -6375,6 +6790,32 @@ def lower_sweep_overrides(
                 else None
             )
 
+            # Collapse any uniform spatialized DerivedRecompute parameters onto 1D
+            # scalars before running m_clone.configure(), or reject non-uniform ones.
+            swept_derived_names = {p for p, _ in derived_list} | {
+                p for p, _, _ in whole_lanes
+            }
+            derived_collapse_attrs: List[str] = []
+            if ir.find_model_by_name(model_name) is not None:
+                for p in parm_names:
+                    if ":" in p or p in swept_derived_names:
+                        continue
+                    if (
+                        ir.classify_sweep_param(model_name, p)
+                        == ir.SweepParamClass.DerivedRecompute
+                    ):
+                        raw_d = getattr(model, p, None)
+                        if isinstance(raw_d, np.ndarray) and raw_d.size > 1:
+                            d_f64 = raw_d.astype(np.float64, copy=False)
+                            if not np.allclose(
+                                d_f64, float(d_f64.ravel()[0]), rtol=1e-6, atol=1e-8
+                            ):
+                                raise ValueError(
+                                    f"DerivedRecompute sweep on {model_name} requires uniform "
+                                    f"parameter {p!r} across nodes."
+                                )
+                            derived_collapse_attrs.append(p)
+
             # Determine scalar derived parameter slots to extract per row
             # (EpileptorCodim3 E0..F2, EpileptorCodim3SlowMod G0..M2, or any
             # scalar parameter slot that changes after configure()).
@@ -6402,9 +6843,15 @@ def lower_sweep_overrides(
 
             for row_i in range(n_sweep):
                 m_clone = _clone_model(model)
-                for param, vals_f32, node_idx in lane_list:
-                    if node_idx == -1:
-                        _set_model_param_scalar(m_clone, param, float(vals_f32[row_i]))
+                for dc_attr in derived_collapse_attrs:
+                    cur_d = getattr(m_clone, dc_attr)
+                    setattr(
+                        m_clone,
+                        dc_attr,
+                        np.array([cur_d.ravel()[0]], dtype=cur_d.dtype),
+                    )
+                for param, vals_f32, node_idx in whole_lanes:
+                    _set_model_param_scalar(m_clone, param, float(vals_f32[row_i]))
                 for param, vals_f32 in derived_list:
                     _set_model_param_scalar(m_clone, param, float(vals_f32[row_i]))
                 m_clone.configure()
@@ -6456,6 +6903,25 @@ def lower_sweep_overrides(
                     )
                     emitted_param_keys.add((pidx, -1))
 
+        for param, vals_f32, node_idx in node_lanes:
+            if param not in parm_to_idx:
+                raise ValueError(
+                    f"Parameter {param!r} is not in compiled parameter table "
+                    f"for {model_name} (available: {parm_names})."
+                )
+            pidx = parm_to_idx[param]
+            overrides.append(
+                ir.SweepOverrideSpec(
+                    target=ir.OverrideTarget.SubnetParam,
+                    index=si,
+                    param_idx=pidx,
+                    node_idx=node_idx,
+                    stim_idx=0,
+                    values=vals_f32,
+                )
+            )
+            emitted_param_keys.add((pidx, node_idx))
+
     return overrides
 
 
@@ -6495,8 +6961,8 @@ def _validate_u64_seed_seq(seeds, name: str = "row_seeds") -> List[int]:
 
 def run_ir_sweep(
     network_set,
-    nstep: int,
-    param_grid: Optional[Mapping[str, Sequence[float]]],
+    nstep: Optional[int] = None,
+    param_grid: Optional[Mapping[str, Sequence[float]]] = None,
     *,
     monitors: Optional[Sequence] = None,
     subnet_monitors: Optional[Mapping[str, Sequence]] = None,
@@ -6512,23 +6978,27 @@ def run_ir_sweep(
     shared_noise: bool = False,
     seed: Optional[int] = None,
     row_seeds: Optional[Sequence[int]] = None,
-    rng_mode: str = "philox",
+    rng_mode: Optional[str] = None,
     worker_scratch_budget_bytes: int = 256 * 1024 * 1024,
-    profile: Optional[Union[str, ir.ScientificProfile]] = ir.ScientificProfile.UnifiedV2,
+    profile: Optional[Union[str, ir.ScientificProfile]] = None,
     coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
     n_sweep: Optional[int] = None,
+    n_steps: Optional[int] = None,
+    simulation_length: Optional[float] = None,
 ) -> ir.SweepResult:
-    """Lower a mosaic ``NetworkSet`` and execute a SIMD multi-threaded IR parameter sweep."""
+    """Lower a mosaic ``NetworkSet`` / ``mosaic.Simulator`` or classic ``Simulator`` and run a SIMD IR sweep."""
+    from collections.abc import Mapping as _MappingABC
+
+    if isinstance(nstep, _MappingABC) and param_grid is None:
+        param_grid = nstep
+        nstep = None
+
     validated_seed = _validate_u64_seed(seed, "seed") if seed is not None else None
     validated_row_seeds = (
         _validate_u64_seed_seq(row_seeds, "row_seeds")
         if row_seeds is not None
         else None
     )
-    prof_enum = _resolve_mosaic_profile(profile)
-    nstep_int = int(nstep)
-    if nstep_int < 0:
-        raise ValueError(f"nstep must be >= 0, got {nstep_int}")
 
     eff_threads = int(n_threads)
     if n_workers is not None:
@@ -6557,15 +7027,226 @@ def run_ir_sweep(
     else:
         eff_n_sweep = 1
 
-    net_spec, mon_specs = lower_mosaic_network(
-        network_set,
-        monitors=monitors,
-        subnet_monitors=subnet_monitors,
-        profile=prof_enum,
-        coupling_schedule=coupling_schedule,
-        nstep=nstep_int,
-        rng_mode=rng_mode,
-    )
+    orig_target = network_set
+    is_classic = _is_classic_simulator(orig_target)
+    if is_classic:
+        sim = orig_target
+        if subnet_monitors is not None:
+            raise ValueError(
+                "subnet_monitors is only supported for mosaic NetworkSet / mosaic.Simulator; "
+                "pass monitors=[...] for a classic tvb.simulator.Simulator."
+            )
+        if getattr(sim, "history", None) is None or getattr(sim, "current_state", None) is None:
+            sim.configure()
+        prof_enum = (
+            resolve_classic_profile(profile)[0]
+            if profile is not None
+            else ir.ScientificProfile.ClassicCompat
+        )
+        eff_rng_mode = str(rng_mode) if rng_mode is not None else "numpy"
+        if monitors is not None:
+            orig_mons = sim.monitors
+            sim.monitors = ()
+            try:
+                sup_ok, sup_reasons = check_classic_cpp_support(
+                    sim,
+                    profile=prof_enum,
+                    coupling_schedule=coupling_schedule,
+                    rng_mode=eff_rng_mode,
+                )
+            finally:
+                sim.monitors = orig_mons
+        else:
+            sup_ok, sup_reasons = check_classic_cpp_support(
+                sim,
+                profile=prof_enum,
+                coupling_schedule=coupling_schedule,
+                rng_mode=eff_rng_mode,
+            )
+        if not sup_ok:
+            raise NotImplementedError(
+                "Classic Simulator is not supported by run_ir_sweep: "
+                + "; ".join(sup_reasons)
+            )
+        given_dur = [
+            k
+            for k, v in (
+                ("nstep", nstep),
+                ("n_steps", n_steps),
+                ("simulation_length", simulation_length),
+            )
+            if v is not None
+        ]
+        if len(given_dur) > 1:
+            raise ValueError(
+                f"Specify at most one of nstep, n_steps, or simulation_length; got {given_dur}."
+            )
+        dt_cl = float(sim.integrator.dt)
+        if nstep is not None or n_steps is not None:
+            resolved_steps = _resolve_sweep_steps(
+                dt_cl, nstep=nstep, n_steps=n_steps, min_steps=0
+            )
+            net_spec, mon_specs, nstep_int = lower_classic_simulator(
+                sim,
+                n_steps=resolved_steps,
+                profile=prof_enum,
+                coupling_schedule=coupling_schedule,
+                rng_mode=eff_rng_mode,
+            )
+        else:
+            if simulation_length is not None:
+                _resolve_sweep_steps(dt_cl, simulation_length=simulation_length, min_steps=0)
+            net_spec, mon_specs, nstep_int = lower_classic_simulator(
+                sim,
+                simulation_length=simulation_length,
+                profile=prof_enum,
+                coupling_schedule=coupling_schedule,
+                rng_mode=eff_rng_mode,
+            )
+        if monitors is not None:
+            n_nodes_cl = int(net_spec.subnets[0].n_nodes)
+            mon_specs = [
+                _lower_monitor(
+                    m,
+                    profile=prof_enum,
+                    scope=ir.MonitorScope.Global,
+                    subnet_idx=0,
+                    mode_reduction=ir.ModeReduction.Preserve,
+                    sim=sim,
+                    dt_fallback=dt_cl,
+                    rng_mode=eff_rng_mode,
+                    total_global_nodes=n_nodes_cl,
+                )
+                for m in monitors
+            ]
+        if initial_states is None:
+            cv_swept = any(
+                str(k) in ("cv", "conduction_speed") or str(k).endswith(".cv")
+                for k in (param_grid or ())
+            ) and any(
+                len(pr.lengths) > 0 and bool(np.any(np.asarray(pr.lengths) != 0))
+                for pr in net_spec.projections
+            )
+            has_delays = any(
+                np.any(np.asarray(pr.idelays) > 0) for pr in net_spec.projections
+            ) or cv_swept
+            sim_hist = getattr(sim, "history", None)
+            if cv_swept and int(getattr(sim, "current_step", 0)) > 0:
+                if (
+                    sim_hist is None
+                    or getattr(sim_hist, "buffer", None) is None
+                    or np.asarray(sim_hist.buffer).shape[0] <= 1
+                ):
+                    raise ValueError(
+                        "Classic Simulator has already advanced (current_step > 0) with a "
+                        "scalar/1-step history buffer while sweeping conduction velocity; "
+                        "pass initial_states=[x0] explicitly or reset/configure the simulator."
+                    )
+            if (
+                has_delays
+                and sim_hist is not None
+                and getattr(sim_hist, "buffer", None) is not None
+                and int(getattr(sim_hist, "n_time", 0)) > 0
+            ):
+                buf = np.asarray(sim_hist.buffer, dtype=np.float64)
+                sim_cvars = [int(c) for c in np.atleast_1d(sim_hist.cvars)]
+                idx0 = int(getattr(sim, "current_step", 0)) % buf.shape[0]
+                ref_slice = buf[idx0 : idx0 + 1]
+                non_constant_buf = buf.shape[0] > 1 and not np.allclose(
+                    buf, ref_slice, rtol=1e-5, atol=1e-6
+                )
+                mismatch_state = False
+                if bool(sim_cvars):
+                    cur_cvar = np.asarray(sim.current_state, dtype=np.float64)[sim_cvars]
+                    surf = getattr(sim, "surface", None)
+                    if surf is not None and cur_cvar.shape[1] != buf.shape[2]:
+                        rm = np.asarray(surf.region_mapping, dtype=np.intp)
+                        n_reg = int(buf.shape[2])
+                        pooled = np.zeros(
+                            (cur_cvar.shape[0], n_reg, cur_cvar.shape[2]),
+                            dtype=np.float64,
+                        )
+                        for cv_i in range(cur_cvar.shape[0]):
+                            for mode_i in range(cur_cvar.shape[2]):
+                                np.add.at(
+                                    pooled[cv_i, :, mode_i],
+                                    rm,
+                                    cur_cvar[cv_i, :, mode_i],
+                                )
+                        counts = np.bincount(rm, minlength=n_reg).astype(np.float64)
+                        counts[counts == 0] = 1.0
+                        cur_cvar = pooled / counts[None, :, None]
+                    mismatch_state = not np.allclose(
+                        cur_cvar,
+                        buf[idx0],
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+                if non_constant_buf or mismatch_state:
+                    raise ValueError(
+                        "Classic Simulator has a non-constant delayed sim.history.buffer "
+                        "(e.g. from default random initial_conditions=None or mid-run state), "
+                        "whereas SIMD run_ir_sweep broadcasts a constant t<=0 initial state. "
+                        "Pass initial_states=[x0] explicitly to opt into constant pre-t0 "
+                        "history, or configure sim.initial_conditions with a constant array "
+                        "matching sim.current_state."
+                    )
+            initial_states = [np.ascontiguousarray(sim.current_state, dtype=np.float32)]
+        override_target = sim
+    else:
+        mosaic_rng_default: Optional[str] = None
+        if _is_mosaic_simulator(orig_target):
+            msim = orig_target
+            if not getattr(msim, "_configured", False):
+                msim.configure()
+            if monitors is None and subnet_monitors is None:
+                if msim.monitors:
+                    monitors = list(msim.monitors)
+                if any(getattr(sn, "monitors", None) for sn in msim.nets.subnets):
+                    subnet_monitors = {
+                        sn.name: [rec.monitor for rec in sn.monitors]
+                        for sn in msim.nets.subnets
+                        if sn.monitors
+                    }
+            if (
+                nstep is None
+                and n_steps is None
+                and simulation_length is None
+                and float(getattr(msim, "simulation_length", 0.0) or 0.0) > 0.0
+            ):
+                simulation_length = float(msim.simulation_length)
+            mosaic_rng_default = getattr(msim, "rng_mode", None)
+            network_set = msim.nets
+
+        prof_enum = (
+            _resolve_mosaic_profile(profile)
+            if profile is not None
+            else ir.ScientificProfile.UnifiedV2
+        )
+        eff_rng_mode = (
+            str(rng_mode)
+            if rng_mode is not None
+            else str(mosaic_rng_default or "philox")
+        )
+        nstep_int = _resolve_sweep_steps(
+            lambda: _validate_multi_dt(network_set),
+            nstep=nstep,
+            n_steps=n_steps,
+            simulation_length=simulation_length,
+            default_nstep=None,
+            min_steps=0,
+        )
+        net_spec, mon_specs = lower_mosaic_network(
+            network_set,
+            monitors=monitors,
+            subnet_monitors=subnet_monitors,
+            profile=prof_enum,
+            coupling_schedule=coupling_schedule,
+            nstep=nstep_int,
+            rng_mode=eff_rng_mode,
+        )
+        override_target = network_set
+
     # Explicit seed / row_seeds override takes precedence over captured live
     # Python MT state & OU _eta (both subnet noise and Projection obsnoise).
     if seed is not None or row_seeds is not None:
@@ -6578,9 +7259,82 @@ def run_ir_sweep(
             if ms.obsnoise.kind != _noise_kind_disabled():
                 ms.obsnoise.has_mt_state = False
                 ms.obsnoise.init_eta = np.empty(0, dtype=np.float64)
+    # Ensure swept conduction velocities pre-size projection cv_min / H_cap BEFORE compile_network.
+    if param_grid:
+        projs_cv = list(net_spec.projections)
+        if projs_cv:
+            name_to_pi: Dict[str, int] = {
+                str(pr.name): pi for pi, pr in enumerate(projs_cv)
+            }
+            if not is_classic:
+                from tvb.simulator.backend.mosaic_common import (
+                    _build_projection_registry,
+                    _lookup_projection_entry,
+                )
+
+                cv_registry = _build_projection_registry(override_target)
+                cv_subnet_names = {str(sn.name) for sn in override_target.subnets}
+            else:
+                cv_registry = []
+                cv_subnet_names = {"classic"}
+            def _resolve_cv_pi(raw_k_str: str) -> Optional[int]:
+                if "." not in raw_k_str:
+                    return None
+                head, attr = raw_k_str.rsplit(".", 1)
+                if attr != "cv":
+                    return None
+                if head in name_to_pi:
+                    return name_to_pi[head]
+                if head == "coupling" and head not in cv_subnet_names and len(projs_cv) == 1:
+                    return 0
+                if is_classic and head == "connectivity":
+                    return 0
+                if not is_classic:
+                    entry_cv = _lookup_projection_entry(cv_registry, head)
+                    if entry_cv is not None:
+                        return int(entry_cv["index"])
+                return None
+
+            explicit_cv_pis_pre = {
+                pi for pi in (_resolve_cv_pi(str(rk)) for rk in param_grid)
+                if pi is not None
+            }
+            cv_changed = False
+            for raw_k, raw_vals in param_grid.items():
+                key = str(raw_k)
+                target_pis: List[int] = []
+                if "." not in key and key in ("cv", "conduction_speed"):
+                    target_pis = [
+                        pi for pi, pr in enumerate(projs_cv)
+                        if (
+                            len(pr.lengths) == len(pr.weights)
+                            and len(pr.lengths) > 0
+                            and bool(np.any(np.asarray(pr.lengths) != 0))
+                            and pi not in explicit_cv_pis_pre
+                        )
+                    ]
+                else:
+                    single_pi = _resolve_cv_pi(key)
+                    if single_pi is not None:
+                        target_pis = [single_pi]
+                if target_pis:
+                    arr_cv = np.asarray(raw_vals, dtype=np.float64).ravel()
+                    pos_cv = arr_cv[np.isfinite(arr_cv) & (arr_cv > 0.0)]
+                    if pos_cv.size > 0:
+                        min_pos = float(np.min(pos_cv))
+                        for target_pi in target_pis:
+                            pr_t = projs_cv[target_pi]
+                            cur_min = float(getattr(pr_t, "cv_min", 0.0) or 0.0)
+                            if cur_min <= 0.0 or min_pos < cur_min:
+                                pr_t.cv_min = min_pos
+                                projs_cv[target_pi] = pr_t
+                                cv_changed = True
+            if cv_changed:
+                net_spec.projections = projs_cv
+
     compiled_net = ir.compile_network(net_spec)
     mon_plan = ir.plan_monitors(compiled_net, mon_specs)
-    overrides = lower_sweep_overrides(network_set, net_spec, compiled_net, param_grid)
+    overrides = lower_sweep_overrides(override_target, net_spec, compiled_net, param_grid)
 
     cfg = ir.SweepConfig()
     cfg.n_sweep = int(eff_n_sweep)
@@ -6662,8 +7416,8 @@ def _recompute_banded_welch_from_trace(
 
 def run_ir_sweep_result(
     network_set,
-    nstep: int,
-    param_grid: Optional[Mapping[str, Sequence[float]]],
+    nstep: Optional[int] = None,
+    param_grid: Optional[Mapping[str, Sequence[float]]] = None,
     *,
     monitors: Optional[Sequence] = None,
     subnet_monitors: Optional[Mapping[str, Sequence]] = None,
@@ -6682,7 +7436,7 @@ def run_ir_sweep_result(
     shared_noise: bool = False,
     seed: Optional[int] = None,
     row_seeds: Optional[Sequence[int]] = None,
-    rng_mode: str = "philox",
+    rng_mode: Optional[str] = None,
     worker_scratch_budget_bytes: int = 256 * 1024 * 1024,
     profile: Optional[Union[str, ir.ScientificProfile]] = None,
     coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
@@ -6695,6 +7449,8 @@ def run_ir_sweep_result(
     n_sweep: Optional[int] = None,
     flush_partial_tail: bool = False,
     prefer_raw_feature_monitor: bool = False,
+    n_steps: Optional[int] = None,
+    simulation_length: Optional[float] = None,
 ):
     """Run ``run_ir_sweep`` and package outputs into a unified ``mosaic_common.SweepResult``.
 
@@ -6705,15 +7461,62 @@ def run_ir_sweep_result(
     ``merge=True`` is explicitly requested.
     """
     import time as _time_mod
+    from collections.abc import Mapping as _MappingABC
     from tvb.simulator import monitors as tvb_mon
     from tvb.simulator.backend.mosaic_common import SweepResult as UnifiedSweepResult
 
+    if isinstance(nstep, _MappingABC) and param_grid is None:
+        param_grid = nstep
+        nstep = None
+
+    if _is_classic_simulator(network_set):
+        raise TypeError(
+            "run_ir_sweep_result() returns a mosaic SweepResult for NetworkSet / mosaic.Simulator. "
+            "For a classic tvb.simulator.Simulator, use run_ir_sweep(sim, ...) or FitProblem(sim, ...)."
+        )
+    mosaic_rng_default: Optional[str] = None
+    if _is_mosaic_simulator(network_set):
+        msim = network_set
+        if not getattr(msim, "_configured", False):
+            msim.configure()
+        if monitors is None and subnet_monitors is None and monitor is None:
+            if msim.monitors:
+                monitors = list(msim.monitors)
+            if any(getattr(sn, "monitors", None) for sn in msim.nets.subnets):
+                subnet_monitors = {
+                    sn.name: [rec.monitor for rec in sn.monitors]
+                    for sn in msim.nets.subnets
+                    if sn.monitors
+                }
+        if (
+            nstep is None
+            and n_steps is None
+            and simulation_length is None
+            and float(getattr(msim, "simulation_length", 0.0) or 0.0) > 0.0
+        ):
+            simulation_length = float(msim.simulation_length)
+        mosaic_rng_default = getattr(msim, "rng_mode", None)
+        network_set = msim.nets
+
+    eff_rng_mode = (
+        str(rng_mode)
+        if rng_mode is not None
+        else str(mosaic_rng_default or "philox")
+    )
     prof_enum = _resolve_mosaic_profile(profile)
     subnets_in = list(network_set.subnets)
     if not subnets_in:
         raise ValueError("NetworkSet must contain at least one subnetwork.")
     subnet_index = {sn.name: i for i, sn in enumerate(subnets_in)}
-    dt0 = min(float(sn.scheme.dt) for sn in subnets_in)
+    dt0 = _validate_multi_dt(network_set)
+    nstep = _resolve_sweep_steps(
+        dt0,
+        nstep=nstep,
+        n_steps=n_steps,
+        simulation_length=simulation_length,
+        default_nstep=None,
+        min_steps=0,
+    )
 
     eff_threads = int(n_threads)
     if n_workers is not None:
@@ -6878,7 +7681,7 @@ def run_ir_sweep_result(
                         subnet_idx=subnet_index[sn.name],
                         mode_reduction=ir.ModeReduction.Preserve,
                         dt_fallback=dt0,
-                        rng_mode=rng_mode,
+                        rng_mode=eff_rng_mode,
                         subnet_hint=sn,
                     )
                     c_mon.use_master_clock = True
@@ -6931,7 +7734,7 @@ def run_ir_sweep_result(
                 subnet_idx=si_idx,
                 mode_reduction=mon_mode_red,
                 dt_fallback=(dt0 if use_mc else dt_fb),
-                rng_mode=rng_mode,
+                rng_mode=eff_rng_mode,
                 subnet_hint=sn_hint,
             )
             spec.mosaic_legacy_timestamps = True
@@ -7147,7 +7950,7 @@ def run_ir_sweep_result(
         shared_noise=shared_noise,
         seed=seed,
         row_seeds=row_seeds,
-        rng_mode=rng_mode,
+        rng_mode=eff_rng_mode,
         worker_scratch_budget_bytes=worker_scratch_budget_bytes,
         profile=prof_enum,
         coupling_schedule=coupling_schedule,

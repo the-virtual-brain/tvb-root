@@ -333,6 +333,10 @@ struct CompiledProjection {
   std::vector<int32_t> indices;
   std::vector<int32_t> indptr;
   std::vector<int32_t> idelays;
+  std::vector<float> lengths;
+  float cv = 0.0f;
+  float cv_min = 0.0f;
+  DelayInterp delay_interp = DelayInterp::Nearest;
   std::vector<CompiledChannel> channels;
   CouplingKind coupling_kind = CouplingKind::Linear;
   bool has_pre = false;
@@ -1095,6 +1099,17 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     if (!std::isfinite(pin.scale)) {
       throw std::invalid_argument("compile_network: projection scale must be finite");
     }
+    if (!std::isfinite(pin.cv) || pin.cv < 0.0f) {
+      throw std::invalid_argument("compile_network: projection cv must be finite and >= 0");
+    }
+    if (!std::isfinite(pin.cv_min) || pin.cv_min < 0.0f) {
+      throw std::invalid_argument("compile_network: projection cv_min must be finite and >= 0");
+    }
+    if (pin.delay_interp != DelayInterp::Nearest &&
+        pin.delay_interp != DelayInterp::Linear &&
+        pin.delay_interp != DelayInterp::CubicHermite) {
+      throw std::invalid_argument("compile_network: invalid DelayInterp");
+    }
     if (!detail::valid_space_kind(pin.src_history_space) ||
         !detail::valid_space_kind(pin.tgt_state_space) ||
         !detail::valid_space_kind(pin.csr_row_space) ||
@@ -1168,6 +1183,19 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
       throw std::invalid_argument(
           "compile_network: projection weights/indices/idelays size must match indptr.back()");
     }
+    const bool has_lengths = !pin.lengths.empty();
+    if (has_lengths && pin.lengths.size() != nnz) {
+      throw std::invalid_argument(
+          "compile_network: projection lengths must be empty or match indptr.back()");
+    }
+    float max_len = 0.0f;
+    for (float lv : pin.lengths) {
+      if (!std::isfinite(lv) || lv < 0.0f) {
+        throw std::invalid_argument(
+            "compile_network: projection lengths must be finite and >= 0");
+      }
+      if (lv > max_len) max_len = lv;
+    }
     for (size_t e = 0; e < nnz; ++e) {
       if (pin.indices[e] < 0 || pin.indices[e] >= n_csr_cols) {
         throw std::out_of_range(
@@ -1186,6 +1214,31 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
       }
       if (pin.idelays[e] > src.max_idelay) {
         src.max_idelay = pin.idelays[e];
+      }
+    }
+    if (has_lengths &&
+        (pin.delay_interp != DelayInterp::Nearest || pin.cv_min > 0.0f)) {
+      const float cv_eff =
+          (pin.cv_min > 0.0f)
+              ? ((pin.cv > 0.0f) ? std::min(pin.cv, pin.cv_min) : pin.cv_min)
+              : pin.cv;
+      if (max_len > 0.0f && cv_eff <= 0.0f) {
+        throw std::invalid_argument(
+            "compile_network: non-zero lengths with cv_min/DelayInterp require cv > 0 or cv_min > 0");
+      }
+      if (cv_eff > 0.0f && src.dt > 0.0) {
+        const double tau_max = static_cast<double>(max_len) /
+                               (static_cast<double>(cv_eff) * src.dt);
+        const int margin = (pin.delay_interp == DelayInterp::CubicHermite) ? 2
+                         : (pin.delay_interp == DelayInterp::Linear) ? 1 : 0;
+        const int d_req = static_cast<int>(std::ceil(tau_max)) + margin;
+        if (d_req >= (1 << 29)) {
+          throw std::invalid_argument(
+              "compile_network: interpolated/min-cv delay exceeds maximum allowed");
+        }
+        if (d_req > src.max_idelay) {
+          src.max_idelay = d_req;
+        }
       }
     }
 
@@ -1232,6 +1285,10 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     pout.indices = pin.indices;
     pout.indptr = pin.indptr;
     pout.idelays = pin.idelays;
+    pout.lengths = pin.lengths;
+    pout.cv = pin.cv;
+    pout.cv_min = pin.cv_min;
+    pout.delay_interp = pin.delay_interp;
     pout.coupling_kind = pin.coupling_kind;
     pout.has_pre = has_pre;
     pout.scale = pin.scale;
@@ -1503,6 +1560,11 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     for (int32_t v : p.indices) h.update_i32(v);
     h.update_u64(static_cast<uint64_t>(p.idelays.size()));
     for (int32_t v : p.idelays) h.update_i32(v);
+    h.update_u64(static_cast<uint64_t>(p.lengths.size()));
+    for (float v : p.lengths) h.update_f32(v);
+    h.update_f32(p.cv);
+    h.update_f32(p.cv_min);
+    h.update_i32(static_cast<int32_t>(p.delay_interp));
     h.update_u64(static_cast<uint64_t>(p.weights.size()));
     for (float v : p.weights) h.update_f32(v);
   }

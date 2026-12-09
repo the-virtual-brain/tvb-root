@@ -11,12 +11,17 @@
 #include <vector>
 
 #include "../src/tvb_compiled_network.hpp"
+#include "../src/tvb_dual.hpp"
 #include "../src/tvb_enums.hpp"
 #include "../src/tvb_ir_specs.hpp"
+#include "../src/tvb_model_ad.hpp"
 #include "../src/tvb_model_registry.hpp"
 #include "../src/tvb_monitor_plan.hpp"
 #include "../src/tvb_runner.hpp"
 #include "../src/tvb_sweep.hpp"
+#include "../src/tvb_adjoint.hpp"
+#include "../src/tvb_features_ad.hpp"
+#include "../src/tvb_optim.hpp"
 
 // ---------------------------------------------------------------------------
 // Minimal self-contained test runner (same style as test_tvb_unit.cpp)
@@ -4003,6 +4008,1378 @@ TEST(r7_review_cpp_fixes) {
     }
   }
   CHECK(any_diff);
+}
+
+TEST(m1_dual_arithmetic_and_singularities) {
+  using D = ::tvb::ad::Dual<double, 4>;
+  using ::tvb::ad::tvb_ad_hypot;
+  using ::tvb::ad::tvb_ad_sqrt;
+  using ::tvb::ad::tvb_ad_u_over_neg_expm1;
+
+  auto seed_d = [](double v, int idx) {
+    D out(v);
+    out.dot[idx] = 1.0;
+    return out;
+  };
+
+  // Dual derivative of f(x, y) = sin(x * y) + exp(x / (1 + y^2)) at (0.7, 0.3)
+  const D x = seed_d(0.7, 0);
+  const D y = seed_d(0.3, 1);
+  const D f = ::tvb::ad::tvb_ad_sin(x * y) +
+              ::tvb::ad::tvb_ad_exp(x / (1.0 + y * y));
+  const double df_dx_exact =
+      0.3 * std::cos(0.7 * 0.3) + std::exp(0.7 / 1.09) / 1.09;
+  const double df_dy_exact =
+      0.7 * std::cos(0.7 * 0.3) +
+      std::exp(0.7 / 1.09) * (-0.7 * 2.0 * 0.3 / (1.09 * 1.09));
+  CHECK_NEAR(f.dot[0], df_dx_exact, 1e-12);
+  CHECK_NEAR(f.dot[1], df_dy_exact, 1e-12);
+
+  // Origin guards for sqrt & hypot at 0
+  const D z = seed_d(0.0, 0);
+  const D s0 = tvb_ad_sqrt(z);
+  CHECK_NEAR(s0.val, 0.0, 1e-15);
+  CHECK_NEAR(s0.dot[0], 0.0, 1e-15);
+  const D h0 = tvb_ad_hypot(z, seed_d(0.0, 1));
+  CHECK_NEAR(h0.val, 0.0, 1e-15);
+  CHECK_NEAR(h0.dot[0], 0.0, 1e-15);
+  CHECK_NEAR(h0.dot[1], 0.0, 1e-15);
+
+  // Wong-Wang g(u, d) = u / (1 - exp(-d*u)) at u == 0: g(0, 1)=1, g_u'(0, 1)=0.5
+  const D g0 = tvb_ad_u_over_neg_expm1(z, D(1.0));
+  CHECK_NEAR(g0.val, 1.0, 1e-12);
+  CHECK_NEAR(g0.dot[0], 0.5, 1e-12);
+  // Check continuity across very small |u| = 1e-10
+  const D ge = tvb_ad_u_over_neg_expm1(seed_d(1e-10, 0), D(1.0));
+  CHECK_NEAR(ge.val, 1.0 + 0.5e-10, 1e-14);
+  CHECK_NEAR(ge.dot[0], 0.5, 1e-9);
+}
+
+TEST(m1_model_jacobians_wong_wang_codim3_zerlaut2_rset) {
+  const auto &reg = ModelRegistry::instance();
+
+  // 1. ReducedWongWang at exact u == 0
+  {
+    const ModelInfo *mi = reg.find_by_name("ReducedWongWang");
+    CHECK(mi != nullptr);
+    std::vector<double> p = {270.0, 108.0, 0.154, 0.000641, 100.0, 0.6, 0.2609,
+                             0.0};
+    const double x = 0.2;
+    const double c = 0.05;
+    p[7] = p[1] / p[0] - p[5] * p[6] * x - p[6] * c;  // force a*I - b == 0
+    const auto res = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, 1, mi->n_svar, mi->n_cvar, mi->n_parm, mi->n_lc_channels, &x,
+        &c, p.data(), nullptr, 0, nullptr, true, true, true, false);
+    CHECK(std::isfinite(res.dx[0]));
+    CHECK(std::isfinite(res.J_x[0]));
+    // d(dS/dt)/d(d) = (1 - S) * gamma * (-1 / d^2)
+    const double expected_dd = (1.0 - x) * p[3] * (-1.0 / (p[2] * p[2]));
+    CHECK_NEAR(res.J_p[2], expected_dd, 1e-12);
+  }
+
+  // 2. EpileptorCodim3 at origin (x == xs, y == 0) + arc derived chain rule
+  {
+    const ModelInfo *mi = reg.find_by_name("EpileptorCodim3");
+    CHECK(mi != nullptr);
+    double arc_out[6] = {0.0};
+    ::tvb::ir::ad::recompute_epileptor_codim3_arc(0.1, -0.3, -0.4, 0.2, 0.25,
+                                                  -0.35, arc_out);
+    for (int k = 0; k < 6; ++k) CHECK(std::isfinite(arc_out[k]));
+    std::vector<double> p(static_cast<size_t>(mi->n_parm), 0.1);
+    p[0] = 0.01;
+    p[1] = 0.4;
+    for (int k = 0; k < 6; ++k) p[7 + k] = arc_out[k];
+    std::vector<double> x = {0.0, 0.0, 0.0};
+    const double z0 = 0.0;
+    const double mu2 = p[1] * (p[7] * std::cos(z0) + p[10] * std::sin(z0));
+    const double mu1 = -p[1] * (p[8] * std::cos(z0) + p[11] * std::sin(z0));
+    const double disc = mu1 * mu1 / 4.0 - mu2 * mu2 * mu2 / 27.0;
+    if (disc >= 0.0) {
+      const double sq = std::sqrt(disc);
+      x[0] = std::cbrt(mu1 / 2.0 + sq) + std::cbrt(mu1 / 2.0 - sq);
+    }
+    const double c[1] = {0.01};
+    const auto res = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, 1, mi->n_svar, mi->n_cvar, mi->n_parm, mi->n_lc_channels,
+        x.data(), c, p.data(), nullptr, 0, nullptr, true, false, true, false);
+    for (double v : res.J_x) CHECK(std::isfinite(v));
+    for (double v : res.J_p) CHECK(std::isfinite(v));
+  }
+
+  // 3. ZerlautAdaptationSecondOrder nested duals vs central FD
+  {
+    const ModelInfo *mi = reg.find_by_name("ZerlautAdaptationSecondOrder");
+    CHECK(mi != nullptr);
+    std::vector<double> x = {0.05, 0.05, 0.00015, 0.00004, 0.00015, 25.0, 5.0, 0.02};
+    x.resize(static_cast<size_t>(mi->n_svar), 0.0);
+    const std::vector<double> c = {0.01};
+    std::vector<double> p = {
+        10.0,  -65.0, -65.0, 200.0, 60.0, 4.0, 0.0, 0.0, 500.0, 1.0,
+        0.0,   -80.0, 1.5,   5.0,   5.0,  5.0, 10000.0, 0.05, 0.05, 0.2,
+        400.0, 0.0,   20.0,  0.0,   0.0,  0.0, 0.0, 5.0, 10.5, 1.0,
+        -0.04983106, 0.00506355, -0.02347012, 0.00229515, -0.00041053,
+        0.01054705,  -0.03659253, 0.00743749, 0.00126506, -0.04072161,
+        -0.05149122, 0.00400369, -0.00835201, 0.00024142, -0.00050706,
+        0.00143454,  -0.01468669, 0.00450271, 0.00284722, -0.01535780};
+    p.resize(static_cast<size_t>(mi->n_parm), 0.0);
+    const std::vector<double> lc = {0.0, 0.0};
+    const auto res = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, 1, mi->n_svar, mi->n_cvar, mi->n_parm, mi->n_lc_channels,
+        x.data(), c.data(), p.data(), nullptr, 0, lc.data(), true, false, false,
+        false);
+    const double eps = 1e-6;
+    std::vector<double> xp = x, xm = x;
+    xp[2] += eps;
+    xm[2] -= eps;
+    const auto rp = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, 1, mi->n_svar, mi->n_cvar, mi->n_parm, mi->n_lc_channels,
+        xp.data(), c.data(), p.data(), nullptr, 0, lc.data(), false, false,
+        false, false);
+    const auto rm = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, 1, mi->n_svar, mi->n_cvar, mi->n_parm, mi->n_lc_channels,
+        xm.data(), c.data(), p.data(), nullptr, 0, lc.data(), false, false,
+        false, false);
+    for (int s = 0; s < mi->n_svar; ++s) {
+      const double fd = (rp.dx[static_cast<size_t>(s)] -
+                         rm.dx[static_cast<size_t>(s)]) /
+                        (2.0 * eps);
+      CHECK_NEAR(res.J_x[static_cast<size_t>(s) * static_cast<size_t>(mi->n_svar) + 2u],
+                 fd, 1e-6);
+    }
+  }
+
+  // 4. ReducedSetFitzHughNagumo derived Dual<double, 1> tangent vs FD
+  {
+    using DS = ::tvb::ad::Dual<double, 1>;
+    // param order: 0=tau, 1=a, 2=b, 3=K11, 4=K12, 5=K21, 6=sigma, 7=mu
+    const double params[8] = {1.0, 0.45, 0.9, 0.5, 0.15, 0.15, 0.3, 0.0};
+    DS params_d[8];
+    for (int k = 0; k < 8; ++k) params_d[k] = DS(params[k]);
+    params_d[7].dot[0] = 1.0;  // seed mu
+    std::vector<DS> drv_d(45);
+    ::tvb::ir::ad::recompute_rsfhn_derived<DS>(params_d, 3, 1500, 1500,
+                                               drv_d.data());
+    std::vector<double> drv_p(45), drv_m(45);
+    double params_p[8], params_m[8];
+    for (int k = 0; k < 8; ++k) {
+      params_p[k] = params[k];
+      params_m[k] = params[k];
+    }
+    const double eps = 1e-6;
+    params_p[7] += eps;
+    params_m[7] -= eps;
+    ::tvb::ir::ad::recompute_rsfhn_derived<double>(params_p, 3, 1500, 1500,
+                                                   drv_p.data());
+    ::tvb::ir::ad::recompute_rsfhn_derived<double>(params_m, 3, 1500, 1500,
+                                                   drv_m.data());
+    for (size_t i = 0; i < 45u; ++i) {
+      const double fd = (drv_p[i] - drv_m[i]) / (2.0 * eps);
+      CHECK_NEAR(drv_d[i].dot[0], fd, 1e-6);
+    }
+  }
+}
+
+TEST(m2_revolve_adjoint_matches_fd_and_checkpoints_bounded) {
+  NetworkSpec ns;
+  ns.profile = ScientificProfile::UnifiedV2;
+  ns.coupling_schedule = CouplingStageMode::OncePerStep;
+
+  SubnetSpec sn;
+  sn.name = "rww";
+  sn.model_name = "ReducedWongWang";
+  sn.n_nodes = 2;
+  sn.n_modes = 1;
+  sn.dt = 0.5;
+  sn.integrator = IntegratorKind::Heun;
+  // a=270, b=108, d=0.154, gamma=0.000641, tau_s=100, w=0.6, J_N=0.2609, I_o=0.33
+  sn.params = {270.0f, 108.0f, 0.154f, 0.000641f, 100.0f, 0.6f, 0.2609f, 0.33f};
+  sn.voi_specs = {VoiTerm{VoiOp::Select, 0, 0}};
+  ns.subnets.push_back(sn);
+
+  ProjectionSpec proj;
+  proj.name = "p0";
+  proj.src_subnet = 0;
+  proj.tgt_subnet = 0;
+  proj.weights = {0.4f, 0.3f};
+  proj.indices = {1, 0};
+  proj.indptr = {0, 1, 2};
+  proj.idelays = {2, 3};
+  proj.lengths = {2.0f, 3.0f};
+  proj.cv = 2.0f;
+  proj.cv_min = 0.5f;
+  proj.delay_interp = DelayInterp::CubicHermite;
+  proj.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+  proj.coupling_kind = CouplingKind::Linear;
+  proj.coupling_params = {0.3f, 0.05f};
+  ns.projections.push_back(proj);
+
+  MonitorSpec ms;
+  ms.kind = MonitorKind::Raw;
+  ms.scope = MonitorScope::Global;
+  ms.period = 0.5;
+
+  auto net = compile_network(ns);
+  auto plan = plan_monitors(net, {ms});
+  const std::vector<float> x0 = {0.22f, 0.31f};
+  const int n_steps = 24;
+  std::vector<float> mon_cot(static_cast<size_t>(n_steps) * 2u, 0.0f);
+  for (int t = 0; t < n_steps; ++t) {
+    mon_cot[static_cast<size_t>(t) * 2u + 0u] = 0.25f + 0.02f * t;
+    mon_cot[static_cast<size_t>(t) * 2u + 1u] = 0.40f - 0.01f * t;
+  }
+
+  AdjointConfig cfg;
+  cfg.n_steps = n_steps;
+  cfg.segment_length = 4;
+  cfg.max_checkpoints = 3;  // 6 segments > 3 checkpoints -> forces Revolve recompute
+  cfg.worker_scratch_budget_bytes = 64ull * 1024ull * 1024ull;
+  cfg.collect_outputs = true;
+  cfg.initial_states = {x0};
+  cfg.want_grad_initial_states = true;
+  cfg.want_grad_subnet_params = true;
+  cfg.want_grad_proj_weights = true;
+  cfg.want_grad_proj_cv = true;
+
+  const AdjointResult res = run_adjoint(net, plan, cfg, {}, {mon_cot});
+  CHECK(res.recompute_steps_executed > 0u);
+  CHECK(res.estimated_total_bytes <= cfg.worker_scratch_budget_bytes);
+  CHECK(res.grad_initial_states.size() == 1u);
+  CHECK(res.grad_initial_states[0].size() == 2u);
+  CHECK(res.grad_proj_cv.size() == 1u);
+
+  auto eval_loss = [&](const NetworkSpec &ns_e, const std::vector<float> &x_e) {
+    auto ne = compile_network(ns_e);
+    auto pe = plan_monitors(ne, {ms});
+    IrRunner ir(ne, pe);
+    ir.set_initial_state(0, x_e.data(), x_e.size());
+    const auto out = ir.run(n_steps);
+    double loss = 0.0;
+    for (size_t i = 0; i < mon_cot.size(); ++i) {
+      loss += static_cast<double>(out[0].data[i]) * static_cast<double>(mon_cot[i]);
+    }
+    return loss;
+  };
+
+  const double eps = 2e-4;
+  // grad_initial_states[0]
+  for (size_t j = 0; j < 2u; ++j) {
+    auto xp = x0;
+    auto xm = x0;
+    xp[j] += static_cast<float>(eps);
+    xm[j] -= static_cast<float>(eps);
+    const double fd = (eval_loss(ns, xp) - eval_loss(ns, xm)) / (2.0 * eps);
+    CHECK_NEAR(res.grad_initial_states[0][j], fd, 5e-3);
+  }
+  // grad_subnet_params[0] on I_o (idx 7) summed over nodes
+  {
+    auto nsp = ns;
+    auto nsm = ns;
+    nsp.subnets[0].params[7] += static_cast<float>(eps);
+    nsm.subnets[0].params[7] -= static_cast<float>(eps);
+    const double fd = (eval_loss(nsp, x0) - eval_loss(nsm, x0)) / (2.0 * eps);
+    const double g_sum =
+        res.grad_subnet_params[0][7] + res.grad_subnet_params[0][8 + 7];
+    CHECK_NEAR(g_sum, fd, 5e-3);
+  }
+  // grad_proj_weights[0][0]
+  {
+    auto nsp = ns;
+    auto nsm = ns;
+    nsp.projections[0].weights[0] += static_cast<float>(eps);
+    nsm.projections[0].weights[0] -= static_cast<float>(eps);
+    const double fd = (eval_loss(nsp, x0) - eval_loss(nsm, x0)) / (2.0 * eps);
+    CHECK_NEAR(res.grad_proj_weights[0][0], fd, 5e-3);
+  }
+  // grad_proj_cv[0]
+  {
+    auto nsp = ns;
+    auto nsm = ns;
+    nsp.projections[0].cv += static_cast<float>(eps);
+    nsm.projections[0].cv -= static_cast<float>(eps);
+    const double fd = (eval_loss(nsp, x0) - eval_loss(nsm, x0)) / (2.0 * eps);
+    CHECK_NEAR(res.grad_proj_cv[0], fd, 5e-3);
+  }
+}
+
+TEST(m3_monitor_vjps_bold_bw_eeg_match_fd) {
+  auto build_rww_net = [](double dt) {
+    NetworkSpec ns;
+    ns.profile = ScientificProfile::UnifiedV2;
+    SubnetSpec sn;
+    sn.name = "ctx";
+    sn.model_name = "ReducedWongWang";
+    sn.n_nodes = 2;
+    sn.n_modes = 1;
+    sn.dt = dt;
+    sn.integrator = IntegratorKind::Heun;
+    sn.params = {270.0f, 108.0f, 0.154f, 0.000641f, 100.0f, 0.6f, 0.2609f, 0.33f};
+    sn.voi_specs = {VoiTerm{VoiOp::Select, 0, 0}};
+    ns.subnets.push_back(sn);
+    ProjectionSpec proj;
+    proj.name = "p0";
+    proj.src_subnet = 0;
+    proj.tgt_subnet = 0;
+    proj.weights = {0.35f, 0.25f};
+    proj.indices = {1, 0};
+    proj.indptr = {0, 1, 2};
+    proj.idelays = {1, 1};
+    proj.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    proj.coupling_kind = CouplingKind::Linear;
+    proj.coupling_params = {0.3f, 0.05f};
+    ns.projections.push_back(proj);
+    return compile_network(ns);
+  };
+
+  const std::vector<float> x0 = {0.22f, 0.31f};
+
+  // Subtest A: HrfBoldMon + grad_monitor_hrf
+  {
+    auto net = build_rww_net(0.5);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Bold;
+    ms.scope = MonitorScope::Global;
+    ms.period = 2.0;
+    ms.interim_istep = 2;
+    ms.hrf_kernel = {0.4, 0.3, 0.2, 0.1};
+    auto plan = plan_monitors(net, {ms});
+    const int n_steps = 24;  // dt=0.5 ms -> emissions at 2, 4, 6, 8, 10, 12 ms -> 6 emits * 2 nodes
+    std::vector<float> cot(12u, 0.0f);
+    for (size_t i = 0; i < cot.size(); ++i) cot[i] = 0.5f + 0.1f * static_cast<float>(i);
+
+    AdjointConfig cfg;
+    cfg.n_steps = n_steps;
+    cfg.segment_length = 4;
+    cfg.max_checkpoints = 2;
+    cfg.initial_states = {x0};
+    cfg.want_grad_initial_states = true;
+    cfg.want_grad_monitor_params = true;
+    const AdjointResult res = run_adjoint(net, plan, cfg, {}, {cot});
+    CHECK(res.grad_monitor_hrf.size() == 1u);
+    CHECK(res.grad_monitor_hrf[0].size() == 4u);
+
+    auto run_bold = [&](const std::vector<float> &xe, const std::vector<double> &hk) {
+      AdjointConfig fc;
+      fc.n_steps = n_steps;
+      fc.collect_outputs = true;
+      fc.initial_states = {xe};
+      MonitorHrfOverride ov;
+      ov.monitor_idx = 0;
+      ov.hrf_kernel = hk;
+      fc.monitor_hrf_overrides.push_back(ov);
+      fc.want_grad_initial_states = false;
+      fc.want_grad_subnet_params = false;
+      fc.want_grad_coupling_params = false;
+      fc.want_grad_coupling_scale = false;
+      fc.want_grad_proj_weights = false;
+      fc.want_grad_proj_cv = false;
+      fc.want_grad_proj_lengths = false;
+      fc.want_grad_monitor_params = false;
+      AdjointRunner ar(net, plan, fc);
+      const auto fr = ar.forward();
+      double loss = 0.0;
+      for (size_t i = 0; i < cot.size(); ++i) {
+        loss += static_cast<double>(fr.outputs[0].data[i]) *
+                static_cast<double>(cot[i]);
+      }
+      return loss;
+    };
+    const double eps = 2e-4;
+    for (size_t j = 0; j < 2u; ++j) {
+      auto xp = x0;
+      auto xm = x0;
+      xp[j] += static_cast<float>(eps);
+      xm[j] -= static_cast<float>(eps);
+      const double fd = (run_bold(xp, ms.hrf_kernel) - run_bold(xm, ms.hrf_kernel)) /
+                        (2.0 * eps);
+      CHECK_NEAR(res.grad_initial_states[0][j], fd, 5e-3);
+    }
+    for (size_t k = 0; k < 4u; ++k) {
+      auto hp = ms.hrf_kernel;
+      auto hm = ms.hrf_kernel;
+      hp[k] += eps;
+      hm[k] -= eps;
+      const double fd = (run_bold(x0, hp) - run_bold(x0, hm)) / (2.0 * eps);
+      CHECK_NEAR(res.grad_monitor_hrf[0][k], fd, 5e-3);
+    }
+  }
+
+  // Subtest B: BwMon + 10 BW parameter gradients
+  {
+    auto net = build_rww_net(1.0);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::BalloonWindkessel;
+    ms.scope = MonitorScope::Global;
+    ms.period = 20.0;
+    ms.bw_drive_baseline = 0.0;
+    ms.bw_drive_scale = 0.5;
+    ms.bw_params = {0.65, 0.41, 0.98, 0.32, 0.34, 1.0, 40.3, 14.3, 0.04, 0.02};
+    auto plan = plan_monitors(net, {ms});
+    const int n_steps = 40;  // 2 emissions * 2 nodes = 4 floats
+    const std::vector<float> cot = {1.2f, -0.7f, 0.9f, 1.5f};
+
+    AdjointConfig cfg;
+    cfg.n_steps = n_steps;
+    cfg.segment_length = 10;
+    cfg.max_checkpoints = 2;
+    cfg.initial_states = {x0};
+    cfg.want_grad_initial_states = true;
+    cfg.want_grad_monitor_params = true;
+    const AdjointResult res = run_adjoint(net, plan, cfg, {}, {cot});
+    CHECK(res.grad_monitor_bw_params.size() == 1u);
+    CHECK(res.grad_monitor_bw_params[0].size() == 10u);
+
+    auto run_bw = [&](const std::vector<float> &xe,
+                      const std::array<double, 10> &bp) {
+      AdjointConfig fc;
+      fc.n_steps = n_steps;
+      fc.collect_outputs = true;
+      fc.initial_states = {xe};
+      MonitorBwOverride ov;
+      ov.monitor_idx = 0;
+      ov.params = bp;
+      ov.has_params = true;
+      fc.monitor_bw_overrides.push_back(ov);
+      fc.want_grad_initial_states = false;
+      fc.want_grad_subnet_params = false;
+      fc.want_grad_coupling_params = false;
+      fc.want_grad_coupling_scale = false;
+      fc.want_grad_proj_weights = false;
+      fc.want_grad_proj_cv = false;
+      fc.want_grad_proj_lengths = false;
+      fc.want_grad_monitor_params = false;
+      AdjointRunner ar(net, plan, fc);
+      const auto fr = ar.forward();
+      double loss = 0.0;
+      for (size_t i = 0; i < cot.size(); ++i) {
+        loss += static_cast<double>(fr.outputs[0].data[i]) *
+                static_cast<double>(cot[i]);
+      }
+      return loss;
+    };
+    std::array<double, 10> bp0{};
+    std::copy_n(ms.bw_params.begin(), 10, bp0.begin());
+    const double eps_x = 5e-4;
+    for (size_t j = 0; j < 2u; ++j) {
+      auto xp = x0;
+      auto xm = x0;
+      xp[j] += static_cast<float>(eps_x);
+      xm[j] -= static_cast<float>(eps_x);
+      const double fd = (run_bw(xp, bp0) - run_bw(xm, bp0)) / (2.0 * eps_x);
+      CHECK_NEAR(res.grad_initial_states[0][j], fd, 5e-3);
+    }
+    for (size_t k = 0; k < 10u; ++k) {
+      const double eps_p = std::max(1e-5, 1e-4 * std::abs(bp0[k]));
+      auto pp = bp0;
+      auto pm = bp0;
+      pp[k] += eps_p;
+      pm[k] -= eps_p;
+      const double fd = (run_bw(x0, pp) - run_bw(x0, pm)) / (2.0 * eps_p);
+      CHECK_NEAR(res.grad_monitor_bw_params[0][k], fd, 1e-4);
+    }
+  }
+
+  // Subtest C: ProjectionMon (EEG w/ ref_vec) + grad_monitor_gain
+  {
+    auto net = build_rww_net(0.5);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::EEG;
+    ms.scope = MonitorScope::Global;
+    ms.period = 2.0;
+    ms.n_sensors = 3;
+    ms.gain = {0.8f, -0.3f, 0.2f, 0.9f, -0.5f, 0.4f};
+    ms.ref_vec = {1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f};
+    auto plan = plan_monitors(net, {ms});
+    const int n_steps = 8;  // 2 emits * 3 sensors = 6 floats
+    const std::vector<float> cot = {0.5f, -0.4f, 0.7f, -0.3f, 0.8f, 0.2f};
+
+    AdjointConfig cfg;
+    cfg.n_steps = n_steps;
+    cfg.segment_length = 4;
+    cfg.max_checkpoints = 2;
+    cfg.initial_states = {x0};
+    cfg.want_grad_initial_states = true;
+    cfg.want_grad_monitor_params = true;
+    const AdjointResult res = run_adjoint(net, plan, cfg, {}, {cot});
+    CHECK(res.grad_monitor_gain.size() == 1u);
+    CHECK(res.grad_monitor_gain[0].size() == 6u);
+
+    auto run_eeg = [&](const std::vector<float> &xe, const std::vector<float> &g) {
+      AdjointConfig fc;
+      fc.n_steps = n_steps;
+      fc.collect_outputs = true;
+      fc.initial_states = {xe};
+      MonitorGainOverride ov;
+      ov.monitor_idx = 0;
+      ov.gain = g;
+      fc.monitor_gain_overrides.push_back(ov);
+      fc.want_grad_initial_states = false;
+      fc.want_grad_subnet_params = false;
+      fc.want_grad_coupling_params = false;
+      fc.want_grad_coupling_scale = false;
+      fc.want_grad_proj_weights = false;
+      fc.want_grad_proj_cv = false;
+      fc.want_grad_proj_lengths = false;
+      fc.want_grad_monitor_params = false;
+      AdjointRunner ar(net, plan, fc);
+      const auto fr = ar.forward();
+      double loss = 0.0;
+      for (size_t i = 0; i < cot.size(); ++i) {
+        loss += static_cast<double>(fr.outputs[0].data[i]) *
+                static_cast<double>(cot[i]);
+      }
+      return loss;
+    };
+    const double eps = 2e-4;
+    for (size_t j = 0; j < 2u; ++j) {
+      auto xp = x0;
+      auto xm = x0;
+      xp[j] += static_cast<float>(eps);
+      xm[j] -= static_cast<float>(eps);
+      const double fd = (run_eeg(xp, ms.gain) - run_eeg(xm, ms.gain)) / (2.0 * eps);
+      CHECK_NEAR(res.grad_initial_states[0][j], fd, 5e-3);
+    }
+    for (size_t k = 0; k < ms.gain.size(); ++k) {
+      auto gp = ms.gain;
+      auto gm = ms.gain;
+      gp[k] += static_cast<float>(eps);
+      gm[k] -= static_cast<float>(eps);
+      const double fd = (run_eeg(x0, gp) - run_eeg(x0, gm)) / (2.0 * eps);
+      CHECK_NEAR(res.grad_monitor_gain[0][k], fd, 5e-3);
+    }
+  }
+}
+
+TEST(m4_features_priors_and_adamw) {
+  using namespace tvb::fit::feat;
+  using namespace tvb::fit::optim;
+
+  // 1. Welch PSD (non-power-of-2 Bluestein length T=17, nperseg=7) + Fisher-z FC
+  // + FCD Wasserstein + Kuramoto sync vs central finite differences.
+  const size_t T = 17u;
+  const size_t C = 3u;
+  std::vector<double> ts(T * C);
+  for (size_t t = 0u; t < T; ++t) {
+    ts[t * C + 0u] = std::sin(0.55 * t) + 0.3 * std::cos(1.1 * t);
+    ts[t * C + 1u] = 0.8 * std::sin(0.55 * t + 0.4) + 0.2 * std::cos(0.9 * t);
+    ts[t * C + 2u] = 0.6 * std::cos(0.55 * t - 0.2) + 0.25 * std::sin(1.3 * t);
+  }
+  const double eps = 1e-6;
+
+  // 1a. Welch PSD VJP (arbitrary nperseg=7 exercises Bluestein path)
+  {
+    const size_t nperseg = 7u, noverlap = 2u;
+    const size_t F = nperseg / 2u + 1u;
+    std::vector<double> gp(F * C);
+    for (size_t i = 0u; i < gp.size(); ++i) gp[i] = 0.4 + 0.1 * i;
+    const auto r = welch_psd_vjp(ts.data(), T, C, nperseg, noverlap, 10.0, gp.data());
+    auto loss_psd = [&](const std::vector<double> &v) {
+      const auto f = welch_psd_vjp(v.data(), T, C, nperseg, noverlap, 10.0, nullptr);
+      double acc = 0.0;
+      for (size_t i = 0u; i < f.psd.size(); ++i) acc += f.psd[i] * gp[i];
+      return acc;
+    };
+    for (size_t k : {size_t{0}, size_t{5}, size_t{19}, size_t{42}}) {
+      auto tp = ts, tm = ts;
+      tp[k] += eps;
+      tm[k] -= eps;
+      const double fd = (loss_psd(tp) - loss_psd(tm)) / (2.0 * eps);
+      CHECK_NEAR(r.grad_input[k], fd, 1e-7);
+    }
+  }
+
+  // 1b. Fisher-z FC + Eigenspectrum VJP
+  {
+    const std::vector<double> gf = {1.2, -0.7, 0.9};
+    const auto rf = fc_corrcoef_tril_vjp(ts.data(), T, C, gf.data(), true, 0.05);
+    const auto re = fc_eigenspectrum_vjp(ts.data(), T, C, gf.data());
+    for (size_t k : {size_t{2}, size_t{14}, size_t{31}}) {
+      auto tp = ts, tm = ts;
+      tp[k] += eps;
+      tm[k] -= eps;
+      const auto fp = fc_corrcoef_tril_vjp(tp.data(), T, C, nullptr, true, 0.05);
+      const auto fm = fc_corrcoef_tril_vjp(tm.data(), T, C, nullptr, true, 0.05);
+      double df = 0.0;
+      for (size_t m = 0u; m < 3u; ++m) df += (fp.features[m] - fm.features[m]) * gf[m];
+      CHECK_NEAR(rf.grad_input[k], df / (2.0 * eps), 1e-7);
+
+      const auto ep = fc_eigenspectrum_vjp(tp.data(), T, C, nullptr);
+      const auto em = fc_eigenspectrum_vjp(tm.data(), T, C, nullptr);
+      double de = 0.0;
+      for (size_t m = 0u; m < 3u; ++m) de += (ep.features[m] - em.features[m]) * gf[m];
+      CHECK_NEAR(re.grad_input[k], de / (2.0 * eps), 1e-7);
+    }
+  }
+
+  // 1c. FCD Wasserstein-2 VJP
+  {
+    const std::vector<double> tgt_fcd = {0.2, 0.55, 0.85};
+    const auto rw = fcd_wasserstein_loss_vjp(
+        ts.data(), T, C, 8u, 2u, tgt_fcd.data(), tgt_fcd.size(), 2);
+    for (size_t k : {size_t{1}, size_t{18}, size_t{37}}) {
+      auto tp = ts, tm = ts;
+      tp[k] += eps;
+      tm[k] -= eps;
+      const double lp = fcd_wasserstein_loss_vjp(
+          tp.data(), T, C, 8u, 2u, tgt_fcd.data(), tgt_fcd.size(), 2).loss;
+      const double lm = fcd_wasserstein_loss_vjp(
+          tm.data(), T, C, 8u, 2u, tgt_fcd.data(), tgt_fcd.size(), 2).loss;
+      CHECK_NEAR(rw.grad[k], (lp - lm) / (2.0 * eps), 1e-7);
+    }
+  }
+
+  // 1d. Kuramoto mean R + metastability std(R) VJP
+  {
+    const auto rk = kuramoto_sync_vjp(ts.data(), T, C, 1.3, -0.8);
+    for (size_t k : {size_t{3}, size_t{20}, size_t{40}}) {
+      auto tp = ts, tm = ts;
+      tp[k] += eps;
+      tm[k] -= eps;
+      const auto kp = kuramoto_sync_vjp(tp.data(), T, C, 0.0, 0.0);
+      const auto km = kuramoto_sync_vjp(tm.data(), T, C, 0.0, 0.0);
+      const double fd =
+          (1.3 * (kp.features[0] - km.features[0]) -
+           0.8 * (kp.features[1] - km.features[1])) /
+          (2.0 * eps);
+      CHECK_NEAR(rk.grad_input[k], fd, 1e-7);
+    }
+  }
+
+  // 2. Joint Regularized Horseshoe Prior vs FD
+  {
+    const std::vector<double> dw = {0.15, -0.02, 0.45};
+    const std::vector<double> ll = {-1.2, -2.5, 0.3};
+    const double ltau = -1.6;
+    const double lc = 0.7;
+    const auto hs = regularized_horseshoe_joint_nll_grad(
+        dw.data(), ll.data(), dw.size(), ltau, lc, 0.1, 4.0, 2.0);
+    for (size_t e = 0u; e < dw.size(); ++e) {
+      auto dwp = dw, dwm = dw;
+      dwp[e] += eps;
+      dwm[e] -= eps;
+      const double np = regularized_horseshoe_joint_nll_grad(
+          dwp.data(), ll.data(), dw.size(), ltau, lc, 0.1, 4.0, 2.0).nll;
+      const double nm = regularized_horseshoe_joint_nll_grad(
+          dwm.data(), ll.data(), dw.size(), ltau, lc, 0.1, 4.0, 2.0).nll;
+      CHECK_NEAR(hs.grad_delta_w[e], (np - nm) / (2.0 * eps), 1e-7);
+
+      auto llp = ll, llm = ll;
+      llp[e] += eps;
+      llm[e] -= eps;
+      const double nlp = regularized_horseshoe_joint_nll_grad(
+          dw.data(), llp.data(), dw.size(), ltau, lc, 0.1, 4.0, 2.0).nll;
+      const double nlm = regularized_horseshoe_joint_nll_grad(
+          dw.data(), llm.data(), dw.size(), ltau, lc, 0.1, 4.0, 2.0).nll;
+      CHECK_NEAR(hs.grad_log_lambda[e], (nlp - nlm) / (2.0 * eps), 1e-7);
+    }
+    const double tp = regularized_horseshoe_joint_nll_grad(
+        dw.data(), ll.data(), dw.size(), ltau + eps, lc, 0.1, 4.0, 2.0).nll;
+    const double tm = regularized_horseshoe_joint_nll_grad(
+        dw.data(), ll.data(), dw.size(), ltau - eps, lc, 0.1, 4.0, 2.0).nll;
+    CHECK_NEAR(hs.grad_log_tau, (tp - tm) / (2.0 * eps), 1e-7);
+
+    const double cp = regularized_horseshoe_joint_nll_grad(
+        dw.data(), ll.data(), dw.size(), ltau, lc + eps, 0.1, 4.0, 2.0).nll;
+    const double cm = regularized_horseshoe_joint_nll_grad(
+        dw.data(), ll.data(), dw.size(), ltau, lc - eps, 0.1, 4.0, 2.0).nll;
+    CHECK_NEAR(hs.grad_log_c, (cp - cm) / (2.0 * eps), 1e-7);
+  }
+
+  // 3. CppAdamW quadratic minimization + freeze/unfreeze (per-param bias correction)
+  {
+    CppAdamW opt({2.5, -1.5, 4.0}, 0.1, 0.9, 0.999, 1e-8, 0.0, 5.0, 5u, 600u);
+    CHECK(opt.current_lr() < 0.1);
+    opt.freeze({2});
+    const std::array<double, 3> target = {0.3, -0.4, 1.0};
+    for (int it = 0; it < 150; ++it) {
+      const auto &z = opt.params();
+      const std::array<double, 3> g = {
+          2.0 * (z[0] - target[0]),
+          2.0 * (z[1] - target[1]),
+          2.0 * (z[2] - target[2]),
+      };
+      opt.step_raw(g.data(), 3u);
+    }
+    CHECK_NEAR(opt.params()[0], 0.3, 1e-2);
+    CHECK_NEAR(opt.params()[1], -0.4, 1e-2);
+    CHECK_NEAR(opt.params()[2], 4.0, 1e-12);  // frozen!
+    opt.unfreeze({2});
+    // First unfrozen Adam step must move <= current_lr() (no global-step bias overshoot)
+    const double z2_before = opt.params()[2];
+    const double lr_unfreeze = opt.current_lr();
+    {
+      const auto &z = opt.params();
+      const std::array<double, 3> g = {
+          2.0 * (z[0] - target[0]),
+          2.0 * (z[1] - target[1]),
+          2.0 * (z[2] - target[2]),
+      };
+      opt.step_raw(g.data(), 3u);
+    }
+    CHECK(std::fabs(opt.params()[2] - z2_before) <= lr_unfreeze * 1.05);
+    for (int it = 0; it < 250; ++it) {
+      const auto &z = opt.params();
+      const std::array<double, 3> g = {
+          2.0 * (z[0] - target[0]),
+          2.0 * (z[1] - target[1]),
+          2.0 * (z[2] - target[2]),
+      };
+      opt.step_raw(g.data(), 3u);
+    }
+    CHECK_NEAR(opt.params()[2], 1.0, 0.1);
+  }
+
+  // 4. Bounded batch pool run_adjoint_batch with collect_outputs = false
+  {
+    auto net = compile_network(make_linear_spec(2, 0.5, -0.2f, IntegratorKind::Heun));
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.period = 0.5;
+    auto plan = plan_monitors(net, {ms});
+    const std::vector<float> x0 = {0.4f, -0.3f};
+    const std::vector<float> mc(16u, 0.5f);  // 8 steps * 2 nodes
+
+    AdjointBatchTask t_true;
+    t_true.config.n_steps = 8;
+    t_true.config.collect_outputs = true;
+    t_true.config.initial_states = {x0};
+    t_true.monitor_cotangents = {mc};
+
+    AdjointBatchTask t_false = t_true;
+    t_false.config.collect_outputs = false;
+
+    const auto batch_res = run_adjoint_batch(
+        net, plan, {t_true, t_false}, AdjointBatchConfig{});
+    CHECK(batch_res.size() == 2u);
+    for (size_t j = 0; j < 2u; ++j) {
+      CHECK_NEAR(batch_res[0].grad_initial_states[0][j],
+                 batch_res[1].grad_initial_states[0][j], 1e-12);
+    }
+  }
+}
+
+TEST(m5_review_remediation_regressions) {
+  using namespace tvb::ad;
+  using namespace tvb::fit::feat;
+  using namespace tvb::fit::optim;
+
+  // 1. Dual division near inf/FLT_MAX + u_over_neg_expm1 + pow + cpow -0.0 branch cut
+  {
+    using DF2 = Dual<float, 2>;
+    DF2 a(1.0f);
+    a.dot[0] = 0.0f;
+    DF2 b(1e38f);
+    b.dot[0] = 0.0f;
+    const DF2 q = a / b;
+    CHECK(std::isfinite(q.val) && std::isfinite(q.dot[0]) && q.dot[0] == 0.0f);
+
+    DF2 inf_b(std::numeric_limits<float>::infinity());
+    inf_b.dot[1] = 2.0f;
+    const DF2 q_inf = a / inf_b;
+    CHECK(q_inf.val == 0.0f && q_inf.dot[0] == 0.0f && q_inf.dot[1] == 0.0f);
+
+    DF2 u_sub(-1000.0f);
+    u_sub.dot[0] = 1.0f;
+    const DF2 gu_sub = tvb_ad_u_over_neg_expm1(u_sub, DF2(1.0f));
+    CHECK(std::isfinite(gu_sub.val) && std::isfinite(gu_sub.dot[0]));
+    DF2 u_small(1e-3f);
+    u_small.dot[0] = 1.0f;
+    const DF2 gu_sm = tvb_ad_u_over_neg_expm1(u_small, DF2(1.0f));
+    CHECK_NEAR(gu_sm.val, 1.0 + 0.5e-3, 1e-5);
+    CHECK_NEAR(gu_sm.dot[0], 0.5, 1e-3);
+
+    using DD1 = Dual<double, 1>;
+    DD1 nb(-2.0);
+    nb.dot[0] = 1.0;
+    const DD1 p_sq = tvb_ad_pow(nb, 2.0);
+    CHECK_NEAR(p_sq.val, 4.0, 1e-12);
+    CHECK_NEAR(p_sq.dot[0], -4.0, 1e-12);
+    DD1 z0(0.0);
+    z0.dot[0] = 1.0;
+    const DD1 p01 = tvb_ad_pow(z0, 1.0);
+    CHECK_NEAR(p01.val, 0.0, 1e-12);
+    CHECK_NEAR(p01.dot[0], 1.0, 1e-12);
+
+    TvbComplex<DD1> cz{DD1(-4.0), DD1(-0.0)};
+    cz.re.dot[0] = 1.0;
+    const auto cr = tvb_ad_cpow(cz, 0.5);
+    CHECK(std::isfinite(cr.re.val) && std::isfinite(cr.im.val));
+    CHECK(cr.im.val >= 0.0);
+  }
+
+  // 2. ReducedSetHindmarshRose J_p include_derived_jac=true vs false + JVP
+  {
+    const ModelInfo *mi = ModelRegistry::instance().find_by_name("ReducedSetHindmarshRose");
+    CHECK(mi != nullptr);
+    const int nm = 3;
+    std::vector<double> p = {0.006, 1.0, 3.0, 1.0, 5.0, 4.0, -1.6, 0.5, 0.15, 0.15, 0.3, 0.0};
+    p.resize(static_cast<size_t>(mi->n_parm), 0.0);
+    std::vector<double> drv(static_cast<size_t>(3 * nm * nm + 12 * nm), 0.0);
+    ::tvb::ir::ad::recompute_rshr_derived<double>(p.data(), nm, 1500, 1500, true, drv.data());
+    std::vector<double> x(static_cast<size_t>(mi->n_svar * nm), 0.05);
+    std::vector<double> c(static_cast<size_t>(mi->n_cvar * nm), 0.01);
+
+    const auto jr_tot = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, nm, mi->n_svar, mi->n_cvar, mi->n_parm, 0,
+        x.data(), c.data(), p.data(), drv.data(), drv.size(), nullptr,
+        false, false, true, false, &mi->parm_names, true, 1500, 1500, true);
+    const auto jr_part = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, nm, mi->n_svar, mi->n_cvar, mi->n_parm, 0,
+        x.data(), c.data(), p.data(), drv.data(), drv.size(), nullptr,
+        false, false, true, false, &mi->parm_names, false, 1500, 1500, true);
+    // xo (index 6) has 0 partial derivative wrt derived-fixed, non-zero total derivative via m_i
+    CHECK_NEAR(jr_part.J_p[6], 0.0, 1e-12);
+    const double eps = 1e-6;
+    auto pp = p, pm = p;
+    pp[6] += eps;
+    pm[6] -= eps;
+    std::vector<double> drvp(drv.size()), drvm(drv.size());
+    ::tvb::ir::ad::recompute_rshr_derived<double>(pp.data(), nm, 1500, 1500, true, drvp.data());
+    ::tvb::ir::ad::recompute_rshr_derived<double>(pm.data(), nm, 1500, 1500, true, drvm.data());
+    const auto rp = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, nm, mi->n_svar, mi->n_cvar, mi->n_parm, 0,
+        x.data(), c.data(), pp.data(), drvp.data(), drvp.size(), nullptr,
+        false, false, false, false);
+    const auto rm = ::tvb::ir::ad::compute_model_jacobians<double>(
+        mi->id, 1, nm, mi->n_svar, mi->n_cvar, mi->n_parm, 0,
+        x.data(), c.data(), pm.data(), drvm.data(), drvm.size(), nullptr,
+        false, false, false, false);
+    for (int sv = 0; sv < mi->n_svar; ++sv) {
+      const double fd = (rp.dx[static_cast<size_t>(sv) * nm] -
+                         rm.dx[static_cast<size_t>(sv) * nm]) / (2.0 * eps);
+      const size_t j_idx = static_cast<size_t>(sv) * static_cast<size_t>(mi->n_parm) + 6u;
+      CHECK_NEAR(jr_tot.J_p[j_idx], fd, 1e-6);
+    }
+    std::vector<double> tp(static_cast<size_t>(mi->n_parm), 0.0);
+    tp[6] = 1.0;
+    std::vector<double> dx_jvp(static_cast<size_t>(mi->n_svar * nm));
+    std::vector<double> tdx_jvp(static_cast<size_t>(mi->n_svar * nm));
+    ::tvb::ir::ad::eval_model_jvp<double>(
+        mi->id, 1, nm, mi->n_svar, mi->n_cvar, mi->n_parm, 0,
+        x.data(), c.data(), p.data(), drv.data(), drv.size(), nullptr,
+        nullptr, nullptr, tp.data(), nullptr, nullptr,
+        dx_jvp.data(), tdx_jvp.data(), &mi->parm_names, true, 1500, 1500, true);
+    for (int sv = 0; sv < mi->n_svar; ++sv) {
+      const double fd = (rp.dx[static_cast<size_t>(sv) * nm] -
+                         rm.dx[static_cast<size_t>(sv) * nm]) / (2.0 * eps);
+      CHECK_NEAR(tdx_jvp[static_cast<size_t>(sv) * nm], fd, 1e-6);
+    }
+  }
+
+  // 3. Multi-call Revolve + PerStage pre-step AfferentCoupling + tiny cv throw + estimate_memory_bytes
+  {
+    NetworkSpec ns = make_linear_spec(2, 0.5, -0.2f, IntegratorKind::Heun);
+    ns.coupling_schedule = CouplingStageMode::PerStage;
+    ProjectionSpec pr;
+    pr.name = "p0";
+    pr.src_subnet = 0;
+    pr.tgt_subnet = 0;
+    pr.weights = {0.3f, 0.25f};
+    pr.indices = {1, 0};
+    pr.indptr = {0, 1, 2};
+    pr.lengths = {1.5f, 3.0f};
+    pr.cv = 1.5f;
+    pr.cv_min = 0.2f;
+    pr.idelays = {2, 4};
+    pr.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    pr.coupling_kind = CouplingKind::Linear;
+    pr.coupling_params = {0.5f, 0.0f};
+    ns.projections.push_back(pr);
+    auto net = compile_network(ns);
+
+    MonitorSpec ms;
+    ms.kind = MonitorKind::AfferentCoupling;
+    ms.scope = MonitorScope::Local;
+    ms.subnet_idx = 0;
+    ms.period = 0.5;
+    ms.post_step = false;
+    auto plan = plan_monitors(net, {ms});
+    const std::vector<float> x0 = {0.4f, -0.3f};
+
+    IrRunner irr(net, plan);
+    irr.set_initial_state(0, x0.data(), x0.size());
+    const auto ir_out = irr.run(20);
+
+    AdjointConfig cfg;
+    cfg.n_steps = 20;
+    cfg.segment_length = 4;
+    cfg.max_checkpoints = 2;
+    cfg.collect_outputs = true;
+    cfg.initial_states = {x0};
+    const auto mem_est = AdjointRunner::estimate_memory_bytes(net, plan, cfg);
+    CHECK(mem_est.total_bytes > 0u && mem_est.live_bytes > 0u);
+
+    AdjointRunner ar(net, plan, cfg);
+    const auto fwd = ar.forward();
+    CHECK(fwd.outputs[0].data.size() == ir_out[0].data.size());
+    for (size_t i = 0; i < fwd.outputs[0].data.size(); ++i) {
+      CHECK(fwd.outputs[0].data[i] == ir_out[0].data[i]);
+    }
+    const std::vector<float> mc(fwd.outputs[0].data.size(), 1.0f);
+    const auto r1 = ar.backward_from_forward({}, {mc});
+    const auto r2 = ar.backward_from_forward({}, {mc});
+    for (size_t j = 0; j < x0.size(); ++j) {
+      CHECK(r1.grad_initial_states[0][j] == r2.grad_initial_states[0][j]);
+    }
+
+    AdjointConfig bad_cv = cfg;
+    bad_cv.overrides = {
+        SweepOverrideSpec{OverrideTarget::ProjectionCv, 0, 0, -1, 0, {1e-12f}}};
+    CHECK_THROWS(AdjointRunner(net, plan, bad_cv), std::invalid_argument);
+  }
+
+  // 4. Features / Optim guards: FCD W==2 & C==2, FC clamped Fisher-z & shrinkage,
+  // coercive Horseshoe, Log clamp
+  {
+    const std::vector<double> small(40, 1.0);
+    const std::vector<double> tgt(1, 0.0);
+    CHECK_THROWS(
+        fcd_wasserstein_loss_vjp(small.data(), 10u, 3u, 9u, 2u, tgt.data(), 1u, 2),
+        std::invalid_argument);
+    CHECK_THROWS(
+        fcd_wasserstein_loss_vjp(small.data(), 10u, 2u, 4u, 1u, tgt.data(), 1u, 2),
+        std::invalid_argument);
+
+    std::vector<double> col_ts(30);
+    for (size_t t = 0; t < 10u; ++t) {
+      col_ts[t * 3u + 0u] = static_cast<double>(t);
+      col_ts[t * 3u + 1u] = 2.0 * static_cast<double>(t);
+      col_ts[t * 3u + 2u] = -0.5 * static_cast<double>(t);
+    }
+    const std::vector<double> g1 = {1.0, 1.0, 1.0};
+    const auto r_fz = fc_corrcoef_tril_vjp(col_ts.data(), 10u, 3u, g1.data(), true, 0.0);
+    for (double v : r_fz.grad_input) CHECK_NEAR(v, 0.0, 1e-15);
+    const auto r_sh = fc_corrcoef_tril_vjp(col_ts.data(), 10u, 3u, nullptr, false, 0.25);
+    CHECK_NEAR(std::fabs(r_sh.features[0]), 0.75, 1e-12);
+
+    const std::vector<double> z_dw(4, 0.0);
+    const std::vector<double> z_ll(4, -200.0);
+    const auto hs_min = regularized_horseshoe_joint_nll_grad(
+        z_dw.data(), z_ll.data(), 4u, -200.0, 0.0, 0.1, 4.0, 2.0);
+    CHECK(std::isfinite(hs_min.nll) && hs_min.nll > 0.0);
+
+    const std::vector<double> z_log = {200.0, -200.0};
+    const std::vector<BijectorSpec> specs = {BijectorSpec{BijectorKind::Log},
+                                             BijectorSpec{BijectorKind::Log}};
+    std::vector<double> th(2), dth(2);
+    bijector_forward_vec(z_log.data(), specs.data(), 2u, th.data(), dth.data());
+    CHECK(std::isfinite(th[0]) && th[0] <= 1e35 && dth[0] == 0.0 && dth[1] == 0.0);
+
+    tvb::fit::optim::CppAdamW opt1({1.0}, 0.1, 0.9, 0.999, 1e-8, 0.0, 5.0, 0u, 1u);
+    const double g_one = 2.0;
+    const auto s1 = opt1.step_raw(&g_one, 1u);
+    CHECK(s1.first > 0.0 && s1.second == 0.1 && opt1.params()[0] < 1.0);
+  }
+}
+
+TEST(m6_stim_scale_gradients) {
+  auto run_stim_case = [](CouplingStageMode sched, IntegratorKind integ,
+                          const std::vector<StimSpec> &stims,
+                          const std::vector<float> &scales) {
+    NetworkSpec ns = make_linear_spec(2, 0.2, -0.35f, integ);
+    ns.coupling_schedule = sched;
+    ns.subnets[0].stimuli = stims;
+    // Add an intra projection so PerStage exercises coupling + stim combinations.
+    ProjectionSpec pr;
+    pr.name = "intra";
+    pr.src_subnet = 0;
+    pr.tgt_subnet = 0;
+    pr.weights = {0.25f, -0.15f};
+    pr.indices = {1, 0};
+    pr.indptr = {0, 1, 2};
+    pr.lengths = {0.0f, 0.0f};
+    pr.cv = 0.0f;
+    pr.idelays = {0, 0};
+    pr.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    pr.coupling_kind = CouplingKind::Linear;
+    pr.coupling_params = {0.8f, 0.0f};
+    ns.projections.push_back(pr);
+
+    auto net = compile_network(ns);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.subnet_idx = 0;
+    ms.period = 0.2;
+    auto plan = plan_monitors(net, {ms});
+    const std::vector<float> x0 = {0.3f, -0.4f};
+    const int n_steps = 12;
+
+    auto eval_loss = [&](const std::vector<float> &sc_vals,
+                         bool compute_grad) -> std::pair<double, AdjointResult> {
+      AdjointConfig cfg;
+      cfg.n_steps = n_steps;
+      cfg.segment_length = 4;
+      cfg.max_checkpoints = 2;  // < n_segments=3 so Revolve recomputation runs
+      cfg.collect_outputs = true;
+      cfg.initial_states = {x0};
+      cfg.want_grad_initial_states = false;
+      cfg.want_grad_subnet_params = false;
+      cfg.want_grad_coupling_params = false;
+      cfg.want_grad_coupling_scale = false;
+      cfg.want_grad_proj_weights = false;
+      cfg.want_grad_proj_cv = false;
+      cfg.want_grad_proj_lengths = false;
+      cfg.want_grad_monitor_params = false;
+      cfg.want_grad_stim_scales = compute_grad;
+      for (size_t si = 0; si < sc_vals.size(); ++si) {
+        cfg.overrides.push_back(SweepOverrideSpec{
+            OverrideTarget::StimScale, 0, 0, -1, static_cast<int>(si),
+            {sc_vals[si]}});
+      }
+      AdjointRunner ar(net, plan, cfg);
+      const auto fr = ar.forward();
+      double loss = 0.0;
+      std::vector<float> cot(fr.outputs[0].data.size(), 0.0f);
+      for (size_t i = 0; i < cot.size(); ++i) {
+        const float target = 0.05f * static_cast<float>((i % 5) + 1);
+        const float diff = fr.outputs[0].data[i] - target;
+        loss += 0.5 * static_cast<double>(diff) * static_cast<double>(diff);
+        cot[i] = diff;
+      }
+      if (!compute_grad) {
+        return {loss, AdjointResult{}};
+      }
+      return {loss, ar.backward_from_forward({}, {cot})};
+    };
+
+    const auto mem_est = [&]() {
+      AdjointConfig cfg;
+      cfg.n_steps = n_steps;
+      cfg.segment_length = 4;
+      cfg.max_checkpoints = 4;
+      cfg.want_grad_stim_scales = true;
+      return AdjointRunner::estimate_memory_bytes(net, plan, cfg);
+    }();
+    CHECK(mem_est.total_bytes > 0u);
+
+    const auto base = eval_loss(scales, true);
+    CHECK(base.second.grad_stim_scales.size() == 1u);
+    CHECK(base.second.grad_stim_scales[0].size() == stims.size());
+    const float eps = 1e-3f;
+    for (size_t k = 0; k < scales.size(); ++k) {
+      std::vector<float> sp = scales, sm = scales;
+      sp[k] += eps;
+      sm[k] -= eps;
+      const double lp = eval_loss(sp, false).first;
+      const double lm = eval_loss(sm, false).first;
+      const double fd = (lp - lm) / (2.0 * static_cast<double>(eps));
+      const double g = base.second.grad_stim_scales[0][k];
+      CHECK(std::isfinite(g));
+      CHECK_NEAR(g, fd, 2e-2 * std::max(1.0, std::fabs(fd)) + 5e-3);
+    }
+  };
+
+  StimSpec st_c;
+  st_c.target = StimTarget::CouplingSlot;
+  st_c.target_indices = {0};
+  st_c.spatial_weights = {1.1f, -0.45f};
+  st_c.discrete_temporal.resize(16, 0.0f);
+  for (size_t i = 0; i < st_c.discrete_temporal.size(); ++i) {
+    st_c.discrete_temporal[i] = 0.35f + 0.05f * static_cast<float>(i % 4);
+  }
+
+  StimSpec st_sd;
+  st_sd.target = StimTarget::StateDerivative;
+  st_sd.target_indices = {0};
+  st_sd.spatial_weights = {0.8f, -0.35f};
+  st_sd.discrete_temporal.resize(16, 0.0f);
+  for (size_t i = 0; i < st_sd.discrete_temporal.size(); ++i) {
+    st_sd.discrete_temporal[i] = 0.2f * static_cast<float>((i % 3) + 1);
+  }
+
+  // 1. CouplingSlot across OncePerStep and PerStage (both scale=1.6 and scale=0.0)
+  for (auto sched : {CouplingStageMode::OncePerStep, CouplingStageMode::PerStage}) {
+    run_stim_case(sched, IntegratorKind::Heun, {st_c}, {1.6f});
+    run_stim_case(sched, IntegratorKind::Heun, {st_c}, {0.0f});
+  }
+
+  // 2. StateDerivative across Euler, Heun, RK4 (OncePerStep) and Heun (PerStage)
+  for (auto integ : {IntegratorKind::Euler, IntegratorKind::Heun,
+                     IntegratorKind::RK4}) {
+    run_stim_case(CouplingStageMode::OncePerStep, integ, {st_sd}, {1.4f});
+  }
+  run_stim_case(CouplingStageMode::PerStage, IntegratorKind::Heun, {st_sd}, {1.4f});
+
+  // 3. Multiple stimuli in one subnetwork (CouplingSlot + StateDerivative)
+  for (auto sched : {CouplingStageMode::OncePerStep, CouplingStageMode::PerStage}) {
+    run_stim_case(sched, IntegratorKind::Heun, {st_c, st_sd}, {1.3f, 0.7f});
+  }
+
+  // 4. Identity & HeunStochastic with StateDerivative stimulus + Revolve checkpointing
+  {
+    StimSpec st_id = st_sd;
+    st_id.target_indices = {0};
+    run_stim_case(CouplingStageMode::OncePerStep, IntegratorKind::Identity, {st_id}, {1.2f});
+
+    NetworkSpec ns_st = make_linear_spec(2, 0.1, -0.3f, IntegratorKind::HeunStochastic);
+    ns_st.subnets[0].noise.kind = NoiseKind::Additive;
+    ns_st.subnets[0].noise.rng_kind = RngKind::Philox4x32;
+    ns_st.subnets[0].noise.nsig = {0.05f};
+    ns_st.subnets[0].noise.seed = 99u;
+    ns_st.subnets[0].stimuli = {st_sd};
+    auto net_st = compile_network(ns_st);
+    MonitorSpec ms_st;
+    ms_st.kind = MonitorKind::Raw;
+    ms_st.scope = MonitorScope::Global;
+    ms_st.subnet_idx = 0;
+    ms_st.period = 0.1;
+    auto plan_st = plan_monitors(net_st, {ms_st});
+    const std::vector<float> x0 = {0.2f, -0.1f};
+    auto eval_st = [&](float sc, bool g) -> std::pair<double, AdjointResult> {
+      AdjointConfig cfg;
+      cfg.n_steps = 10;
+      cfg.segment_length = 3;
+      cfg.max_checkpoints = 2;
+      cfg.collect_outputs = true;
+      cfg.initial_states = {x0};
+      cfg.want_grad_initial_states = false;
+      cfg.want_grad_subnet_params = false;
+      cfg.want_grad_stim_scales = g;
+      cfg.overrides = {SweepOverrideSpec{OverrideTarget::StimScale, 0, 0, -1, 0, {sc}}};
+      AdjointRunner ar(net_st, plan_st, cfg);
+      const auto fr = ar.forward();
+      double loss = 0.0;
+      std::vector<float> cot(fr.outputs[0].data.size(), 0.0f);
+      for (size_t i = 0; i < cot.size(); ++i) {
+        loss += 0.5 * static_cast<double>(fr.outputs[0].data[i]) * static_cast<double>(fr.outputs[0].data[i]);
+        cot[i] = fr.outputs[0].data[i];
+      }
+      return g ? std::make_pair(loss, ar.backward_from_forward({}, {cot}))
+               : std::make_pair(loss, AdjointResult{});
+    };
+    const auto b_st = eval_st(1.5f, true);
+    const double fd_st = (eval_st(1.5f + 1e-3f, false).first - eval_st(1.5f - 1e-3f, false).first) / 2e-3;
+    CHECK_NEAR(b_st.second.grad_stim_scales[0][0], fd_st, 2e-2 * std::max(1.0, std::fabs(fd_st)) + 5e-3);
+  }
+
+  // 5. Multirate (K=2) + non-integrated state variable mask (svar mask {1, 0})
+  {
+    const auto *mi_lin = ModelRegistry::instance().find_by_name("Linear");
+    CHECK(mi_lin != nullptr);
+    NetworkSpec ns_mr;
+    ns_mr.coupling_schedule = CouplingStageMode::OncePerStep;
+    SubnetSpec fast_sn;
+    fast_sn.name = "fast";
+    fast_sn.model_id = mi_lin->id;
+    fast_sn.model_name = "Linear";
+    fast_sn.n_nodes = 2;
+    fast_sn.n_modes = 1;
+    fast_sn.dt = 0.2;
+    fast_sn.integrator = IntegratorKind::Heun;
+    fast_sn.params = {-0.25f};
+    fast_sn.stimuli = {st_sd};
+    SubnetSpec slow_sn = fast_sn;
+    slow_sn.name = "slow";
+    slow_sn.dt = 0.4;
+    slow_sn.stimuli = {st_c};
+    ns_mr.subnets = {fast_sn, slow_sn};
+    auto net_mr = compile_network(ns_mr);
+    MonitorSpec ms0;
+    ms0.kind = MonitorKind::Raw;
+    ms0.scope = MonitorScope::Local;
+    ms0.subnet_idx = 0;
+    ms0.period = 0.2;
+    MonitorSpec ms1 = ms0;
+    ms1.subnet_idx = 1;
+    ms1.period = 0.4;
+    auto plan_mr = plan_monitors(net_mr, {ms0, ms1});
+    const std::vector<float> x0 = {0.3f, -0.2f};
+    auto eval_mr = [&](float s0, float s1, bool g) -> std::pair<double, AdjointResult> {
+      AdjointConfig cfg;
+      cfg.n_steps = 12;
+      cfg.segment_length = 4;
+      cfg.max_checkpoints = 2;
+      cfg.collect_outputs = true;
+      cfg.initial_states = {x0, x0};
+      cfg.want_grad_initial_states = false;
+      cfg.want_grad_subnet_params = false;
+      cfg.want_grad_stim_scales = g;
+      cfg.overrides = {
+          SweepOverrideSpec{OverrideTarget::StimScale, 0, 0, -1, 0, {s0}},
+          SweepOverrideSpec{OverrideTarget::StimScale, 1, 0, -1, 0, {s1}},
+      };
+      AdjointRunner ar(net_mr, plan_mr, cfg);
+      const auto fr = ar.forward();
+      double loss = 0.0;
+      std::vector<std::vector<float>> cots(2);
+      for (size_t mi = 0; mi < 2u; ++mi) {
+        cots[mi].resize(fr.outputs[mi].data.size());
+        for (size_t k = 0; k < cots[mi].size(); ++k) {
+          const float d = fr.outputs[mi].data[k] - 0.1f;
+          loss += 0.5 * static_cast<double>(d) * static_cast<double>(d);
+          cots[mi][k] = d;
+        }
+      }
+      return g ? std::make_pair(loss, ar.backward_from_forward({}, cots))
+               : std::make_pair(loss, AdjointResult{});
+    };
+    const auto base_mr = eval_mr(1.2f, 0.8f, true);
+    const double fd0 = (eval_mr(1.201f, 0.8f, false).first - eval_mr(1.199f, 0.8f, false).first) / 2e-3;
+    const double fd1 = (eval_mr(1.2f, 0.801f, false).first - eval_mr(1.2f, 0.799f, false).first) / 2e-3;
+    CHECK_NEAR(base_mr.second.grad_stim_scales[0][0], fd0, 2e-2 * std::max(1.0, std::fabs(fd0)) + 5e-3);
+    CHECK_NEAR(base_mr.second.grad_stim_scales[1][0], fd1, 2e-2 * std::max(1.0, std::fabs(fd1)) + 5e-3);
+  }
+}
+
+TEST(m7_review_regression_guards) {
+  // 1. Revolve checkpoint emit_cursors with initial_histories.abs_step > 0 & WindowAvgMon
+  {
+    for (uint64_t abs_st : {uint64_t{2}, uint64_t{7}}) {
+      NetworkSpec ns = make_linear_spec(2, 1.0, -0.2f, IntegratorKind::Heun);
+      ProjectionSpec pr;
+      pr.name = "intra";
+      pr.src_subnet = 0;
+      pr.tgt_subnet = 0;
+      pr.weights = {0.3f, 0.25f};
+      pr.indices = {1, 0};
+      pr.indptr = {0, 1, 2};
+      pr.lengths = {3.0f, 3.0f};
+      pr.cv = 3.0f;
+      pr.idelays = {1, 1};
+      pr.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+      pr.coupling_kind = CouplingKind::Linear;
+      pr.coupling_params = {0.5f, 0.0f};
+      ns.projections.push_back(pr);
+      auto net = compile_network(ns);
+
+      MonitorSpec ms;
+      ms.kind = MonitorKind::TemporalAverage;
+      ms.scope = MonitorScope::Global;
+      ms.subnet_idx = 0;
+      ms.period = 4.0;
+      auto plan = plan_monitors(net, {ms});
+
+      InitialHistoryOverride ih;
+      ih.subnet_idx = 0;
+      ih.history.assign(4u * 1u * 2u * 1u, 1.0f);
+      ih.t_hist = 4;
+      ih.hist_is_cvars_only = true;
+      ih.classic_circular = true;
+      ih.hist_n_nodes = 2;
+      ih.abs_step = abs_st;
+      ih.stim_step_init = 0u;
+
+      AdjointConfig cfg_rev;
+      cfg_rev.n_steps = (abs_st == 7u) ? 6 : 12;
+      cfg_rev.burn_in_steps = (abs_st == 7u) ? 0 : 2;
+      cfg_rev.segment_length = (abs_st == 7u) ? 2 : 4;
+      cfg_rev.max_checkpoints = 2;  // Force binomial Revolve recomputation
+      cfg_rev.initial_states = {{1.0f, 1.0f}};
+      cfg_rev.initial_histories = {ih};
+
+      AdjointConfig cfg_ref = cfg_rev;
+      cfg_ref.segment_length = cfg_ref.n_steps;
+      cfg_ref.max_checkpoints = 4;
+
+      AdjointRunner ar_ref(net, plan, cfg_ref);
+      const auto fr = ar_ref.forward();
+      const size_t n_em = fr.outputs[0].times.size();
+      CHECK(n_em >= 1u);
+      std::vector<float> cot(fr.outputs[0].data.size(), 1.0f);
+      for (size_t e = 0; e < n_em; ++e) {
+        const float w = static_cast<float>(e + 1u) * 10.0f;
+        for (size_t k = 0; k < 2u; ++k) cot[e * 2u + k] = w;
+      }
+      const auto r_ref = ar_ref.backward_from_forward({}, {cot});
+      const auto r_rev = AdjointRunner(net, plan, cfg_rev).run_adjoint({}, {cot});
+      CHECK_NEAR(r_rev.grad_subnet_params[0][0], r_ref.grad_subnet_params[0][0], 1e-6);
+      CHECK_NEAR(r_rev.grad_subnet_params[0][1], r_ref.grad_subnet_params[0][1], 1e-6);
+
+      // Overflow guard when abs_step + n_steps exceeds UINT64_MAX
+      AdjointConfig cfg_ovf = cfg_ref;
+      cfg_ovf.initial_histories[0].abs_step = std::numeric_limits<uint64_t>::max() - 3u;
+      CHECK_THROWS(AdjointRunner(net, plan, cfg_ovf), std::invalid_argument);
+    }
+  }
+
+  // 2. NaN-safe sorting in tvb_features_ad.hpp & Fisher excess kurtosis
+  {
+    std::vector<double> ts(30u * 4u, 0.25);
+    for (size_t t = 0; t < 30u; ++t) {
+      for (size_t c = 0; c < 4u; ++c) {
+        ts[t * 4u + c] = std::sin(0.3 * static_cast<double>(t) + 0.7 * static_cast<double>(c));
+      }
+    }
+    const auto mom = tvb::fit::feat::temporal_moments_vjp(ts.data(), 30u, 4u);
+    CHECK(mom.features[3u * 4u + 0u] < 0.0);  // sine excess kurtosis ~ -1.5, not Pearson +1.5
+
+    std::vector<double> ts_nan = ts;
+    ts_nan[5u * 4u + 0u] = std::numeric_limits<double>::quiet_NaN();
+    ts_nan[17u * 4u + 2u] = std::numeric_limits<double>::quiet_NaN();
+    const auto r_sur = tvb::fit::feat::smooth_surrogates_vjp(ts_nan.data(), 30u, 4u);
+    CHECK(r_sur.features.size() == 16u);
+    const auto r_eig = tvb::fit::feat::fc_eigenspectrum_vjp(ts_nan.data(), 30u, 4u);
+    CHECK(r_eig.features.size() == 4u);
+    const std::vector<double> tgt_ok(3, 0.1);
+    const auto r_fcd = tvb::fit::feat::fcd_wasserstein_loss_vjp(
+        ts_nan.data(), 30u, 4u, 8u, 4u, tgt_ok.data(), 3u, 2);
+    CHECK(std::isnan(r_fcd.loss));
+    const std::vector<double> tgt_nan = {0.1, std::numeric_limits<double>::quiet_NaN()};
+    CHECK_THROWS(tvb::fit::feat::fcd_wasserstein_loss_vjp(
+                     ts.data(), 30u, 4u, 8u, 4u, tgt_nan.data(), 2u, 2),
+                 std::invalid_argument);
+  }
+
+  // 3. CppAdamW exception safety (step_count unchanged on NaN) & overflow-safe clip, Softplus +inf reject
+  {
+    const std::vector<double> z_inf = {std::numeric_limits<double>::infinity()};
+    const std::vector<tvb::fit::optim::BijectorSpec> sp_s = {
+        tvb::fit::optim::BijectorSpec{tvb::fit::optim::BijectorKind::Softplus, 0.0}};
+    double th_o = 0.0;
+    CHECK_THROWS(tvb::fit::optim::bijector_forward_vec(z_inf.data(), sp_s.data(), 1u, &th_o, nullptr),
+                 std::invalid_argument);
+
+    tvb::fit::optim::CppAdamW opt({1.0, 2.0}, 0.1, 0.9, 0.999, 1e-8, 0.0, 5.0);
+    const double g_nan[2] = {1.0, std::numeric_limits<double>::quiet_NaN()};
+    CHECK_THROWS(opt.step_raw(g_nan, 2u), std::runtime_error);
+    CHECK(opt.step_count() == 0u);  // Failed validation did not advance scheduler step
+
+    const double g_huge[2] = {1e200, 1e200};
+    const auto s_huge = opt.step_raw(g_huge, 2u);
+    CHECK(std::isinf(s_huge.first) || s_huge.first > 1e100);
+    CHECK(std::isfinite(opt.params()[0]) && opt.params()[0] < 1.0);  // Clipped rather than 0-scaled!
+  }
+
+  // 4. EpileptorCodim3 grad_codim3_arcs works even when want_grad_subnet_params == false
+  {
+    const auto *mi_c3 = ModelRegistry::instance().find_by_name("EpileptorCodim3");
+    CHECK(mi_c3 != nullptr);
+    NetworkSpec ns;
+    SubnetSpec sn;
+    sn.name = "c3";
+    sn.model_id = mi_c3->id;
+    sn.model_name = "EpileptorCodim3";
+    sn.n_nodes = 1;
+    sn.n_modes = 1;
+    sn.dt = 0.05;
+    sn.integrator = IntegratorKind::Heun;
+    sn.params.assign(static_cast<size_t>(mi_c3->n_parm), 0.1f);
+    ns.subnets.push_back(sn);
+    auto net = compile_network(ns);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.subnet_idx = 0;
+    ms.period = 0.05;
+    auto plan = plan_monitors(net, {ms});
+    AdjointConfig cfg;
+    cfg.n_steps = 4;
+    cfg.segment_length = 4;
+    cfg.max_checkpoints = 2;
+    cfg.initial_states = {{0.1f, 0.2f, -0.3f}};
+    cfg.want_grad_subnet_params = false;
+    DerivedRecomputeSpec dr;
+    dr.subnet_idx = 0;
+    dr.has_codim3_arc = true;
+    dr.codim3_arc = {-0.02285, 0.3448, 0.2014, -0.07465, 0.3351, 0.2053};
+    cfg.derived_recompute = {dr};
+    const std::vector<float> cot(4u * 3u, 1.0f);
+    const auto res = AdjointRunner(net, plan, cfg).run_adjoint({}, {cot});
+    double max_g = 0.0;
+    for (double v : res.grad_codim3_arcs[0]) max_g = std::max(max_g, std::fabs(v));
+    CHECK(max_g > 1e-6);
+  }
 }
 
 }  // namespace

@@ -208,6 +208,37 @@ _ALLOWED_CALL_RECEIVERS = frozenset({
     "math", "np", "numpy", "nb", "numba", "scipy", "special",
 })
 
+_FN_MAP_AD_REAL = {
+    "sin": "tvb_ad_sin", "cos": "tvb_ad_cos", "tan": "tvb_ad_tan",
+    "exp": "tvb_ad_exp", "log": "tvb_ad_log", "log10": "tvb_ad_log10",
+    "sqrt": "tvb_ad_sqrt", "tanh": "tvb_ad_tanh", "sinh": "tvb_ad_sinh",
+    "cosh": "tvb_ad_cosh", "atan": "tvb_ad_atan", "asin": "tvb_ad_asin",
+    "acos": "tvb_ad_acos", "atan2": "tvb_ad_atan2", "arctan2": "tvb_ad_atan2",
+    "erf": "tvb_ad_erf", "erfc": "tvb_ad_erfc", "abs": "tvb_ad_fabs",
+    "fabs": "tvb_ad_fabs", "floor": "tvb_ad_floor", "ceil": "tvb_ad_ceil",
+    "sign": "tvb_ad_sign", "minimum": "tvb_ad_fmin", "maximum": "tvb_ad_fmax",
+    "pow": "tvb_ad_pow", "arctan": "tvb_ad_atan", "arcsin": "tvb_ad_asin",
+    "arccos": "tvb_ad_acos", "log1p": "tvb_ad_log1p", "expm1": "tvb_ad_expm1",
+    "hypot": "tvb_ad_hypot", "cbrt": "tvb_ad_cbrt",
+    "real": "tvb_ad_real", "imag": "tvb_ad_imag",
+}
+
+_FN_MAP_AD_COMPLEX = {
+    "sin": "tvb_ad_csin", "cos": "tvb_ad_ccos", "tan": "tvb_ad_ctan",
+    "exp": "tvb_ad_cexp", "log": "tvb_ad_clog", "log10": "tvb_ad_clog10",
+    "sqrt": "tvb_ad_csqrt", "tanh": "tvb_ad_ctanh", "sinh": "tvb_ad_csinh",
+    "cosh": "tvb_ad_ccosh", "atan": "tvb_ad_catan", "asin": "tvb_ad_casin",
+    "acos": "tvb_ad_cacos", "atan2": "tvb_ad_atan2_c",
+    "arctan2": "tvb_ad_atan2_c", "erf": "tvb_ad_erf_c",
+    "erfc": "tvb_ad_erfc_c", "abs": "tvb_ad_cabs", "fabs": "tvb_ad_cabs",
+    "floor": "tvb_ad_floor_c", "ceil": "tvb_ad_ceil_c", "sign": "tvb_ad_sign_c",
+    "minimum": "tvb_ad_fmin_c", "maximum": "tvb_ad_fmax_c", "pow": "tvb_ad_pow",
+    "arctan": "tvb_ad_catan", "arcsin": "tvb_ad_casin", "arccos": "tvb_ad_cacos",
+    "log1p": "tvb_ad_log1p_c", "expm1": "tvb_ad_expm1_c",
+    "hypot": "tvb_ad_hypot_c", "cbrt": "tvb_ad_cbrt_c",
+    "real": "tvb_ad_real", "imag": "tvb_ad_imag",
+}
+
 # Backwards-compatible alias
 _FN_MAP = _FN_MAP_DOUBLE
 
@@ -792,9 +823,46 @@ _POW_STRENGTH_FN = {
 }
 
 
+def _extract_u_neg_exp_du(left_node, right_node):
+    """If *left / right* has the Wong-Wang/Deco form ``u / (1.0 - exp(-d * u))``,
+    return ``(u_node, d_node)`` so AD emits the removable-singularity guard."""
+    if not (isinstance(right_node, ast.BinOp) and isinstance(right_node.op, ast.Sub)):
+        return None
+    if not _is_const_one(right_node.left):
+        return None
+    exp_arg = _extract_exp_arg(right_node.right)
+    if exp_arg is None:
+        return None
+    target_dump = ast.dump(left_node)
+
+    def _negate(n):
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            return n.operand
+        return None
+
+    # Pattern A: -(d * u) or -(u * d)
+    inner = _negate(exp_arg)
+    if inner is not None and isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.Mult):
+        if ast.dump(inner.right) == target_dump:
+            return left_node, inner.left
+        if ast.dump(inner.left) == target_dump:
+            return left_node, inner.right
+
+    # Pattern B: (-d) * u or u * (-d)
+    if isinstance(exp_arg, ast.BinOp) and isinstance(exp_arg.op, ast.Mult):
+        neg_l = _negate(exp_arg.left)
+        if neg_l is not None and ast.dump(exp_arg.right) == target_dump:
+            return left_node, neg_l
+        neg_r = _negate(exp_arg.right)
+        if neg_r is not None and ast.dump(exp_arg.left) == target_dump:
+            return left_node, neg_r
+    return None
+
+
 class Expr2Cpp(ast.NodeVisitor):
     def __init__(self, names, ctx, helpers=(), allow_mode=False,
-                 precision="double", helper_map=None, name_subst=None):
+                 precision="double", helper_map=None, name_subst=None,
+                 ad_mode=False, ad_scalar_ty="Inner"):
         self.names = names          # known identifiers
         self.ctx = ctx              # 'complex', 'uses_py_mod', etc.
         self.helpers = set(helpers)
@@ -802,7 +870,13 @@ class Expr2Cpp(ast.NodeVisitor):
         self.allow_mode = allow_mode
         self.precision = precision  # "float", "double", or "complex"
         self.name_subst = dict(name_subst) if name_subst else {}
-        if precision == "float":
+        self.ad_mode = bool(ad_mode)
+        self.ad_scalar_ty = str(ad_scalar_ty)
+        if self.ad_mode:
+            self.fn_map = (
+                _FN_MAP_AD_COMPLEX if precision == "complex" else _FN_MAP_AD_REAL
+            )
+        elif precision == "float":
             self.fn_map = _FN_MAP_FLOAT
         elif precision == "complex":
             self.fn_map = _FN_MAP_COMPLEX
@@ -838,10 +912,19 @@ class Expr2Cpp(ast.NodeVisitor):
         v = node.value
         if isinstance(v, complex):
             self.ctx["complex"] = True
+            if self.ad_mode:
+                return (
+                    f"tvb::ad::TvbComplex<{self.ad_scalar_ty}>("
+                    f"{self.ad_scalar_ty}({float(v.real)!r}), "
+                    f"{self.ad_scalar_ty}({float(v.imag)!r}))"
+                )
             return f"TvbComplex64({float(v.real)!r}, {float(v.imag)!r})"
         if isinstance(v, bool):
             return "true" if v else "false"
         if isinstance(v, (int, float)):
+            if self.ad_mode:
+                lit = _fmt_scalar(v, "double")
+                return f"{self.ad_scalar_ty}({lit})"
             return _fmt_scalar(v, self.precision)
         raise ValueError(f"unsupported constant {v!r}")
 
@@ -852,17 +935,31 @@ class Expr2Cpp(ast.NodeVisitor):
             exp_int = _const_int_exponent(node.right)
             if exp_int is not None:
                 if exp_int == 0:
+                    if self.ad_mode:
+                        return f"{self.ad_scalar_ty}(1.0)"
                     return _fmt_scalar(1.0, self.precision)
                 if exp_int == 1:
                     return f"({l})"
                 fn = _POW_STRENGTH_FN.get(exp_int)
                 if fn is not None:
-                    return f"{fn}({l})"
+                    pfx = "tvb::ad::" if self.ad_mode else ""
+                    return f"{pfx}{fn}({l})"
             r = self.visit(node.right)
             self.ctx["complex_maybe"] = True
+            if self.ad_mode:
+                return f"tvb::ad::tvb_ad_pow({l}, {r})"
             if self.precision == "float":
                 return f"tvb_powf({l}, {r})"
             return f"tvb_pow({l}, {r})"
+
+        if self.ad_mode and op is ast.Div and not self._is_complex():
+            matched = _extract_u_neg_exp_du(node.left, node.right)
+            if matched is not None:
+                u_node, d_node = matched
+                return (
+                    f"tvb::ad::tvb_ad_u_over_neg_expm1("
+                    f"{self.visit(u_node)}, {self.visit(d_node)})"
+                )
 
         if op is ast.Sub and not self._is_complex():
             # Numerically stable 1.0 - exp(u) -> -expm1f(u) / -expm1(u)
@@ -872,6 +969,8 @@ class Expr2Cpp(ast.NodeVisitor):
                 exp_arg = _extract_exp_arg(node.right)
                 if exp_arg is not None:
                     u = self.visit(exp_arg)
+                    if self.ad_mode:
+                        return f"(-tvb::ad::tvb_ad_expm1({u}))"
                     if self.precision == "float":
                         return f"(-expm1f({u}))"
                     return f"(-expm1({u}))"
@@ -892,12 +991,18 @@ class Expr2Cpp(ast.NodeVisitor):
             # Python's % is floor-division remainder (sign of the divisor);
             # C's fmod truncates toward zero.
             self.ctx["uses_py_mod"] = True
-            return f"tvb_py_mod({l}, {r})"
+            pfx = "tvb::ad::tvb_ad_py_mod" if self.ad_mode else "tvb_py_mod"
+            return f"{pfx}({l}, {r})"
         if op is ast.FloorDiv:
             if self._is_complex():
                 raise ValueError(
                     "floor division '//' is not supported for complex-valued models")
-            return f"tvb_py_floordiv({l}, {r})"
+            pfx = (
+                "tvb::ad::tvb_ad_py_floordiv"
+                if self.ad_mode
+                else "tvb_py_floordiv"
+            )
+            return f"{pfx}({l}, {r})"
         if sym is None:
             raise ValueError(f"unsupported binop {op}")
         return f"({l} {sym} {r})"
@@ -909,7 +1014,8 @@ class Expr2Cpp(ast.NodeVisitor):
         if isinstance(node.op, ast.UAdd):
             return f"(+{v})"
         if isinstance(node.op, ast.Not):
-            return f"(!tvb_bool({v}))"
+            fn = "tvb::ad::tvb_ad_bool" if self.ad_mode else "tvb_bool"
+            return f"(!{fn}({v}))"
         raise ValueError("unsupported unaryop")
 
     def visit_Compare(self, node):
@@ -924,7 +1030,8 @@ class Expr2Cpp(ast.NodeVisitor):
             if sym is None:
                 raise ValueError(f"unsupported cmp {op}")
             if use_real:
-                expr = f"(tvb_real({l}) {sym} tvb_real({r}))"
+                fn = "tvb::ad::tvb_ad_real" if self.ad_mode else "tvb_real"
+                expr = f"({fn}({l}) {sym} {fn}({r}))"
             else:
                 expr = f"({l} {sym} {r})"
             out = expr if out is None else f"(({out}) && ({expr}))"
@@ -933,7 +1040,8 @@ class Expr2Cpp(ast.NodeVisitor):
 
     def visit_BoolOp(self, node):
         sym = "&&" if isinstance(node.op, ast.And) else "||"
-        parts = [f"tvb_bool({self.visit(v)})" for v in node.values]
+        fn = "tvb::ad::tvb_ad_bool" if self.ad_mode else "tvb_bool"
+        parts = [f"{fn}({self.visit(v)})" for v in node.values]
         return "(" + f" {sym} ".join(parts) + ")"
 
     def visit_Call(self, node):
@@ -961,19 +1069,14 @@ class Expr2Cpp(ast.NodeVisitor):
         else:
             raise ValueError("unsupported callable expression in dfun")
 
-        if fname == "float32":  # nb.float32 / np.float32 casts
+        if fname in ("float32", "float64", "float"):
             if len(node.args) != 1:
                 raise ValueError(f"{fname}() requires 1 argument, got {len(node.args)}")
             inner = self.visit(node.args[0])
-            if self.precision == "float":
-                return f"(float)({inner})"
-            if self._is_complex():
-                return f"(double)tvb_real({inner})"
-            return f"(double)({inner})"
-        if fname in ("float64", "float"):
-            if len(node.args) != 1:
-                raise ValueError(f"{fname}() requires 1 argument, got {len(node.args)}")
-            inner = self.visit(node.args[0])
+            if self.ad_mode:
+                if self._is_complex():
+                    return f"tvb::ad::tvb_ad_real({inner})"
+                return f"tvb::ad::tvb_cast_scalar<{self.ad_scalar_ty}>({inner})"
             if self.precision == "float":
                 return f"(float)({inner})"
             if self._is_complex():
@@ -981,6 +1084,16 @@ class Expr2Cpp(ast.NodeVisitor):
             return f"(double)({inner})"
         if fname == "complex":
             self.ctx["complex"] = True
+            if self.ad_mode:
+                if len(node.args) == 1:
+                    return f"tvb::ad::tvb_cplx<{self.ad_scalar_ty}>({self.visit(node.args[0])})"
+                if len(node.args) == 2:
+                    a, b = self.visit(node.args[0]), self.visit(node.args[1])
+                    return (
+                        f"tvb::ad::TvbComplex<{self.ad_scalar_ty}>("
+                        f"tvb::ad::tvb_ad_real({a}), tvb::ad::tvb_ad_real({b}))"
+                    )
+                raise ValueError(f"complex() requires 1 or 2 arguments, got {len(node.args)}")
             if len(node.args) == 1:
                 return f"cplx({self.visit(node.args[0])})"
             if len(node.args) == 2:
@@ -998,11 +1111,20 @@ class Expr2Cpp(ast.NodeVisitor):
                     f"{fname}() requires {expected_arity} argument(s), got {len(node.args)}"
                 )
             args = ", ".join(self.visit(a) for a in node.args)
-            return f"{self.fn_map[fname]}({args})"
+            pfx = "tvb::ad::" if self.ad_mode else ""
+            return f"{pfx}{self.fn_map[fname]}({args})"
         if fname == "where":
             if len(node.args) != 3:
                 raise ValueError(f"where() requires 3 arguments, got {len(node.args)}")
             c, a, b = (self.visit(x) for x in node.args)
+            if self.ad_mode:
+                if self._is_complex():
+                    return (
+                        f"tvb::ad::tvb_ad_sel_c(tvb::ad::tvb_ad_bool({c}), "
+                        f"tvb::ad::tvb_cplx<{self.ad_scalar_ty}>({a}), "
+                        f"tvb::ad::tvb_cplx<{self.ad_scalar_ty}>({b}))"
+                    )
+                return f"(tvb::ad::tvb_ad_bool({c}) ? ({a}) : ({b}))"
             if self._is_complex():
                 return f"tvb_sel_c(tvb_bool({c}), cplx({a}), cplx({b}))"
             return f"(tvb_bool({c}) ? ({a}) : ({b}))"
@@ -1013,21 +1135,33 @@ class Expr2Cpp(ast.NodeVisitor):
         base = node.value
         if isinstance(base, ast.Name) and base.id in ("math", "np", "numpy"):
             if node.attr == "pi":
+                if self.ad_mode:
+                    return f"static_cast<{self.ad_scalar_ty}>(tvb::ad::kPiD)"
                 return "kPiF" if self.precision == "float" else "kPiD"
             raise ValueError(f"unsupported {base.id}.{node.attr}")
         v = self.visit(node.value)
         if node.attr == "real":
             self.ctx["complex"] = True
-            return f"tvb_real({v})"
+            fn = "tvb::ad::tvb_ad_real" if self.ad_mode else "tvb_real"
+            return f"{fn}({v})"
         if node.attr == "imag":
             self.ctx["complex"] = True
-            return f"tvb_imag({v})"
+            fn = "tvb::ad::tvb_ad_imag" if self.ad_mode else "tvb_imag"
+            return f"{fn}({v})"
         raise ValueError(f"unsupported attribute {node.attr!r}")
 
     def visit_IfExp(self, node):
         t = self.visit(node.test)
         b = self.visit(node.body)
         o = self.visit(node.orelse)
+        if self.ad_mode:
+            if self._is_complex():
+                return (
+                    f"tvb::ad::tvb_ad_sel_c(tvb::ad::tvb_ad_bool({t}), "
+                    f"tvb::ad::tvb_cplx<{self.ad_scalar_ty}>({b}), "
+                    f"tvb::ad::tvb_cplx<{self.ad_scalar_ty}>({o}))"
+                )
+            return f"(tvb::ad::tvb_ad_bool({t}) ? ({b}) : ({o}))"
         if self._is_complex():
             return f"tvb_sel_c(tvb_bool({t}), cplx({b}), cplx({o}))"
         return f"(tvb_bool({t}) ? ({b}) : ({o}))"
@@ -1056,12 +1190,14 @@ def tvb_pow(l, r):
 
 
 def translate(expr, names, ctx, helpers=(), allow_mode=False,
-              precision="double", helper_map=None, name_subst=None):
+              precision="double", helper_map=None, name_subst=None,
+              ad_mode=False, ad_scalar_ty="Inner"):
     expr = expr.replace("_{m}", "_m")  # reduced-set subscripts
     tree = ast.parse(expr.strip(), mode="eval")
     return Expr2Cpp(
         names, ctx, helpers, allow_mode=allow_mode, precision=precision,
         helper_map=helper_map, name_subst=name_subst,
+        ad_mode=ad_mode, ad_scalar_ty=ad_scalar_ty,
     )(tree.body)
 
 
@@ -2170,6 +2306,279 @@ def _emit_model_kernel(name: str, model):
     return "\n".join(lines), len(params), (2 if is_hopfield else len(cvars)), len(svars), list(params), precision
 
 
+def _emit_model_ad_kernel(name: str, model):
+    """Emit a ``template <typename Scalar>`` AD dfun kernel
+    ``dfun_<name>_ad`` in ``namespace tvb::gen::ad`` supporting ``float``,
+    ``double``, and ``tvb::ad::Dual<T, K>``."""
+    safe_name = _safe_ident(name)
+    svars = [str(s) for s in model.state_variables]
+    cvars = ([str(c) for c in model.coupling_terms]
+             if getattr(model, "coupling_terms", None) else [])
+    params = _model_parm_list(model)
+    constants = dict(getattr(model, "dfun_constants", None) or {})
+    helpers = list(getattr(model, "dfun_helpers", None) or [])
+    inter = list(getattr(model, "dfun_intermediates", None) or [])
+    svd = dict(model.state_variable_dfuns)
+
+    is_hopfield = _is_builtin_hopfield(name, svars, params, svd)
+    is_combined = getattr(model, "dfun_mode", None) == "combined"
+    derived_fields, _derived_size = _derived_field_spec(model)
+    dm_ops = (list(getattr(model, "derived_matrix_ops", [])) if is_combined
+              else [])
+    dm_names = [f[0] for f in derived_fields]
+    op_names = [op[0] for op in dm_ops]
+    op_mats = {op[1] for op in dm_ops}
+    dm_data = {}
+    if is_combined:
+        for dn, _shape, _off, _sz in derived_fields:
+            arr = getattr(model, dn, None)
+            if arr is not None:
+                dm_data[dn] = np.asarray(arr, dtype=np.float64).ravel()
+
+    precision = _detect_precision(name, svd, inter, helpers)
+    use_complex = precision == "complex"
+    use_double = precision == "double"
+
+    if use_complex:
+        T = "tvb::ad::TvbComplex<Inner>"
+        wrap = lambda e: f"tvb::ad::tvb_cplx<Inner>({e})"
+        load_cast = lambda e: f"tvb::ad::tvb_cplx<Inner>(tvb::ad::tvb_cast_scalar<Inner>({e}))"
+    else:
+        T = "Inner"
+        wrap = lambda e: f"({e})"
+        load_cast = lambda e: f"tvb::ad::tvb_cast_scalar<Inner>({e})"
+
+    lc_spec = _local_coupling_spec(name)
+    n_lc = int(lc_spec.get("n_channels", 0))
+    lc_add_cvar = lc_spec.get("add_cvar", {})
+    lc_add_param = lc_spec.get("add_param", {})
+    lc_post_add_dx = lc_spec.get("post_add_dx", {})
+    lc_post_sin_svar = lc_spec.get("post_add_sin_lc0_svar")
+    lc_svar_subst = lc_spec.get("svar_subst", {})
+
+    ctx = {"complex": use_complex}
+    helper_names = {h[0] for h in helpers}
+    helper_map = {h[0]: f"tvb_h_ad_{safe_name}_{_safe_ident(h[0])}" for h in helpers}
+
+    known = (set(params) | set(constants) | set(svars) | set(cvars)
+             | {"pi"} | helper_names | set(dm_names) | set(op_names))
+    if n_lc >= 1:
+        known.add("lc_0")
+    if n_lc >= 2:
+        known.add("lc_1")
+
+    translated_inter = []
+    translated_dx = []
+    if not is_hopfield:
+        for iname, iexpr in inter:
+            translated_inter.append((
+                iname,
+                translate(iexpr, known, ctx, helper_names,
+                          allow_mode=is_combined, precision=precision,
+                          helper_map=helper_map, ad_mode=True,
+                          ad_scalar_ty="Inner"),
+            ))
+            known.add(iname)
+
+        for sv in svars:
+            subst = None
+            if sv in lc_svar_subst:
+                cand = {k: v for k, v in lc_svar_subst[sv].items() if k in known}
+                if cand:
+                    subst = cand
+            code = translate(svd[sv], known, ctx, helper_names,
+                             allow_mode=is_combined, precision=precision,
+                             helper_map=helper_map, name_subst=subst,
+                             ad_mode=True, ad_scalar_ty="Inner")
+            if sv in lc_post_add_dx:
+                lc_code = translate(lc_post_add_dx[sv], known, ctx, helper_names,
+                                    allow_mode=is_combined, precision=precision,
+                                    helper_map=helper_map, name_subst=subst,
+                                    ad_mode=True, ad_scalar_ty="Inner")
+                code = f"({code} + {lc_code})"
+            translated_dx.append((sv, code))
+
+    lines = []
+    for hname, hargs, hexpr in helpers:
+        arg_names = [a.strip() for a in hargs.split(",") if a.strip()]
+        body = translate(hexpr, set(arg_names) | set(constants) | {"pi"} | helper_names,
+                         ctx, helper_names, allow_mode=is_combined,
+                         precision=precision, helper_map=helper_map,
+                         ad_mode=True, ad_scalar_ty="HScalar")
+        decls = (
+            "  [[maybe_unused]] const HScalar pi = static_cast<HScalar>(tvb::ad::kPiD);\n"
+            + "".join(
+                f"  [[maybe_unused]] const HScalar {cname} = "
+                f"tvb::ad::tvb_cast_scalar<HScalar>({_fmt_scalar(cval, 'double')});\n"
+                for cname, cval in constants.items()
+            )
+        )
+        emitted_hname = helper_map[hname]
+        sig_args = ", ".join(f"const HScalar &{a}" for a in arg_names)
+        lines.append(
+            f"template <typename HScalar>\n"
+            f"[[maybe_unused]] static inline HScalar {emitted_hname}({sig_args}) {{\n"
+            f"{decls}"
+            f"  return {body};\n}}")
+
+    fn_name = f"dfun_{safe_name}_ad"
+    lines.append(
+        f"template <typename Scalar>\n"
+        f"static inline void {fn_name}(\n"
+        f"    Scalar *__restrict dxarr, const Scalar *__restrict xarr,\n"
+        f"    int node, int mode, int n_node, int n_modes,\n"
+        f"    const Scalar *__restrict carr, const Scalar *__restrict parr,\n"
+        f"    int n_parm,\n"
+        f"    const Scalar *__restrict derived = nullptr,\n"
+        f"    const Scalar *__restrict lc = nullptr) {{")
+    if use_complex or use_double:
+        lines.append("  using Inner = tvb::ad::PromoteDoubleT<Scalar>;")
+    else:
+        lines.append("  using Inner = Scalar;")
+    if not cvars and not is_hopfield:
+        lines.append("  (void)carr;")
+    if not is_combined:
+        lines.append("  (void)derived;")
+    if n_lc == 0:
+        lines.append("  (void)lc;")
+    lines.append("  (void)n_parm;")
+    lines.append("  const size_t sw = (size_t)n_modes;")
+    lines.append("  const size_t nb = (size_t)node * sw + (size_t)mode;")
+    lines.append("  [[maybe_unused]] const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);")
+
+    default_n_modes = int(getattr(model, "number_of_modes", 1))
+    if is_combined:
+        for dn, _shape, _off, _sz in derived_fields:
+            d = dm_data.get(dn)
+            if d is not None:
+                vals = ", ".join(_fmt_scalar(x, "double") for x in d)
+                lines.append(f"  static const double {dn}_lit[{d.size}] = {{ {vals} }};")
+        lines.append("  const size_t dm_mat_sz = (size_t)n_modes * (size_t)n_modes;")
+        lines.append("  const size_t dm_vec_sz = (size_t)n_modes;")
+        lines.append("  (void)dm_mat_sz; (void)dm_vec_sz;")
+        prev_expr = "0"
+        for dn, _shape, _off, sz in derived_fields:
+            lines.append(f"  [[maybe_unused]] const size_t off_{dn} = {prev_expr};")
+            if dn in op_mats:
+                stride = "dm_mat_sz"
+            elif sz == default_n_modes or sz > 1:
+                stride = "dm_vec_sz"
+            else:
+                stride = "1"
+            prev_expr = f"off_{dn} + {stride}"
+
+    for ch in range(n_lc):
+        lines.append(
+            f"  [[maybe_unused]] const {T} lc_{ch} = (lc != nullptr) "
+            f"? {load_cast(f'lc[(size_t){ch} * (size_t)n_node * sw + nb]')} "
+            f": {wrap('Inner(0.0)')};")
+
+    if params:
+        lines.append("  const Scalar *pk = parr + (size_t)node * (size_t)n_parm;")
+    else:
+        lines.append("  (void)parr;")
+
+    for k, pname in enumerate(params):
+        lc_delta = lc_add_param.get(pname)
+        base = load_cast(f"pk[{k}]")
+        if lc_delta:
+            delta_code = translate(lc_delta, known, ctx, helper_names,
+                                   allow_mode=is_combined, precision=precision,
+                                   helper_map=helper_map, ad_mode=True,
+                                   ad_scalar_ty="Inner")
+            rhs = f"({base} + {delta_code})"
+        else:
+            rhs = base
+        lines.append(f"  [[maybe_unused]] const {T} {pname} = {rhs};")
+
+    for cname, cval in constants.items():
+        lit = _fmt_scalar(cval, "double")
+        lines.append(f"  [[maybe_unused]] const Inner {cname} = tvb::ad::tvb_cast_scalar<Inner>({lit});")
+
+    for si, sv in enumerate(svars):
+        elem = f"xarr[(size_t){si} * (size_t)n_node * sw + nb]"
+        lines.append(f"  [[maybe_unused]] const {T} {sv} = {load_cast(elem)};")
+
+    if is_hopfield:
+        lines.append("  const Inner c_0 = tvb::ad::tvb_cast_scalar<Inner>(carr[(size_t)0 * (size_t)n_node * sw + nb]);")
+        lines.append("  const bool dyn = tvb::ad::tvb_primal(dynamic) > 0.5;")
+        lines.append("  const Inner c_1 = dyn ? tvb::ad::tvb_cast_scalar<Inner>(carr[(size_t)1 * (size_t)n_node * sw + nb]) : Inner(0.0);")
+        lines.append("  const Inner dx_0 = (-x + c_0) / taux;")
+        lines.append("  dxarr[(size_t)0 * (size_t)n_node * sw + nb] = tvb::ad::tvb_cast_scalar<Scalar>(dx_0);")
+        lines.append("  dxarr[(size_t)1 * (size_t)n_node * sw + nb] = tvb::ad::tvb_cast_scalar<Scalar>(dyn ? ((-theta + c_1) / tauT) : dx_0);")
+    elif is_combined:
+        for dn, _shape, _off, sz in derived_fields:
+            if dn in op_mats:
+                continue
+            if sz == default_n_modes or sz > 1:
+                lines.append(
+                    f"  [[maybe_unused]] const {T} {dn} = (derived != nullptr) "
+                    f"? {load_cast(f'derived[off_{dn} + (size_t)mode]')} "
+                    f": ((n_modes == {default_n_modes} && mode >= 0 && mode < {default_n_modes}) "
+                    f"? {load_cast(f'{dn}_lit[(size_t)mode]')} : {wrap('Inner(0.0)')});")
+            else:
+                lines.append(
+                    f"  [[maybe_unused]] const {T} {dn} = (derived != nullptr) "
+                    f"? {load_cast(f'derived[off_{dn}]')} "
+                    f": {load_cast(f'{dn}_lit[0]')};")
+        for ci, cv in enumerate(cvars):
+            lines.append(f"  [[maybe_unused]] {T} {cv} = {wrap('Inner(0.0)')};")
+            lines.append(
+                f"  for (int jj = 0; jj < n_modes; ++jj) "
+                f"{cv} += {load_cast(f'carr[(size_t){ci} * (size_t)n_node * sw + (size_t)node * sw + (size_t)jj]')};")
+            if ci in lc_add_cvar:
+                lc_c = translate(lc_add_cvar[ci], known, ctx, helper_names,
+                                 allow_mode=is_combined, precision=precision,
+                                 helper_map=helper_map, ad_mode=True,
+                                 ad_scalar_ty="Inner")
+                lines.append(f"  {cv} += {lc_c};")
+        for op_name, op_mat, op_svar in dm_ops:
+            sv_idx = svars.index(op_svar)
+            lines.append(f"  [[maybe_unused]] {T} {op_name} = {wrap('Inner(0.0)')};")
+            lines.append("  for (int jj = 0; jj < n_modes; ++jj) {")
+            lines.append(
+                f"    const {T} _mval = (derived != nullptr) "
+                f"? {load_cast(f'derived[off_{op_mat} + (size_t)jj * (size_t)n_modes + (size_t)mode]')} "
+                f": ((n_modes == {default_n_modes} && jj >= 0 && jj < {default_n_modes} && mode >= 0 && mode < {default_n_modes}) "
+                f"? {load_cast(f'{op_mat}_lit[(size_t)jj * (size_t){default_n_modes} + (size_t)mode]')} : {wrap('Inner(0.0)')});")
+            lines.append(
+                f"    {op_name} += _mval * "
+                f"{load_cast(f'xarr[(size_t){sv_idx} * (size_t)n_node * sw + (size_t)node * sw + (size_t)jj]')};")
+            lines.append("  }")
+    else:
+        for ci, cv in enumerate(cvars):
+            elem = f"carr[(size_t){ci} * (size_t)n_node * sw + nb]"
+            rhs = load_cast(elem)
+            if ci in lc_add_cvar:
+                lc_c = translate(lc_add_cvar[ci], known, ctx, helper_names,
+                                 allow_mode=is_combined, precision=precision,
+                                 helper_map=helper_map, ad_mode=True,
+                                 ad_scalar_ty="Inner")
+                rhs = f"({rhs} + {lc_c})"
+            lines.append(f"  [[maybe_unused]] const {T} {cv} = {rhs};")
+
+    if not is_hopfield:
+        for iname, code in translated_inter:
+            lines.append(f"  [[maybe_unused]] const {T} {iname} = {wrap(code)};")
+
+        for si, (sv, code) in enumerate(translated_dx):
+            if use_complex:
+                val_expr = f"tvb::ad::tvb_cast_scalar<Scalar>(tvb::ad::tvb_ad_real({code}))"
+            else:
+                val_expr = f"tvb::ad::tvb_cast_scalar<Scalar>({code})"
+            lines.append(
+                f"  dxarr[(size_t){si} * (size_t)n_node * sw + nb] = {val_expr};")
+            if lc_post_sin_svar == sv:
+                lines.append("  if (lc != nullptr) {")
+                lines.append(
+                    f"    dxarr[(size_t){si} * (size_t)n_node * sw + nb] += "
+                    f"tvb::ad::tvb_cast_scalar<Scalar>(tvb::ad::tvb_ad_sin(lc_0));")
+                lines.append("  }")
+
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def _emit_model(mid, model, fns):
     """Emit one per-model dfun kernel, named ``dfun_gen_<mid>``, for ``model``.
 
@@ -2254,10 +2663,18 @@ def _emit_all_models(models: dict = None, strict: bool = False,
 def emit_kernels_header(models: dict = None, start_id: int = _FIRST_MODEL_ID,
                         strict: bool = False, only_supported: bool = False):
     """Emit ``models_kernels_gen.hpp`` (Layer 3 header-only ``template <int W>``
-    SIMD kernels and ``dfun_gen_dispatch<W>`` in ``namespace tvb::gen``).
+    SIMD kernels and ``dfun_gen_dispatch<W>`` in ``namespace tvb::gen`` plus
+    ``template <typename Scalar>`` AD kernels in ``namespace tvb::gen::ad``).
 
     Returns ``(header_text, meta)``.
     """
+    if models is None:
+        models_discovered, failures = _collect_models(
+            only_supported=only_supported)
+        if strict and failures:
+            raise DfunGenerationError(_failure_report(failures))
+        models = models_discovered
+
     records, meta = _emit_all_models(
         models=models, strict=strict, start_id=start_id,
         only_supported=only_supported)
@@ -2289,6 +2706,37 @@ static inline int dfun_gen_dispatch(
 }}
 
 }}  // namespace tvb::gen
+""")
+
+    # Templated forward-mode AD kernels (active when src/tvb_dual.hpp is included first)
+    parts.append("#ifdef TVB_HAS_DUAL_HPP")
+    parts.append("namespace tvb::gen::ad {\n")
+    for _mid, name, _safe_name, _kernel_code, _entry in records:
+        parts.append(_emit_model_ad_kernel(name, models[name]))
+        parts.append("")
+
+    ad_cases = []
+    for mid, _name, safe_name, _kernel_code, _entry in records:
+        ad_cases.append(
+            f"    case {mid}: "
+            f"dfun_{safe_name}_ad<Scalar>(dx, x, node, mode, n_node, n_modes, c, p, n_parm, derived, lc); "
+            f"return 1;")
+    ad_cases_body = "\n".join(ad_cases)
+    parts.append(f"""template <typename Scalar>
+static inline int dfun_gen_ad_dispatch(
+    int model_id, Scalar *dx, const Scalar *x,
+    int node, int mode, int n_node, int n_modes,
+    const Scalar *c, const Scalar *p, int n_parm,
+    const Scalar *derived = nullptr, const Scalar *lc = nullptr) {{
+  switch (model_id) {{
+{ad_cases_body}
+    default:
+      return 0;
+  }}
+}}
+
+}}  // namespace tvb::gen::ad
+#endif  // TVB_HAS_DUAL_HPP
 """)
     return "\n".join(parts), meta
 

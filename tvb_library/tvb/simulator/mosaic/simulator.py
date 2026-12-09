@@ -49,7 +49,7 @@ import numpy as np
 from typing import List
 
 import tvb.basic.neotraits.api as t
-from tvb.simulator.monitors import EEG, MEG, iEEG, BalloonWindkessel, Monitor
+from tvb.simulator.monitors import EEG, MEG, iEEG, BalloonWindkessel, Monitor, Projection
 from .network import NetworkSet
 
 
@@ -68,15 +68,17 @@ class Simulator(t.HasTraits):
     simulation_length : float
         Total simulation time in milliseconds
     backend : str, default="python"
-        Execution backend: ``"python"`` (pure Python ``NetworkSet.step``)
-        or ``"cpp"`` (SIMD C++ ``CppBackend``).
+        Execution backend: ``"python"`` (pure Python ``NetworkSet.step``),
+        ``"cpp"`` (SIMD C++ ``CppBackend``), or ``"auto"`` (selects
+        ``"cpp"`` when ``_cpp`` is available and monitors/projections are
+        supported, falling back to ``"python"``).
     rng_mode : str, default="numpy"
         Stochastic noise RNG mode: ``"numpy"`` (parity with NumPy's
         ``RandomState``) or ``"philox"`` (fast C++ Philox4x32-10 PRNG;
         requires ``backend="cpp"``).
     """
 
-    _BACKEND_OPTIONS = ("python", "cpp")
+    _BACKEND_OPTIONS = ("python", "cpp", "auto")
     _RNG_MODE_OPTIONS = ("numpy", "philox")
 
     nets: NetworkSet = t.Attr(NetworkSet)
@@ -99,21 +101,106 @@ class Simulator(t.HasTraits):
             raise ValueError(
                 f"rng_mode must be one of {self._RNG_MODE_OPTIONS}, got {rng_mode!r}"
             )
-        if rng_mode == "philox" and backend != "cpp":
+        if rng_mode == "philox" and backend == "python":
             raise ValueError("rng_mode='philox' requires backend='cpp'")
-        if backend == "cpp":
+        cpp_available = False
+        if backend in ("cpp", "auto"):
             try:
-                from tvb.simulator.backend.cpp import CppBackend  # noqa: F401
+                from tvb.simulator.backend.cpp import (  # noqa: F401
+                    CppBackend,
+                    cpp_executor_supported,
+                )
+                cpp_available = bool(cpp_executor_supported())
+                if backend == "cpp" and not cpp_available:
+                    raise RuntimeError(
+                        "backend='cpp' is unavailable on this CPU (missing required SIMD support)."
+                    )
             except ImportError as exc:
-                raise ImportError(
-                    "backend='cpp' requires the compiled '_cpp' extension "
-                    "(Python >= 3.12 or WASM build with '_cpp')."
-                ) from exc
-        self.backend = backend
+                if backend == "cpp":
+                    raise ImportError(
+                        "backend='cpp' requires the compiled '_cpp' extension "
+                        "(Python >= 3.12 or WASM build with '_cpp')."
+                    ) from exc
+        requested_auto = backend == "auto"
+        if requested_auto and rng_mode == "philox" and not cpp_available:
+            raise ImportError(
+                "backend='auto' with rng_mode='philox' requires the compiled '_cpp' extension."
+            )
+        self.backend = "cpp" if (backend == "cpp" or (requested_auto and cpp_available)) else "python"
         self.rng_mode = rng_mode
+        self._requested_auto_backend = requested_auto
+        self._cpp_available = cpp_available
+        self._configured = False
         super().__init__(**kwargs)
+        if requested_auto:
+            self.backend = self._resolve_auto_backend(cpp_available)
+            if self.backend == "python" and self.rng_mode == "philox":
+                raise ValueError(
+                    "backend='auto' resolved to 'python', which does not support rng_mode='philox'"
+                )
         self.validate_dts()
         self.validate_vois()
+
+    def _resolve_auto_backend(self, cpp_available: bool) -> str:
+        """Resolve ``backend='auto'`` once traits (``nets``, ``monitors``) exist."""
+        if not cpp_available:
+            return "python"
+        if any(
+            isinstance(rec.monitor, (EEG, MEG, iEEG))
+            for sn in self.nets.subnets
+            for rec in sn.monitors
+        ):
+            return "python"
+        for m in self.monitors:
+            if isinstance(m, Projection):
+                if getattr(m, "_gain", None) is None and getattr(m, "projection", None) is None:
+                    return "python"
+        # Probe lowering compatibility so custom Python Models/Couplings/Equations
+        # cleanly fall back to "python" unless BalloonWindkessel / multi-rate requires "cpp".
+        try:
+            from tvb.simulator.backend.cpp.ir_adapters import lower_mosaic_network
+            from tvb.simulator.backend.mosaic_common import _validate_multi_dt
+
+            _validate_multi_dt(self.nets)
+            subnet_monitors = None
+            saved_rm = []
+            if any(sn.monitors for sn in self.nets.subnets):
+                subnet_monitors = {
+                    sn.name: [rec.monitor for rec in sn.monitors]
+                    for sn in self.nets.subnets
+                    if sn.monitors
+                }
+            # Ensure SpatialAverage local monitors on unconfigured local_connectivity subnets
+            # can see region_mapping during the pre-configure probe without mutating subnets.
+            for sn in self.nets.subnets:
+                if (
+                    getattr(sn, "surface_region_mapping", None) is None
+                    and getattr(sn, "local_connectivity", None) is not None
+                    and getattr(sn.local_connectivity, "region_mapping", None) is not None
+                ):
+                    saved_rm.append((sn, sn.surface_region_mapping))
+                    sn.surface_region_mapping = sn.local_connectivity.region_mapping
+            try:
+                lower_mosaic_network(
+                    self.nets,
+                    monitors=self.monitors if self.monitors else None,
+                    profile="MosaicLegacy",
+                    nstep=1,
+                    rng_mode=self.rng_mode,
+                    subnet_monitors=subnet_monitors,
+                )
+            finally:
+                for sn, orig_rm in saved_rm:
+                    sn.surface_region_mapping = orig_rm
+        except Exception:
+            if any(isinstance(m, BalloonWindkessel) for m in self.monitors) or any(
+                isinstance(rec.monitor, BalloonWindkessel)
+                for sn in self.nets.subnets
+                for rec in sn.monitors
+            ):
+                return "cpp"
+            return "python"
+        return "cpp"
 
     def validate_vois(self):
         """Configure monitor stock buffers based on total variables of interest.
@@ -222,9 +309,18 @@ class Simulator(t.HasTraits):
 
         # Configure the NetworkSet, which configures InterProjections
         self.nets.configure()
+        if getattr(self, "_requested_auto_backend", False):
+            self.backend = self._resolve_auto_backend(
+                getattr(self, "_cpp_available", False)
+            )
+            if self.backend == "python" and self.rng_mode == "philox":
+                raise ValueError(
+                    "backend='auto' resolved to 'python', which does not support rng_mode='philox'"
+                )
         # Re-validate dts and monitor stocks in case nets/monitors were mutated
         self.validate_dts()
         self.validate_vois()
+        self._configured = True
 
     def run(self, **kwargs):
         """Run the simulation and return recorded monitor data.
@@ -267,7 +363,7 @@ class Simulator(t.HasTraits):
         """
         self._validate_monitor_placement()
         # Configure if not already done
-        if not hasattr(self, "_dt0"):
+        if not getattr(self, "_configured", False):
             self.configure()
 
         # Accept initial_conditions and random_state as parameters to run()

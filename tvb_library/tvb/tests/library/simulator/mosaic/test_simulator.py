@@ -894,3 +894,153 @@ class TestSimulator(BaseMosaicTest):
         from tvb.simulator.mosaic import MosaicSimulator, Simulator
 
         assert MosaicSimulator is Simulator
+
+    def test_auto_backend_custom_model_fallback_and_projection_reset_horizon(self):
+        from tvb.basic.neotraits.api import NArray
+        from tvb.simulator import integrators, monitors
+        from tvb.simulator.models import Model
+        from tvb.simulator.mosaic import BaseProjection, MosaicSimulator, coupling as mosaic_coupling
+        import scipy.sparse as sp
+
+        class CustomDummyModel(Model):
+            state_variable_range = {"V": np.array([-1.0, 1.0])}
+            variables_of_interest = ("V",)
+            state_variables = ("V",)
+            _nvar = 1
+            cvar = np.array([0], dtype=np.int32)
+            a = NArray(default=np.array([0.1]))
+
+            def dfun(self, state_variables, coupling, local_coupling=0.0):
+                return -self.a * state_variables + coupling
+
+        m = CustomDummyModel()
+        m.configure()
+        sn = Subnetwork(name="custom", model=m, scheme=integrators.EulerDeterministic(dt=0.5), nnodes=2).configure()
+        ns = NetworkSet(subnets=[sn]).configure()
+        sim_auto = MosaicSimulator(nets=ns, monitors=[monitors.Raw()], simulation_length=2.0, backend="auto")
+        assert sim_auto.backend == "python"
+        with pytest.raises(ValueError, match="philox"):
+            MosaicSimulator(
+                nets=ns, monitors=[monitors.Raw()], simulation_length=2.0, backend="auto", rng_mode="philox"
+            )
+
+        # BaseProjection.reset validation + buffer resize
+        w = sp.csr_matrix([[0.0, 0.5], [0.5, 0.0]])
+        l = sp.csr_matrix([[0.0, 4.0], [4.0, 0.0]])
+        bp = BaseProjection(
+            weights=w,
+            lengths=l,
+            cv=2.0,
+            dt=0.5,
+            cfun=mosaic_coupling.Linear(),
+            source_cvar=np.r_[0],
+            target_cvar=np.r_[0],
+        )
+        bp.configure_buffer(1, 2, 1)
+        old_h = bp._horizon
+        bp.reset(cv=0.5)
+        assert bp._horizon > old_h
+        assert bp._history_buffer.shape[-1] == bp._horizon
+        with pytest.raises(ValueError, match="finite and > 0"):
+            bp.reset(cv=0.0)
+        z_bp = BaseProjection(
+            weights=w,
+            lengths=l,
+            cv=2.0,
+            dt=0.5,
+            cfun=mosaic_coupling.Linear(),
+            source_cvar=np.r_[0],
+            target_cvar=np.r_[0],
+        )
+        z_bp.lengths = sp.csr_matrix((np.zeros(w.nnz), w.indices, w.indptr), shape=w.shape)
+        z_bp.cv = None
+        z_bp.reset()
+        assert z_bp.max_delay == 0
+
+    def test_mosaic_and_sweep_adapter_review_regressions(self):
+        from tvb.datatypes import connectivity, equations
+        from tvb.simulator import coupling as sim_coupling, integrators, models as sim_models, monitors, simulator as classic_sim
+        from tvb.simulator.backend.cpp import notebook as nb
+        from tvb.simulator.backend.cpp.ir_adapters import lower_mosaic_network, lower_sweep_overrides
+        from tvb.simulator.backend.cpp import _cpp
+        from tvb.simulator.mosaic import BaseProjection, MosaicSimulator, coupling as mosaic_coupling
+        import scipy.sparse as sp
+
+        # 1. Unconfigured MosaicSimulator.run() auto-configures cleanly & local recorder honors VOIs
+        m_g2d = sim_models.Generic2dOscillator(variables_of_interest=("V", "W"))
+        m_g2d.configure()
+        sn = Subnetwork(
+            name="g2d",
+            model=m_g2d,
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=2,
+        ).configure()
+        sn.add_monitor(monitors.TemporalAverage(period=1.0, variables_of_interest=np.array([1])))
+        nets = NetworkSet(subnets=[sn]).configure()
+        assert sn.monitors[0].monitor.voi.tolist() == [1]
+
+        sn.monitors[0].configure(simulation_length=2.0)
+        msim_py = MosaicSimulator(nets=nets, monitors=[], simulation_length=2.0, backend="python")
+        out_py = msim_py.run()
+        assert out_py == []
+        _, rec_samples = sn.monitors[0].to_arrays()
+        assert rec_samples.shape[1] == 1  # single local VOI [1] preserved
+
+        # 2. nb.sweep(msim, ...) preserves msim.monitors & default_width works on classic Simulator
+        msim_gl = MosaicSimulator(
+            nets=NetworkSet(subnets=[
+                Subnetwork(name="g2d", model=m_g2d, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2).configure()
+            ]).configure(),
+            monitors=[monitors.TemporalAverage(period=1.0)],
+            simulation_length=2.0,
+            backend="python",
+        )
+        sw_pres = nb.sweep(msim_gl, width=1, workers=1, **{"g2d.a": [-2.0, -1.5]})
+        assert sw_pres.tavg["g2d"].shape[1] == 2
+        conn_cl = connectivity.Connectivity(
+            weights=np.zeros((2, 2)),
+            tract_lengths=np.zeros((2, 2)),
+            region_labels=np.array(["r0", "r1"]),
+            centres=np.zeros((2, 3)),
+            speed=np.array([np.inf]),
+        )
+        conn_cl.configure()
+        sim_cl = classic_sim.Simulator(
+            model=sim_models.Generic2dOscillator(),
+            connectivity=conn_cl,
+            coupling=sim_coupling.Linear(),
+            integrator=integrators.HeunDeterministic(dt=0.5),
+            monitors=(monitors.Raw(),),
+            simulation_length=2.0,
+        ).configure()
+        assert nb.default_width(sim_cl) >= 1
+
+        # 3. Whole-subnet + per-node override ordering & typo Unknown parameter vs Structural
+        nets_ov = NetworkSet(subnets=[
+            Subnetwork(name="g2d", model=m_g2d, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=3).configure()
+        ]).configure()
+        ns_ov, _ = lower_mosaic_network(nets_ov, nstep=4)
+        cn_ov = _cpp.ir.compile_network(ns_ov)
+        ovs = lower_sweep_overrides(
+            nets_ov, ns_ov, cn_ov, {"g2d.a[1]": [0.5, 0.7], "g2d.a": [-2.0, -1.5]}
+        )
+        assert [ov.node_idx for ov in ovs] == [-1, 1]
+        with pytest.raises(ValueError, match="Unknown parameter"):
+            lower_sweep_overrides(nets_ov, ns_ov, cn_ov, {"g2d.nonexistent_param": [0.1, 0.2]})
+
+        # 4. BaseProjection.reset() zeroes buffer when horizon stays equal
+        w = sp.csr_matrix([[0.0, 0.5], [0.5, 0.0]])
+        l = sp.csr_matrix([[0.0, 2.0], [2.0, 0.0]])
+        bp = BaseProjection(
+            weights=w,
+            lengths=l,
+            cv=2.0,
+            dt=0.5,
+            cfun=mosaic_coupling.Linear(),
+            source_cvar=np.r_[0],
+            target_cvar=np.r_[0],
+        )
+        bp.configure_buffer(1, 2, 1)
+        bp._history_buffer.fill(3.25)
+        bp.reset(cv=2.0)
+        assert np.all(bp._history_buffer == 0.0)

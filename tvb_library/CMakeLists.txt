@@ -636,15 +636,21 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/tvb_rng.hpp
   tvb/simulator/backend/cpp/tvb_features.hpp
   tvb/simulator/backend/cpp/src/tvb_enums.hpp
+  tvb/simulator/backend/cpp/src/tvb_dual.hpp
   tvb/simulator/backend/cpp/src/tvb_equations.hpp
   tvb/simulator/backend/cpp/src/tvb_isa_dispatch.hpp
   tvb/simulator/backend/cpp/src/tvb_model_registry.hpp
+  tvb/simulator/backend/cpp/src/tvb_model_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_ir_specs.hpp
   tvb/simulator/backend/cpp/src/tvb_compiled_network.hpp
   tvb/simulator/backend/cpp/src/tvb_monitor_plan.hpp
   tvb/simulator/backend/cpp/src/tvb_monitor_engines.hpp
   tvb/simulator/backend/cpp/src/tvb_runner.hpp
   tvb/simulator/backend/cpp/src/tvb_sweep.hpp
+  tvb/simulator/backend/cpp/src/tvb_monitor_ad.hpp
+  tvb/simulator/backend/cpp/src/tvb_adjoint.hpp
+  tvb/simulator/backend/cpp/src/tvb_features_ad.hpp
+  tvb/simulator/backend/cpp/src/tvb_optim.hpp
 )
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
     list(APPEND _tvb_cpp_headers "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")

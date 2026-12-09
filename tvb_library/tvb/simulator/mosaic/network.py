@@ -59,6 +59,8 @@ _COUPLING_SWEEP_ALIASES = (
     "coupling_a",
     "coupling_b",
     "coupling_scale",
+    "conduction_speed",
+    "cv",
     "midpoint",
     "scale",
     "sigma",
@@ -68,6 +70,8 @@ _COUPLING_SWEEP_ALIAS_ATTR = {
     "coupling_a": "a",
     "coupling_b": "b",
     "coupling_scale": "a",
+    "conduction_speed": "cv",
+    "cv": "cv",
     "midpoint": "midpoint",
     "scale": "a",
     "sigma": "sigma",
@@ -625,7 +629,7 @@ class NetworkSet(t.HasTraits):
         seen_proj = set()
         available_cfun_attrs = set()
 
-        def _add_projection_params(proj_name: str, proj) -> None:
+        def _add_projection_params(proj_name: str, proj, *, is_inter: bool) -> None:
             cfun = getattr(proj, "cfun", None)
             if cfun is not None:
                 cfun_cls = type(cfun).__name__
@@ -636,7 +640,9 @@ class NetworkSet(t.HasTraits):
                     else (getattr(cfun, "parameter_names", None) or ())
                 )
                 for attr in attrs:
-                    available_cfun_attrs.add(attr)
+                    cfun_match_lists.setdefault(attr, ([], []))[0 if is_inter else 1].append(
+                        proj_name
+                    )
                     entry = f"{proj_name}.{attr}"
                     if entry not in seen_proj:
                         seen_proj.add(entry)
@@ -645,18 +651,38 @@ class NetworkSet(t.HasTraits):
             if scale_entry not in seen_proj:
                 seen_proj.add(scale_entry)
                 acc["projection"].append(scale_entry)
+            lengths = getattr(proj, "lengths", None)
+            if (
+                getattr(proj, "cv", None) is not None
+                and lengths is not None
+                and getattr(lengths, "nnz", 0) > 0
+                and np.any(lengths.data != 0)
+            ):
+                available_cfun_attrs.add("cv")
+                cv_entry = f"{proj_name}.cv"
+                if cv_entry not in seen_proj:
+                    seen_proj.add(cv_entry)
+                    acc["projection"].append(cv_entry)
 
+        cfun_match_lists = {}
         for sn in getattr(self, "subnets", None) or ():
             model = getattr(sn, "model", None)
             if model is not None:
                 structural = set()
                 for cls in type(model).__mro__:
                     structural.update(_STRUCTURAL_MODEL_SWEEP_PARAMS.get(cls.__name__, ()))
-                names = (
-                    getattr(model, "global_parameter_names", None)
-                    or getattr(model, "parameter_names", None)
-                    or ()
-                )
+                p_all = getattr(model, "parameter_names", None)
+                g_names = list(getattr(model, "global_parameter_names", None) or ())
+                s_names = list(getattr(model, "spatial_parameter_names", None) or ())
+                if g_names or s_names:
+                    gs = set(g_names) | set(s_names)
+                    names = (
+                        [p for p in p_all if p in gs]
+                        if p_all is not None
+                        else g_names + [p for p in s_names if p not in set(g_names)]
+                    )
+                else:
+                    names = p_all or ()
                 for p in names:
                     if p in structural:
                         continue
@@ -669,10 +695,14 @@ class NetworkSet(t.HasTraits):
         registry = _build_projection_registry(self)
         for entry in registry:
             if entry["is_inter"]:
-                _add_projection_params(entry["canonical"], entry["proj"])
+                _add_projection_params(entry["canonical"], entry["proj"], is_inter=True)
         for entry in registry:
             if not entry["is_inter"]:
-                _add_projection_params(entry["canonical"], entry["proj"])
+                _add_projection_params(entry["canonical"], entry["proj"], is_inter=False)
+
+        for attr, (inter_l, intra_l) in cfun_match_lists.items():
+            if len(inter_l) == 1 or (len(inter_l) == 0 and len(intra_l) == 1):
+                available_cfun_attrs.add(attr)
 
         acc["coupling"] = [
             alias

@@ -271,6 +271,60 @@ class BaseProjection(t.HasTraits):
         self.source_cvar = np.atleast_1d(self.source_cvar)
         self.target_cvar = np.atleast_1d(self.target_cvar)
 
+    def reset(self, cv=None, dt=None):
+        """Update conduction velocity and/or dt and recompute integer delays.
+
+        Parameters
+        ----------
+        cv : float, optional
+            New conduction velocity (if provided).
+        dt : float, optional
+            New integration time step (if provided).
+        """
+        if cv is not None:
+            cv_f = float(cv)
+            if not np.isfinite(cv_f) or cv_f <= 0.0:
+                raise ValueError(f"Conduction velocity cv must be finite and > 0, got {cv!r}")
+            self.cv = cv_f
+        if dt is not None:
+            dt_f = float(dt)
+            if not np.isfinite(dt_f) or dt_f <= 0.0:
+                raise ValueError(f"Time step dt must be finite and > 0, got {dt!r}")
+            self.dt = dt_f
+        has_nonzero_lengths = (
+            self.lengths is not None
+            and self.lengths.nnz > 0
+            and self.lengths.data.size > 0
+            and bool(np.any(self.lengths.data != 0))
+        )
+        if has_nonzero_lengths:
+            if self.cv is None or self.dt is None:
+                raise ValueError(
+                    "cv and dt must be provided if lengths are non-zero and non-empty."
+                )
+            if not np.isfinite(float(self.cv)) or float(self.cv) <= 0.0:
+                raise ValueError(f"cv must be finite and > 0, got {self.cv!r}")
+            if not np.isfinite(float(self.dt)) or float(self.dt) <= 0.0:
+                raise ValueError(f"dt must be finite and > 0, got {self.dt!r}")
+            self.idelays = np.round(
+                self.lengths.data / self.cv / self.dt
+            ).astype(np.int_)
+        else:
+            self.idelays = np.zeros(self.weights.nnz, dtype=np.int_)
+        self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
+        new_horizon = max(1, self.max_delay + 1)
+        if getattr(self, "_history_buffer", None) is not None:
+            old_buf = self._history_buffer
+            if new_horizon != self._horizon or old_buf.shape[-1] != new_horizon:
+                n_vars, n_nodes, n_modes, _ = old_buf.shape
+                self._history_buffer = np.zeros(
+                    (n_vars, n_nodes, n_modes, new_horizon), dtype=old_buf.dtype
+                )
+            else:
+                old_buf.fill(0.0)
+        self._horizon = new_horizon
+        return self
+
     def configure_buffer(self, n_vars_src: int, n_nodes_src: int, n_modes_src: int):
         """Allocate and zero-initialise the circular history buffer.
 

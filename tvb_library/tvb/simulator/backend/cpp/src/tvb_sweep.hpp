@@ -148,6 +148,7 @@ enum class OverrideTarget : int32_t {
   CouplingScale = 2,
   StimScale = 3,
   DerivedData = 4,
+  ProjectionCv = 8,
 };
 
 struct SweepOverrideSpec {
@@ -569,6 +570,7 @@ inline bool valid_override_target(OverrideTarget t) {
     case OverrideTarget::CouplingScale:
     case OverrideTarget::StimScale:
     case OverrideTarget::DerivedData:
+    case OverrideTarget::ProjectionCv:
       return true;
   }
   return false;
@@ -697,6 +699,7 @@ struct SweepPrecomputed {
 
   std::vector<int> subnet_derived_size;
   std::vector<uint8_t> subnet_has_derived;
+  std::vector<uint32_t> eff_H_cap;
 
   // Indexed override lists for fast per-group patching.
   std::vector<std::vector<size_t>> subnet_param_ovs;
@@ -704,6 +707,7 @@ struct SweepPrecomputed {
   std::vector<std::vector<size_t>> subnet_derived_ovs;
   std::vector<std::vector<size_t>> proj_param_ovs;
   std::vector<std::vector<size_t>> proj_scale_ovs;
+  std::vector<std::vector<size_t>> proj_cv_ovs;
 };
 
 // ---------------------------------------------------------------------------
@@ -744,11 +748,14 @@ class SweepWorkerState {
                               static_cast<size_t>(sn.n_parm),
                               "SweepWorkerState: p"),
           static_cast<size_t>(W), "SweepWorkerState: p_w");
+      const uint32_t h_cap = pre_.eff_H_cap.empty()
+                                 ? sn.H_cap
+                                 : pre_.eff_H_cap[s];
       const size_t ring_w = detail::checked_mul(
           detail::checked_mul(
               detail::checked_mul(sn.hist_cvars.size(), hist_node_modes,
                                   "SweepWorkerState: ring cvars"),
-              static_cast<size_t>(sn.H_cap), "SweepWorkerState: ring H_cap"),
+              static_cast<size_t>(h_cap), "SweepWorkerState: ring H_cap"),
           static_cast<size_t>(W), "SweepWorkerState: ring_w");
 
       sw.x.assign(state_w, 0.0f);
@@ -855,6 +862,15 @@ class SweepWorkerState {
         }
       }
       pw.scale.fill(p.scale);
+      pw.cv_w.fill(p.cv);
+      pw.has_cv_override =
+          (pi < pre_.proj_cv_ovs.size() && !pre_.proj_cv_ovs[pi].empty());
+      if (pw.has_cv_override) {
+        const size_t n_edges = p.weights.size();
+        pw.idelays_w.assign(detail::checked_mul(n_edges, static_cast<size_t>(W),
+                                                "SweepWorkerState: idelays_w"),
+                            0u);
+      }
     }
 
     const size_t n_mon = plan_.monitors.size();
@@ -1012,6 +1028,9 @@ class SweepWorkerState {
   struct ProjWork {
     std::vector<float> cfp;
     std::array<float, W> scale{};
+    std::array<float, W> cv_w{};
+    bool has_cv_override = false;
+    std::vector<uint32_t> idelays_w;
   };
 
   void setup_group(size_t base_row, int active_lanes) {
@@ -1244,6 +1263,33 @@ class SweepWorkerState {
           pw.scale[static_cast<size_t>(l)] = pw.scale[0];
         }
       }
+      if (pw.has_cv_override) {
+        const CompiledProjection &p = net_.projections[pi];
+        const CompiledSubnet &src =
+            net_.subnets[static_cast<size_t>(p.src_subnet)];
+        for (size_t ov_i : pre_.proj_cv_ovs[pi]) {
+          const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
+          for (int l = 0; l < active_lanes; ++l) {
+            pw.cv_w[static_cast<size_t>(l)] =
+                ov.values[base_row + static_cast<size_t>(l)];
+          }
+          for (int l = active_lanes; l < W; ++l) {
+            pw.cv_w[static_cast<size_t>(l)] = pw.cv_w[0];
+          }
+        }
+        const size_t n_edges = p.lengths.size();
+        const double inv_dt = 1.0 / src.dt;
+        for (size_t e = 0; e < n_edges; ++e) {
+          const double len = static_cast<double>(p.lengths[e]);
+          uint32_t *dst_d = pw.idelays_w.data() + e * static_cast<size_t>(W);
+          for (int l = 0; l < W; ++l) {
+            const long long d_ll = std::llround(
+                len / static_cast<double>(pw.cv_w[static_cast<size_t>(l)]) *
+                inv_dt);
+            dst_d[l] = (d_ll > 0) ? static_cast<uint32_t>(d_ll) : 0u;
+          }
+        }
+      }
     }
 
     // 7. Reset per-lane monitor engines & per-group feature accumulators.
@@ -1421,6 +1467,7 @@ class SweepWorkerState {
     }
     const float *x = sw.x.data();
     float *ring = sw.ring.data();
+    const uint32_t h_cap = pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
     for (size_t c = 0; c < n_hc; ++c) {
       const int sv = sn.hist_cvars[c];
       const float *src = nullptr;
@@ -1433,9 +1480,9 @@ class SweepWorkerState {
       for (size_t nm = 0; nm < hist_node_modes; ++nm) {
         const float *src_v = src + nm * static_cast<size_t>(W);
         float *dst_base =
-            ring + (c * hist_node_modes + nm) * static_cast<size_t>(sn.H_cap) *
+            ring + (c * hist_node_modes + nm) * static_cast<size_t>(h_cap) *
                        static_cast<size_t>(W);
-        for (uint32_t slot = 0; slot < sn.H_cap; ++slot) {
+        for (uint32_t slot = 0; slot < h_cap; ++slot) {
           float *dst = dst_base + static_cast<size_t>(slot) * static_cast<size_t>(W);
           for (int l = 0; l < W; ++l) dst[l] = src_v[l];
         }
@@ -1456,6 +1503,7 @@ class SweepWorkerState {
     if (pool_roi) {
       roi_tmp_buf_.resize(hist_node_modes * static_cast<size_t>(W));
     }
+    const uint32_t h_cap = pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
     const float *x = sw.x.data();
     float *ring = sw.ring.data();
     for (size_t c = 0; c < n_hc; ++c) {
@@ -1470,7 +1518,7 @@ class SweepWorkerState {
       for (size_t nm = 0; nm < hist_node_modes; ++nm) {
         const float *src_v = src + nm * static_cast<size_t>(W);
         float *dst = ring + ((c * hist_node_modes + nm) *
-                                 static_cast<size_t>(sn.H_cap) +
+                                 static_cast<size_t>(h_cap) +
                              static_cast<size_t>(slot)) *
                                 static_cast<size_t>(W);
 #pragma omp simd
@@ -1821,9 +1869,14 @@ class SweepWorkerState {
     const float *tgt_x = stage2 ? tgt_w.xi.data() : tgt_w.x.data();
     float *tgt_c = write_post_c ? tgt_w.post_c.data() : tgt_w.c.data();
 
-    const uint64_t Hm1 = static_cast<uint64_t>(src.H_cap - 1u);
+    const uint32_t src_H_cap =
+        pre_.eff_H_cap.empty() ? src.H_cap : pre_.eff_H_cap[src_i];
+    const uint64_t Hm1 = static_cast<uint64_t>(src_H_cap - 1u);
     const uint32_t Ksrc = src.K;
     const bool interp = (!stage2) && (Ksrc > 1u) && (!p.is_intra);
+    const bool has_delay_interp =
+        (p.delay_interp != DelayInterp::Nearest && !p.lengths.empty() &&
+         src.dt > 0.0);
     const uint64_t t1 = t_abs_cur + 1u;
 
     const int n_rows = p.n_csr_rows;
@@ -1877,7 +1930,7 @@ class SweepWorkerState {
                           static_cast<size_t>(src_node)) *
                              static_cast<size_t>(nms) +
                          static_cast<size_t>(m)) *
-                            static_cast<size_t>(src.H_cap) +
+                            static_cast<size_t>(src_H_cap) +
                         static_cast<size_t>(slot)) *
                            static_cast<size_t>(W);
         for (int l = 0; l < W; ++l) dst_w[l] = ptr[l];
@@ -1889,7 +1942,7 @@ class SweepWorkerState {
             static_cast<size_t>(src_node)) *
                static_cast<size_t>(nms) +
            static_cast<size_t>(m)) *
-          static_cast<size_t>(src.H_cap);
+          static_cast<size_t>(src_H_cap);
       if (interp) {
         const uint64_t ii = (t1 - 1u) / Ksrc - static_cast<uint64_t>(d);
         const uint32_t s0 = static_cast<uint32_t>((ii - 1u) & Hm1);
@@ -1916,6 +1969,71 @@ class SweepWorkerState {
       const float *ptr =
           src_ring + (base + static_cast<size_t>(slot)) * static_cast<size_t>(W);
       for (int l = 0; l < W; ++l) dst_w[l] = ptr[l];
+    };
+
+    auto read_src_edge_w = [&](int src_node, int m, int raw_sv, int hslot,
+                               int nz, float *dst_w) {
+      if (!has_delay_interp && !pw.has_cv_override) {
+        const uint32_t d = static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
+        read_src_w(src_node, m, raw_sv, hslot, d, dst_w);
+        return;
+      }
+      if (!has_delay_interp && pw.has_cv_override) {
+        float tmp[W];
+        const uint32_t *d_ptr = pw.idelays_w.data() +
+                                static_cast<size_t>(nz) * static_cast<size_t>(W);
+        for (int l = 0; l < W; ++l) {
+          read_src_w(src_node, m, raw_sv, hslot, d_ptr[l], tmp);
+          dst_w[l] = tmp[l];
+        }
+        return;
+      }
+      if (!pw.has_cv_override && p.cv <= 0.0f) {
+        const uint32_t d = static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
+        read_src_w(src_node, m, raw_sv, hslot, d, dst_w);
+        return;
+      }
+      // Linear / CubicHermite fractional delay interpolation per lane
+      const double len = static_cast<double>(p.lengths[static_cast<size_t>(nz)]);
+      const uint32_t d_fallback =
+          (static_cast<size_t>(nz) < p.idelays.size())
+              ? static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)])
+              : 0u;
+      for (int l = 0; l < W; ++l) {
+        const double cv_l = static_cast<double>(pw.cv_w[static_cast<size_t>(l)]);
+        if (cv_l <= 0.0) {
+          float tap_w[W];
+          read_src_w(src_node, m, raw_sv, hslot, d_fallback, tap_w);
+          dst_w[l] = tap_w[l];
+          continue;
+        }
+        const double tau = len / (cv_l * src.dt);
+        const int64_t k0 = static_cast<int64_t>(std::floor(tau));
+        const double a = tau - static_cast<double>(k0);
+        auto sample_tap = [&](int64_t d_tap) -> float {
+          const uint32_t dc = (d_tap > 0) ? static_cast<uint32_t>(d_tap) : 0u;
+          float tap_w[W];
+          read_src_w(src_node, m, raw_sv, hslot, dc, tap_w);
+          return tap_w[l];
+        };
+        if (p.delay_interp == DelayInterp::Linear) {
+          const float v0 = sample_tap(k0);
+          const float v1 = sample_tap(k0 + 1);
+          dst_w[l] = static_cast<float>((1.0 - a) * v0 + a * v1);
+        } else {
+          const float ym1 = sample_tap(k0 - 1);
+          const float y0 = sample_tap(k0);
+          const float y1 = sample_tap(k0 + 1);
+          const float y2 = sample_tap(k0 + 2);
+          const double a2 = a * a;
+          const double a3 = a2 * a;
+          const double wm1 = -0.5 * a + a2 - 0.5 * a3;
+          const double w0 = 1.0 - 2.5 * a2 + 1.5 * a3;
+          const double w1 = 0.5 * a + 2.0 * a2 - 1.5 * a3;
+          const double w2 = -0.5 * a2 + 0.5 * a3;
+          dst_w[l] = static_cast<float>(wm1 * ym1 + w0 * y0 + w1 * y1 + w2 * y2);
+        }
+      }
     };
 
     for (const CompiledChannel &ch : p.channels) {
@@ -1947,11 +2065,9 @@ class SweepWorkerState {
               const int i1 = p.indptr[static_cast<size_t>(j + 1)];
               for (int nz = i0; nz < i1; ++nz) {
                 if (p.indices[static_cast<size_t>(nz)] == 0) {
-                  const uint32_t d =
-                      static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
                   for (int m = 0; m < nms; ++m) {
-                    read_src_w(0, m, ch.src_cvars[1], ch.hist_cvar_slots[1], d,
-                               tmp1);
+                    read_src_edge_w(0, m, ch.src_cvars[1], ch.hist_cvar_slots[1],
+                                    nz, tmp1);
                     ps_theta_col_buf_[static_cast<size_t>(j) *
                                           static_cast<size_t>(nms) +
                                       static_cast<size_t>(m)] = tmp1[l];
@@ -1981,11 +2097,9 @@ class SweepWorkerState {
             for (int nz = i0; nz < i1; ++nz) {
               const int j = p.indices[static_cast<size_t>(nz)];
               const float w = p.weights[static_cast<size_t>(nz)];
-              const uint32_t d =
-                  static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
               for (int m = 0; m < nms; ++m) {
-                read_src_w(j, m, ch.src_cvars[0], ch.hist_cvar_slots[0], d,
-                           tmp0);
+                read_src_edge_w(j, m, ch.src_cvars[0], ch.hist_cvar_slots[0],
+                                nz, tmp0);
                 const double x0 = static_cast<double>(tmp0[l]);
                 double thr = 0.0;
                 if (globalT) {
@@ -1994,8 +2108,8 @@ class SweepWorkerState {
                                             static_cast<size_t>(nms) +
                                         static_cast<size_t>(m)]);
                 } else {
-                  read_src_w(j, m, ch.src_cvars[1], ch.hist_cvar_slots[1], d,
-                             tmp1);
+                  read_src_edge_w(j, m, ch.src_cvars[1], ch.hist_cvar_slots[1],
+                                  nz, tmp1);
                   thr = static_cast<double>(tmp1[l]);
                 }
                 const float a_ij =
@@ -2123,11 +2237,9 @@ class SweepWorkerState {
           float tmp_w[W];
           for (int nz = 0; nz < nnz_total; ++nz) {
             const int src_node = p.indices[static_cast<size_t>(nz)];
-            const uint32_t d =
-                static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
             for (int m = 0; m < nms; ++m) {
-              read_src_w(src_node, m, ch.src_cvars[1], ch.hist_cvar_slots[1], d,
-                         tmp_w);
+              read_src_edge_w(src_node, m, ch.src_cvars[1],
+                              ch.hist_cvar_slots[1], nz, tmp_w);
               float *gt = gthr_buf_.data() +
                           static_cast<size_t>(m) * static_cast<size_t>(W);
               for (int l = 0; l < W; ++l) gt[l] += tmp_w[l];
@@ -2138,13 +2250,13 @@ class SweepWorkerState {
         }
       }
 
-      // Fast SIMD path: single mode, no pre, 1 cvar, Ksrc == 1, !stage2.
-      if (!stage2 && nms == 1 && nmt == 1 && !p.has_pre && n_scv == 1u &&
-          Ksrc == 1u) {
+      // Fast SIMD path: single mode, no pre, 1 cvar, Ksrc == 1, !stage2, no cv/interp.
+      if (!stage2 && !pw.has_cv_override && !has_delay_interp && nms == 1 &&
+          nmt == 1 && !p.has_pre && n_scv == 1u && Ksrc == 1u) {
         const float *sbuf =
             src_ring + static_cast<size_t>(ch.hist_cvar_slots[0]) *
                            static_cast<size_t>(n_src_ring) *
-                           static_cast<size_t>(src.H_cap) *
+                           static_cast<size_t>(src_H_cap) *
                            static_cast<size_t>(W);
         float ts_scale[W];
         const float common_ts = ch.target_scale * p.mode_map[0];
@@ -2169,7 +2281,7 @@ class SweepWorkerState {
             const float wgt = p.weights[static_cast<size_t>(nz)];
             const float *b =
                 sbuf + (static_cast<size_t>(src_node) *
-                            static_cast<size_t>(src.H_cap) +
+                            static_cast<size_t>(src_H_cap) +
                         static_cast<size_t>(slot)) *
                            static_cast<size_t>(W);
 #pragma omp simd
@@ -2253,14 +2365,13 @@ class SweepWorkerState {
         const int i1 = p.indptr[static_cast<size_t>(j + 1)];
         for (int nz = i0; nz < i1; ++nz) {
           const int src_node = p.indices[static_cast<size_t>(nz)];
-          const uint32_t d =
-              static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
           const float wgt = p.weights[static_cast<size_t>(nz)];
           for (int m = 0; m < nms; ++m) {
             std::fill_n(v_buf_.data(), n_v * static_cast<size_t>(W), 0.0f);
             for (size_t cv = 0; cv < n_scv; ++cv) {
-              read_src_w(src_node, m, ch.src_cvars[cv], ch.hist_cvar_slots[cv],
-                         d, v_buf_.data() + cv * static_cast<size_t>(W));
+              read_src_edge_w(src_node, m, ch.src_cvars[cv],
+                              ch.hist_cvar_slots[cv], nz,
+                              v_buf_.data() + cv * static_cast<size_t>(W));
             }
             float *cx_m =
                 cx_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W);
@@ -2580,9 +2691,11 @@ class SweepWorkerState {
         const uint64_t subnet_local_step = t1 / static_cast<uint64_t>(sn.K);
         integrate_subnet_once_per_step(s, subnet_local_step, stim_step_cur);
         ++subnets_[s].subnet_step;
+        const uint32_t h_cap =
+            pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
         const uint32_t slot = static_cast<uint32_t>(
             (subnets_[s].subnet_step - 1u) &
-            static_cast<uint64_t>(sn.H_cap - 1u));
+            static_cast<uint64_t>(h_cap - 1u));
         push_state_to_ring(s, slot);
       } else if (net_.profile == ScientificProfile::MosaicLegacy &&
                  sn.K > 1u && subnets_[s].noise_active &&
@@ -2763,8 +2876,10 @@ class SweepWorkerState {
       }
 
       ++sw.subnet_step;
+      const uint32_t h_cap =
+          pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
       const uint32_t slot = static_cast<uint32_t>(
-          (sw.subnet_step - 1u) & static_cast<uint64_t>(sn.H_cap - 1u));
+          (sw.subnet_step - 1u) & static_cast<uint64_t>(h_cap - 1u));
       push_state_to_ring(s, slot);
     }
   }
@@ -3865,11 +3980,13 @@ class SweepRunner {
                                       "SweepRunner: budget derived bytes"));
       }
 
+      const uint32_t h_cap =
+          pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
       const size_t ring_w = detail::checked_mul(
           detail::checked_mul(
               detail::checked_mul(sn.hist_cvars.size(), hist_node_modes,
                                   "SweepRunner: budget ring cvars"),
-              static_cast<size_t>(sn.H_cap), "SweepRunner: budget ring H_cap"),
+              static_cast<size_t>(h_cap), "SweepRunner: budget ring H_cap"),
           W, "SweepRunner: budget ring_w");
       add_bytes(detail::checked_mul(ring_w, sizeof(float),
                                     "SweepRunner: budget ring bytes"));
@@ -3912,11 +4029,18 @@ class SweepRunner {
 
     // 2. ProjWork & per-worker coupling scratch allocations
     size_t max_ps_scratch = 0u;
-    for (const CompiledProjection &p : net_->projections) {
+    for (size_t pi = 0; pi < net_->projections.size(); ++pi) {
+      const CompiledProjection &p = net_->projections[pi];
       const size_t n_cfp = std::max<size_t>(8u, p.coupling_params.size());
       add_bytes(detail::checked_mul(
           detail::checked_mul(n_cfp, W, "SweepRunner: budget proj cfp"),
           sizeof(float), "SweepRunner: budget proj cfp bytes"));
+      if (pi < pre_.proj_cv_ovs.size() && !pre_.proj_cv_ovs[pi].empty()) {
+        const size_t n_edges = p.weights.size();
+        add_bytes(detail::checked_mul(
+            detail::checked_mul(n_edges, W, "SweepRunner: budget idelays_w"),
+            sizeof(uint32_t), "SweepRunner: budget idelays_w bytes"));
+      }
       if (p.coupling_kind == CouplingKind::PreSigmoidalClassicDynamic) {
         const CompiledSubnet &src =
             net_->subnets[static_cast<size_t>(p.src_subnet)];
@@ -4286,6 +4410,11 @@ class SweepRunner {
     pre_.subnet_derived_ovs.resize(n_sn);
     pre_.proj_param_ovs.resize(n_proj);
     pre_.proj_scale_ovs.resize(n_proj);
+    pre_.proj_cv_ovs.assign(n_proj, {});
+    pre_.eff_H_cap.resize(n_sn);
+    for (size_t s = 0; s < n_sn; ++s) {
+      pre_.eff_H_cap[s] = net_->subnets[s].H_cap;
+    }
 
     for (size_t s = 0; s < n_sn; ++s) {
       const CompiledSubnet &sn = net_->subnets[s];
@@ -4407,6 +4536,55 @@ class SweepRunner {
           }
           pre_.subnet_has_derived[si] = 1u;
           pre_.subnet_derived_ovs[si].push_back(oi);
+          break;
+        }
+        case OverrideTarget::ProjectionCv: {
+          if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_proj) {
+            throw std::out_of_range(
+                "SweepRunner: ProjectionCv projection index out of range");
+          }
+          const CompiledProjection &p =
+              net_->projections[static_cast<size_t>(ov.index)];
+          if (p.lengths.size() != p.weights.size()) {
+            throw std::invalid_argument(
+                "SweepRunner: ProjectionCv override requires projection lengths of size nnz");
+          }
+          if (ov.values.size() != static_cast<size_t>(cfg_.n_sweep)) {
+            throw std::invalid_argument(
+                "SweepRunner: ProjectionCv values length must equal n_sweep");
+          }
+          float min_cv = std::numeric_limits<float>::infinity();
+          for (float v : ov.values) {
+            if (!std::isfinite(v) || v <= 0.0f) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionCv values must be finite and > 0");
+            }
+            if (v < min_cv) min_cv = v;
+          }
+          const size_t src_i = static_cast<size_t>(p.src_subnet);
+          const CompiledSubnet &src = net_->subnets[src_i];
+          float max_len = 0.0f;
+          for (float lv : p.lengths) {
+            if (lv > max_len) max_len = lv;
+          }
+          if (max_len > 0.0f && src.dt > 0.0 && std::isfinite(min_cv)) {
+            const double tau_max = static_cast<double>(max_len) /
+                                   (static_cast<double>(min_cv) * src.dt);
+            const int margin = (p.delay_interp == DelayInterp::CubicHermite)
+                                   ? 2
+                                   : (p.delay_interp == DelayInterp::Linear ? 1 : 0);
+            const uint64_t req_horizon = static_cast<uint64_t>(std::max<int64_t>(
+                1, static_cast<int64_t>(std::ceil(tau_max)) + margin + 1));
+            if (req_horizon >= (uint64_t{1} << 29)) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionCv delay exceeds maximum allowed");
+            }
+            const uint32_t req_h_cap = detail::next_pow2_u32(req_horizon + 2u);
+            if (req_h_cap > pre_.eff_H_cap[src_i]) {
+              pre_.eff_H_cap[src_i] = req_h_cap;
+            }
+          }
+          pre_.proj_cv_ovs[static_cast<size_t>(ov.index)].push_back(oi);
           break;
         }
       }

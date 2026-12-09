@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "tvb_abi.hpp"
+#include "src/tvb_dual.hpp"
 
 #ifdef TVB_HAVE_GEN_KERNELS_HPP
 #include "models_kernels_gen.hpp"

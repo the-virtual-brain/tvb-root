@@ -22,10 +22,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #define TVB_ISA_ISOLATED_TU 1
 
 namespace {
+
+#include "src/tvb_dual.hpp"
 
 #ifdef TVB_HAVE_GEN_KERNELS_HPP
 #include "models_kernels_gen.hpp"

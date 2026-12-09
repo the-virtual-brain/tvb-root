@@ -77,6 +77,11 @@ class SweepResult:
     bw_global: Optional[tuple] = None
     bw_local: dict = dataclasses.field(default_factory=dict)
 
+    @property
+    def elapsed_seconds(self) -> float:
+        """Alias for ``elapsed`` matching ``FitResult.elapsed_seconds``."""
+        return float(self.elapsed)
+
     # --- notebook sugar --------------------------------------------------
     def squeezed(self, subnet=None):
         """(sweep, time, svar, node) view for one subnet (or the merged).
@@ -262,6 +267,103 @@ _NAMED_PARAM_ALIASES: dict = {
     "sigma":         {"attr": "sigma", "idx": 1},
     "midpoint":      {"attr": "midpoint", "idx": 2},
 }
+
+
+def _is_classic_simulator(obj) -> bool:
+    """Return True if *obj* is a classic ``tvb.simulator.simulator.Simulator``."""
+    try:
+        from tvb.simulator.simulator import Simulator as ClassicSimulator
+    except Exception:
+        return False
+    return isinstance(obj, ClassicSimulator)
+
+
+def _is_mosaic_simulator(obj) -> bool:
+    """Return True if *obj* is a ``tvb.simulator.mosaic.simulator.Simulator``."""
+    try:
+        from tvb.simulator.mosaic.simulator import Simulator as MosaicSimulator
+    except Exception:
+        return False
+    return isinstance(obj, MosaicSimulator)
+
+
+def _resolve_sweep_steps(
+    dt0,
+    *,
+    nstep=None,
+    n_steps=None,
+    simulation_length=None,
+    default_nstep: Optional[int] = None,
+    min_steps: int = 1,
+) -> int:
+    """Resolve mutually-exclusive ``nstep`` / ``n_steps`` / ``simulation_length`` arguments."""
+    import math
+
+    given = [
+        name
+        for name, val in (
+            ("nstep", nstep),
+            ("n_steps", n_steps),
+            ("simulation_length", simulation_length),
+        )
+        if val is not None
+    ]
+    if len(given) > 1:
+        raise ValueError(
+            f"Specify at most one of nstep, n_steps, or simulation_length; got {given}."
+        )
+    if n_steps is not None:
+        if isinstance(n_steps, (bool, np.bool_)) or not isinstance(
+            n_steps, (int, np.integer)
+        ):
+            raise TypeError(
+                f"Incorrect type for n_steps: {type(n_steps)}, expected integer"
+            )
+        resolved = int(n_steps)
+        if resolved < min_steps:
+            raise ValueError(f"n_steps must be >= {min_steps}, got {resolved}")
+        return resolved
+    if nstep is not None:
+        if isinstance(nstep, (bool, np.bool_)) or not isinstance(
+            nstep, (int, np.integer)
+        ):
+            msg = (
+                "nstep must be a positive integer"
+                if min_steps >= 1
+                else "nstep must be an integer"
+            )
+            raise ValueError(msg)
+        resolved = int(nstep)
+        if resolved < min_steps:
+            if min_steps == 1:
+                raise ValueError(f"nstep must be a positive integer, got {resolved}")
+            raise ValueError(f"nstep must be >= {min_steps}, got {resolved}")
+        return resolved
+    if simulation_length is not None:
+        if isinstance(simulation_length, (bool, np.bool_)):
+            raise ValueError("simulation_length must be a finite positive number")
+        try:
+            sim_len = float(simulation_length)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"simulation_length must be numeric, got {simulation_length!r}"
+            ) from exc
+        if not np.isfinite(sim_len) or (
+            sim_len <= 0.0 if min_steps >= 1 else sim_len < 0.0
+        ):
+            cmp_str = "> 0" if min_steps >= 1 else ">= 0"
+            raise ValueError(
+                f"simulation_length must be finite and {cmp_str}, got {sim_len}"
+            )
+        dt_val = float(dt0() if callable(dt0) else dt0)
+        if not np.isfinite(dt_val) or dt_val <= 0.0:
+            raise ValueError(
+                f"dt0 must be positive to resolve simulation_length, got {dt_val}"
+            )
+        return int(math.ceil(sim_len / dt_val))
+    if default_nstep is not None:
+        return int(default_nstep)
+    raise ValueError("Specify one of nstep, n_steps, or simulation_length.")
 
 
 
@@ -1414,20 +1516,64 @@ def _resolve_named_params(network_set, params):
 
     for dim_idx, (key, _values) in enumerate(params.items()):
         resolved = False
-        parts = key.split(".")
+        eff_key = str(key)
+        parts = eff_key.split(".")
 
-        # Stimulus scale: "{subnet}.stim.{idx}.scale" or "{subnet}.stim.scale"
+        # Stimulus scale: "{subnet}.stim.{idx}.scale", "{subnet}.stim.scale",
+        # or 1-subnet aliases "stimulus.scale", "stim.scale", "stim.{idx}.scale"
+        if (
+            parts[-1] == "scale"
+            and (
+                (len(parts) == 2 and parts[0] in ("stim", "stimulus") and parts[0] not in subnet_by_name)
+                or (len(parts) == 3 and parts[0] in ("stim", "stimulus") and parts[0] not in subnet_by_name)
+            )
+        ):
+            if len(subnets) != 1:
+                raise ValueError(
+                    f"Ambiguous stimulus sweep parameter '{eff_key}' on multi-subnet network; "
+                    "use '<subnet>.stim.<idx>.scale'."
+                )
+            sn0 = subnets[0]
+            n_stims = len(getattr(sn0, "stimuli", None) or ())
+            if len(parts) == 3:
+                try:
+                    stim_idx = int(parts[1])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid stimulus index in sweep parameter '{eff_key}'."
+                    ) from exc
+                if stim_idx < 0 or stim_idx >= n_stims:
+                    raise ValueError(
+                        f"Stimulus index {stim_idx} out of range for subnet '{sn0.name}' "
+                        f"(has {n_stims} stimuli)."
+                    )
+            else:
+                if n_stims == 0:
+                    raise ValueError(
+                        f"Subnet '{sn0.name}' has no stimuli for sweep parameter '{eff_key}'."
+                    )
+                if n_stims != 1:
+                    raise ValueError(
+                        f"Ambiguous stimulus sweep parameter '{eff_key}' on subnet '{sn0.name}' "
+                        f"with {n_stims} stimuli; specify '{sn0.name}.stim.<idx>.scale'."
+                    )
+                stim_idx = 0
+            sweep_descriptor.append({
+                "type": "stim_scale", "subnet": sn0.name, "stim_idx": stim_idx,
+            })
+            continue
+
         if (
             len(parts) == 4
             and parts[0] in subnet_by_name
-            and parts[1] == "stim"
+            and parts[1] in ("stim", "stimulus")
             and parts[3] == "scale"
         ):
             try:
                 stim_idx = int(parts[2])
             except ValueError as exc:
                 raise ValueError(
-                    f"Invalid stimulus index in sweep parameter '{key}'."
+                    f"Invalid stimulus index in sweep parameter '{eff_key}'."
                 ) from exc
             n_stims = len(getattr(subnet_by_name[parts[0]], "stimuli", None) or ())
             if stim_idx < 0 or stim_idx >= n_stims:
@@ -1442,44 +1588,148 @@ def _resolve_named_params(network_set, params):
         if (
             len(parts) == 3
             and parts[0] in subnet_by_name
-            and parts[1] == "stim"
+            and parts[1] in ("stim", "stimulus")
             and parts[2] == "scale"
         ):
             n_stims = len(getattr(subnet_by_name[parts[0]], "stimuli", None) or ())
             if n_stims == 0:
                 raise ValueError(
-                    f"Subnet '{parts[0]}' has no stimuli for sweep parameter '{key}'."
+                    f"Subnet '{parts[0]}' has no stimuli for sweep parameter '{eff_key}'."
+                )
+            if n_stims != 1:
+                raise ValueError(
+                    f"Ambiguous stimulus sweep parameter '{eff_key}' on subnet '{parts[0]}' "
+                    f"with {n_stims} stimuli; specify '{parts[0]}.stim.<idx>.scale'."
                 )
             sweep_descriptor.append({
                 "type": "stim_scale", "subnet": parts[0], "stim_idx": 0,
             })
             continue
 
+        # Try conduction velocity shortcut ('cv' / 'conduction_speed'):
+        # apply uniformly to all delayed projections except those with explicit '<proj>.cv'
+        # overrides (with a warning when > 1 delayed projection or explicit overrides exist).
+        if eff_key in ("cv", "conduction_speed"):
+            if "cv" in params and "conduction_speed" in params:
+                raise ValueError(
+                    "Specify at most one of bare 'cv' or 'conduction_speed' in sweep parameters."
+                )
+
+            def _has_nonzero_len(proj_obj) -> bool:
+                lengths = getattr(proj_obj, "lengths", None)
+                w = getattr(proj_obj, "weights", None)
+                if lengths is None:
+                    return False
+                nnz = getattr(lengths, "nnz", None)
+                if nnz is not None:
+                    return bool(nnz > 0 and getattr(w, "nnz", 1) > 0 and np.any(lengths.data != 0))
+                arr_l = np.asarray(lengths)
+                return bool(arr_l.size > 0 and np.any(arr_l != 0))
+
+            delayed_entries = [e for e in registry if _has_nonzero_len(e["proj"])]
+            if not delayed_entries:
+                raise ValueError(
+                    f"Cannot sweep {eff_key!r}: network has no projections with non-zero tract lengths."
+                )
+            explicit_canon = set()
+            for raw_k in params.keys():
+                ks = str(raw_k)
+                if "." in ks:
+                    pk, attr_k = ks.rsplit(".", 1)
+                    if attr_k == "cv":
+                        if pk == "coupling" and "coupling" not in subnet_by_name and len(registry) == 1:
+                            explicit_canon.add(registry[0]["canonical"])
+                        else:
+                            ent_e = _lookup_projection_entry(registry, pk)
+                            if ent_e is not None:
+                                explicit_canon.add(ent_e["canonical"])
+            target_entries = [e for e in delayed_entries if e["canonical"] not in explicit_canon]
+            if not target_entries:
+                raise ValueError(
+                    f"Bare sweep parameter {eff_key!r} has no remaining delayed projections: "
+                    f"explicit '<proj>.cv' already covers {sorted(explicit_canon)}."
+                )
+            if len(delayed_entries) > 1 or explicit_canon:
+                import warnings
+                t_names = [e["canonical"] for e in target_entries]
+                msg = (
+                    f"Bare {eff_key!r} sets conduction velocity uniformly on delayed projections "
+                    f"{t_names}; specify '<proj>.cv' for per-projection speeds."
+                )
+                if explicit_canon:
+                    msg += f" Explicit '.cv' overrides take precedence for {sorted(explicit_canon)}."
+                warnings.warn(msg, UserWarning, stacklevel=2)
+            sweep_descriptor.append({
+                "type": "proj_cv",
+                "projection": target_entries[0]["canonical"],
+                "projections": [e["canonical"] for e in target_entries],
+            })
+            continue
+
         # Try alias first ('coupling_scale', 'scale', etc.)
-        if key in _NAMED_PARAM_ALIASES:
-            alias = _NAMED_PARAM_ALIASES[key]
-            for entry in reg_inter_first:
-                proj = entry["proj"]
-                cfun = proj.cfun
+        if eff_key in _NAMED_PARAM_ALIASES:
+            alias = _NAMED_PARAM_ALIASES[eff_key]
+            attr = alias["attr"]
+            inter_cfun = []
+            intra_cfun = []
+            for entry in registry:
+                cfun = getattr(entry["proj"], "cfun", None)
                 if cfun is None:
                     continue
-                cfun_cls = type(cfun).__name__
-                attr = alias["attr"]
-                if (cfun_cls, attr) in _CFUN_ATTR_TO_IDX:
-                    sweep_descriptor.append({
-                        "type": "cfun", "projection": entry["canonical"],
-                        "param_idx": _CFUN_ATTR_TO_IDX[(cfun_cls, attr)],
-                    })
-                    resolved = True
-                    break
-            if resolved:
+                if (type(cfun).__name__, attr) in _CFUN_ATTR_TO_IDX:
+                    (inter_cfun if entry["is_inter"] else intra_cfun).append(
+                        (entry, _CFUN_ATTR_TO_IDX[(type(cfun).__name__, attr)])
+                    )
+            matches = inter_cfun if inter_cfun else intra_cfun
+            if len(matches) == 1:
+                entry, pidx = matches[0]
+                sweep_descriptor.append({
+                    "type": "cfun", "projection": entry["canonical"],
+                    "param_idx": pidx,
+                })
                 continue
+            if len(matches) > 1:
+                cands = [f"{e['canonical']}.{attr}" for e, _ in matches]
+                raise ValueError(
+                    f"Ambiguous coupling alias {eff_key!r} across projections {cands}; "
+                    f"specify '<proj>.{attr}' explicitly."
+                )
 
-        # Projection scale or cfun attr: try "{proj}.scale" / "{proj}.{attr}"
+        # Expand 1-subnet 'model.<param>' and 1-projection 'coupling.<attr>' when unambiguous
+        if "." in eff_key:
+            head_k, tail_k = eff_key.split(".", 1)
+            if (
+                head_k == "model"
+                and "model" not in subnet_by_name
+                and _lookup_projection_entry(registry, "model") is None
+            ):
+                if len(subnets) != 1:
+                    raise ValueError(
+                        f"Ambiguous sweep parameter {eff_key!r} on multi-subnet network; "
+                        "use '<subnet>.<param>'."
+                    )
+                eff_key = f"{subnets[0].name}.{tail_k}"
+            elif (
+                head_k == "coupling"
+                and "coupling" not in subnet_by_name
+                and _lookup_projection_entry(registry, "coupling") is None
+            ):
+                if len(registry) == 0:
+                    raise ValueError(
+                        f"Cannot sweep {eff_key!r}: network has no projections."
+                    )
+                if len(registry) != 1:
+                    raise ValueError(
+                        f"Ambiguous sweep parameter {eff_key!r} across projections "
+                        f"{[e['canonical'] for e in registry]}; use '<proj>.{tail_k}'."
+                    )
+                eff_key = f"{registry[0]['canonical']}.{tail_k}"
+
+        # Projection scale, cv, or cfun attr: try "{proj}.scale" / "{proj}.cv" / "{proj}.{attr}"
         # before model params so "ctx.intra.b" or "ctx.intra.scale" resolves
         # to the projection rather than treating "intra.*" as a model param.
-        if "." in key:
-            proj_name, attr = key.rsplit(".", 1)
+        if "." in eff_key:
+            proj_name, attr = eff_key.rsplit(".", 1)
             entry = _lookup_projection_entry(registry, proj_name)
             if entry is not None:
                 proj = entry["proj"]
@@ -1487,6 +1737,23 @@ def _resolve_named_params(network_set, params):
                 if attr == "scale":
                     sweep_descriptor.append({
                         "type": "proj_scale", "projection": actual,
+                    })
+                    resolved = True
+                elif attr == "cv":
+                    lengths = getattr(proj, "lengths", None)
+                    has_nz = (
+                        lengths is not None
+                        and (
+                            (hasattr(lengths, "data") and getattr(lengths, "nnz", 0) > 0 and np.any(lengths.data != 0))
+                            or (not hasattr(lengths, "data") and np.asarray(lengths).size > 0 and np.any(np.asarray(lengths) != 0))
+                        )
+                    )
+                    if not has_nz:
+                        raise ValueError(
+                            f"Cannot sweep {eff_key!r}: projection has empty or all-zero lengths."
+                        )
+                    sweep_descriptor.append({
+                        "type": "proj_cv", "projection": actual,
                     })
                     resolved = True
                 elif proj.cfun is not None:
@@ -1502,8 +1769,8 @@ def _resolve_named_params(network_set, params):
 
         # Model param: "subnet.param" (never misclassify dotted sub-paths such
         # as "subnet.stim.bad.scale" as a model parameter).
-        if "." in key:
-            sname, param = key.split(".", 1)
+        if "." in eff_key:
+            sname, param = eff_key.split(".", 1)
             if sname in subnet_by_name and "." not in param:
                 sweep_descriptor.append({"type": "model", "subnet": sname, "param": param})
                 continue

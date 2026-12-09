@@ -31,9 +31,17 @@ import os
 import platform
 import sys
 
+from typing import Optional
+
 import numpy as np
 
-from tvb.simulator.backend.mosaic_common import SweepResult
+from tvb.simulator.backend.mosaic_common import (
+    SweepResult,
+    _is_classic_simulator,
+    _is_mosaic_simulator,
+    _resolve_sweep_steps,
+    _validate_multi_dt,
+)
 from .backend import CppBackend
 
 __all__ = ["sweep", "available_sweep_params", "default_width", "SweepResult"]
@@ -60,7 +68,14 @@ def default_width(n_sweeps: int, ns: "NetworkSet" = None) -> int:
     else:
         w = 8
     if ns is not None:
-        nodes = sum(int(getattr(sn, "nnodes", 0)) for sn in ns.subnets)
+        if _is_classic_simulator(ns):
+            nodes = int(
+                getattr(ns, "number_of_nodes", 0)
+                or getattr(getattr(ns, "connectivity", None), "number_of_regions", 0)
+            )
+        else:
+            target = ns.nets if _is_mosaic_simulator(ns) else ns
+            nodes = sum(int(getattr(sn, "nnodes", 0)) for sn in target.subnets)
         if nodes * w > 100_000:
             return 1
     return w
@@ -69,19 +84,31 @@ def default_width(n_sweeps: int, ns: "NetworkSet" = None) -> int:
 def available_sweep_params(ns: "NetworkSet"):
     """List valid swept-parameter keys for *ns*.
 
-    Delegates to :meth:`NetworkSet.available_sweep_params`.
+    Accepts a :class:`~tvb.simulator.mosaic.NetworkSet` or a
+    :class:`~tvb.simulator.mosaic.Simulator` (unwrapping ``sim.nets``).
+    For classic :class:`tvb.simulator.simulator.Simulator`, use
+    :func:`tvb.simulator.fit.available_fit_params` or :func:`run_ir_sweep`.
     """
+    if _is_classic_simulator(ns):
+        raise TypeError(
+            "available_sweep_params() supports mosaic NetworkSet and mosaic.Simulator. "
+            "For a classic tvb.simulator.Simulator, use "
+            "tvb.simulator.fit.available_fit_params(sim) or "
+            "tvb.simulator.backend.cpp.ir_adapters.run_ir_sweep(sim, ...)."
+        )
+    if _is_mosaic_simulator(ns):
+        return ns.nets.available_sweep_params()
     return ns.available_sweep_params()
 
 
 def sweep(
     network_set,
-    nstep: int = 100,
+    nstep: Optional[int] = None,
     *,
     progress: bool = False,
     width=None,
     workers: int = None,
-    monitor: str = "tavg",
+    monitor: Optional[str] = None,
     monitor_period: int = 1,
     bold_period: float = None,
     chunk_size: int = None,
@@ -95,6 +122,8 @@ def sweep(
     noise_seeds=None,
     shared_noise: bool = False,
     retain_traces: bool = True,
+    n_steps: Optional[int] = None,
+    simulation_length: Optional[float] = None,
     **sweeps,
 ) -> SweepResult:
     """Run a multithreaded SIMD parameter sweep on *network_set*.
@@ -114,7 +143,9 @@ def sweep(
         Parallel lane-group threads; defaults to half the CPU count (1 on
         Emscripten).
     monitor : str
-        Monitor mode forwarded to :meth:`CppBackend.sweep`.
+        Monitor mode forwarded to :meth:`CppBackend.sweep` (defaults to
+        ``'tavg'`` for ``NetworkSet``, or inherits configured monitors when
+        passed a ``mosaic.Simulator`` with attached monitors).
     monitor_period : int
         Sampling period in steps for temporal-average monitors.
     bold_period : float, optional
@@ -142,7 +173,8 @@ def sweep(
         ``bw_local``. BW is fractional BOLD change, not HRF ``monitor='bold'``.
     rng_mode : {"numpy", "philox"}, optional
         Stochastic RNG mode forwarded when supported by
-        :meth:`CppBackend.sweep`. Defaults to the backend's sweep default.
+        :meth:`CppBackend.sweep`. Defaults to the backend's sweep default
+        (or ``msim.rng_mode`` for a ``mosaic.Simulator``).
     seed : int, optional
         Base random seed for stochastic sweeps.
     shared_noise : bool, default=False
@@ -159,6 +191,38 @@ def sweep(
         default. With ``grid=True`` lengths may differ; each must be nonempty
         and one-dimensional.
     """
+    if _is_classic_simulator(network_set):
+        raise TypeError(
+            "nb.sweep() targets mosaic NetworkSet and mosaic.Simulator (step/master-clock "
+            "sweep sugar). For a classic tvb.simulator.Simulator, use "
+            "tvb.simulator.backend.cpp.ir_adapters.run_ir_sweep(sim, ...) or "
+            "tvb.simulator.fit.FitProblem(sim, ...)."
+        )
+    msim_src = None
+    eff_rng_mode = rng_mode
+    if _is_mosaic_simulator(network_set):
+        msim_src = network_set
+        if not getattr(msim_src, "_configured", False):
+            msim_src.configure()
+        network_set = msim_src.nets
+        if (
+            nstep is None
+            and n_steps is None
+            and simulation_length is None
+            and getattr(msim_src, "simulation_length", None) is not None
+            and float(msim_src.simulation_length) > 0.0
+        ):
+            simulation_length = float(msim_src.simulation_length)
+        if eff_rng_mode is None:
+            eff_rng_mode = str(getattr(msim_src, "rng_mode", "philox"))
+    eff_nstep = _resolve_sweep_steps(
+        lambda: _validate_multi_dt(network_set),
+        nstep=nstep,
+        n_steps=n_steps,
+        simulation_length=simulation_length,
+        default_nstep=100,
+        min_steps=1,
+    )
     params = {name: np.asarray(vals, dtype=np.float32) for name, vals in sweeps.items()}
     if not params:
         raise ValueError("sweep() needs at least one swept parameter, e.g. "
@@ -180,17 +244,69 @@ def sweep(
     width = int(width)
     if workers is None:
         workers = _default_workers()
-    if rng_mode is not None and rng_mode not in ("numpy", "philox"):
+    if eff_rng_mode is not None and eff_rng_mode not in ("numpy", "philox"):
         raise ValueError(
-            f"rng_mode must be 'numpy' or 'philox', got {rng_mode!r}"
+            f"rng_mode must be 'numpy' or 'philox', got {eff_rng_mode!r}"
         )
 
+    use_msim_monitors = (
+        msim_src is not None
+        and monitor is None
+        and bold_period is None
+        and bw is None
+        and chunk_size is None
+        and (bool(msim_src.monitors) or any(getattr(sn, "monitors", None) for sn in msim_src.nets.subnets))
+    )
+    if use_msim_monitors:
+        from . import ir_adapters as _ir_adapters
+
+        try:
+            return _ir_adapters.run_ir_sweep_result(
+                msim_src,
+                eff_nstep,
+                params,
+                initial_states=initial_states,
+                width=width,
+                n_workers=workers,
+                retain_traces=bool(retain_traces),
+                features=features,
+                shared_noise=bool(shared_noise),
+                seed=seed,
+                row_seeds=noise_seeds,
+                rng_mode=eff_rng_mode,
+                node_indices=node_indices,
+                progress=progress,
+            )
+        except ValueError as e:
+            err_l = str(e).lower()
+            if network_set is not None and any(
+                tok in err_l
+                for tok in (
+                    "cannot resolve sweep parameter",
+                    "unknown coupling parameter",
+                    "unknown parameter",
+                    "not in compiled parameter table",
+                    "not found",
+                )
+            ):
+                opts = available_sweep_params(network_set)
+                msg = (
+                    f"{e}\nTry one of: coupling {opts['coupling']}; "
+                    f"model {opts['model'][:12]}...; "
+                    f"projection attrs e.g. {opts['projection'][:6]}"
+                )
+                if opts.get("stimulus"):
+                    msg += f"; stimulus {opts['stimulus'][:6]}"
+                raise ValueError(msg) from e
+            raise
+
+    eff_monitor = "tavg" if monitor is None else monitor
     sweep_kwargs = dict(
-        nstep=nstep,
+        nstep=eff_nstep,
         progress=progress,
         width=width,
         n_workers=workers,
-        monitor=monitor,
+        monitor=eff_monitor,
         monitor_period=monitor_period,
         bold_period=bold_period,
         chunk_size=chunk_size,
@@ -204,8 +320,8 @@ def sweep(
         sweep_kwargs["bw"] = bw
     if features is not None:
         sweep_kwargs["features"] = features
-    if rng_mode is not None:
-        sweep_kwargs["rng_mode"] = rng_mode
+    if eff_rng_mode is not None:
+        sweep_kwargs["rng_mode"] = eff_rng_mode
     if seed is not None:
         sweep_kwargs["seed"] = int(seed)
     if noise_seeds is not None:
@@ -216,9 +332,16 @@ def sweep(
             network_set, params, **sweep_kwargs,
         )
     except ValueError as e:
+        err_l = str(e).lower()
         if network_set is not None and any(
-            tok in str(e).lower()
-            for tok in ("resolve", "unknown", "parameter", "not found")
+            tok in err_l
+            for tok in (
+                "cannot resolve sweep parameter",
+                "unknown coupling parameter",
+                "unknown parameter",
+                "not in compiled parameter table",
+                "not found",
+            )
         ):
             opts = available_sweep_params(network_set)
             msg = (

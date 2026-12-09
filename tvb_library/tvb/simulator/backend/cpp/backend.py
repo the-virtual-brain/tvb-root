@@ -3985,10 +3985,11 @@ class CppBackend:
                 continue
             parts = key.split(".")
             if (
-                len(parts) in (3, 4)
-                and parts[0] in subnet_by_name
-                and parts[1] == "stim"
-                and parts[-1] == "scale"
+                parts[-1] == "scale"
+                and (
+                    (len(parts) in (2, 3) and parts[0] in ("stim", "stimulus") and parts[0] not in subnet_by_name)
+                    or (len(parts) in (3, 4) and parts[0] in subnet_by_name and parts[1] in ("stim", "stimulus"))
+                )
             ):
                 continue
             proj_key, _attr = key.rsplit(".", 1)
@@ -3996,7 +3997,20 @@ class CppBackend:
                 a.endswith("." + proj_key) for a in proj_aliases
             ):
                 continue
+            if proj_key == "coupling" and "coupling" not in subnet_by_name:
+                continue
             sname, raw_param = key.split(".", 1)
+            if (
+                sname == "model"
+                and "model" not in subnet_by_name
+                and "model" not in proj_aliases
+                and len(subnets) == 1
+                and "." not in raw_param
+            ):
+                cls._check_structural_model_param(
+                    getattr(subnets[0], "model", None), raw_param, key
+                )
+                continue
             if sname in subnet_by_name and "." not in raw_param:
                 cls._check_structural_model_param(
                     getattr(subnet_by_name[sname], "model", None), raw_param, key
@@ -4115,14 +4129,14 @@ class CppBackend:
     def sweep_ir(
         self,
         network_set,
-        nstep: int,
-        param_grid,
+        nstep: Optional[int] = None,
+        param_grid=None,
         **kwargs,
     ):
         """Execute a parameter sweep on *network_set* via the Layer 4 IR sweep runner."""
         from . import ir_adapters as _ir_adapters
 
-        return _ir_adapters.run_ir_sweep(network_set, int(nstep), param_grid, **kwargs)
+        return _ir_adapters.run_ir_sweep(network_set, nstep, param_grid, **kwargs)
 
     # ------------------------------------------------------------------
     # sweeps: multithreaded SIMD batches (lanes = sweep members)
@@ -4401,7 +4415,7 @@ class CppBackend:
         self,
         network_set,
         params,
-        nstep: int = 100,
+        nstep: Optional[int] = None,
         *,
         backend: str = "cpp",
         n_workers: int = None,
@@ -4420,6 +4434,8 @@ class CppBackend:
         seed: Optional[int] = None,
         bw: Optional[dict] = None,
         retain_traces: bool = True,
+        n_steps: Optional[int] = None,
+        simulation_length: Optional[float] = None,
     ) -> "SweepResult":
         """Run a parameter sweep as multithreaded SIMD batches.
 
@@ -4441,6 +4457,43 @@ class CppBackend:
         with ``sweep_values`` and padded SIMD lanes are omitted.
         """
         from . import notebook as _nb_sugar
+        from tvb.simulator.backend.mosaic_common import (
+            _is_classic_simulator,
+            _is_mosaic_simulator,
+            _resolve_sweep_steps,
+            _validate_multi_dt,
+        )
+
+        if _is_classic_simulator(network_set):
+            raise TypeError(
+                "CppBackend.sweep() supports mosaic NetworkSet and mosaic.Simulator. "
+                "For a classic tvb.simulator.Simulator, use "
+                "tvb.simulator.backend.cpp.ir_adapters.run_ir_sweep(sim, ...) or "
+                "tvb.simulator.fit.FitProblem(sim, ...)."
+            )
+        if _is_mosaic_simulator(network_set):
+            msim = network_set
+            if not getattr(msim, "_configured", False):
+                msim.configure()
+            network_set = msim.nets
+            if (
+                nstep is None
+                and n_steps is None
+                and simulation_length is None
+                and getattr(msim, "simulation_length", None) is not None
+                and float(msim.simulation_length) > 0.0
+            ):
+                simulation_length = float(msim.simulation_length)
+            if rng_mode is None:
+                rng_mode = str(getattr(msim, "rng_mode", "philox"))
+        nstep = _resolve_sweep_steps(
+            lambda: _validate_multi_dt(network_set),
+            nstep=nstep,
+            n_steps=n_steps,
+            simulation_length=simulation_length,
+            default_nstep=100,
+            min_steps=1,
+        )
 
         if backend is not None and backend not in ("cpp", "auto"):
             raise ValueError(
@@ -4657,6 +4710,20 @@ class CppBackend:
                 if entry is None:
                     raise ValueError(f"Projection '{pname}' not found in sweep")
                 target_key = f"{entry['canonical']}.scale"
+            elif dtype == "proj_cv":
+                proj_names = list(desc.get("projections") or [desc["projection"]])
+                for pname in proj_names:
+                    pname = str(pname)
+                    entry = _lookup_projection_entry(proj_registry, pname)
+                    if entry is None:
+                        raise ValueError(f"Projection '{pname}' not found in sweep")
+                    tk = f"{entry['canonical']}.cv"
+                    if tk in param_grid:
+                        raise ValueError(
+                            f"Duplicate sweep target {tk!r} in sweep_descriptor."
+                        )
+                    param_grid[tk] = vals_col
+                continue
             elif dtype == "stim_scale":
                 sname = str(desc["subnet"])
                 stim_idx = int(desc.get("stim_idx", 0))
