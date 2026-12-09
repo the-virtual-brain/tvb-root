@@ -500,6 +500,13 @@ function mosaicSubmitTo(currentForm, url) {
                 return;
             }
 
+            // the step was accepted, so field errors left from an earlier refused submit no longer apply
+            _mosaicStepForms(currentForm).forEach(function (stepForm) {
+                stepForm.querySelectorAll("dd > p.errorMessage").forEach(function (message) {
+                    message.textContent = "";
+                });
+            });
+
             _lockMosaicForm(currentForm);
             _appendMosaicFragment(fragment);
 
