@@ -2315,6 +2315,23 @@ class CompiledCppSim:
             "subnet_voi_terms": [list(v) for v in self._voi_term_names],
         }
 
+    @staticmethod
+    def _pack_run_return(
+        outputs,
+        snap,
+        subnet_results,
+        return_snapshot: bool,
+        has_subnet_monitors: bool,
+    ):
+        if not return_snapshot and not has_subnet_monitors:
+            return outputs
+        parts = [outputs]
+        if return_snapshot:
+            parts.append(snap)
+        if has_subnet_monitors:
+            parts.append(subnet_results)
+        return tuple(parts)
+
     def run(
         self,
         nstep: int,
@@ -2648,9 +2665,9 @@ class CompiledCppSim:
         )
 
         if not return_snapshot:
-            if subnet_monitors is not None:
-                return outputs, subnet_results
-            return outputs
+            return self._pack_run_return(
+                outputs, None, subnet_results, False, subnet_monitors is not None
+            )
 
         ckpt = runner.snapshot()
         snap = {
@@ -2678,9 +2695,9 @@ class CompiledCppSim:
                 for sn in self._network_set.subnets
                 if isinstance(sn.scheme, (HeunStochastic, EulerStochastic))
             ]
-        if subnet_monitors is not None:
-            return outputs, snap, subnet_results
-        return outputs, snap
+        return self._pack_run_return(
+            outputs, snap, subnet_results, True, subnet_monitors is not None
+        )
 
     @staticmethod
     def _validate_uint64_seed(val, name: str = "seed") -> int:
@@ -2947,9 +2964,9 @@ class CompiledCppSim:
                 x_start_list=[[per_lane_ics[l][si] for l in range(W)] for si in range(n_sn)],
                 is_wide=True,
             )
-            if subnet_monitors is not None:
-                return outputs, subnet_results
-            return outputs
+            return self._pack_run_return(
+                outputs, None, subnet_results, False, subnet_monitors is not None
+            )
 
         # Snapshot / resume / live-MT / progress path for width > 1 via per-lane IrRunners
         from . import ir_adapters as _ir_adapters
@@ -3169,9 +3186,9 @@ class CompiledCppSim:
             is_wide=True,
         )
         if not return_snapshot:
-            if subnet_monitors is not None:
-                return outputs, subnet_results
-            return outputs
+            return self._pack_run_return(
+                outputs, None, subnet_results, False, subnet_monitors is not None
+            )
 
         ckpts = [r.snapshot() for r in runners]
         ckpt_bytes = [bytes(ck.to_bytes()) for ck in ckpts]
@@ -3203,9 +3220,9 @@ class CompiledCppSim:
         }
         if plan_info["checked_proj_key"] and plan_info["checked_proj_identities"]:
             snap[plan_info["checked_proj_key"]] = dict(plan_info["checked_proj_identities"])
-        if subnet_monitors is not None:
-            return outputs, snap, subnet_results
-        return outputs, snap
+        return self._pack_run_return(
+            outputs, snap, subnet_results, True, subnet_monitors is not None
+        )
 
     def resume(
         self,

@@ -36,12 +36,12 @@
     {% endif %}
 
     {% if renderer.include_previous_button %}
-        <button name="previous" type="button" class="btn btn-primary" tabindex="1"
+        <button name="previous" type="button" class="btn btn-primary"
                 onclick="mosaicPreviousStep(this.parentElement, '{{ renderer.previous_form_action_url }}')">{{ renderer.previous_button_label }}
         </button>
     {% endif %}
 
-    <button name="next" type="button" class="btn btn-primary btn-next" tabindex="1"
+    <button name="next" type="button" class="btn btn-primary btn-next"
             onclick="mosaicSubmit(this.parentElement)"
             {% if not renderer.next_button_enabled %}
                 disabled="disabled"

@@ -419,7 +419,7 @@ def make_jax_model_dfun(
                 np.ascontiguousarray(res["J_c"], dtype=np_dt),
                 np.ascontiguousarray(res["J_p"], dtype=np_dt),
             )
-            if with_lc:
+            if with_lc and lc_np is not None:
                 j_lc = res.get("J_lc")
                 if j_lc is None:
                     j_lc = np.zeros(

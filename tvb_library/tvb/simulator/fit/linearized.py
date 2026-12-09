@@ -123,12 +123,12 @@ class LinearizedMoments:
                     for s_col in range(n_svar):
                         A[r * n_nodes + j, s_col * n_nodes + j] += float(Jx[j, 0, r, s_col])
                     jc_val = float(Jc[j, 0, r, 0]) * coupling_scale * coupling_a
-                    if jc_val != 0.0:
+                    if abs(jc_val) > 0.0:
                         for k in range(n_nodes):
                             A[r * n_nodes + j, cvar_idx_i * n_nodes + k] += jc_val * w_mat[j, k]
                     if Jlc is not None and lc_mat is not None:
                         jlc_val = float(Jlc[j, 0, r, 0])
-                        if jlc_val != 0.0:
+                        if abs(jlc_val) > 0.0:
                             for k in range(n_nodes):
                                 A[r * n_nodes + j, cvar_idx_i * n_nodes + k] += jlc_val * lc_mat[j, k]
 
@@ -220,12 +220,12 @@ class LinearizedMoments:
                 for sc in range(n_svar):
                     A0[r * n_nodes + j, sc * n_nodes + j] = float(Jx[j, 0, r, sc])
                 jc_val = float(Jc[j, 0, r, 0]) * coupling_scale * coupling_a
-                if jc_val != 0.0:
+                if abs(jc_val) > 0.0:
                     for k in range(n_nodes):
                         Ac[r * n_nodes + j, cvar_idx_i * n_nodes + k] += jc_val * w_mat[j, k]
                 if Jlc is not None and lc_mat is not None:
                     jlc_val = float(Jlc[j, 0, r, 0])
-                    if jlc_val != 0.0:
+                    if abs(jlc_val) > 0.0:
                         for k in range(n_nodes):
                             A0[r * n_nodes + j, cvar_idx_i * n_nodes + k] += jlc_val * lc_mat[j, k]
         return A0, Ac

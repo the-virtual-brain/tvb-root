@@ -190,7 +190,7 @@ var MOSAIC_SUBNETWORKS = (function () {
         }
         const selected = state.selected;
         board.querySelectorAll(".mosaic-region").forEach(function (region) {
-            const isSelected = selected.indexOf(parseInt(region.dataset.nodeIndex, 10)) !== -1;
+            const isSelected = selected.indexOf(Number.parseInt(region.dataset.nodeIndex, 10)) !== -1;
             region.classList.toggle("selected", isSelected);
         });
         // The Select all toggles are derived from the selection rather than kept as their own state,
@@ -200,7 +200,7 @@ var MOSAIC_SUBNETWORKS = (function () {
             if (toggle === null) {
                 return;
             }
-            const active = isFullySelected(state.subnetworks[parseInt(section.dataset.index, 10)]);
+            const active = isFullySelected(state.subnetworks[Number.parseInt(section.dataset.index, 10)]);
             toggle.classList.toggle("is-active", active);
             toggle.setAttribute("aria-pressed", active ? "true" : "false");
         });
@@ -303,7 +303,7 @@ var MOSAIC_SUBNETWORKS = (function () {
         if (region === null) {
             return;
         }
-        const nodeIndex = parseInt(region.dataset.nodeIndex, 10);
+        const nodeIndex = Number.parseInt(region.dataset.nodeIndex, 10);
         if (state.selected.indexOf(nodeIndex) === -1) {
             setSelection([nodeIndex]);
             state.anchor = nodeIndex;
@@ -337,7 +337,7 @@ var MOSAIC_SUBNETWORKS = (function () {
             return;
         }
         event.preventDefault();
-        moveSelectedTo(parseInt(section.dataset.index, 10));
+        moveSelectedTo(Number.parseInt(section.dataset.index, 10));
     }
 
     // ------------------------------------------------------------------ server calls
@@ -452,7 +452,7 @@ var MOSAIC_SUBNETWORKS = (function () {
             board.addEventListener("click", function (event) {
                 const region = event.target.closest(".mosaic-region");
                 if (region !== null) {
-                    onRegionClick(event, parseInt(region.dataset.nodeIndex, 10));
+                    onRegionClick(event, Number.parseInt(region.dataset.nodeIndex, 10));
                 }
             });
             board.addEventListener("dragstart", onDragStart);
