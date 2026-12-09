@@ -1645,3 +1645,25 @@ def test_fresh_review_regressions():
     ).configure()
     with pytest.raises(NotImplementedError, match="not supported"):
         run_ir_sweep(sim_hk, {"model.a": [-0.5, -0.4]}, width=1)
+
+    # 8. sys.float_info.max / inf conduction speed does not overflow float32 proj.cv to inf
+    for huge_speed in (sys.float_info.max, np.inf):
+        conn_huge = connectivity.Connectivity(
+            weights=np.array([[0.0, 0.2], [0.2, 0.0]]),
+            tract_lengths=np.array([[0.0, 15.0], [15.0, 0.0]]),
+            region_labels=np.array(["r0", "r1"]),
+            centres=np.zeros((2, 3)),
+            speed=np.array([huge_speed]),
+        )
+        conn_huge.configure()
+        sim_huge = classic_sim.Simulator(
+            model=sim_models.Generic2dOscillator(),
+            connectivity=conn_huge,
+            conduction_speed=float(huge_speed),
+            coupling=sim_coupling.Linear(a=np.array([0.2])),
+            integrator=integrators.HeunDeterministic(dt=0.5),
+            monitors=(monitors.TemporalAverage(period=1.0),),
+            backend="cpp",
+        ).configure()
+        chunks = [c for c in sim_huge(simulation_length=5.0) if c is not None]
+        assert len(chunks) == 5

@@ -2514,8 +2514,8 @@ def lower_classic_simulator(
         sp_raw = getattr(conn_obj, "speed", None) if conn_obj is not None else None
         if sp_raw is not None:
             sp_val = float(np.asarray(sp_raw).ravel()[0])
-            if np.isfinite(sp_val) and sp_val > 0.0:
-                cv_val = sp_val
+            if np.isfinite(sp_val) and 0.0 < sp_val <= _F32_MAX:
+                cv_val = float(np.float32(sp_val))
 
     channels: List[ir.ChannelSpec] = []
     if coupling_kind == ir.CouplingKind.PreSigmoidalClassicDynamic:
@@ -2550,7 +2550,13 @@ def lower_classic_simulator(
     proj.indices = indices
     proj.indptr = indptr
     proj.idelays = idelays
-    if lengths_data.size == w_data.size and lengths_data.size > 0 and np.any(lengths_data != 0):
+    if (
+        lengths_data.size == w_data.size
+        and lengths_data.size > 0
+        and np.any(lengths_data != 0)
+        and np.all(np.isfinite(lengths_data))
+        and np.all(lengths_data >= 0.0)
+    ):
         proj.lengths = lengths_data
     proj.cv = float(cv_val)
     proj.channels = channels
@@ -5797,13 +5803,19 @@ def lower_mosaic_network(
                     np.asarray(p_lengths[w_coo.row, w_coo.col], dtype=np.float32).ravel(),
                     dtype=np.float32,
                 )
-            if lengths_vec is not None and lengths_vec.size > 0 and np.any(lengths_vec != 0):
+            if (
+                lengths_vec is not None
+                and lengths_vec.size > 0
+                and np.any(lengths_vec != 0)
+                and np.all(np.isfinite(lengths_vec))
+                and np.all(lengths_vec >= 0.0)
+            ):
                 pspec.lengths = lengths_vec
         p_cv = getattr(p, "cv", None)
         if p_cv is not None:
             cv_f = float(np.asarray(p_cv).ravel()[0])
-            if np.isfinite(cv_f) and cv_f > 0.0:
-                pspec.cv = cv_f
+            if np.isfinite(cv_f) and 0.0 < cv_f <= _F32_MAX:
+                pspec.cv = float(np.float32(cv_f))
         pspec.channels = channels
         pspec.coupling_kind = coupling_kind
         pspec.coupling_params = coupling_params
