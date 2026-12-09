@@ -5405,10 +5405,32 @@ def _normalize_sweep_feature_dict(
 
 
 _FS_DEPENDENT_FEATURES = frozenset(
-    {"auc_trapz", "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments", "stft_tokens"}
+    {
+        "auc_trapz",
+        "psd_raw",
+        "spectrum_stats",
+        "spectrum_auc",
+        "spectrum_moments",
+        "stft_tokens",
+        "welch_psd",
+        "spectral_centroid",
+        "soft_peak_freq",
+        "spectral_coherence",
+        "band_coherence",
+    }
 )
 _WELCH_FEATURES = frozenset(
-    {"psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments"}
+    {
+        "psd_raw",
+        "spectrum_stats",
+        "spectrum_auc",
+        "spectrum_moments",
+        "welch_psd",
+        "spectral_centroid",
+        "soft_peak_freq",
+        "spectral_coherence",
+        "band_coherence",
+    }
 )
 
 
@@ -6194,34 +6216,56 @@ def _lower_feature_params(
     if isinstance(feature_params, ir.FeatureParams):
         return feature_params
     if isinstance(feature_params, Mapping):
-        lo_raw = feature_params.get("lo", None)
-        hi_raw = feature_params.get("hi", None)
-        has_band = bool(
-            feature_params.get(
-                "has_band",
-                lo_raw is not None and hi_raw is not None,
-            )
+        from tvb.simulator.backend.feature_schema import (
+            DEFAULT_FCD_STEP_SAMPLES,
+            DEFAULT_FCD_WIN_SAMPLES,
+            DEFAULT_FC_SHRINKAGE,
+            DEFAULT_SOFT_PEAK_TEMP,
+            DEFAULT_WELCH_LOG,
+            DEFAULT_WELCH_NOVERLAP,
+            DEFAULT_WELCH_NPERSEG,
+            normalize_feature_options,
         )
-        sc_raw = feature_params.get("sc_tril", None)
-        roi_raw = feature_params.get("roi_indices", None)
-        sr_raw = feature_params.get("spatial_reduction", None)
+
+        opt = normalize_feature_options(feature_params)
+
+        def _opt(key: str, default):
+            val = opt.get(key)
+            return default if val is None else val
+
+        lo_raw = opt.get("lo", None)
+        hi_raw = opt.get("hi", None)
+        has_band_raw = opt.get("has_band", None)
+        has_band = bool(
+            (lo_raw is not None and hi_raw is not None)
+            if has_band_raw is None
+            else has_band_raw
+        )
+        sc_raw = opt.get("sc_tril", None)
+        roi_raw = opt.get("roi_indices", None)
+        sr_raw = opt.get("spatial_reduction", None)
         return ir.FeatureParams(
-            fs=float(feature_params.get("fs", 1.0)),
-            bins=int(feature_params.get("bins", 20)),
-            order=int(feature_params.get("order", 4)),
+            fs=float(_opt("fs", 1.0)),
+            bins=int(_opt("bins", 20)),
+            order=int(_opt("order", 4)),
             has_band=has_band,
             lo=0.0 if lo_raw is None else float(lo_raw),
             hi=0.0 if hi_raw is None else float(hi_raw),
-            burn_in_ms=float(feature_params.get("burn_in_ms", 0.0)),
-            windows_ms=feature_params.get("windows_ms", None),
-            peak_threshold=float(feature_params.get("peak_threshold", 0.0)),
-            peak_min_distance_ms=float(feature_params.get("peak_min_distance_ms", 10.0)),
+            burn_in_ms=float(_opt("burn_in_ms", 0.0)),
+            windows_ms=opt.get("windows_ms", None),
+            peak_threshold=float(_opt("peak_threshold", 0.0)),
+            peak_min_distance_ms=float(_opt("peak_min_distance_ms", 10.0)),
             sc_tril=sc_raw,
-            fcd_win_samples=int(feature_params.get("fcd_win_samples", 10)),
-            fcd_step_samples=int(feature_params.get("fcd_step_samples", 2)),
-            stft_win_samples=int(feature_params.get("stft_win_samples", 64)),
-            stft_hop_samples=int(feature_params.get("stft_hop_samples", 32)),
-            stft_f_max_hz=float(feature_params.get("stft_f_max_hz", 60.0)),
+            fcd_win_samples=int(_opt("fcd_win_samples", DEFAULT_FCD_WIN_SAMPLES)),
+            fcd_step_samples=int(_opt("fcd_step_samples", DEFAULT_FCD_STEP_SAMPLES)),
+            stft_win_samples=int(_opt("stft_win_samples", 64)),
+            stft_hop_samples=int(_opt("stft_hop_samples", 32)),
+            stft_f_max_hz=float(_opt("stft_f_max_hz", 60.0)),
+            fc_shrinkage=float(_opt("fc_shrinkage", DEFAULT_FC_SHRINKAGE)),
+            welch_nperseg=int(_opt("welch_nperseg", DEFAULT_WELCH_NPERSEG)),
+            welch_noverlap=int(_opt("welch_noverlap", DEFAULT_WELCH_NOVERLAP)),
+            welch_log=bool(_opt("welch_log", DEFAULT_WELCH_LOG)),
+            soft_peak_temp=float(_opt("soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP)),
             spatial_reduction=sr_raw,
             roi_indices=roi_raw,
         )
@@ -7614,39 +7658,88 @@ def run_ir_sweep(
     return runner.run()
 
 
+def _clone_feature_params_with_fs(
+    eff_fp: ir.FeatureParams,
+    fs: float,
+) -> ir.FeatureParams:
+    """Clone an ``ir.FeatureParams`` preserving all 23 fields while overriding ``fs``."""
+    return _lower_feature_params({
+        "fs": float(fs),
+        "bins": int(eff_fp.bins),
+        "order": int(eff_fp.order),
+        "has_band": bool(eff_fp.has_band),
+        "lo": float(eff_fp.lo),
+        "hi": float(eff_fp.hi),
+        "burn_in_ms": float(eff_fp.burn_in_ms),
+        "windows_ms": list(eff_fp.windows_ms),
+        "peak_threshold": float(eff_fp.peak_threshold),
+        "peak_min_distance_ms": float(eff_fp.peak_min_distance_ms),
+        "sc_tril": list(eff_fp.sc_tril),
+        "fcd_win_samples": int(eff_fp.fcd_win_samples),
+        "fcd_step_samples": int(eff_fp.fcd_step_samples),
+        "stft_win_samples": int(eff_fp.stft_win_samples),
+        "stft_hop_samples": int(eff_fp.stft_hop_samples),
+        "stft_f_max_hz": float(eff_fp.stft_f_max_hz),
+        "fc_shrinkage": float(eff_fp.fc_shrinkage),
+        "welch_nperseg": int(eff_fp.welch_nperseg),
+        "welch_noverlap": int(eff_fp.welch_noverlap),
+        "welch_log": bool(eff_fp.welch_log),
+        "soft_peak_temp": float(eff_fp.soft_peak_temp),
+        "spatial_reduction": eff_fp.spatial_reduction,
+        "roi_indices": list(eff_fp.roi_indices),
+    })
+
+
 def _recompute_banded_welch_from_trace(
     trace_5d: np.ndarray,
     welch_names: Sequence[str],
     fs: float,
     fp: ir.FeatureParams,
+    *,
+    times_ms: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
-    """Recompute Welch spectral features from a retained 5D trace with per-subnet *fs*."""
+    """Recompute spectral/coherence features from a retained 5D trace with per-subnet *fs*."""
     from tvb.simulator.backend.cpp import features as _feat_mod
 
     arr = np.asarray(trace_5d, dtype=np.float64)
-    n_sweep, n_emit, n_voi, n_space, n_modes = arr.shape
-    # compute_features expects time on axis 0: (n_emit, n_sweep, n_voi, n_space, n_modes)
-    ts_t = np.moveaxis(arr, 1, 0)
-    kw: Dict[str, object] = {"fs": float(fs), "order": int(fp.order), "bins": int(fp.bins)}
+    n_sweep = arr.shape[0]
+    kw: Dict[str, object] = {
+        "fs": float(fs),
+        "order": int(fp.order),
+        "bins": int(fp.bins),
+        "burn_in_ms": float(fp.burn_in_ms),
+        "windows_ms": list(fp.windows_ms),
+        "fc_shrinkage": float(fp.fc_shrinkage),
+        "welch_nperseg": int(fp.welch_nperseg),
+        "welch_noverlap": int(fp.welch_noverlap),
+        "welch_log": bool(fp.welch_log),
+        "soft_peak_temp": float(fp.soft_peak_temp),
+        "spatial_reduction": fp.spatial_reduction,
+        "roi_indices": list(fp.roi_indices),
+    }
+    if times_ms is not None:
+        kw["times_ms"] = np.asarray(times_ms, dtype=np.float64)
     if fp.has_band:
         kw["lo"] = float(fp.lo)
         kw["hi"] = float(fp.hi)
-    res_pairs = _feat_mod.compute_features(ts_t, list(welch_names), **kw)
-    out: Dict[str, np.ndarray] = {}
-    for fn, val in res_pairs:
-        v_arr = np.asarray(val, dtype=np.float64)
-        if fn == "psd_raw":
-            # compute_features returns (1 + n_sweep, n_voi, n_space, n_modes, n_freq) with row 0 = freqs
-            if v_arr.ndim >= 2 and v_arr.shape[0] == n_sweep + 1:
-                v_arr = v_arr[1:]
-            out[fn] = v_arr
-        elif fn in ("spectrum_stats", "spectrum_moments"):
-            # compute_features returns (n_comp, n_sweep, n_voi, n_space, n_modes)
-            out[fn] = np.moveaxis(v_arr, 0, 1)
-        else:
-            # (n_sweep, n_voi, n_space, n_modes)
-            out[fn] = v_arr
-    return out
+
+    has_windows = bool(fp.windows_ms)
+    per_sweep: Dict[str, List[np.ndarray]] = {str(fn): [] for fn in welch_names}
+    for si in range(n_sweep):
+        # arr[si] is 4D (n_emit, n_voi, n_space, n_modes): matches _unpack_time_first_layout(had_4d=True).
+        res_pairs = _feat_mod.compute_features(arr[si], list(welch_names), **kw)
+        for fn, val in res_pairs:
+            v_arr = np.asarray(val, dtype=np.float64)
+            if fn == "psd_raw" and not has_windows:
+                # Row 0 along axis 0 is freqs when unwindowed -> strip to (n_voi, n_sp_out, n_modes, n_freq).
+                if v_arr.ndim >= 2 and v_arr.shape[0] == arr.shape[2] + 1:
+                    v_arr = v_arr[1:]
+            per_sweep[str(fn)].append(v_arr)
+    return {
+        fn: np.stack(chunks, axis=0)
+        for fn, chunks in per_sweep.items()
+        if chunks
+    }
 
 
 def run_ir_sweep_result(
@@ -8642,9 +8735,19 @@ def run_ir_sweep_result(
                     fdict["auc_trapz"] = fdict["auc_trapz"] / ratio
                 welch_present = [k for k in fdict if k in _WELCH_FEATURES]
                 if welch_present:
+                    recomp_needed: List[str] = []
                     if not eff_fp.has_band:
                         if "psd_raw" in fdict:
                             fdict["psd_raw"] = fdict["psd_raw"] / ratio
+                        if "welch_psd" in fdict:
+                            if eff_fp.welch_log:
+                                recomp_needed.append("welch_psd")
+                            else:
+                                fdict["welch_psd"] = fdict["welch_psd"] / ratio
+                        if "spectral_centroid" in fdict:
+                            fdict["spectral_centroid"] = fdict["spectral_centroid"] * ratio
+                        if "soft_peak_freq" in fdict:
+                            recomp_needed.append("soft_peak_freq")
                         if "spectrum_auc" in fdict:
                             fdict["spectrum_auc"] = fdict["spectrum_auc"] / ratio
                         if "spectrum_stats" in fdict:
@@ -8659,43 +8762,33 @@ def run_ir_sweep_result(
                             for k_ord in range(1, sm.shape[1]):
                                 sm[:, k_ord, ...] *= ratio ** k_ord
                             fdict["spectrum_moments"] = sm
-                    elif eff_retain_traces and 0 <= fmi < len(mon_outputs):
-                        raw_tr = np.asarray(mon_outputs[fmi][1], dtype=np.float32)
-                        recomp = _recompute_banded_welch_from_trace(
-                            raw_tr, welch_present, fs_i, eff_fp
-                        )
-                        for wk, wv in recomp.items():
-                            fdict[wk] = wv
                     else:
-                        banded_rerun_groups.setdefault(fs_i, []).append(
-                            (fmi, feat_key, welch_present)
-                        )
+                        recomp_needed = list(welch_present)
+
+                    if recomp_needed:
+                        if eff_retain_traces and 0 <= fmi < len(mon_outputs):
+                            t_raw_fmi = np.asarray(mon_outputs[fmi][0], dtype=np.float64)
+                            raw_tr = np.asarray(mon_outputs[fmi][1], dtype=np.float32)
+                            recomp = _recompute_banded_welch_from_trace(
+                                raw_tr,
+                                recomp_needed,
+                                fs_i,
+                                eff_fp,
+                                times_ms=t_raw_fmi,
+                            )
+                            for wk, wv in recomp.items():
+                                fdict[wk] = wv
+                        else:
+                            banded_rerun_groups.setdefault(fs_i, []).append(
+                                (fmi, feat_key, recomp_needed)
+                            )
 
             feat_map[feat_key] = _normalize_sweep_feature_dict(fdict)
 
         for fs_i, entries in banded_rerun_groups.items():
             grp_fmis = [e[0] for e in entries]
             grp_welch = sorted({fn for _, _, wlist in entries for fn in wlist})
-            grp_fp = _lower_feature_params({
-                "fs": float(fs_i),
-                "bins": int(eff_fp.bins),
-                "order": int(eff_fp.order),
-                "has_band": bool(eff_fp.has_band),
-                "lo": float(eff_fp.lo),
-                "hi": float(eff_fp.hi),
-                "burn_in_ms": float(eff_fp.burn_in_ms),
-                "windows_ms": list(eff_fp.windows_ms),
-                "peak_threshold": float(eff_fp.peak_threshold),
-                "peak_min_distance_ms": float(eff_fp.peak_min_distance_ms),
-                "sc_tril": list(eff_fp.sc_tril),
-                "fcd_win_samples": int(eff_fp.fcd_win_samples),
-                "fcd_step_samples": int(eff_fp.fcd_step_samples),
-                "stft_win_samples": int(eff_fp.stft_win_samples),
-                "stft_hop_samples": int(eff_fp.stft_hop_samples),
-                "stft_f_max_hz": float(eff_fp.stft_f_max_hz),
-                "spatial_reduction": eff_fp.spatial_reduction,
-                "roi_indices": list(eff_fp.roi_indices),
-            })
+            grp_fp = _clone_feature_params_with_fs(eff_fp, float(fs_i))
             sub_res = run_ir_sweep(
                 network_set,
                 nstep,

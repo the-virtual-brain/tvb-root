@@ -1325,7 +1325,10 @@ inline FeatureVjpResult kuramoto_sync_vjp(const double *y, size_t T, size_t C,
   std::vector<double> col(T);
   std::vector<std::complex<double>> zc;
   for (size_t c = 0u; c < C; ++c) {
-    for (size_t t = 0u; t < T; ++t) col[t] = y[t * C + c];
+    double mean_c = 0.0;
+    for (size_t t = 0u; t < T; ++t) mean_c += y[t * C + c];
+    mean_c *= inv_T;
+    for (size_t t = 0u; t < T; ++t) col[t] = y[t * C + c] - mean_c;
     detail::hilbert_forward(col.data(), T, zc);
     for (size_t t = 0u; t < T; ++t) {
       z_all[t * C + c] = zc[t];
@@ -1378,7 +1381,10 @@ inline FeatureVjpResult kuramoto_sync_vjp(const double *y, size_t T, size_t C,
     }
     std::fill(gx.begin(), gx.end(), 0.0);
     detail::hilbert_backward(gz.data(), T, gx.data());
-    for (size_t t = 0u; t < T; ++t) res.grad_input[t * C + c] = gx[t];
+    double mean_gx = 0.0;
+    for (size_t t = 0u; t < T; ++t) mean_gx += gx[t];
+    mean_gx *= inv_T;
+    for (size_t t = 0u; t < T; ++t) res.grad_input[t * C + c] = gx[t] - mean_gx;
   }
   return res;
 }

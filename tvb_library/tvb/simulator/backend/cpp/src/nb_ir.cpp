@@ -2336,6 +2336,8 @@ void bind_ir_module(nb::module_ &parent) {
               double peak_min_distance_ms, nb::object sc_tril,
               int fcd_win_samples, int fcd_step_samples, int stft_win_samples,
               int stft_hop_samples, double stft_f_max_hz,
+              double fc_shrinkage, int welch_nperseg, int welch_noverlap,
+              bool welch_log, double soft_peak_temp,
               nb::object spatial_reduction, nb::object roi_indices) {
             tvb::FeatureParams tmp;
             tmp.fs = fs;
@@ -2354,6 +2356,11 @@ void bind_ir_module(nb::module_ &parent) {
             tmp.stft_win_samples = stft_win_samples;
             tmp.stft_hop_samples = stft_hop_samples;
             tmp.stft_f_max_hz = stft_f_max_hz;
+            tmp.fc_shrinkage = fc_shrinkage;
+            tmp.welch_nperseg = welch_nperseg;
+            tmp.welch_noverlap = welch_noverlap;
+            tmp.welch_log = welch_log;
+            tmp.soft_peak_temp = soft_peak_temp;
             tmp.spatial_reduction = parse_spatial_reduction(spatial_reduction);
             if (!roi_indices.is_none()) {
               tmp.roi_indices = to_integer_vec<int32_t>(roi_indices);
@@ -2369,6 +2376,11 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("fcd_win_samples") = 10, nb::arg("fcd_step_samples") = 2,
           nb::arg("stft_win_samples") = 64, nb::arg("stft_hop_samples") = 32,
           nb::arg("stft_f_max_hz") = 60.0,
+          nb::arg("fc_shrinkage") = 0.05,
+          nb::arg("welch_nperseg") = 256,
+          nb::arg("welch_noverlap") = -1,
+          nb::arg("welch_log") = false,
+          nb::arg("soft_peak_temp") = 1.0,
           nb::arg("spatial_reduction") = nb::none(),
           nb::arg("roi_indices") = nb::none())
       .def_rw("fs", &tvb::FeatureParams::fs)
@@ -2403,6 +2415,11 @@ void bind_ir_module(nb::module_ &parent) {
       .def_rw("stft_win_samples", &tvb::FeatureParams::stft_win_samples)
       .def_rw("stft_hop_samples", &tvb::FeatureParams::stft_hop_samples)
       .def_rw("stft_f_max_hz", &tvb::FeatureParams::stft_f_max_hz)
+      .def_rw("fc_shrinkage", &tvb::FeatureParams::fc_shrinkage)
+      .def_rw("welch_nperseg", &tvb::FeatureParams::welch_nperseg)
+      .def_rw("welch_noverlap", &tvb::FeatureParams::welch_noverlap)
+      .def_rw("welch_log", &tvb::FeatureParams::welch_log)
+      .def_rw("soft_peak_temp", &tvb::FeatureParams::soft_peak_temp)
       .def_prop_rw(
           "spatial_reduction",
           [](const tvb::FeatureParams &p) { return p.spatial_reduction; },
@@ -4857,32 +4874,62 @@ nb::dict compute_features_impl(
     res = compute_batch_features<T>(ptr, n_series, n_time, names, p);
   }
 
+  auto copy_checked = [](double *dst, size_t expected_elems,
+                         const std::vector<double> &src,
+                         const std::string &feat_name,
+                         const char *field_name) {
+    if (src.size() != expected_elems) {
+      throw std::runtime_error(
+          "compute_features: output buffer size mismatch for '" + feat_name +
+          "' (" + field_name + ": got " + std::to_string(src.size()) +
+          ", expected " + std::to_string(expected_elems) + ")");
+    }
+    if (expected_elems > 0u) {
+      std::memcpy(dst, src.data(), expected_elems * sizeof(double));
+    }
+  };
+
   nb::dict out;
   for (const auto &bo : res) {
+    const int n_sp_out = (bo.n_space_out >= 0) ? bo.n_space_out : n_series;
+    if (n_sp_out < 0 || bo.n_freq < 0 || bo.n_components < 0 ||
+        bo.n_tokens < 0 || bo.d_tok < 0) {
+      throw std::runtime_error(
+          "compute_features: negative output dimension for '" + bo.name + "'");
+    }
     if (bo.name == "psd_raw") {
-      auto freqs_arr = make_owned_array<double>({(size_t)bo.n_freq});
-      if (!bo.freqs.empty())
-        std::memcpy(freqs_arr.data(), bo.freqs.data(),
-                    bo.freqs.size() * sizeof(double));
-      auto psd_arr =
-          make_owned_array<double>({(size_t)n_series, (size_t)bo.n_freq});
-      if (!bo.data.empty())
-        std::memcpy(psd_arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
+      auto freqs_arr =
+          make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
+      auto psd_arr = make_owned_array<double>(
+          {static_cast<size_t>(n_sp_out), static_cast<size_t>(bo.n_freq)});
+      copy_checked(psd_arr.data(), static_cast<size_t>(psd_arr.size()),
+                   bo.data, bo.name, "data");
       out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, psd_arr);
-    } else if (bo.name == "moments" || bo.name == "spectrum_stats" ||
+    } else if (bo.is_stft_tokens) {
+      auto freqs_arr =
+          make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
+      auto tok_arr = make_owned_array<double>(
+          {static_cast<size_t>(bo.n_tokens), static_cast<size_t>(bo.d_tok)});
+      copy_checked(tok_arr.data(), static_cast<size_t>(tok_arr.size()),
+                   bo.data, bo.name, "data");
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, tok_arr);
+    } else if (bo.is_multi_component || bo.n_components > 1 ||
+               bo.name == "moments" || bo.name == "spectrum_stats" ||
                bo.name == "spectrum_moments") {
       auto arr = make_owned_array<double>(
-          {(size_t)bo.n_components, (size_t)n_series});
-      if (!bo.data.empty())
-        std::memcpy(arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
+          {static_cast<size_t>(bo.n_components),
+           static_cast<size_t>(n_sp_out)});
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
       out[nb::str(bo.name.c_str())] = arr;
     } else {
-      auto arr = make_owned_array<double>({(size_t)n_series});
-      if (!bo.data.empty())
-        std::memcpy(arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
+      auto arr = make_owned_array<double>({static_cast<size_t>(n_sp_out)});
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
       out[nb::str(bo.name.c_str())] = arr;
     }
   }
@@ -4940,61 +4987,72 @@ nb::dict compute_features_v2_impl(
                                        names, params, tptr);
   }
 
+  auto copy_checked = [](double *dst, size_t expected_elems,
+                         const std::vector<double> &src,
+                         const std::string &feat_name,
+                         const char *field_name) {
+    if (src.size() != expected_elems) {
+      throw std::runtime_error(
+          "compute_features_v2: output buffer size mismatch for '" + feat_name +
+          "' (" + field_name + ": got " + std::to_string(src.size()) +
+          ", expected " + std::to_string(expected_elems) + ")");
+    }
+    if (expected_elems > 0u) {
+      std::memcpy(dst, src.data(), expected_elems * sizeof(double));
+    }
+  };
+
   nb::dict out;
   for (const auto &bo : res) {
     const int n_sp_out = (bo.n_space_out >= 0) ? bo.n_space_out : n_space;
+    if (n_sp_out < 0 || bo.n_freq < 0 || bo.n_components < 0 ||
+        bo.n_tokens < 0 || bo.d_tok < 0 || bo.n_windows < 0) {
+      throw std::runtime_error(
+          "compute_features_v2: negative output dimension for '" + bo.name +
+          "'");
+    }
     std::vector<size_t> shape;
     if (bo.has_windows) shape.push_back(static_cast<size_t>(bo.n_windows));
 
     if (bo.name == "psd_raw") {
       auto freqs_arr = make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
-      if (!bo.freqs.empty()) {
-        std::memcpy(freqs_arr.data(), bo.freqs.data(),
-                    bo.freqs.size() * sizeof(double));
-      }
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
       shape.push_back(n_outer_sz);
       shape.push_back(static_cast<size_t>(n_sp_out));
       shape.push_back(n_modes_sz);
       shape.push_back(static_cast<size_t>(bo.n_freq));
       auto psd_arr = make_owned_array<double>(shape);
-      if (!bo.data.empty()) {
-        std::memcpy(psd_arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
-      }
+      copy_checked(psd_arr.data(), static_cast<size_t>(psd_arr.size()),
+                   bo.data, bo.name, "data");
       out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, psd_arr);
     } else if (bo.is_stft_tokens) {
       auto freqs_arr = make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
-      if (!bo.freqs.empty()) {
-        std::memcpy(freqs_arr.data(), bo.freqs.data(),
-                    bo.freqs.size() * sizeof(double));
-      }
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
       shape.push_back(static_cast<size_t>(bo.n_tokens));
       shape.push_back(static_cast<size_t>(bo.d_tok));
       auto tok_arr = make_owned_array<double>(shape);
-      if (!bo.data.empty()) {
-        std::memcpy(tok_arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
-      }
+      copy_checked(tok_arr.data(), static_cast<size_t>(tok_arr.size()),
+                   bo.data, bo.name, "data");
       out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, tok_arr);
-    } else if (bo.n_components > 1 || bo.name == "moments" ||
-               bo.name == "spectrum_moments") {
+    } else if (bo.is_multi_component || bo.n_components > 1 ||
+               bo.name == "moments" || bo.name == "spectrum_moments") {
       shape.push_back(static_cast<size_t>(bo.n_components));
       shape.push_back(n_outer_sz);
       shape.push_back(static_cast<size_t>(n_sp_out));
       shape.push_back(n_modes_sz);
       auto arr = make_owned_array<double>(shape);
-      if (!bo.data.empty()) {
-        std::memcpy(arr.data(), bo.data.data(), bo.data.size() * sizeof(double));
-      }
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
       out[nb::str(bo.name.c_str())] = arr;
     } else {
       shape.push_back(n_outer_sz);
       shape.push_back(static_cast<size_t>(n_sp_out));
       shape.push_back(n_modes_sz);
       auto arr = make_owned_array<double>(shape);
-      if (!bo.data.empty()) {
-        std::memcpy(arr.data(), bo.data.data(), bo.data.size() * sizeof(double));
-      }
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
       out[nb::str(bo.name.c_str())] = arr;
     }
   }
@@ -5060,7 +5118,7 @@ struct py_online_feature_accum {
       for (const auto &name : names) {
         const int n_comp = OnlineFeatureAccum<W>::feature_components(name, order);
         std::vector<size_t> shape;
-        if (name == "moments") {
+        if (name == "moments" || name == "temporal_moments") {
           shape = {(size_t)n_comp, (size_t)a.n_voi, (size_t)a.n_node, (size_t)W};
         } else {
           shape = {(size_t)a.n_voi, (size_t)a.n_node, (size_t)W};

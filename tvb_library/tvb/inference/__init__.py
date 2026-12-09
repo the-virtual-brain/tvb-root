@@ -57,7 +57,11 @@ from tvb.inference.cde import (
     NSFEstimator,
     estimator_from_bytes,
 )
-from tvb.inference.features_pipeline import FeaturePipeline, compile_simulator_for_mc
+from tvb.inference.features_pipeline import (
+    FeaturePipeline,
+    available_inference_params,
+    compile_simulator_for_mc,
+)
 from tvb.inference.likelihood import (
     GaussianObservationLikelihood,
     LogPosterior,
@@ -104,6 +108,7 @@ __all__ = [
     "prior_from_dict",
     # Feature pipeline & Monte Carlo compilation
     "FeaturePipeline",
+    "available_inference_params",
     "compile_simulator_for_mc",
     # Conditional density estimators
     "ConditionalDensityEstimator",

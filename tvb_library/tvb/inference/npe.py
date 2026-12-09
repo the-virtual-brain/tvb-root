@@ -1030,7 +1030,9 @@ def _attach_obsnoise_gfun_scaling(obsnoise_obj: Any) -> None:
     obsnoise_obj._tvb_gfun_wrapped = True
 
 
-def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndarray) -> None:
+def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndarray) -> bool:
+    from tvb.simulator.backend.mosaic_common import _NAMED_PARAM_ALIASES
+
     model = sim.model
     cfun = sim.coupling
     n_nodes = int(sim.connectivity.number_of_regions)
@@ -1060,6 +1062,9 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
 
     for pname, val in zip(param_names, vals):
         key = str(pname)
+        if "." not in key and key in _NAMED_PARAM_ALIASES:
+            alias_attr = _NAMED_PARAM_ALIASES[key]["attr"]
+            key = "coupling.scale" if alias_attr == "scale" else f"coupling.{alias_attr}"
         parts = key.split(".")
         base_and_idx = parts[-1]
         fval = float(val)
@@ -1120,9 +1125,37 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
             stim_dirty = True
             continue
 
+        if key in ("cv", "conduction_speed", "connectivity.cv", "coupling.cv", "classic.cv"):
+            conn = getattr(sim, "connectivity", None)
+            tlen = getattr(conn, "tract_lengths", None) if conn is not None else None
+            if tlen is None or not np.any(np.asarray(tlen) != 0):
+                raise ValueError(f"Parameter {key!r} requires non-zero connectivity.tract_lengths.")
+            max_len = float(np.max(np.abs(np.asarray(tlen, dtype=np.float64))))
+            dt_val = float(getattr(getattr(sim, "integrator", None), "dt", 1.0))
+            if (
+                not np.isfinite(fval)
+                or fval <= 0.0
+                or (max_len / max(dt_val * fval, 1e-30)) > float(1 << 20)
+            ):
+                return False
+            conn.speed = np.array([fval], dtype=np.float64)
+            sim.conduction_speed = float(fval)
+            continue
+
+        if key in ("coupling.scale", "connectivity.scale"):
+            if getattr(sim, "connectivity", None) is None:
+                raise ValueError(f"Simulator has no connectivity for {key!r}.")
+            if hasattr(sim.connectivity, "weights") and sim.connectivity.weights is not None:
+                sim.connectivity.weights = np.asarray(sim.connectivity.weights, dtype=np.float64) * fval
+            continue
+
         target_obj = None
-        if parts[0] == "coupling" or (len(parts) >= 2 and parts[0] == "classic" and parts[1] == "coupling"):
+        if parts[0] in ("coupling", "connectivity") or (
+            len(parts) >= 2 and parts[0] == "classic" and parts[1] == "coupling"
+        ):
             target_obj = cfun
+        elif len(parts) == 2 and parts[0] in ("model", "classic") and hasattr(model, bname):
+            target_obj = model
         elif hasattr(model, bname):
             target_obj = model
         elif cfun is not None and hasattr(cfun, bname):
@@ -1162,6 +1195,7 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
             and "amp" in stim.temporal.parameters
         ):
             stim.temporal.parameters["amp"] = float(stim.temporal.parameters["amp"]) * stim_scale_mult
+    return True
 
 
 def _apply_mosaic_overrides(
@@ -1169,7 +1203,7 @@ def _apply_mosaic_overrides(
     param_names: Sequence[str],
     vals: np.ndarray,
     monitors: Any = None,
-) -> None:
+) -> bool:
     from tvb.simulator.backend.mosaic_common import (
         _CFUN_PARAM_ATTRS,
         _build_projection_registry,
@@ -1227,6 +1261,24 @@ def _apply_mosaic_overrides(
         elif stype == "proj_scale":
             entry = _lookup_projection_entry(proj_reg, spec["projection"])
             entry["proj"].scale = val
+        elif stype == "proj_cv":
+            if not np.isfinite(val) or val <= 0.0:
+                return False
+            proj_names_cv = spec.get("projections") or [spec["projection"]]
+            for pnm_cv in proj_names_cv:
+                proj_cv = _lookup_projection_entry(proj_reg, pnm_cv)["proj"]
+                l_mat = getattr(proj_cv, "lengths", None)
+                max_l = (
+                    float(np.max(np.abs(l_mat.data)))
+                    if (l_mat is not None and getattr(l_mat, "nnz", 0) > 0)
+                    else 0.0
+                )
+                dt_p = float(getattr(proj_cv, "dt", 1.0))
+                if max_l > 0.0 and (max_l / max(dt_p * val, 1e-30)) > float(1 << 20):
+                    return False
+            for pnm_cv in proj_names_cv:
+                entry = _lookup_projection_entry(proj_reg, pnm_cv)
+                entry["proj"].reset(cv=val)
         elif stype in ("nsig", "noise_scale"):
             sname = spec["subnet"]
             sn = sn_by_name[sname]
@@ -1307,6 +1359,7 @@ def _apply_mosaic_overrides(
         obs = (monitors or ())[mi].obsnoise
         obs.nsig = base_obs_nsig[mi] * (mult ** 2)
         _attach_obsnoise_gfun_scaling(obs)
+    return True
 
 
 def _extract_python_traces(
@@ -1392,6 +1445,10 @@ def _sample_prior_predictive_python(
     mon_reg: list = []
     fs_by_idx: Dict[int, float] = {}
     fs_map: Dict[Any, float] = {}
+    base_net: Any = None
+    dt0: float = 1.0
+    eff_steps: int = 1
+    eff_mons: Optional[List[Any]] = None
 
     if not is_callable:
         from tvb.simulator.backend.mosaic_common import _build_monitor_registry, _validate_multi_dt
@@ -1470,6 +1527,123 @@ def _sample_prior_predictive_python(
     feat_chunks: List[np.ndarray] = []
     out_feat_names: List[str] = []
     out_token_shape: Optional[Tuple[int, int]] = None
+    known_feat_shape: Optional[Tuple[int, ...]] = None
+    pending_deferred: List[Tuple[int, np.ndarray, np.ndarray, int]] = []
+
+    def _flush_pending(ref_shape: Tuple[int, ...]) -> None:
+        if not pending_deferred:
+            return
+        for p_idx, p_th, p_val, p_m in pending_deferred:
+            p_feat = np.zeros((p_m,) + ref_shape, dtype=np.float32)
+            if chunk_cb is not None:
+                p_feat_cb = p_feat.reshape(p_m, -1) if p_feat.ndim == 3 else p_feat
+                chunk_cb(
+                    p_idx,
+                    np.ascontiguousarray(p_th, dtype=np.float32),
+                    np.ascontiguousarray(p_feat_cb, dtype=np.float32),
+                    p_val.astype(np.uint8),
+                )
+            if discard_invalid:
+                if np.any(p_val):
+                    theta_chunks.append(p_th[p_val].astype(np.float32))
+                    feat_chunks.append(p_feat[p_val].astype(np.float32))
+            else:
+                theta_chunks.append(p_th.astype(np.float32))
+                feat_chunks.append(p_feat.astype(np.float32))
+        pending_deferred.clear()
+
+    def _compute_all_invalid_fallback_shape() -> Tuple[int, ...]:
+        if is_callable or not eff_mons:
+            return (0,)
+        eff_len_ms = float(eff_steps * dt0)
+        subnet_by_name = (
+            {str(sn.name): sn for sn in base_net.subnets}
+            if (not isinstance(simulator_or_net, ClassicSimulator) and base_net is not None)
+            else {}
+        )
+        dummy_traces: List[np.ndarray] = []
+        dummy_times: List[np.ndarray] = []
+        for mi, m_obj in enumerate(eff_mons):
+            per = float(getattr(m_obj, "period", dt0) or dt0)
+            step_ms = per if per > 0.0 else (dt0 if dt0 > 0.0 else 1.0)
+            n_t_m = max(1, int(eff_len_ms / step_ms)) if step_ms > 0.0 else max(1, eff_steps)
+            t_m = (np.arange(n_t_m, dtype=np.float64) + 1.0) * step_ms
+            voi_attr = getattr(m_obj, "voi", None)
+            n_voi_m = max(
+                1,
+                int(
+                    getattr(m_obj, "n_voi", 0)
+                    or (len(voi_attr) if voi_attr is not None else 0)
+                    or 1
+                ),
+            )
+            gain_arr = getattr(m_obj, "_gain", None)
+            if gain_arr is None:
+                gain_arr = getattr(m_obj, "gain", None)
+            if gain_arr is not None:
+                n_sp_m = max(1, int(np.asarray(gain_arr).shape[0]))
+            elif type(m_obj).__name__ == "GlobalAverage":
+                n_sp_m = 1
+            elif isinstance(simulator_or_net, ClassicSimulator):
+                n_sp_m = max(1, int(simulator_or_net.connectivity.number_of_regions))
+            else:
+                sn_name = mon_reg[mi].get("subnet_name") if mi < len(mon_reg) else None
+                if sn_name and sn_name in subnet_by_name:
+                    n_sp_m = max(1, int(subnet_by_name[sn_name].nnodes))
+                else:
+                    n_sp_m = max(1, sum(int(sn.nnodes) for sn in base_net.subnets))
+            if isinstance(simulator_or_net, ClassicSimulator):
+                n_m_m = max(1, int(simulator_or_net.model.number_of_modes))
+            else:
+                sn_name = mon_reg[mi].get("subnet_name") if mi < len(mon_reg) else None
+                if sn_name and sn_name in subnet_by_name:
+                    n_m_m = max(1, int(subnet_by_name[sn_name].model.number_of_modes))
+                else:
+                    n_m_m = max(1, max(int(sn.model.number_of_modes) for sn in base_net.subnets))
+            dummy_traces.append(
+                np.full((1, n_t_m, n_voi_m, n_sp_m, n_m_m), np.nan, dtype=np.float32)
+            )
+            dummy_times.append(t_m)
+        eff_fs_dum = (
+            feature_pipeline.fs
+            if feature_pipeline.fs is not None
+            else (fs_map if fs_map else fs_hint)
+        )
+        try:
+            if len(dummy_traces) == 1 and not mon_reg:
+                fs_single = (
+                    eff_fs_dum[0]
+                    if isinstance(eff_fs_dum, Mapping) and 0 in eff_fs_dum
+                    else eff_fs_dum
+                )
+                f_dum = feature_pipeline.transform(
+                    dummy_traces[0], fs=fs_single, times_ms=dummy_times[0]
+                )
+            else:
+                d_trace_map: Dict[Any, np.ndarray] = {}
+                d_times_map: Dict[Any, np.ndarray] = {}
+                for mi, tr_5d in enumerate(dummy_traces):
+                    t_mi = dummy_times[mi]
+                    d_trace_map[mi] = tr_5d
+                    d_times_map[mi] = t_mi
+                    if mi < len(mon_reg):
+                        canon = mon_reg[mi]["canonical"]
+                        d_trace_map[canon] = tr_5d
+                        d_times_map[canon] = t_mi
+                        for al in mon_reg[mi].get("aliases", ()):
+                            d_trace_map[al] = tr_5d
+                            d_times_map[al] = t_mi
+                if len(dummy_traces) == 1:
+                    d_trace_map[None] = dummy_traces[0]
+                    d_times_map[None] = dummy_times[0]
+                f_dum = feature_pipeline.transform(
+                    d_trace_map,
+                    fs=eff_fs_dum,
+                    times_ms=(d_times_map if d_times_map else None),
+                )
+            return tuple(f_dum[0].shape)
+        except Exception:
+            return (0,)
 
     done = 0
     chunk_idx = 0
@@ -1516,12 +1690,17 @@ def _sample_prior_predictive_python(
                 elif state_abs_bound > 0.0 and np.any(np.abs(feat_c[i]) > state_abs_bound):
                     val_c[i] = False
         else:
-            per_sim_feats = []
+            per_sim_feats: List[Optional[np.ndarray]] = []
             for i in range(m):
                 sim_i_seed = int(noise_seed) + start + i
+                override_ok = True
                 if isinstance(simulator_or_net, ClassicSimulator):
                     sim_c = copy.deepcopy(simulator_or_net)
-                    _apply_classic_overrides(sim_c, param_names, sv_c[i])
+                    override_ok = _apply_classic_overrides(sim_c, param_names, sv_c[i])
+                    if not override_ok:
+                        val_c[i] = False
+                        per_sim_feats.append(None)
+                        continue
                     if hasattr(sim_c.integrator, "noise") and sim_c.integrator.noise is not None:
                         sim_c.integrator.noise.random_stream = np.random.RandomState(sim_i_seed)
                     sim_c.simulation_length = float(eff_steps * dt0)
@@ -1540,7 +1719,11 @@ def _sample_prior_predictive_python(
                             m_copy.gain = np.asarray(m_obj._gain).copy()
                             m_copy._gain_is_explicit = bool(getattr(m_obj, "_gain_is_explicit", True))
                         mons_c.append(m_copy)
-                    _apply_mosaic_overrides(net_c, param_names, sv_c[i], monitors=mons_c)
+                    override_ok = _apply_mosaic_overrides(net_c, param_names, sv_c[i], monitors=mons_c)
+                    if not override_ok:
+                        val_c[i] = False
+                        per_sim_feats.append(None)
+                        continue
                     for sn_c in net_c.subnets:
                         if getattr(sn_c, "monitors", None):
                             sn_c.monitors = []
@@ -1631,14 +1814,35 @@ def _sample_prior_predictive_python(
                 elif state_abs_bound > 0.0 and np.any(np.abs(f_i) > state_abs_bound):
                     val_c[i] = False
                 per_sim_feats.append(f_i[0])
-            feat_c = np.stack(per_sim_feats, axis=0).astype(np.float32)
+                known_feat_shape = f_i[0].shape
+
+            if known_feat_shape is None:
+                # Defer all-invalid chunks until a later chunk discovers the true
+                # feature shape instead of guessing from an un-decimated dummy trace.
+                valid_mask_all[start:end] = val_c
+                pending_deferred.append((chunk_idx, th_c, val_c, m))
+                done = end
+                chunk_idx += 1
+                if progress_cb is not None:
+                    progress_cb(done, n_sims)
+                continue
+
+            filled_feats = [
+                (arr if arr is not None else np.full(known_feat_shape, np.nan, dtype=np.float32))
+                for arr in per_sim_feats
+            ]
+            feat_c = np.stack(filled_feats, axis=0).astype(np.float32)
 
         feat_c = np.where(np.isfinite(feat_c), feat_c, 0.0).astype(np.float32)
+        if known_feat_shape is None:
+            known_feat_shape = tuple(feat_c.shape[1:])
         if not out_feat_names:
-            out_feat_names = list(feature_pipeline.last_feature_names)
+            out_feat_names = list(feature_pipeline.last_feature_names or [])
             out_token_shape = feature_pipeline.last_token_shape
             if not out_feat_names:
                 out_feat_names = [f"f_{j}" for j in range(int(np.prod(feat_c.shape[1:])))]
+        if pending_deferred:
+            _flush_pending(known_feat_shape)
 
         valid_mask_all[start:end] = val_c
         if chunk_cb is not None:
@@ -1662,6 +1866,16 @@ def _sample_prior_predictive_python(
         chunk_idx += 1
         if progress_cb is not None:
             progress_cb(done, n_sims)
+
+    if pending_deferred:
+        fallback_shape = _compute_all_invalid_fallback_shape()
+        known_feat_shape = fallback_shape
+        if not out_feat_names:
+            out_feat_names = list(feature_pipeline.last_feature_names or [])
+            out_token_shape = feature_pipeline.last_token_shape
+            if not out_feat_names:
+                out_feat_names = [f"f_{j}" for j in range(int(np.prod(fallback_shape)))]
+        _flush_pending(fallback_shape)
 
     n_valid = int(np.sum(valid_mask_all))
     if theta_chunks:

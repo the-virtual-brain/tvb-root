@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from .inference_bridge import InferencePrior, coerce_fit_priors, fit_params_from_prior
 from .linearized import LinearizedMoments
 from .optimizers import AdamWOptimizer, ScipyOptimizer
 from ..backend.cpp.ir_adapters import pack_model_params
@@ -46,6 +47,7 @@ __all__ = [
     "GaussianPrior",
     "GraphLaplacianPrior",
     "Identity",
+    "InferencePrior",
     "LaplacePrior",
     "LinearizedMoments",
     "Log",
@@ -59,5 +61,7 @@ __all__ = [
     "SoftplusSigma",
     "TrajectoryTarget",
     "available_fit_params",
+    "coerce_fit_priors",
+    "fit_params_from_prior",
     "pack_model_params",
 ]

@@ -40,6 +40,7 @@ struct McOverrideTarget {
   int32_t param_idx = -1;
   int32_t node_idx = -1;
   int32_t stim_idx = -1;
+  std::vector<int32_t> extra_target_indices;  // optional broadcast targets (e.g. ProjectionCv)
 };
 
 struct McFeatureSpec {
@@ -95,6 +96,11 @@ inline bool feature_params_equal(const tvb::FeatureParams &a,
          a.stft_win_samples == b.stft_win_samples &&
          a.stft_hop_samples == b.stft_hop_samples &&
          a.stft_f_max_hz == b.stft_f_max_hz &&
+         a.fc_shrinkage == b.fc_shrinkage &&
+         a.welch_nperseg == b.welch_nperseg &&
+         a.welch_noverlap == b.welch_noverlap &&
+         a.welch_log == b.welch_log &&
+         a.soft_peak_temp == b.soft_peak_temp &&
          a.spatial_reduction == b.spatial_reduction &&
          a.roi_indices == b.roi_indices;
 }
@@ -436,16 +442,140 @@ class MonteCarloSweepRunner {
                              : tvb::philox4x32_sweep_key(cfg.noise_seed, gi);
       }
 
-      base_sc.overrides.resize(static_cast<size_t>(D));
-      for (int64_t d = 0; d < D; ++d) {
-        const McOverrideTarget &tg = targets[static_cast<size_t>(d)];
-        auto &ov = base_sc.overrides[static_cast<size_t>(d)];
+      base_sc.overrides.clear();
+      std::vector<std::vector<size_t>> dim_override_slots(static_cast<size_t>(D));
+      std::vector<float> cv_safe_defaults(static_cast<size_t>(D), 1.0f);
+      std::vector<double> cv_min_safe(static_cast<size_t>(D), 0.0);
+      auto push_override_slot = [&](int64_t d, const McOverrideTarget &tg,
+                                    int32_t idx_val) {
+        tvb::ir::SweepOverrideSpec ov;
         ov.target = tg.target;
-        ov.index = tg.target_idx;
+        ov.index = idx_val;
         ov.param_idx = tg.param_idx;
         ov.node_idx = tg.node_idx;
         ov.stim_idx = tg.stim_idx;
         ov.values.resize(static_cast<size_t>(cur_n));
+        dim_override_slots[static_cast<size_t>(d)].push_back(
+            base_sc.overrides.size());
+        base_sc.overrides.push_back(std::move(ov));
+      };
+      for (int64_t d = 0; d < D; ++d) {
+        const McOverrideTarget &tg = targets[static_cast<size_t>(d)];
+        std::vector<int32_t> unique_indices;
+        unique_indices.reserve(1u + tg.extra_target_indices.size());
+        unique_indices.push_back(tg.target_idx);
+        for (int32_t extra_idx : tg.extra_target_indices) {
+          if (std::find(unique_indices.begin(), unique_indices.end(),
+                        extra_idx) == unique_indices.end()) {
+            unique_indices.push_back(extra_idx);
+          }
+        }
+        for (int32_t idx_val : unique_indices) {
+          push_override_slot(d, tg, idx_val);
+        }
+        if (tg.target == tvb::ir::OverrideTarget::ProjectionCv) {
+          constexpr uint64_t kMaxHorizonHard = uint64_t{1} << 20;
+          size_t total_ring_bytes_per_step = 0u;
+          std::vector<int32_t> seen_src_subnets;
+          for (int32_t pi : unique_indices) {
+            if (pi < 0 ||
+                static_cast<size_t>(pi) >= net->projections.size()) {
+              continue;
+            }
+            const auto &p = net->projections[static_cast<size_t>(pi)];
+            if (p.src_subnet < 0 ||
+                static_cast<size_t>(p.src_subnet) >= net->subnets.size()) {
+              continue;
+            }
+            if (std::find(seen_src_subnets.begin(), seen_src_subnets.end(),
+                          p.src_subnet) != seen_src_subnets.end()) {
+              continue;
+            }
+            seen_src_subnets.push_back(p.src_subnet);
+            const auto &src = net->subnets[static_cast<size_t>(p.src_subnet)];
+            const size_t n_cv = std::max<size_t>(1u, src.hist_cvars.size());
+            const size_t h_nodes =
+                static_cast<size_t>(std::max(1, src.hist_n_nodes));
+            const size_t n_m = static_cast<size_t>(std::max(1, src.n_modes));
+            const size_t w_sz = static_cast<size_t>(std::max(1, cfg.width));
+            const size_t step_b = tvb::ir::detail::checked_mul(
+                tvb::ir::detail::checked_mul(
+                    tvb::ir::detail::checked_mul(
+                        n_cv, h_nodes,
+                        "MonteCarloSweepRunner: cv ring n_cv*nodes"),
+                    n_m, "MonteCarloSweepRunner: cv ring modes"),
+                tvb::ir::detail::checked_mul(
+                    w_sz, sizeof(float),
+                    "MonteCarloSweepRunner: cv ring width*f32"),
+                "MonteCarloSweepRunner: cv ring step bytes");
+            total_ring_bytes_per_step = tvb::ir::sweep_detail::checked_add(
+                total_ring_bytes_per_step, step_b,
+                "MonteCarloSweepRunner: cv total ring step bytes");
+          }
+          uint64_t max_h_cap = kMaxHorizonHard;
+          if (cfg.worker_scratch_budget_bytes > 0u &&
+              total_ring_bytes_per_step > 0u) {
+            const size_t ring_budget = cfg.worker_scratch_budget_bytes / 2u;
+            const size_t raw_steps = ring_budget / total_ring_bytes_per_step;
+            uint64_t pow2_cap = 1u;
+            while (pow2_cap <= static_cast<uint64_t>(raw_steps) / 2u &&
+                   pow2_cap < kMaxHorizonHard) {
+              pow2_cap <<= 1u;
+            }
+            max_h_cap = std::min<uint64_t>(kMaxHorizonHard, pow2_cap);
+          }
+
+          auto consider_proj = [&](int32_t pi) {
+            if (pi < 0 ||
+                static_cast<size_t>(pi) >= net->projections.size()) {
+              return;
+            }
+            const auto &p = net->projections[static_cast<size_t>(pi)];
+            if (p.cv > 0.0f && std::isfinite(p.cv)) {
+              cv_safe_defaults[static_cast<size_t>(d)] =
+                  std::max(cv_safe_defaults[static_cast<size_t>(d)], p.cv);
+            }
+            float max_len = 0.0f;
+            for (float lv : p.lengths) {
+              if (lv > max_len) max_len = lv;
+            }
+            if (max_len > 0.0f && p.src_subnet >= 0 &&
+                static_cast<size_t>(p.src_subnet) < net->subnets.size()) {
+              const auto &src =
+                  net->subnets[static_cast<size_t>(p.src_subnet)];
+              if (src.dt > 0.0) {
+                const uint64_t subnet_h_cap = std::min<uint64_t>(
+                    kMaxHorizonHard,
+                    std::max<uint64_t>(max_h_cap,
+                                       static_cast<uint64_t>(src.H_cap)));
+                const int margin =
+                    (p.delay_interp == tvb::ir::DelayInterp::CubicHermite)
+                        ? 2
+                        : (p.delay_interp == tvb::ir::DelayInterp::Linear ? 1
+                                                                          : 0);
+                // Keep SweepRunner's req_horizon < (1 << 20) and
+                // next_pow2_u32(req_horizon + 2) <= subnet_h_cap.
+                const uint64_t overhead = static_cast<uint64_t>(margin) + 3u;
+                const double eff_steps =
+                    (subnet_h_cap > overhead)
+                        ? static_cast<double>(subnet_h_cap - overhead)
+                        : 1.0;
+                const double floor_cv =
+                    static_cast<double>(max_len) / (src.dt * eff_steps);
+                if (floor_cv > cv_min_safe[static_cast<size_t>(d)]) {
+                  cv_min_safe[static_cast<size_t>(d)] = floor_cv;
+                }
+              }
+            }
+          };
+          for (int32_t pi : unique_indices) {
+            consider_proj(pi);
+          }
+          cv_safe_defaults[static_cast<size_t>(d)] = static_cast<float>(
+              std::max<double>(cv_safe_defaults[static_cast<size_t>(d)],
+                               cv_min_safe[static_cast<size_t>(d)] * 2.0 +
+                                   1e-6));
+        }
       }
 
       std::vector<uint8_t> sim_nonfinite(static_cast<size_t>(cur_n), uint8_t{0});
@@ -467,21 +597,29 @@ class MonteCarloSweepRunner {
               (tgt == tvb::ir::OverrideTarget::SubnetNsig ||
                tgt == tvb::ir::OverrideTarget::SubnetNoiseScale ||
                tgt == tvb::ir::OverrideTarget::MonitorObsNoiseScale);
+          const bool needs_pos =
+              (tgt == tvb::ir::OverrideTarget::ProjectionCv);
           bool phys_bad =
               !std::isfinite(phys) || phys > kFloatMax || phys < -kFloatMax;
           float phys_f = 0.0f;
           if (!phys_bad) {
             phys_f = static_cast<float>(phys);
-            if (!std::isfinite(phys_f) || (needs_nonneg && phys_f < 0.0f)) {
+            if (!std::isfinite(phys_f) || (needs_nonneg && phys_f < 0.0f) ||
+                (needs_pos &&
+                 (!(phys_f > 0.0f) ||
+                  static_cast<double>(phys_f) <=
+                      cv_min_safe[static_cast<size_t>(d)]))) {
               phys_bad = true;
             }
           }
           if (phys_bad) {
-            phys_f = 0.0f;
+            phys_f =
+                needs_pos ? cv_safe_defaults[static_cast<size_t>(d)] : 0.0f;
             sim_nonfinite[static_cast<size_t>(l)] = 1u;
           }
-          base_sc.overrides[static_cast<size_t>(d)]
-              .values[static_cast<size_t>(l)] = phys_f;
+          for (size_t ov_slot : dim_override_slots[static_cast<size_t>(d)]) {
+            base_sc.overrides[ov_slot].values[static_cast<size_t>(l)] = phys_f;
+          }
         }
       }
 
