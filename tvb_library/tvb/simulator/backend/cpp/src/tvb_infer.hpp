@@ -1408,8 +1408,15 @@ inline CalibrationCoreResult evaluate_calibration_core(
     throw std::invalid_argument("evaluate_calibration_core: null pointer");
   }
   for (int l = 0; l < n_levels; ++l) {
-    if (!std::isfinite(levels[l])) {
-      throw std::invalid_argument("evaluate_calibration_core: non-finite level");
+    if (!(std::isfinite(levels[l]) && levels[l] > 0.0 && levels[l] < 1.0)) {
+      throw std::invalid_argument(
+          "evaluate_calibration_core: levels must be finite and in (0, 1)");
+    }
+  }
+  for (int d = 0; d < D; ++d) {
+    if (!(std::isfinite(prior_std[d]) && prior_std[d] >= 0.0)) {
+      throw std::invalid_argument(
+          "evaluate_calibration_core: prior_std must be finite and >= 0");
     }
   }
 
@@ -1501,6 +1508,12 @@ inline void shrinkage_zscore(const double *samples, const double *theta_true,
   if (n_cal <= 0 || n_samples <= 0 || dim <= 0 || samples == nullptr ||
       theta_true == nullptr || prior_std == nullptr) {
     throw std::invalid_argument("shrinkage_zscore: invalid inputs");
+  }
+  for (int d = 0; d < dim; ++d) {
+    if (!(std::isfinite(prior_std[d]) && prior_std[d] >= 0.0)) {
+      throw std::invalid_argument(
+          "shrinkage_zscore: prior_std must be finite and >= 0");
+    }
   }
   const size_t n_out = cde::serde_detail::checked_mul(
       static_cast<size_t>(n_cal), static_cast<size_t>(dim),

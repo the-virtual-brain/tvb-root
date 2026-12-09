@@ -1956,6 +1956,568 @@ TEST(evaluate_calibration_core_consistency) {
   }
 }
 
+TEST(causal_neg_inf_attn_bias_and_fit_rollback) {
+  PhiloxRng rng(1201u, 1u);
+  const int64_t N = 4;
+  const int D = 2;
+  const int TS = 4;
+  const int FT = 3;
+  const int H = 2;
+
+  auto make_causal_bias = [&](int n_bias_heads, double step_slope) {
+    std::vector<double> b(static_cast<size_t>(n_bias_heads) * TS * TS, 0.0);
+    const double ninf = -std::numeric_limits<double>::infinity();
+    for (int h = 0; h < n_bias_heads; ++h) {
+      for (int i = 0; i < TS; ++i) {
+        for (int j = 0; j < TS; ++j) {
+          const size_t idx = (static_cast<size_t>(h) * TS + i) * TS + j;
+          b[idx] = (j > i) ? ninf : (step_slope * static_cast<double>((h + 1) * (i - j)));
+        }
+      }
+    }
+    return b;
+  };
+
+  std::vector<double> th(static_cast<size_t>(N) * D);
+  std::vector<double> x_seq(static_cast<size_t>(N) * TS * FT);
+  for (double &v : th) v = rng.normal();
+  for (double &v : x_seq) v = rng.normal();
+
+  const auto causal_1h = make_causal_bias(1, -0.25);
+  const auto causal_mh = make_causal_bias(H, -0.35);
+
+  // 1) Causal -inf mask with bias_scale_ == 0 and negative bias_scale_ + FD
+  {
+    AttnMafEstimator<double> est(D, TS, FT, 8, H, 1, 2, 2, {8},
+                                 AttnType::Softmax, causal_1h, 1);
+    est.init_weights(71u);
+    std::vector<double *> ps;
+    std::vector<size_t> szs;
+    est.collect_params(ps, szs);
+    for (size_t ti = 0; ti < ps.size(); ++ti) {
+      for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.2;
+    }
+
+    std::vector<double *> enc_p;
+    std::vector<size_t> enc_s;
+    const_cast<AttnEncoder<double> &>(est.encoder())
+        .collect_params(enc_p, enc_s);
+    CHECK(!enc_p.empty() && enc_s.back() == 1u);
+    double *bscale_ptr = enc_p.back();
+
+    // Test bscale == 0.0: -inf must stay -inf (never 0 * -inf = NaN),
+    // upper-triangular probs must be exactly 0, and all FD grads (including
+    // dbias_scale across +/-h) must match cleanly.
+    *bscale_ptr = 0.0;
+    {
+      typename AttnEncoder<double>::Cache ec;
+      std::vector<double> ctx(static_cast<size_t>(N) * 8);
+      est.encoder().forward(N, x_seq.data(), ctx.data(), ec);
+      for (double v : ctx) CHECK(std::isfinite(v));
+      const auto &probs = ec.blocks[0].probs;
+      for (int64_t n = 0; n < N; ++n) {
+        for (int head = 0; head < H; ++head) {
+          for (int i = 0; i < TS; ++i) {
+            double row_sum = 0.0;
+            for (int j = 0; j < TS; ++j) {
+              const double p =
+                  probs[((static_cast<size_t>(n) * H + head) * TS + i) * TS + j];
+              CHECK(std::isfinite(p));
+              if (j > i) CHECK(p == 0.0);
+              row_sum += p;
+            }
+            CHECK_NEAR(row_sum, 1.0, 1e-12);
+          }
+        }
+      }
+    }
+    verify_estimator_gradients_fd(est, th.data(), x_seq.data(), N, TS * FT,
+                                  1e-5, 1e-6);
+
+    // Negative bscale must NOT flip -inf to +inf
+    *bscale_ptr = -1.5;
+    verify_estimator_gradients_fd(est, th.data(), x_seq.data(), N, TS * FT,
+                                  1e-5, 1e-6);
+
+    // NaN entries in override_bias must still propagate even when bscale == 0.0
+    *bscale_ptr = 0.0;
+    auto nan_bias = causal_1h;
+    nan_bias[0] = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> lp_nan(static_cast<size_t>(N), 0.0);
+    est.log_prob(th.data(), x_seq.data(), N, lp_nan.data(), nan_bias.data(), 1);
+    for (double v : lp_nan) CHECK(std::isnan(v));
+  }
+
+  // 2) NpePosterior with causal -inf runtime override_bias
+  {
+    ProductPrior prior;
+    prior.dims = {
+        PriorSpec1D::box_uniform(-2.0, 2.0, "a"),
+        PriorSpec1D::normal(0.0, 1.0, "b"),
+    };
+    const int64_t N_tr = 32;
+    std::vector<double> th_tr(static_cast<size_t>(N_tr) * D);
+    prior.sample_batch(N_tr, 202u, th_tr.data());
+    std::vector<double> x_tr(static_cast<size_t>(N_tr) * TS * FT);
+    for (double &v : x_tr) v = rng.normal();
+
+    NpePosterior post;
+    EstimatorParams ep;
+    ep.seq_len = TS;
+    ep.token_dim = FT;
+    ep.d_model = 8;
+    ep.n_heads = H;
+    ep.enc_n_blocks = 1;
+    ep.n_blocks = 2;
+    ep.hidden_dims = {8};
+    ep.ensemble_size = 2;
+    TrainConfig tcfg;
+    tcfg.n_epochs = 4;
+    tcfg.batch_size = 16;
+    tcfg.seed = 25u;
+    post.fit(prior, th_tr.data(), x_tr.data(), N_tr, TS * FT, CdeKind::AttnMAF,
+             ep, tcfg);
+
+    const double th_q[2] = {0.25, -0.35};
+    std::vector<double> x_q(static_cast<size_t>(TS) * FT);
+    for (double &v : x_q) v = rng.normal();
+
+    double lp_none = 0.0, lp_causal = 0.0, lp_sc = 0.0;
+    double g_an[2] = {};
+    post.log_prob(th_q, x_q.data(), 1, true, &lp_none);
+    post.log_prob(th_q, x_q.data(), 1, true, &lp_causal, causal_mh.data(), H);
+    post.log_prob_and_score(th_q, x_q.data(), 1, true, &lp_sc, g_an,
+                            causal_mh.data(), H);
+    CHECK(std::isfinite(lp_none) && std::isfinite(lp_causal));
+    CHECK(std::fabs(lp_none - lp_causal) > 1e-5);
+    CHECK_NEAR(lp_sc, lp_causal, 1e-12);
+
+    const double h = 1e-4;
+    for (int d = 0; d < D; ++d) {
+      double tp[2] = {th_q[0], th_q[1]}, tm[2] = {th_q[0], th_q[1]};
+      tp[d] += h;
+      tm[d] -= h;
+      double lpp = 0.0, lpm = 0.0;
+      post.log_prob(tp, x_q.data(), 1, true, &lpp, causal_mh.data(), H);
+      post.log_prob(tm, x_q.data(), 1, true, &lpm, causal_mh.data(), H);
+      CHECK_NEAR(g_an[d], (lpp - lpm) / (2.0 * h), 5e-3);
+    }
+
+    std::vector<double> smp(16 * D);
+    post.sample(x_q.data(), 1, 16, 99u, smp.data(), causal_mh.data(), H);
+    for (double v : smp) CHECK(std::isfinite(v));
+  }
+
+  // 3) AttnMafEstimator::fit catch(...) rollback preserves trained/untrained state
+  {
+    const std::vector<double> bias_a = causal_1h;
+    const std::vector<double> bias_b = causal_mh;
+
+    std::vector<double> th_tr(24u * D);
+    std::vector<double> x_tr(24u * TS * FT);
+    for (double &v : th_tr) v = rng.normal();
+    for (double &v : x_tr) v = rng.normal();
+
+    TrainConfig ok_cfg;
+    ok_cfg.n_epochs = 2;
+    ok_cfg.batch_size = 12;
+    ok_cfg.validation_fraction = 0.2;
+    ok_cfg.seed = 31u;
+
+    TrainConfig bad_cfg;
+    bad_cfg.learning_rate = -1.0;
+
+    // Trained rollback
+    AttnMafEstimator<double> est_tr(D, TS, FT, 8, H, 1, 2, 2, {8},
+                                    AttnType::Softmax, bias_a, 1);
+    est_tr.fit(th_tr.data(), x_tr.data(), 24, ok_cfg);
+    CHECK(est_tr.is_trained());
+    double lp_before = 0.0;
+    est_tr.log_prob(th_tr.data(), x_tr.data(), 1, &lp_before);
+
+    CHECK_THROWS(
+        est_tr.fit(th_tr.data(), x_tr.data(), 24, bad_cfg, bias_b.data(), H),
+        std::invalid_argument);
+    CHECK(est_tr.is_trained());
+    CHECK(est_tr.attn_bias_heads() == 1);
+    CHECK(est_tr.attn_bias() == bias_a);
+    double lp_after = 0.0;
+    est_tr.log_prob(th_tr.data(), x_tr.data(), 1, &lp_after);
+    CHECK_NEAR(lp_before, lp_after, 1e-12);
+
+    // Untrained rollback
+    AttnMafEstimator<double> est_un(D, TS, FT, 8, H, 1, 2, 2, {8},
+                                    AttnType::Softmax, bias_a, 1);
+    CHECK(!est_un.is_trained());
+    CHECK_THROWS(
+        est_un.fit(th_tr.data(), x_tr.data(), 24, bad_cfg, bias_b.data(), H),
+        std::invalid_argument);
+    CHECK(!est_un.is_trained());
+    CHECK(est_un.attn_bias_heads() == 1);
+    CHECK(est_un.attn_bias() == bias_a);
+  }
+}
+
+TEST(product_prior_edge_cases_and_float_overloads) {
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+  // 1) high - low overflow & NaN rejection in PriorSpec1D::validate
+  CHECK_THROWS(
+      PriorSpec1D::box_uniform(-1e308, 1e308, "u_ovf_f64",
+                               ParamTransformKind::Identity, false),
+      std::invalid_argument);
+  CHECK_THROWS(
+      PriorSpec1D::box_uniform(-1e308, 1e308, "u_ovf_f32",
+                               ParamTransformKind::Identity, true),
+      std::invalid_argument);
+  CHECK_THROWS(
+      PriorSpec1D::truncated_normal(0.0, 1e307, -1e308, 1e308, "tn_ovf_f64",
+                                    ParamTransformKind::Identity, false),
+      std::invalid_argument);
+  CHECK_THROWS(
+      PriorSpec1D::truncated_normal(0.0, 1e307, -1e308, 1e308, "tn_ovf_f32",
+                                    ParamTransformKind::Identity, true),
+      std::invalid_argument);
+
+  CHECK_THROWS(PriorSpec1D::box_uniform(nan_v, 1.0), std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::box_uniform(0.0, nan_v), std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::truncated_normal(0.0, 1.0, nan_v, 1.0),
+               std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::truncated_normal(0.0, 1.0, 0.0, nan_v),
+               std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::normal(nan_v, 1.0), std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::gamma(nan_v, 1.0), std::invalid_argument);
+  CHECK_THROWS(PriorSpec1D::log_normal(0.0, nan_v), std::invalid_argument);
+
+  // 2) n_sims == 0, n_sims < 0, null pointers, and dim == 0
+  ProductPrior pp;
+  pp.dims = {
+      PriorSpec1D::box_uniform(-1.5, 2.5, "u", ParamTransformKind::Identity),
+      PriorSpec1D::normal(0.3, 0.7, "n", ParamTransformKind::Softplus),
+  };
+
+  // n_sims == 0 succeeds even with null pointers
+  pp.sample_batch(0, 1u, static_cast<float *>(nullptr));
+  pp.sample_batch(0, 1u, static_cast<double *>(nullptr));
+  pp.in_support_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.log_prob_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.grad_log_prob_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.du_dtheta_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.log_abs_det_jacobian_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.d_log_abs_det_jacobian_dtheta_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.apply_transform_batch(0, static_cast<float *>(nullptr), nullptr);
+  pp.to_unconstrained_batch(0, static_cast<const float *>(nullptr),
+                            static_cast<float *>(nullptr));
+  pp.from_unconstrained_batch(0, static_cast<const float *>(nullptr),
+                              static_cast<float *>(nullptr));
+
+  // Negative n_sims throws
+  CHECK_THROWS(pp.sample_batch(-1, 1u, static_cast<float *>(nullptr)),
+               std::invalid_argument);
+  CHECK_THROWS(pp.sample_batch(-1, 1u, static_cast<double *>(nullptr)),
+               std::invalid_argument);
+  CHECK_THROWS(pp.log_prob_batch(-1, static_cast<float *>(nullptr), nullptr),
+               std::invalid_argument);
+  CHECK_THROWS(pp.to_unconstrained_batch(-1, static_cast<const float *>(nullptr),
+                                         static_cast<float *>(nullptr)),
+               std::invalid_argument);
+  CHECK_THROWS(
+      pp.from_unconstrained_batch(-1, static_cast<const double *>(nullptr),
+                                  static_cast<double *>(nullptr)),
+      std::invalid_argument);
+
+  // Null pointers with n_sims > 0 and dim > 0 throw
+  float dummy_f = 0.0f;
+  double dummy_d = 0.0;
+  CHECK_THROWS(pp.sample_batch(2, 1u, static_cast<float *>(nullptr)),
+               std::invalid_argument);
+  CHECK_THROWS(pp.sample_batch(2, 1u, static_cast<double *>(nullptr)),
+               std::invalid_argument);
+  CHECK_THROWS(pp.log_prob_batch(2, static_cast<float *>(nullptr), &dummy_d),
+               std::invalid_argument);
+  CHECK_THROWS(pp.log_prob_batch(2, &dummy_f, static_cast<double *>(nullptr)),
+               std::invalid_argument);
+  CHECK_THROWS(
+      pp.to_unconstrained_batch(2, static_cast<float *>(nullptr), &dummy_f),
+      std::invalid_argument);
+  CHECK_THROWS(
+      pp.to_unconstrained_batch(2, &dummy_f, static_cast<float *>(nullptr)),
+      std::invalid_argument);
+  CHECK_THROWS(
+      pp.from_unconstrained_batch(2, static_cast<double *>(nullptr), &dummy_d),
+      std::invalid_argument);
+  CHECK_THROWS(
+      pp.from_unconstrained_batch(2, &dummy_d, static_cast<double *>(nullptr)),
+      std::invalid_argument);
+
+  // dim == 0
+  ProductPrior empty_pp;
+  CHECK(empty_pp.dim() == 0);
+  empty_pp.validate();
+  empty_pp.sample_batch(4, 1u, static_cast<float *>(nullptr));
+  empty_pp.sample_batch(4, 1u, static_cast<double *>(nullptr));
+  std::vector<double> lp0(4, 7.0);
+  empty_pp.log_prob_batch(4, static_cast<double *>(nullptr), lp0.data());
+  for (double v : lp0) CHECK(v == 0.0);
+  CHECK_THROWS(empty_pp.log_prob_batch(4, static_cast<double *>(nullptr), nullptr),
+               std::invalid_argument);
+  empty_pp.to_unconstrained_batch(4, static_cast<const float *>(nullptr),
+                                  static_cast<float *>(nullptr));
+  empty_pp.from_unconstrained_batch(4, static_cast<const double *>(nullptr),
+                                    static_cast<double *>(nullptr));
+
+  // 3) float* batch overloads, high row_offset unsigned wrap safety & NaN inputs
+  const int64_t N = 4;
+  const int D = pp.dim();
+  std::vector<float> draws_f(static_cast<size_t>(N) * D);
+  const int64_t high_off = std::numeric_limits<int64_t>::max() - 1;
+  pp.sample_batch(N, 555u, draws_f.data(), high_off);
+  std::vector<uint8_t> mask_f(static_cast<size_t>(N));
+  pp.in_support_batch(N, draws_f.data(), mask_f.data(), true);
+  for (int64_t i = 0; i < N; ++i) {
+    CHECK(mask_f[static_cast<size_t>(i)] == 1u);
+  }
+
+  std::vector<double> lp_f(static_cast<size_t>(N)), glp_f(static_cast<size_t>(N) * D),
+      du_f(static_cast<size_t>(N) * D), ladj_f(static_cast<size_t>(N)),
+      dladj_f(static_cast<size_t>(N) * D), phys_f(static_cast<size_t>(N) * D);
+  std::vector<float> u_f(static_cast<size_t>(N) * D),
+      rt_f(static_cast<size_t>(N) * D);
+  pp.log_prob_batch(N, draws_f.data(), lp_f.data());
+  pp.grad_log_prob_batch(N, draws_f.data(), glp_f.data());
+  pp.du_dtheta_batch(N, draws_f.data(), du_f.data());
+  pp.log_abs_det_jacobian_batch(N, draws_f.data(), ladj_f.data());
+  pp.d_log_abs_det_jacobian_dtheta_batch(N, draws_f.data(), dladj_f.data());
+  pp.apply_transform_batch(N, draws_f.data(), phys_f.data());
+  pp.to_unconstrained_batch(N, draws_f.data(), u_f.data());
+  pp.from_unconstrained_batch(N, u_f.data(), rt_f.data());
+  for (size_t k = 0; k < draws_f.size(); ++k) {
+    CHECK(std::isfinite(glp_f[k]) && std::isfinite(du_f[k]) &&
+          std::isfinite(dladj_f[k]) && std::isfinite(phys_f[k]));
+    CHECK_NEAR(rt_f[k], draws_f[k], 1e-5);
+  }
+  for (int64_t i = 0; i < N; ++i) {
+    CHECK(std::isfinite(lp_f[static_cast<size_t>(i)]));
+    CHECK(std::isfinite(ladj_f[static_cast<size_t>(i)]));
+  }
+
+  // Runtime NaN inputs
+  const double th_nan[2] = {nan_v, 0.2};
+  uint8_t m_nan = 1u;
+  double lp_nan = 0.0;
+  double glp_nan[2] = {0.0, 0.0};
+  double u_nan_out[2] = {};
+  pp.in_support_batch(1, th_nan, &m_nan, false);
+  CHECK(m_nan == 0u);
+  pp.log_prob_batch(1, th_nan, &lp_nan);
+  CHECK(lp_nan == -std::numeric_limits<double>::infinity());
+  pp.grad_log_prob_batch(1, th_nan, glp_nan);
+  CHECK(std::isnan(glp_nan[0]) && std::isfinite(glp_nan[1]));
+  CHECK_THROWS(pp.to_unconstrained_batch(1, th_nan, u_nan_out),
+               std::domain_error);
+  CHECK_THROWS(pp.from_unconstrained_batch(1, th_nan, u_nan_out),
+               std::domain_error);
+}
+
+TEST(attn_maf_ensemble_fit_bias_serde_and_runtime_override) {
+  PhiloxRng rng(1303u, 1u);
+  ProductPrior prior;
+  prior.dims = {
+      PriorSpec1D::box_uniform(-2.0, 2.0, "a"),
+      PriorSpec1D::normal(0.0, 1.0, "b"),
+  };
+  const int D = prior.dim();
+  const int TS = 4;
+  const int FT = 3;
+  const int H = 2;
+  const int64_t N_tr = 36;
+
+  std::vector<double> th_tr(static_cast<size_t>(N_tr) * D);
+  prior.sample_batch(N_tr, 303u, th_tr.data());
+  std::vector<double> x_tr(static_cast<size_t>(N_tr) * TS * FT);
+  for (double &v : x_tr) v = rng.normal();
+
+  std::vector<float> fit_bias_1h(static_cast<size_t>(TS) * TS, 0.0f);
+  for (int i = 0; i < TS; ++i) {
+    for (int j = 0; j < TS; ++j) {
+      fit_bias_1h[static_cast<size_t>(i) * TS + j] =
+          (j > i) ? -std::numeric_limits<float>::infinity()
+                  : (-0.4f * static_cast<float>(i - j));
+    }
+  }
+  std::vector<double> zero_bias_1h(static_cast<size_t>(TS) * TS, 0.0);
+  std::vector<double> rt_bias_mh(static_cast<size_t>(H) * TS * TS, 0.0);
+  for (int h = 0; h < H; ++h) {
+    for (int i = 0; i < TS; ++i) {
+      for (int j = 0; j < TS; ++j) {
+        rt_bias_mh[(static_cast<size_t>(h) * TS + i) * TS + j] =
+            (j > i) ? -std::numeric_limits<double>::infinity()
+                    : (0.3 * static_cast<double>(h + 1) *
+                       static_cast<double>(i - j));
+      }
+    }
+  }
+
+  NpePosterior post;
+  EstimatorParams ep;
+  ep.seq_len = TS;
+  ep.token_dim = FT;
+  ep.d_model = 8;
+  ep.n_heads = H;
+  ep.enc_n_blocks = 1;
+  ep.n_blocks = 2;
+  ep.hidden_dims = {8};
+  ep.ensemble_size = 2;
+  ep.attn_bias = fit_bias_1h;
+  ep.attn_bias_heads = 1;
+
+  TrainConfig tcfg;
+  tcfg.n_epochs = 4;
+  tcfg.batch_size = 18;
+  tcfg.seed = 45u;
+  post.fit(prior, th_tr.data(), x_tr.data(), N_tr, TS * FT, CdeKind::AttnMAF,
+           ep, tcfg);
+  CHECK(post.ensemble_size() == 2);
+
+  const auto blob = post.to_bytes();
+  const auto loaded = NpePosterior::from_bytes(blob.data(), blob.size());
+  CHECK(loaded.ensemble_size() == 2);
+  CHECK(loaded.seq_len() == TS && loaded.token_dim() == FT);
+
+  const double th_q[2] = {0.2, -0.3};
+  std::vector<double> x_q(static_cast<size_t>(TS) * FT);
+  for (double &v : x_q) v = rng.normal();
+
+  double lp_post = 0.0, lp_loaded = 0.0, lp_zero = 0.0;
+  post.log_prob(th_q, x_q.data(), 1, true, &lp_post);
+  loaded.log_prob(th_q, x_q.data(), 1, true, &lp_loaded);
+  loaded.log_prob(th_q, x_q.data(), 1, true, &lp_zero, zero_bias_1h.data(), 1);
+  CHECK(std::isfinite(lp_loaded));
+  CHECK_NEAR(lp_post, lp_loaded, 1e-12);
+  CHECK(std::fabs(lp_loaded - lp_zero) > 1e-5);
+
+  double g_post[2] = {}, g_loaded[2] = {}, lp_sc = 0.0;
+  post.log_prob_and_score(th_q, x_q.data(), 1, true, &lp_sc, g_post);
+  loaded.log_prob_and_score(th_q, x_q.data(), 1, true, &lp_sc, g_loaded);
+  CHECK_NEAR(lp_sc, lp_loaded, 1e-12);
+  for (int d = 0; d < D; ++d) CHECK_NEAR(g_post[d], g_loaded[d], 1e-12);
+
+  std::vector<double> smp_post(12 * D), smp_loaded(12 * D);
+  post.sample(x_q.data(), 1, 12, 77u, smp_post.data());
+  loaded.sample(x_q.data(), 1, 12, 77u, smp_loaded.data());
+  for (size_t k = 0; k < smp_post.size(); ++k) {
+    CHECK(std::isfinite(smp_loaded[k]));
+    CHECK_NEAR(smp_post[k], smp_loaded[k], 1e-12);
+  }
+
+  // Runtime override on loaded ensemble
+  double lp_post_rt = 0.0, lp_loaded_rt = 0.0, lp_rt_sc = 0.0;
+  double g_rt[2] = {};
+  post.log_prob(th_q, x_q.data(), 1, true, &lp_post_rt, rt_bias_mh.data(), H);
+  loaded.log_prob(th_q, x_q.data(), 1, true, &lp_loaded_rt, rt_bias_mh.data(),
+                  H);
+  loaded.log_prob_and_score(th_q, x_q.data(), 1, true, &lp_rt_sc, g_rt,
+                            rt_bias_mh.data(), H);
+  CHECK(std::isfinite(lp_loaded_rt));
+  CHECK_NEAR(lp_post_rt, lp_loaded_rt, 1e-12);
+  CHECK_NEAR(lp_rt_sc, lp_loaded_rt, 1e-12);
+  CHECK(std::fabs(lp_loaded_rt - lp_loaded) > 1e-5);
+
+  const double h = 1e-4;
+  for (int d = 0; d < D; ++d) {
+    double tp[2] = {th_q[0], th_q[1]}, tm[2] = {th_q[0], th_q[1]};
+    tp[d] += h;
+    tm[d] -= h;
+    double lpp = 0.0, lpm = 0.0;
+    loaded.log_prob(tp, x_q.data(), 1, true, &lpp, rt_bias_mh.data(), H);
+    loaded.log_prob(tm, x_q.data(), 1, true, &lpm, rt_bias_mh.data(), H);
+    CHECK_NEAR(g_rt[d], (lpp - lpm) / (2.0 * h), 5e-3);
+  }
+
+  std::vector<double> smp_rt(12 * D);
+  loaded.sample(x_q.data(), 1, 12, 77u, smp_rt.data(), rt_bias_mh.data(), H);
+  for (double v : smp_rt) CHECK(std::isfinite(v));
+  CHECK(std::fabs(smp_rt[0] - smp_loaded[0]) > 1e-5);
+
+  // Subsequent call without override still uses serialized fit-time bias
+  double lp_loaded_after = 0.0;
+  loaded.log_prob(th_q, x_q.data(), 1, true, &lp_loaded_after);
+  CHECK_NEAR(lp_loaded_after, lp_loaded, 1e-12);
+}
+
+TEST(evaluate_calibration_core_edge_cases_and_validation) {
+  ProductPrior prior;
+  prior.dims = {
+      PriorSpec1D::box_uniform(-2.0, 2.0, "a"),
+      PriorSpec1D::normal(0.0, 1.0, "b"),
+  };
+  const int D = prior.dim();
+  const int64_t N_tr = 40;
+  std::vector<double> th_tr(static_cast<size_t>(N_tr) * D);
+  prior.sample_batch(N_tr, 601u, th_tr.data());
+
+  // Unconditional posterior with feature_dim == 0
+  NpePosterior post_f0;
+  EstimatorParams ep;
+  ep.n_blocks = 2;
+  ep.hidden_dims = {8};
+  TrainConfig tcfg;
+  tcfg.n_epochs = 4;
+  tcfg.batch_size = 20;
+  tcfg.seed = 61u;
+  post_f0.fit(prior, th_tr.data(), static_cast<const double *>(nullptr), N_tr, 0,
+              CdeKind::MAF, ep, tcfg);
+  CHECK(post_f0.feature_dim() == 0);
+
+  const int64_t n_cal = 8;
+  const int64_t n_samples = 16;
+  std::vector<double> th_cal(static_cast<size_t>(n_cal) * D);
+  prior.sample_batch(n_cal, 602u, th_cal.data());
+  const double lvls[2] = {0.5, 0.9};
+  const double pstd_zero[2] = {0.0, 0.0};
+
+  const auto res = evaluate_calibration_core(
+      post_f0, th_cal.data(), nullptr, n_cal, lvls, 2, n_samples, pstd_zero,
+      707u, 2);
+  CHECK(res.sbc_ranks.size() == static_cast<size_t>(n_cal) * D);
+  CHECK(res.central_coverage.size() == 2u * static_cast<size_t>(D));
+  CHECK(res.hpd_coverage.size() == 2u);
+  CHECK(res.shrinkage.size() == static_cast<size_t>(n_cal) * D);
+  CHECK(res.zscore.size() == static_cast<size_t>(n_cal) * D);
+  for (double v : res.central_coverage) CHECK(std::isfinite(v));
+  for (double v : res.hpd_coverage) CHECK(std::isfinite(v));
+  for (double v : res.shrinkage) CHECK(std::isfinite(v));
+  for (double v : res.zscore) CHECK(std::isfinite(v));
+
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  const double inf_v = std::numeric_limits<double>::infinity();
+  const double pstd_ok[2] = {1.0, 1.0};
+
+  for (double bad_lvl : {0.0, 1.0, -0.1, 1.1, nan_v, inf_v, -inf_v}) {
+    const double bad_lvls[1] = {bad_lvl};
+    CHECK_THROWS(evaluate_calibration_core(post_f0, th_cal.data(), nullptr,
+                                           n_cal, bad_lvls, 1, n_samples,
+                                           pstd_ok, 1u, 1),
+                 std::invalid_argument);
+  }
+  for (double bad_ps : {-0.1, nan_v, inf_v, -inf_v}) {
+    const double bad_pstd[2] = {bad_ps, 1.0};
+    CHECK_THROWS(evaluate_calibration_core(post_f0, th_cal.data(), nullptr,
+                                           n_cal, lvls, 2, n_samples, bad_pstd,
+                                           1u, 1),
+                 std::invalid_argument);
+  }
+
+  std::vector<double> smp(static_cast<size_t>(n_cal) * n_samples * D, 0.25);
+  std::vector<double> shr_out, zs_out;
+  for (double bad_ps : {-0.1, nan_v, inf_v, -inf_v}) {
+    const double bad_pstd[2] = {1.0, bad_ps};
+    CHECK_THROWS(shrinkage_zscore(smp.data(), th_cal.data(), bad_pstd, n_cal,
+                                  n_samples, D, shr_out, zs_out),
+                 std::invalid_argument);
+  }
+}
+
 }  // namespace
 
 int main() {

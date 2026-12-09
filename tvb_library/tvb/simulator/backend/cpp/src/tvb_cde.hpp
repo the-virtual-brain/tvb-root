@@ -3657,7 +3657,10 @@ class AttnEncoder {
               const T *bptr = eff_bias + static_cast<size_t>(bh) * TS * TS;
               const size_t tt = static_cast<size_t>(TS) * TS;
               #pragma omp simd
-              for (size_t i = 0; i < tt; ++i) logits[i] += bscale * bptr[i];
+              for (size_t i = 0; i < tt; ++i) {
+                const T bv = bptr[i];
+                logits[i] += std::isfinite(bv) ? (bscale * bv) : bv;
+              }
             }
             linalg::softmax_rows<T>(TS, TS, logits.data(), pr_p);
             linalg::gemm_nn<T>(TS, dh, TS, pr_p, vh_p, oh_p);
@@ -3918,7 +3921,9 @@ class AttnEncoder {
                   cache.eff_bias_ptr + static_cast<size_t>(bh) * TS * TS;
               T acc = T(0);
               const size_t tt = static_cast<size_t>(TS) * TS;
-              for (size_t i = 0; i < tt; ++i) acc += d_logits[i] * bptr[i];
+              for (size_t i = 0; i < tt; ++i) {
+                if (std::isfinite(bptr[i])) acc += d_logits[i] * bptr[i];
+              }
               *dbias_scale += acc;
             }
             linalg::gemm_nn<T>(TS, dh, TS, d_logits.data(), TS, kh_p, dh,
@@ -4320,7 +4325,7 @@ class AttnMafEstimator {
                                                 feature_dim(), cfg);
       } catch (...) {
         set_attn_bias(std::move(old_bias), old_heads);
-        is_trained_ = old_trained;
+        is_trained_ = old_trained && flow_.is_trained();
         throw;
       }
     }

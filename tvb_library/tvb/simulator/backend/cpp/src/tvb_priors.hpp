@@ -501,9 +501,11 @@ struct PriorSpec1D {
     }
     switch (kind) {
       case PriorKind::BoxUniform:
-        if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
+        if (!std::isfinite(low) || !std::isfinite(high) || !(low < high) ||
+            !std::isfinite(high - low)) {
           throw std::invalid_argument(
-              "PriorSpec1D(BoxUniform): require finite low < high");
+              "PriorSpec1D(BoxUniform): require finite low < high and finite "
+              "(high - low)");
         }
         if (require_f32_interior) {
           if (!has_interior_f32(low, high)) {
@@ -542,9 +544,10 @@ struct PriorSpec1D {
       case PriorKind::TruncatedNormal:
         if (!std::isfinite(param_a) || !std::isfinite(param_b) ||
             !(param_b > 0.0) || !std::isfinite(low) || !std::isfinite(high) ||
-            !(low < high)) {
+            !(low < high) || !std::isfinite(high - low)) {
           throw std::invalid_argument(
-              "PriorSpec1D(TruncatedNormal): require finite mu, sigma > 0, low < high");
+              "PriorSpec1D(TruncatedNormal): require finite mu, sigma > 0, "
+              "low < high, and finite (high - low)");
         }
         if (require_f32_interior) {
           if (!has_interior_f32(low, high)) {
@@ -1177,28 +1180,20 @@ struct ProductPrior {
 
   void sample_batch(int64_t n_sims, uint64_t master_seed,
                     float *out_theta_f32, int64_t row_offset = 0) const {
-    if (n_sims < 0) {
-      throw std::invalid_argument("ProductPrior::sample_batch: negative n_sims");
-    }
-    validate_f32_support();
-    const size_t D = dims.size();
-    for (int64_t i = 0; i < n_sims; ++i) {
-      sample_row_f32(master_seed, row_offset + i,
-                     out_theta_f32 + static_cast<size_t>(i) * D);
-    }
+    sample_batch_impl(
+        n_sims, out_theta_f32, row_offset, true,
+        [this, master_seed](int64_t ridx, float *dst) {
+          sample_row_f32(master_seed, ridx, dst);
+        });
   }
 
   void sample_batch(int64_t n_sims, uint64_t master_seed,
                     double *out_theta_f64, int64_t row_offset = 0) const {
-    if (n_sims < 0) {
-      throw std::invalid_argument("ProductPrior::sample_batch: negative n_sims");
-    }
-    validate(false);
-    const size_t D = dims.size();
-    for (int64_t i = 0; i < n_sims; ++i) {
-      sample_row(master_seed, row_offset + i,
-                 out_theta_f64 + static_cast<size_t>(i) * D);
-    }
+    sample_batch_impl(
+        n_sims, out_theta_f64, row_offset, false,
+        [this, master_seed](int64_t ridx, double *dst) {
+          sample_row(master_seed, ridx, dst);
+        });
   }
 
   template <typename T>
@@ -1234,6 +1229,10 @@ struct ProductPrior {
           "ProductPrior::log_prob_batch: negative n_sims");
     }
     if (n_sims == 0) return;
+    if (out_lp == nullptr || (!dims.empty() && theta == nullptr)) {
+      throw std::invalid_argument(
+          "ProductPrior::log_prob_batch: null pointer");
+    }
     const size_t D = dims.size();
     for (int64_t i = 0; i < n_sims; ++i) {
       double lp = 0.0;
@@ -1304,28 +1303,17 @@ struct ProductPrior {
 
   template <typename T>
   void to_unconstrained_batch(int64_t n_sims, const T *theta, T *out_u) const {
-    const size_t D = dims.size();
-    for (int64_t i = 0; i < n_sims; ++i) {
-      const T *row = theta + static_cast<size_t>(i) * D;
-      T *dst = out_u + static_cast<size_t>(i) * D;
-      for (size_t j = 0; j < D; ++j) {
-        dst[j] =
-            static_cast<T>(dims[j].to_unconstrained(static_cast<double>(row[j])));
-      }
-    }
+    map_dims_batch(n_sims, theta, out_u, "ProductPrior::to_unconstrained_batch",
+                   [](const PriorSpec1D &d, double v) {
+                     return d.to_unconstrained(v);
+                   });
   }
 
   template <typename T>
   void from_unconstrained_batch(int64_t n_sims, const T *u, T *out_theta) const {
-    const size_t D = dims.size();
-    for (int64_t i = 0; i < n_sims; ++i) {
-      const T *row = u + static_cast<size_t>(i) * D;
-      T *dst = out_theta + static_cast<size_t>(i) * D;
-      for (size_t j = 0; j < D; ++j) {
-        dst[j] = static_cast<T>(
-            dims[j].from_unconstrained(static_cast<double>(row[j])));
-      }
-    }
+    map_dims_batch(
+        n_sims, u, out_theta, "ProductPrior::from_unconstrained_batch",
+        [](const PriorSpec1D &d, double v) { return d.from_unconstrained(v); });
   }
 
   void serialize_into(std::vector<uint8_t> &out) const {
@@ -1414,8 +1402,27 @@ struct ProductPrior {
   }
 
  private:
-  template <typename T, typename Fn>
-  void map_dims_batch(int64_t n_sims, const T *theta, double *out,
+  template <typename T, typename RowFn>
+  void sample_batch_impl(int64_t n_sims, T *out_theta, int64_t row_offset,
+                         bool require_f32_interior, RowFn &&sample_fn) const {
+    if (n_sims < 0) {
+      throw std::invalid_argument("ProductPrior::sample_batch: negative n_sims");
+    }
+    validate(require_f32_interior);
+    if (n_sims == 0) return;
+    const size_t D = dims.size();
+    if (D > 0u && out_theta == nullptr) {
+      throw std::invalid_argument("ProductPrior::sample_batch: null pointer");
+    }
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const int64_t ridx = static_cast<int64_t>(
+          static_cast<uint64_t>(row_offset) + static_cast<uint64_t>(i));
+      sample_fn(ridx, out_theta + static_cast<size_t>(i) * D);
+    }
+  }
+
+  template <typename InT, typename OutT, typename Fn>
+  void map_dims_batch(int64_t n_sims, const InT *theta, OutT *out,
                       const char *ctx, Fn &&fn) const {
     if (n_sims < 0) {
       throw std::invalid_argument(std::string(ctx) + ": negative n_sims");
@@ -1426,10 +1433,10 @@ struct ProductPrior {
       throw std::invalid_argument(std::string(ctx) + ": null pointer");
     }
     for (int64_t i = 0; i < n_sims; ++i) {
-      const T *row = theta + static_cast<size_t>(i) * D;
-      double *dst = out + static_cast<size_t>(i) * D;
+      const InT *row = theta + static_cast<size_t>(i) * D;
+      OutT *dst = out + static_cast<size_t>(i) * D;
       for (size_t j = 0; j < D; ++j) {
-        dst[j] = fn(dims[j], static_cast<double>(row[j]));
+        dst[j] = static_cast<OutT>(fn(dims[j], static_cast<double>(row[j])));
       }
     }
   }

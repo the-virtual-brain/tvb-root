@@ -6,7 +6,9 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../tvb_abi.hpp"
@@ -61,6 +63,26 @@ void record_failure(const char *expr, const char *file, int line) {
                 << #a << " (" << _va << ") != " << #b << " (" << _vb      \
                 << ") within " << (tol) << "\n";                          \
       ++g_failures;                                                       \
+    }                                                                     \
+  } while (0)
+
+#define CHECK_THROWS(expr, ExcType)                                       \
+  do {                                                                    \
+    bool _caught = false;                                                 \
+    try {                                                                 \
+      (void)(expr);                                                       \
+    } catch (const ExcType &) {                                           \
+      _caught = true;                                                     \
+    } catch (const std::exception &e) {                                   \
+      std::cerr << "  FAIL " << __FILE__ << ":" << __LINE__ << ": "       \
+                << #expr << " threw unexpected exception: " << e.what()   \
+                << "\n";                                                  \
+      ++g_failures;                                                       \
+      _caught = true;                                                     \
+    }                                                                     \
+    if (!_caught) {                                                       \
+      record_failure("expected throw " #ExcType " from " #expr, __FILE__, \
+                     __LINE__);                                           \
     }                                                                     \
   } while (0)
 
@@ -1138,6 +1160,316 @@ TEST(feature_registry_and_equation_info) {
                                     "gamma_a_2"}));
   CHECK((eqs[16].param_defaults ==
          std::vector<double>{6.0, 13.0, 1.0, 0.4, 1.0, 1.0}));
+}
+
+TEST(resolve_feature_layout_and_registry_invariants) {
+  using tvb::ir::FeatureRegistry;
+  using tvb::ir::FeatureTier;
+
+  const auto &reg = FeatureRegistry::instance();
+  const int n_outer = 2;
+  const int n_sp = 4;
+  const int n_modes = 3;
+  const size_t ng = static_cast<size_t>(n_outer) * static_cast<size_t>(n_modes);
+  const size_t ns_eff = ng * static_cast<size_t>(n_sp);
+  const size_t n_pairs_eff = tvb::detail::pair_count_tril(n_sp);
+  const int max_welch_nfreq = 17;
+  const int max_welch_nsel = 5;
+  const int stft_n_f_tok = 9;
+  const int max_stft_tokens = 7;
+  const int d_tok = static_cast<int>(ns_eff) * stft_n_f_tok;
+
+  auto layout_of = [&](const std::string &name, int order = 4) {
+    return tvb::detail::resolve_feature_layout(
+        name, order, n_sp, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+        max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok);
+  };
+
+  // 1) Matrix across every layout type
+  {
+    const auto fl = layout_of("mean");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == 0);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.n_tokens == 0);
+    CHECK(fl.d_tok == 0);
+    CHECK(!fl.is_multi_component);
+    CHECK(!fl.is_psd_raw);
+    CHECK(!fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ns_eff);
+  }
+  for (int ord = 0; ord <= 4; ++ord) {
+    const auto fl = layout_of("moments", ord);
+    CHECK(fl.n_components == ord + 1);
+    CHECK(fl.n_freq == 0);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_psd_raw);
+    CHECK(!fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == static_cast<size_t>(ord + 1) * ns_eff);
+  }
+  {
+    const auto fl = layout_of("temporal_moments");
+    CHECK(fl.n_components == 5);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(fl.per_win == 5u * ns_eff);
+  }
+  {
+    const auto fl = layout_of("spectrum_stats");
+    CHECK(fl.n_components == 3);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(fl.per_win == 3u * ns_eff);
+  }
+  for (int ord : {0, 4, 64}) {
+    const auto fl = layout_of("spectrum_moments", ord);
+    CHECK(fl.n_components == ord + 1);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(fl.per_win == static_cast<size_t>(ord + 1) * ns_eff);
+  }
+  {
+    const auto fl = layout_of("psd_raw");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == max_welch_nfreq);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(!fl.is_multi_component);
+    CHECK(fl.is_psd_raw);
+    CHECK(!fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ns_eff * static_cast<size_t>(max_welch_nfreq));
+  }
+  {
+    const auto fl = layout_of("welch_psd");
+    CHECK(fl.n_components == max_welch_nsel);
+    CHECK(fl.n_freq == max_welch_nsel);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_psd_raw);
+    CHECK(fl.per_win == static_cast<size_t>(max_welch_nsel) * ns_eff);
+  }
+  {
+    const auto fl = layout_of("spectral_coherence");
+    CHECK(fl.n_components == max_welch_nsel);
+    CHECK(fl.n_freq == max_welch_nsel);
+    CHECK(fl.n_space_out == static_cast<int>(n_pairs_eff));
+    CHECK(fl.is_multi_component);
+    CHECK(fl.is_pair_feature);
+    CHECK(fl.per_win == static_cast<size_t>(max_welch_nsel) * ng * n_pairs_eff);
+  }
+  for (const char *pf : {"band_coherence", "fc_tril", "fc_fisher_z"}) {
+    const auto fl = layout_of(pf);
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == 0);
+    CHECK(fl.n_space_out == static_cast<int>(n_pairs_eff));
+    CHECK(!fl.is_multi_component);
+    CHECK(fl.is_pair_feature);
+    CHECK(fl.per_win == ng * n_pairs_eff);
+  }
+  {
+    const auto fl = layout_of("fc_eigenspectrum");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(!fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ns_eff);
+  }
+  for (const char *sf : {"fc_summary", "fcd_summary"}) {
+    const auto fl = layout_of(sf);
+    CHECK(fl.n_components == 5);
+    CHECK(fl.n_space_out == 1);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == 5u * ng);
+  }
+  {
+    const auto fl = layout_of("kuramoto_sync");
+    CHECK(fl.n_components == 2);
+    CHECK(fl.n_space_out == 1);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == 2u * ng);
+  }
+  {
+    const auto fl = layout_of("fc_sc_corr");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_space_out == 1);
+    CHECK(!fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ng);
+  }
+  {
+    const auto fl = layout_of("stft_tokens");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == stft_n_f_tok);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.n_tokens == max_stft_tokens);
+    CHECK(fl.d_tok == d_tok);
+    CHECK(!fl.is_multi_component);
+    CHECK(fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win ==
+          static_cast<size_t>(max_stft_tokens) * static_cast<size_t>(d_tok));
+  }
+
+  // Canonical alias resolution in resolve_feature_layout while FitOnly specs
+  // retain distinct find() metadata.
+  {
+    const auto fl_mad = layout_of("mean_abs_dev");
+    CHECK(fl_mad.n_components == 1 && fl_mad.per_win == ns_eff);
+
+    const auto fl_coh = layout_of("coherence");
+    CHECK(fl_coh.n_components == max_welch_nsel && fl_coh.is_pair_feature);
+    CHECK(fl_coh.per_win ==
+          static_cast<size_t>(max_welch_nsel) * ng * n_pairs_eff);
+    CHECK(reg.find("coherence")->tier == FeatureTier::FitOnly);
+    CHECK(!reg.find("coherence")->supports_online);
+
+    const auto fl_kura = layout_of("kuramoto");
+    CHECK(fl_kura.n_components == 2 && fl_kura.per_win == 2u * ng);
+    CHECK(reg.find("kuramoto")->tier == FeatureTier::FitOnly);
+
+    const auto fl_fc = layout_of("fc_corrcoef_tril");
+    CHECK(fl_fc.is_pair_feature && fl_fc.per_win == ng * n_pairs_eff);
+    CHECK(reg.find("fc_corrcoef_tril")->tier == FeatureTier::FitOnly);
+  }
+
+  // 2) Spatial reductions & parity with compute_batch_features_nd
+  {
+    const int b_outer = 2, b_space = 5, b_modes = 2, b_time = 32;
+    std::vector<double> ts(
+        static_cast<size_t>(b_outer) * b_space * b_modes * b_time, 0.0);
+    for (size_t i = 0; i < ts.size(); ++i) {
+      ts[i] = std::sin(0.13 * static_cast<double>(i)) +
+              0.2 * std::cos(0.07 * static_cast<double>(i));
+    }
+
+    struct SrCase {
+      tvb::SpatialReduction sr;
+      std::vector<int32_t> roi;
+      int expected_n_sp;
+    };
+    const std::vector<SrCase> sr_cases = {
+        {tvb::SpatialReduction::None, {}, 5},
+        {tvb::SpatialReduction::Mean, {}, 1},
+        {tvb::SpatialReduction::MeanStd, {}, 2},
+        {tvb::SpatialReduction::RoiSubset, {0, 2, 4}, 3},
+    };
+    const std::vector<std::string> b_names = {"mean", "moments", "fc_tril",
+                                              "fc_summary"};
+    for (const auto &sc : sr_cases) {
+      tvb::FeatureParams fp;
+      fp.fs = 100.0;
+      fp.order = 3;
+      fp.spatial_reduction = sc.sr;
+      fp.roi_indices = sc.roi;
+      CHECK(tvb::effective_spatial_count(fp, b_space) == sc.expected_n_sp);
+      const size_t b_ng = static_cast<size_t>(b_outer) * b_modes;
+      const size_t b_ns = b_ng * static_cast<size_t>(sc.expected_n_sp);
+      const size_t b_pairs = tvb::detail::pair_count_tril(sc.expected_n_sp);
+      const auto outs = tvb::compute_batch_features_nd(
+          ts.data(), b_outer, b_space, b_modes, b_time, b_names, fp);
+      CHECK(outs.size() == b_names.size());
+      for (size_t fi = 0; fi < b_names.size(); ++fi) {
+        const auto fl = tvb::detail::resolve_feature_layout(
+            b_names[fi], fp.order, sc.expected_n_sp, b_pairs, b_ns, b_ng, 0, 0,
+            0, 0, 0);
+        CHECK(outs[fi].n_components == fl.n_components);
+        CHECK(outs[fi].n_space_out == fl.n_space_out);
+        CHECK(outs[fi].is_multi_component == fl.is_multi_component);
+        CHECK(outs[fi].is_pair_feature == fl.is_pair_feature);
+        CHECK(outs[fi].data.size() == fl.per_win);
+      }
+    }
+
+    tvb::FeatureParams fp_zero;
+    fp_zero.spatial_reduction = tvb::SpatialReduction::Mean;
+    CHECK(tvb::effective_spatial_count(fp_zero, 0) == 0);
+    fp_zero.spatial_reduction = tvb::SpatialReduction::MeanStd;
+    CHECK(tvb::effective_spatial_count(fp_zero, 0) == 0);
+
+    tvb::FeatureParams fp_bad_roi;
+    fp_bad_roi.spatial_reduction = tvb::SpatialReduction::RoiSubset;
+    CHECK_THROWS(tvb::validate_feature_params(fp_bad_roi, b_space),
+                 std::invalid_argument);
+    fp_bad_roi.roi_indices = {0, b_space};
+    CHECK_THROWS(tvb::validate_feature_params(fp_bad_roi, b_space),
+                 std::out_of_range);
+  }
+
+  // 3) Reject FitOnly (non-aliased), unknown, out-of-range order, and <0 dims
+  for (const char *bad_name :
+       {"fc", "psd", "periodogram_psd", "fcd_wasserstein", "surrogates", "",
+        "unknown_feature"}) {
+    CHECK_THROWS(layout_of(bad_name), std::invalid_argument);
+  }
+  CHECK_THROWS(layout_of("mean", -1), std::invalid_argument);
+  CHECK_THROWS(layout_of("moments", -1), std::invalid_argument);
+  CHECK_THROWS(layout_of("moments", 5), std::invalid_argument);
+  CHECK_THROWS(layout_of("spectrum_moments", 65), std::invalid_argument);
+  CHECK_THROWS(layout_of("mean", std::numeric_limits<int>::max()),
+               std::invalid_argument);
+  CHECK_THROWS(layout_of("moments", std::numeric_limits<int>::max()),
+               std::invalid_argument);
+  CHECK_THROWS(layout_of("spectrum_moments", std::numeric_limits<int>::max()),
+               std::invalid_argument);
+  CHECK_THROWS(tvb::detail::resolve_feature_layout(
+                   "mean", 4, -1, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+                   max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok),
+               std::invalid_argument);
+
+  // 4) 52-spec structural invariants loop
+  const auto all_feats = reg.list_features();
+  CHECK(all_feats.size() == 52u);
+  std::unordered_set<std::string> seen_names;
+  for (const auto &sp : all_feats) {
+    CHECK(!sp.canonical_name.empty());
+    CHECK(seen_names.insert(sp.canonical_name).second);
+    const auto *found = reg.find(sp.canonical_name);
+    CHECK(found != nullptr && found->canonical_name == sp.canonical_name);
+    CHECK(sp.min_space >= 1 && sp.min_space <= 3);
+    CHECK(sp.fixed_n_components >= 0);
+    CHECK(sp.supports_online == sp.supports_pipeline);
+    if (sp.tier == FeatureTier::FitOnly) {
+      CHECK(!sp.supports_online);
+      CHECK(!sp.supports_pipeline);
+    } else {
+      CHECK(sp.supports_online);
+      CHECK(sp.supports_pipeline);
+    }
+    if (sp.is_coherence) {
+      CHECK(sp.requires_fs && sp.scales_with_fs && sp.is_pair_feature);
+      CHECK(sp.tier == FeatureTier::Tier2Coherence ||
+            sp.tier == FeatureTier::FitOnly);
+    }
+    if (sp.requires_fs) {
+      CHECK(sp.scales_with_fs);
+    }
+    if (sp.is_differentiable) {
+      CHECK(sp.supports_fit_target);
+      CHECK(sp.differentiable_alternative.empty());
+    } else {
+      CHECK(!sp.supports_fit_target);
+      CHECK(!sp.differentiable_alternative.empty());
+    }
+    if (!sp.is_multi_component) {
+      CHECK(sp.fixed_n_components == 0 || sp.fixed_n_components == 1);
+    }
+    if (sp.supports_online) {
+      const auto fl = layout_of(sp.canonical_name);
+      CHECK(fl.per_win > 0u);
+      CHECK(fl.is_multi_component == sp.is_multi_component);
+      CHECK(fl.is_pair_feature == sp.is_pair_feature);
+      if (sp.fixed_n_components > 0) {
+        CHECK(fl.n_components == sp.fixed_n_components);
+      }
+    } else if (reg.canonicalize(sp.canonical_name) == sp.canonical_name) {
+      CHECK_THROWS(layout_of(sp.canonical_name), std::invalid_argument);
+    }
+  }
 }
 
 }  // namespace

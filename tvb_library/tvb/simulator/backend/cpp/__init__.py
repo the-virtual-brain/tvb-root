@@ -44,6 +44,7 @@ Notebook-facing helpers
 """
 
 try:
+    from . import _cpp  # noqa: F401
     from ._cpp import (  # noqa: F401
         OnlineFeatureAccum,
         active_isa,
@@ -53,15 +54,38 @@ try:
         generic_model_table,
         ir,
     )
-    from .backend import CompiledCppSim, CppBackend, SweepResult  # noqa: F401
-    from .ir_adapters import eval_model_dfun  # noqa: F401
     _HAS_EXTENSION = True
 except ImportError:
     _HAS_EXTENSION = False
-    try:
-        from tvb.simulator.backend.mosaic_common import SweepResult  # noqa: F401
-    except ImportError:
-        SweepResult = None
+
+
+def __getattr__(name: str):
+    if name in ("CompiledCppSim", "CppBackend", "SweepResult"):
+        if _HAS_EXTENSION:
+            from .backend import CompiledCppSim, CppBackend, SweepResult
+
+            globals().update(
+                CompiledCppSim=CompiledCppSim,
+                CppBackend=CppBackend,
+                SweepResult=SweepResult,
+            )
+            return globals()[name]
+        if name == "SweepResult":
+            try:
+                from tvb.simulator.backend.mosaic_common import SweepResult
+            except ImportError:
+                SweepResult = None
+            globals()["SweepResult"] = SweepResult
+            return SweepResult
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "eval_model_dfun":
+        if _HAS_EXTENSION:
+            from .ir_adapters import eval_model_dfun
+
+            globals()["eval_model_dfun"] = eval_model_dfun
+            return eval_model_dfun
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "SweepResult",

@@ -1267,7 +1267,9 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
               throw std::invalid_argument("ProductPrior.sample: n_sims < 0");
             }
             const int D = self.dim();
-            std::vector<double> out(static_cast<size_t>(n_sims) * D);
+            std::vector<double> out(checked_mul_sz(
+                static_cast<size_t>(n_sims), static_cast<size_t>(D),
+                "ProductPrior.sample"));
             {
               nb::gil_scoped_release nogil;
               self.sample_batch(n_sims, seed, out.data(), row_offset);
