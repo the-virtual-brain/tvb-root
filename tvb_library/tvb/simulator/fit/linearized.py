@@ -10,7 +10,7 @@ from scipy import linalg as sp_linalg
 from scipy import optimize as sp_optimize
 from scipy import sparse as sp_sparse
 
-from tvb.simulator.backend.cpp import _cpp
+from ._ext import _cpp
 
 _ir = _cpp.ir
 

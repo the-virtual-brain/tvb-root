@@ -46,7 +46,19 @@ from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Uni
 import numpy as np
 
 from tvb.simulator.backend.cpp import dfungen
-from tvb.simulator.backend.cpp._cpp import ir
+
+try:
+    from tvb.simulator.backend.cpp._cpp import ir
+except ImportError:
+    class _MissingIr:
+        def __getattr__(self, name: str):
+            raise RuntimeError(
+                "tvb.simulator.backend.cpp._cpp is required for C++ IR execution "
+                f"(accessed '_cpp.ir.{name}'), which is not available in this Python environment "
+                "(requires Python >= 3.12 with the C++ extension built)."
+            )
+
+    ir = _MissingIr()
 from tvb.simulator.backend.mosaic_common import (
     _CFUN_PARAM_ATTRS,
     _NAMED_PARAM_ALIASES,
@@ -1738,12 +1750,14 @@ def _extract_eeg_ref_vec(
     mon,
     n_sensors: int,
     *,
-    profile: ir.ScientificProfile = ir.ScientificProfile.ClassicCompat,
+    profile: Optional[ir.ScientificProfile] = None,
     gain: Optional[np.ndarray] = None,
 ) -> Optional[np.ndarray]:
     """Build full length-``n_sensors`` EEG reference subtraction vector (or None)."""
     from tvb.simulator import monitors as tvb_mon
 
+    if profile is None:
+        profile = ir.ScientificProfile.ClassicCompat
     is_classic = profile == ir.ScientificProfile.ClassicCompat
     is_mosaic_legacy = profile == ir.ScientificProfile.MosaicLegacy
     use_legacy_ref = is_classic or is_mosaic_legacy
@@ -1849,7 +1863,7 @@ def _lower_monitor(
     mon,
     *,
     profile: ir.ScientificProfile,
-    scope: ir.MonitorScope = ir.MonitorScope.Global,
+    scope: Optional[ir.MonitorScope] = None,
     subnet_idx: int = 0,
     mode_reduction: Optional[ir.ModeReduction] = None,
     t0_offset: float = 0.0,
@@ -1863,6 +1877,8 @@ def _lower_monitor(
     if isinstance(mon, ir.MonitorSpec):
         return mon
 
+    if scope is None:
+        scope = ir.MonitorScope.Global
     from tvb.datatypes import equations as tvb_eq
     from tvb.simulator import monitors as tvb_mon
 
@@ -2208,8 +2224,8 @@ def lower_classic_simulator(
     sim,
     simulation_length: Optional[float] = None,
     n_steps: Optional[int] = None,
-    profile: ir.ScientificProfile = ir.ScientificProfile.ClassicCompat,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    profile: Optional[ir.ScientificProfile] = None,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     *,
     continuous_stimulus: bool = False,
     stim_t0: Optional[float] = None,
@@ -2221,6 +2237,10 @@ def lower_classic_simulator(
     """
     from tvb.simulator import integrators as tvb_integ
 
+    if profile is None:
+        profile = ir.ScientificProfile.ClassicCompat
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     is_surface = getattr(sim, "surface", None) is not None
     n_steps_resolved = _resolve_classic_n_steps(sim, simulation_length, n_steps)
     model = sim.model
@@ -2576,8 +2596,8 @@ def _prepare_classic_runner(
     sim,
     simulation_length: Optional[float] = None,
     n_steps: Optional[int] = None,
-    profile: ir.ScientificProfile = ir.ScientificProfile.ClassicCompat,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    profile: Optional[ir.ScientificProfile] = None,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     *,
     continuous_stimulus: bool = False,
     stim_t0: Optional[float] = None,
@@ -2586,6 +2606,10 @@ def _prepare_classic_runner(
     """Compile and seed an ``IrRunner`` from authoritative classic ``Simulator`` attributes."""
     from tvb.simulator import integrators as tvb_integ
 
+    if profile is None:
+        profile = ir.ScientificProfile.ClassicCompat
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     if simulation_length is not None:
         sim.simulation_length = float(simulation_length)
 
@@ -2937,8 +2961,8 @@ def run_classic_slice(
     sim,
     simulation_length: Optional[float] = None,
     n_steps: Optional[int] = None,
-    profile: ir.ScientificProfile = ir.ScientificProfile.ClassicCompat,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    profile: Optional[ir.ScientificProfile] = None,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     *,
     continuous_stimulus: bool = False,
     stim_t0: Optional[float] = None,
@@ -2956,6 +2980,10 @@ def run_classic_slice(
     ``float32`` state/history round-trip so ``float64`` initial conditions remain
     unperturbed.
     """
+    if profile is None:
+        profile = ir.ScientificProfile.ClassicCompat
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     _resolve_classic_n_steps(sim, simulation_length, n_steps)
     prev_epoch = int(getattr(sim, "_cpp_run_epoch", 0))
     run_epoch = _bump_classic_run_epoch(sim)
@@ -3001,8 +3029,8 @@ def stream_classic_slice(
     n_steps: Optional[int] = None,
     chunk_steps: int = 1,
     simulation_length: Optional[float] = None,
-    profile: ir.ScientificProfile = ir.ScientificProfile.ClassicCompat,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    profile: Optional[ir.ScientificProfile] = None,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     *,
     continuous_stimulus: bool = False,
     stim_t0: Optional[float] = None,
@@ -3018,6 +3046,10 @@ def stream_classic_slice(
     always synced back at the exact committed ``t_abs`` even if the consumer
     breaks early, closes the generator, or raises inside ``progress_cb``.
     """
+    if profile is None:
+        profile = ir.ScientificProfile.ClassicCompat
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     chunk = int(chunk_steps)
     if chunk <= 0:
         raise ValueError(f"chunk_steps must be >= 1, got {chunk}")
@@ -5377,8 +5409,8 @@ _WELCH_FEATURES = frozenset(
 def lower_mosaic_network(
     network_set,
     monitors: Optional[Sequence] = None,
-    profile: Optional[Union[str, ir.ScientificProfile]] = ir.ScientificProfile.UnifiedV2,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    profile: Optional[Union[str, ir.ScientificProfile]] = None,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     *,
     nstep: Optional[int] = None,
     rng_mode: str = "numpy",
@@ -5391,6 +5423,8 @@ def lower_mosaic_network(
     """
     from tvb.simulator import integrators as tvb_integ
 
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     profile = _resolve_mosaic_profile(profile)
     subnets_in = list(network_set.subnets)
     if not subnets_in:
@@ -5943,8 +5977,8 @@ def run_mosaic_slice(
     nstep: int,
     initial_states: Optional[Sequence[Optional[np.ndarray]]] = None,
     monitors: Optional[Sequence] = None,
-    profile: Optional[Union[str, ir.ScientificProfile]] = ir.ScientificProfile.UnifiedV2,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    profile: Optional[Union[str, ir.ScientificProfile]] = None,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     *,
     rng_mode: str = "numpy",
     subnet_monitors: Optional[Mapping[str, Sequence]] = None,
@@ -5954,6 +5988,8 @@ def run_mosaic_slice(
     """Lower a mosaic ``NetworkSet`` to Layer 1-3 IR and execute for *nstep* master ticks."""
     from tvb.simulator import integrators as tvb_integ
 
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     prof_enum = _resolve_mosaic_profile(profile)
     nstep_int = int(nstep)
     net_spec, mon_specs = lower_mosaic_network(
@@ -6981,7 +7017,7 @@ def run_ir_sweep(
     rng_mode: Optional[str] = None,
     worker_scratch_budget_bytes: int = 256 * 1024 * 1024,
     profile: Optional[Union[str, ir.ScientificProfile]] = None,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     n_sweep: Optional[int] = None,
     n_steps: Optional[int] = None,
     simulation_length: Optional[float] = None,
@@ -6989,6 +7025,8 @@ def run_ir_sweep(
     """Lower a mosaic ``NetworkSet`` / ``mosaic.Simulator`` or classic ``Simulator`` and run a SIMD IR sweep."""
     from collections.abc import Mapping as _MappingABC
 
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     if isinstance(nstep, _MappingABC) and param_grid is None:
         param_grid = nstep
         nstep = None
@@ -7439,7 +7477,7 @@ def run_ir_sweep_result(
     rng_mode: Optional[str] = None,
     worker_scratch_budget_bytes: int = 256 * 1024 * 1024,
     profile: Optional[Union[str, ir.ScientificProfile]] = None,
-    coupling_schedule: ir.CouplingStageMode = ir.CouplingStageMode.OncePerStep,
+    coupling_schedule: Optional[ir.CouplingStageMode] = None,
     node_indices: Optional[Mapping[str, Sequence[int]]] = None,
     merge: Optional[bool] = None,
     progress=None,
@@ -7465,6 +7503,8 @@ def run_ir_sweep_result(
     from tvb.simulator import monitors as tvb_mon
     from tvb.simulator.backend.mosaic_common import SweepResult as UnifiedSweepResult
 
+    if coupling_schedule is None:
+        coupling_schedule = ir.CouplingStageMode.OncePerStep
     if isinstance(nstep, _MappingABC) and param_grid is None:
         param_grid = nstep
         nstep = None

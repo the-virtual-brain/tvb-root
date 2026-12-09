@@ -201,7 +201,7 @@ else()
     # selected at runtime via CPUID.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       target_compile_options(_cpp PRIVATE
-        -O3 -funroll-loops -fopenmp-simd -ffp-contract=off
+        -O3 -funroll-loops -fopenmp-simd -ffp-contract=off -Werror=c++20-extensions
       )
       if(TVB_CPP_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING)
         target_compile_options(_cpp PRIVATE -march=native)
@@ -222,7 +222,7 @@ else()
       endif()
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
       target_compile_options(_cpp PRIVATE
-        -O3 -funroll-loops -ffp-contract=off -Wno-unknown-pragmas
+        -O3 -funroll-loops -ffp-contract=off -Wno-unknown-pragmas -Werror=c++20-extensions
       )
       include(CheckCXXCompilerFlag)
       check_cxx_compiler_flag("-fopenmp-simd" _tvb_have_fopenmp_simd)
@@ -620,6 +620,7 @@ if(NOT _tvb_skip_extension)
 set_target_properties(_cpp PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
   LIBRARY_OUTPUT_DIRECTORY tvb/simulator/backend/cpp
 )
 
@@ -741,6 +742,7 @@ if(TVB_CPP_BUILD_TESTS)
   set_target_properties(tvb_unit_tests PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
   )
   target_include_directories(tvb_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
@@ -767,6 +769,9 @@ if(TVB_CPP_BUILD_TESTS)
     target_compile_options(tvb_unit_tests PRIVATE
       -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
     )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+      target_compile_options(tvb_unit_tests PRIVATE -Werror=c++20-extensions)
+    endif()
     if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
       target_compile_options(tvb_unit_tests PRIVATE -msimd128 -fexceptions)
       target_link_options(tvb_unit_tests PRIVATE -fexceptions)
@@ -808,6 +813,7 @@ if(TVB_CPP_BUILD_TESTS)
   set_target_properties(tvb_ir_unit_tests PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
   )
   target_include_directories(tvb_ir_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
@@ -862,6 +868,9 @@ if(TVB_CPP_BUILD_TESTS)
     target_compile_options(tvb_ir_unit_tests PRIVATE
       -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
     )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+      target_compile_options(tvb_ir_unit_tests PRIVATE -Werror=c++20-extensions)
+    endif()
     if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
       target_compile_options(tvb_ir_unit_tests PRIVATE -msimd128 -fexceptions)
       target_link_options(tvb_ir_unit_tests PRIVATE -fexceptions)

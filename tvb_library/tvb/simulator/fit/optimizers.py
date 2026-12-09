@@ -9,7 +9,7 @@ from typing import Any, Callable, List, Optional, Tuple
 import numpy as np
 from scipy import optimize as sp_optimize
 
-from tvb.simulator.backend.cpp import _cpp
+from ._ext import _cpp
 
 from .result import FitResult
 

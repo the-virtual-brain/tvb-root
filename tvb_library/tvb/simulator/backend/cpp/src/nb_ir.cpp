@@ -2611,16 +2611,15 @@ void bind_ir_module(nb::module_ &parent) {
         "dtype must be 'float32' or 'float64', got '" + dt + "'");
   };
 
-  auto parse_xcp = []<typename Scalar>(
-                       int model_id, int n_svar, int n_cvar, int n_parm,
-                       int default_modes, int n_lc, nb::handle x_obj,
-                       nb::handle c_obj, nb::handle p_obj,
-                       nb::handle drv_obj, nb::handle lc_obj, int &n_node_out,
-                       int &n_modes_out, std::vector<Scalar> &x_vec,
-                       std::vector<Scalar> &c_vec, std::vector<Scalar> &p_vec,
-                       std::vector<Scalar> &drv_vec,
-                       std::vector<Scalar> &lc_vec, int &eff_n_cvar_out,
-                       int &eff_n_parm_out) {
+  auto parse_xcp = [](auto scalar_tag,
+                      int model_id, int n_svar, int n_cvar, int n_parm,
+                      int default_modes, int n_lc, nb::handle x_obj,
+                      nb::handle c_obj, nb::handle p_obj,
+                      nb::handle drv_obj, nb::handle lc_obj, int &n_node_out,
+                      int &n_modes_out, auto &x_vec, auto &c_vec, auto &p_vec,
+                      auto &drv_vec, auto &lc_vec, int &eff_n_cvar_out,
+                      int &eff_n_parm_out) {
+    using Scalar = decltype(scalar_tag);
     std::vector<size_t> x_shape;
     x_vec = to_fp_vec<Scalar>(x_obj, &x_shape);
     if (x_shape.size() < 2 || x_shape.size() > 3 ||
@@ -2828,10 +2827,11 @@ void bind_ir_module(nb::module_ &parent) {
         }
         const bool coupled = ad::is_mode_coupled_model(mid);
 
-        auto run_typed = [&]<typename Scalar>() -> nb::dict {
+        auto run_typed = [&](auto scalar_tag) -> nb::dict {
+          using Scalar = decltype(scalar_tag);
           int nn = 0, nm = 1, eff_cv = n_cvar, eff_np = n_parm;
           std::vector<Scalar> xv, cv, pv, drvv, lcv;
-          parse_xcp.template operator()<Scalar>(
+          parse_xcp(Scalar{},
               mid, n_svar, n_cvar, n_parm, def_modes, n_lc, x_obj, c_obj,
               p_obj, drv_obj, lc_obj, nn, nm, xv, cv, pv, drvv, lcv, eff_cv,
               eff_np);
@@ -2926,8 +2926,7 @@ void bind_ir_module(nb::module_ &parent) {
           return out;
         };
 
-        return use_f64 ? run_typed.template operator()<double>()
-                       : run_typed.template operator()<float>();
+        return use_f64 ? run_typed(double{}) : run_typed(float{});
       },
       nb::arg("model"), nb::arg("x"), nb::arg("c") = nb::none(),
       nb::arg("params") = nb::none(), nb::arg("derived") = nb::none(),
@@ -2952,10 +2951,11 @@ void bind_ir_module(nb::module_ &parent) {
                            n_lc, pnames);
         const bool use_f64 = normalize_dtype_f64(dtype);
 
-        auto run_typed = [&]<typename Scalar>() {
+        auto run_typed = [&](auto scalar_tag) {
+          using Scalar = decltype(scalar_tag);
           int nn = 0, nm = 1, eff_cv = n_cvar, eff_np = n_parm;
           std::vector<Scalar> xv, cv, pv, drvv, lcv;
-          parse_xcp.template operator()<Scalar>(
+          parse_xcp(Scalar{},
               mid, n_svar, n_cvar, n_parm, def_modes, n_lc, x_obj, c_obj,
               p_obj, drv_obj, lc_obj, nn, nm, xv, cv, pv, drvv, lcv, eff_cv,
               eff_np);
@@ -3062,8 +3062,7 @@ void bind_ir_module(nb::module_ &parent) {
                                 nb::cast(tdx_arr, nb::rv_policy::move));
         };
 
-        return use_f64 ? run_typed.template operator()<double>()
-                       : run_typed.template operator()<float>();
+        return use_f64 ? run_typed(double{}) : run_typed(float{});
       },
       nb::arg("model"), nb::arg("x"), nb::arg("c") = nb::none(),
       nb::arg("params") = nb::none(), nb::arg("tx") = nb::none(),
@@ -3088,7 +3087,7 @@ void bind_ir_module(nb::module_ &parent) {
                            n_lc, pnames);
         int nn = 0, nm = 1, eff_cv = n_cvar, eff_np = n_parm;
         std::vector<float> xv, cv, pv, drvv, lcv;
-        parse_xcp.template operator()<float>(
+        parse_xcp(float{},
             mid, n_svar, n_cvar, n_parm, def_modes, n_lc, x_obj, c_obj, p_obj,
             drv_obj, lc_obj, nn, nm, xv, cv, pv, drvv, lcv, eff_cv, eff_np);
         std::vector<size_t> adj_sh;

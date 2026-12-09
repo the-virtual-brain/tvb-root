@@ -13,10 +13,11 @@ import pytest
 from scipy import stats as sp_stats
 import scipy.sparse as sp
 
+_cpp = pytest.importorskip("tvb.simulator.backend.cpp._cpp")
+
 from tvb.datatypes import connectivity
 from tvb.simulator import coupling as sim_coupling
 from tvb.simulator import integrators, monitors, simulator as classic_sim
-from tvb.simulator.backend.cpp import _cpp
 from tvb.simulator.fit import (
     AdamWOptimizer,
     FeatureTarget,

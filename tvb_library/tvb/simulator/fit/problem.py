@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 import numpy as np
 
-from tvb.simulator.backend.cpp import _cpp
+from ._ext import _cpp
 from tvb.simulator.backend.cpp.ir_adapters import (
     lower_classic_simulator,
     lower_mosaic_network,

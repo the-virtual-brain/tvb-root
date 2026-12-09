@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
-from tvb.simulator.backend.cpp import _cpp
+from ._ext import _cpp
 
 _cpp_fit = _cpp.fit
 

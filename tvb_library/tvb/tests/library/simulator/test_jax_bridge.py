@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import pathlib
+import subprocess
 import sys
 import tomllib
 
@@ -52,6 +53,7 @@ def test_informative_import_error_when_jax_missing(monkeypatch):
 
 
 def test_jax_custom_vjp_jvp_jit_and_vmap():
+    pytest.importorskip("tvb.simulator.backend.cpp._cpp")
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
     import scipy.sparse as sp
@@ -167,6 +169,7 @@ def test_pyproject_excludes_internal_docs():
 
 def test_jax_bridge_host_callbacks_multi_seed_and_dfun_flags():
     """Verify non-JAX host callback multi-seed forward/batch averaging & dfun options directly."""
+    pytest.importorskip("tvb.simulator.backend.cpp._cpp")
     import scipy.sparse as sp
     from tvb.simulator import integrators, monitors, noise
     from tvb.simulator.fit import FitParameter, FitProblem, TrajectoryTarget
@@ -239,3 +242,27 @@ def test_jax_bridge_host_callbacks_multi_seed_and_dfun_flags():
     g1 = bwd_host(z0, cot)
     gb = batch_bwd_host(z_batch, np.stack([cot, cot]))
     np.testing.assert_allclose(gb[0], g1, rtol=1e-4, atol=1e-5)
+
+
+def test_pure_python_import_without_cpp_extension():
+    """fit and jax packages must import cleanly without _cpp (e.g. Python < 3.12)."""
+    code = """
+import sys
+import numpy as np
+
+sys.modules["tvb.simulator.backend.cpp._cpp"] = None
+
+import tvb.simulator.fit as tvb_fit
+import tvb.simulator.jax as tvb_jax
+
+assert float(tvb_fit.Log().forward_only(np.array([0.0]))[0]) == 1.0
+assert isinstance(tvb_jax.is_jax_available(), bool)
+
+try:
+    tvb_fit.GaussianPrior("p").nll_and_grad(np.array([0.0]))
+except RuntimeError as exc:
+    assert "tvb.simulator.backend.cpp._cpp" in str(exc)
+else:
+    raise AssertionError("Expected RuntimeError when accessing _cpp-backed prior")
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from tvb.simulator.backend.cpp import _cpp
+from ._ext import HAS_CPP, _cpp
 
 from .params import FitParameter, ParamLayout
 from .priors import BasePrior
@@ -18,11 +18,14 @@ from .targets import TrajectoryTarget
 
 _ir = _cpp.ir
 
-_HEMODYNAMIC_MONITOR_KINDS = frozenset({
-    _ir.MonitorKind.Bold,
-    _ir.MonitorKind.BoldRegionROI,
-    _ir.MonitorKind.BalloonWindkessel,
-})
+if HAS_CPP:
+    _HEMODYNAMIC_MONITOR_KINDS = frozenset({
+        _ir.MonitorKind.Bold,
+        _ir.MonitorKind.BoldRegionROI,
+        _ir.MonitorKind.BalloonWindkessel,
+    })
+else:
+    _HEMODYNAMIC_MONITOR_KINDS = frozenset()
 
 
 class ShootingProblem:

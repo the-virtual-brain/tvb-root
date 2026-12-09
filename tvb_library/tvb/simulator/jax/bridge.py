@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
-from tvb.simulator.backend.cpp import _cpp
+from tvb.simulator.fit._ext import _cpp
 from tvb.simulator.fit.params import FitParameter, ParamLayout
 from tvb.simulator.fit.problem import FitProblem
 from tvb.simulator.fit.targets import TrajectoryTarget

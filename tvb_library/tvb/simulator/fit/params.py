@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 import numpy as np
 
-from tvb.simulator.backend.cpp import _cpp
+from ._ext import HAS_CPP, _cpp
 from tvb.simulator.backend.cpp.ir_adapters import _BW_PARAM_DEFAULTS, _IR_CFUN_ATTR_TO_IDX
 from tvb.simulator.backend.mosaic_common import _NAMED_PARAM_ALIASES
 
@@ -46,32 +46,36 @@ _CODIM3_SLOWMOD_UNSUPPORTED = frozenset({
     "nu_bend",
 })
 
-_PROJECTION_MON_KINDS = frozenset({
-    _ir.MonitorKind.Projection,
-    _ir.MonitorKind.EEG,
-    _ir.MonitorKind.MEG,
-    _ir.MonitorKind.iEEG,
-})
-_BOLD_MON_KINDS = frozenset({
-    _ir.MonitorKind.Bold,
-    _ir.MonitorKind.BoldRegionROI,
-})
-
 _BW_FIELD_INDEX = {name: idx for idx, (name, _) in enumerate(_BW_PARAM_DEFAULTS)}
 
-_COUPLING_KIND_TO_NAME = {
-    _ir.CouplingKind.Linear: "Linear",
-    _ir.CouplingKind.Scaling: "Scaling",
-    _ir.CouplingKind.Sigmoidal: "Sigmoidal",
-    _ir.CouplingKind.Difference: "Difference",
-    _ir.CouplingKind.Kuramoto: "Kuramoto",
-    _ir.CouplingKind.HyperbolicTangent: "HyperbolicTangent",
-    _ir.CouplingKind.SigmoidalJansenRit: "SigmoidalJansenRit",
-    _ir.CouplingKind.SigmoidalJansenRitLegacy: "SigmoidalJansenRit",
-    _ir.CouplingKind.PreSigmoidal: "PreSigmoidal",
-    _ir.CouplingKind.PreSigmoidalMosaicDynamic: "PreSigmoidal",
-    _ir.CouplingKind.PreSigmoidalClassicDynamic: "PreSigmoidal",
-}
+if HAS_CPP:
+    _PROJECTION_MON_KINDS = frozenset({
+        _ir.MonitorKind.Projection,
+        _ir.MonitorKind.EEG,
+        _ir.MonitorKind.MEG,
+        _ir.MonitorKind.iEEG,
+    })
+    _BOLD_MON_KINDS = frozenset({
+        _ir.MonitorKind.Bold,
+        _ir.MonitorKind.BoldRegionROI,
+    })
+    _COUPLING_KIND_TO_NAME = {
+        _ir.CouplingKind.Linear: "Linear",
+        _ir.CouplingKind.Scaling: "Scaling",
+        _ir.CouplingKind.Sigmoidal: "Sigmoidal",
+        _ir.CouplingKind.Difference: "Difference",
+        _ir.CouplingKind.Kuramoto: "Kuramoto",
+        _ir.CouplingKind.HyperbolicTangent: "HyperbolicTangent",
+        _ir.CouplingKind.SigmoidalJansenRit: "SigmoidalJansenRit",
+        _ir.CouplingKind.SigmoidalJansenRitLegacy: "SigmoidalJansenRit",
+        _ir.CouplingKind.PreSigmoidal: "PreSigmoidal",
+        _ir.CouplingKind.PreSigmoidalMosaicDynamic: "PreSigmoidal",
+        _ir.CouplingKind.PreSigmoidalClassicDynamic: "PreSigmoidal",
+    }
+else:
+    _PROJECTION_MON_KINDS = frozenset()
+    _BOLD_MON_KINDS = frozenset()
+    _COUPLING_KIND_TO_NAME = {}
 
 
 class Bijector:
