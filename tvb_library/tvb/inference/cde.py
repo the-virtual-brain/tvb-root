@@ -2555,7 +2555,10 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
             self._build_impl()
         if self.backend == "cpp":
             cpp_cde = _get_cpp_cde()
-            self._impl.fit(th, xf, _to_cpp_train_config(cpp_cde, cfg))
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            if attn_bias is not None and self.is_trained:
+                self.attn_bias = np.asarray(attn_bias, dtype=np.float64).copy()
+            self._impl.fit(th, xf, _to_cpp_train_config(cpp_cde, cfg), attn_bias=ab)
         else:
             self._impl.fit(th, xf, cfg, attn_bias=attn_bias)
         return self
@@ -2569,14 +2572,12 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         if not self.is_trained:
             raise RuntimeError("AttnMAFEstimator: estimator is not trained.")
         th = self._validate_theta(theta)
-        xe, is_single = self._prepare_x_eval(x, th.shape[0])
+        xe, _ = self._prepare_x_eval(x, th.shape[0])
         if self.backend == "cpp":
-            if attn_bias is not None:
-                raise NotImplementedError(
-                    "C++ AttnMAFEstimator uses construction-time attn_bias; pass attn_bias at __init__/fit or use backend='numpy'."
-                )
-            x_pass = xe[0] if is_single else xe
-            return np.asarray(self._impl.log_prob(th, x_pass), dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            return np.asarray(
+                self._impl.log_prob(th, xe, attn_bias=ab), dtype=np.float64
+            )
         return np.asarray(self._impl.log_prob(th, xe, attn_bias=attn_bias), dtype=np.float64)
 
     def grad_log_prob_theta(
@@ -2588,14 +2589,13 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         if not self.is_trained:
             raise RuntimeError("AttnMAFEstimator: estimator is not trained.")
         th = self._validate_theta(theta)
-        xe, is_single = self._prepare_x_eval(x, th.shape[0])
+        xe, _ = self._prepare_x_eval(x, th.shape[0])
         if self.backend == "cpp":
-            if attn_bias is not None:
-                raise NotImplementedError(
-                    "C++ AttnMAFEstimator uses construction-time attn_bias; pass attn_bias at __init__/fit or use backend='numpy'."
-                )
-            x_pass = xe[0] if is_single else xe
-            return np.asarray(self._impl.grad_log_prob_theta(th, x_pass), dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            return np.asarray(
+                self._impl.grad_log_prob_theta(th, xe, attn_bias=ab),
+                dtype=np.float64,
+            )
         return np.asarray(
             self._impl.grad_log_prob_theta(th, xe, attn_bias=attn_bias), dtype=np.float64
         )
@@ -2617,12 +2617,12 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         actual_seed = int(rng.integers(0, 2**31 - 1)) if rng is not None else int(seed)
         xs, is_single = self._prepare_x_sample(x)
         if self.backend == "cpp":
-            if attn_bias is not None:
-                raise NotImplementedError(
-                    "C++ AttnMAFEstimator uses construction-time attn_bias; pass attn_bias at __init__/fit or use backend='numpy'."
-                )
             x_pass = xs[0] if is_single else xs
-            return np.asarray(self._impl.sample(x_pass, n_samp, actual_seed), dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            return np.asarray(
+                self._impl.sample(x_pass, n_samp, actual_seed, attn_bias=ab),
+                dtype=np.float64,
+            )
         out = self._impl.sample_batch(xs, n_samp, actual_seed, attn_bias=attn_bias)
         return np.asarray(out[0] if is_single else out, dtype=np.float64)
 

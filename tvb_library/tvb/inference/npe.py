@@ -636,12 +636,12 @@ class NPE:
         actual_seed = int(rng.integers(0, 2**31 - 1)) if rng is not None else int(seed)
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            if attn_bias is not None:
-                raise NotImplementedError(
-                    "C++ NpePosterior uses fit-time attn_bias; pass attn_bias at fit() or use backend='numpy'."
-                )
-            arr = np.ascontiguousarray(x_obs, dtype=np.float64)
-            return np.asarray(self._cpp_post.sample(arr, n_samp, actual_seed), dtype=np.float64)
+            arr = None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            return np.asarray(
+                self._cpp_post.sample(arr, n_samp, actual_seed, attn_bias=ab),
+                dtype=np.float64,
+            )
 
         xs, is_single = self._prepare_x_obs_sample(x_obs)
         x_norm = np.ascontiguousarray(self._x_std.standardize(xs), dtype=np.float64)
@@ -696,14 +696,12 @@ class NPE:
             raise ValueError(f"Expected theta dim {self._param_dim}, got {th.shape[1]}.")
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            if attn_bias is not None:
-                raise NotImplementedError(
-                    "C++ NpePosterior uses fit-time attn_bias; pass attn_bias at fit() or use backend='numpy'."
-                )
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             return np.asarray(
                 self._cpp_post.log_prob(
                     np.ascontiguousarray(th, dtype=np.float64),
-                    np.ascontiguousarray(x_obs, dtype=np.float64),
+                    None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64),
+                    attn_bias=ab,
                 ),
                 dtype=np.float64,
             )
@@ -758,14 +756,12 @@ class NPE:
             return grad[0] if single else grad
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            if attn_bias is not None:
-                raise NotImplementedError(
-                    "C++ NpePosterior uses fit-time attn_bias; pass attn_bias at fit() or use backend='numpy'."
-                )
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             grad = np.asarray(
                 self._cpp_post.grad_log_prob(
                     np.ascontiguousarray(th, dtype=np.float64),
-                    np.ascontiguousarray(x_obs, dtype=np.float64),
+                    None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64),
+                    attn_bias=ab,
                 ),
                 dtype=np.float64,
             )
@@ -820,10 +816,12 @@ class NPE:
             return np.zeros(d, dtype=np.float64), np.eye(d, dtype=np.float64)
         th = np.ascontiguousarray(th[in_supp], dtype=np.float64)
 
-        if self.backend == "cpp" and self._cpp_post is not None and attn_bias is None:
+        if self.backend == "cpp" and self._cpp_post is not None:
+            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             evals, evecs = self._cpp_post.active_subspace(
-                np.ascontiguousarray(x_obs, dtype=np.float64),
+                None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64),
                 th,
+                attn_bias=ab,
             )
             return np.asarray(evals, dtype=np.float64), np.asarray(evecs, dtype=np.float64)
 

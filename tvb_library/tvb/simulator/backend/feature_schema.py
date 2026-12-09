@@ -11,6 +11,10 @@ and sampling-rate inference.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import sys
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, Union
 
 import numpy as np
@@ -43,7 +47,7 @@ class FeatureSpec:
     differentiable_alternative: Optional[str] = None
 
 
-_SPECS = (
+_PY_SPECS = (
     # Tier-1 time-domain scalars & multi-component moments
     FeatureSpec("mean", True, True, True, 1),
     FeatureSpec("var", True, True, True, 1),
@@ -104,16 +108,16 @@ _SPECS = (
     FeatureSpec("surrogates", False, True, True, 1),
 )
 
-FEATURE_SPECS: Dict[str, FeatureSpec] = {sp.canonical_name: sp for sp in _SPECS}
+_PY_FEATURE_SPECS: Dict[str, FeatureSpec] = {sp.canonical_name: sp for sp in _PY_SPECS}
 
-_CANONICAL_ALIASES: Dict[str, str] = {
+_PY_CANONICAL_ALIASES: Dict[str, str] = {
     "mean_abs_dev": "mad",
     "kuramoto": "kuramoto_sync",
     "coherence": "spectral_coherence",
     "fc_corrcoef_tril": "fc_tril",
 }
 
-_FS_REQUIRED_FEATURES = frozenset({
+_PY_FS_REQUIRED_FEATURES = frozenset({
     "welch_psd",
     "psd_raw",
     "periodogram_psd",
@@ -130,9 +134,94 @@ _FS_REQUIRED_FEATURES = frozenset({
 })
 
 
+def _get_cpp_ir() -> Any:
+    """Return ``_cpp.ir`` when the C++ extension is available, else ``None``.
+
+    Loads ``tvb.simulator.backend.cpp._cpp`` directly from its extension binary
+    when not already imported so ``feature_schema`` (and ``tvb.inference``) avoid
+    importing ``tvb.simulator.backend.cpp.__init__`` and heavy simulation modules.
+    """
+    if "tvb.simulator.backend.cpp._cpp" in sys.modules:
+        mod = sys.modules["tvb.simulator.backend.cpp._cpp"]
+        return getattr(mod, "ir", None) if mod is not None else None
+    if "tvb.simulator.backend.cpp" in sys.modules:
+        pkg = sys.modules["tvb.simulator.backend.cpp"]
+        if pkg is None:
+            return None
+        mod = getattr(pkg, "_cpp", None)
+        if mod is not None:
+            return getattr(mod, "ir", None)
+    try:
+        cpp_dir = Path(__file__).resolve().parent / "cpp"
+        finder = importlib.machinery.FileFinder(
+            str(cpp_dir),
+            (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
+        )
+        raw_spec = finder.find_spec("_cpp")
+        if raw_spec is not None and raw_spec.origin:
+            spec = importlib.util.spec_from_file_location(
+                "tvb.simulator.backend.cpp._cpp", raw_spec.origin
+            )
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                sys.modules["tvb.simulator.backend.cpp._cpp"] = mod
+                return getattr(mod, "ir", None)
+    except Exception:
+        pass
+    try:
+        from tvb.simulator.backend.cpp import _cpp
+
+        return getattr(_cpp, "ir", None)
+    except Exception:
+        return None
+
+
+def _spec_from_cpp(cpp_sp: Any) -> FeatureSpec:
+    """Convert a ``_cpp.ir.FeatureSpec`` binding into :class:`FeatureSpec`."""
+    return FeatureSpec(
+        canonical_name=str(cpp_sp.canonical_name),
+        supports_pipeline=bool(cpp_sp.supports_pipeline),
+        supports_fit_target=bool(cpp_sp.supports_fit_target),
+        is_differentiable=bool(cpp_sp.is_differentiable),
+        min_space=int(cpp_sp.min_space),
+        differentiable_alternative=cpp_sp.differentiable_alternative,
+    )
+
+
+def _load_schema_tables() -> Tuple[Tuple[FeatureSpec, ...], Dict[str, FeatureSpec], Dict[str, str], frozenset]:
+    ir_mod = _get_cpp_ir()
+    if (
+        ir_mod is not None
+        and hasattr(ir_mod, "list_features")
+        and hasattr(ir_mod, "feature_aliases")
+    ):
+        cpp_list = ir_mod.list_features()
+        specs = tuple(_spec_from_cpp(sp) for sp in cpp_list)
+        spec_map = {sp.canonical_name: sp for sp in specs}
+        aliases = {str(k): str(v) for k, v in ir_mod.feature_aliases().items()}
+        fs_req = frozenset(str(sp.canonical_name) for sp in cpp_list if sp.requires_fs)
+        return specs, spec_map, aliases, fs_req
+    return (
+        _PY_SPECS,
+        dict(_PY_FEATURE_SPECS),
+        dict(_PY_CANONICAL_ALIASES),
+        _PY_FS_REQUIRED_FEATURES,
+    )
+
+
+_SPECS, FEATURE_SPECS, _CANONICAL_ALIASES, _FS_REQUIRED_FEATURES = _load_schema_tables()
+
+
 def get_feature_spec(name: str) -> Optional[FeatureSpec]:
     """Return :class:`FeatureSpec` for *name* (or ``None`` if unknown)."""
     key = str(name)
+    ir_mod = _get_cpp_ir()
+    if ir_mod is not None and hasattr(ir_mod, "get_feature_spec"):
+        cpp_sp = ir_mod.get_feature_spec(key)
+        if cpp_sp is None:
+            return None
+        return FEATURE_SPECS.get(cpp_sp.canonical_name) or _spec_from_cpp(cpp_sp)
     if key in FEATURE_SPECS:
         return FEATURE_SPECS[key]
     canon = _CANONICAL_ALIASES.get(key)
@@ -142,6 +231,9 @@ def get_feature_spec(name: str) -> Optional[FeatureSpec]:
 def canonicalize_feature_name(name: str) -> str:
     """Resolve thin aliases to their canonical feature name."""
     key = str(name)
+    ir_mod = _get_cpp_ir()
+    if ir_mod is not None and hasattr(ir_mod, "canonicalize_feature_name"):
+        return str(ir_mod.canonicalize_feature_name(key))
     return _CANONICAL_ALIASES.get(key, key)
 
 
@@ -349,12 +441,12 @@ def validate_feature_options(
     return opt
 
 
-def resolve_welch_window(
+def _py_resolve_welch_window(
     n_time: int,
     nperseg: int = DEFAULT_WELCH_NPERSEG,
     noverlap: int = DEFAULT_WELCH_NOVERLAP,
 ) -> Tuple[int, int]:
-    """Resolve effective ``(nperseg, noverlap)`` for a time series of length ``n_time``."""
+    """Pure-Python fallback for Welch window resolution."""
     nt = max(1, int(n_time))
     req_np = int(nperseg) if int(nperseg) > 0 else DEFAULT_WELCH_NPERSEG
     eff_nperseg = max(1, min(nt, req_np))
@@ -363,6 +455,21 @@ def resolve_welch_window(
     else:
         eff_noverlap = min(int(noverlap), max(0, eff_nperseg - 1))
     return eff_nperseg, eff_noverlap
+
+
+def resolve_welch_window(
+    n_time: int,
+    nperseg: int = DEFAULT_WELCH_NPERSEG,
+    noverlap: int = DEFAULT_WELCH_NOVERLAP,
+) -> Tuple[int, int]:
+    """Resolve effective ``(nperseg, noverlap)`` for a time series of length ``n_time``."""
+    ir_mod = _get_cpp_ir()
+    if ir_mod is not None and hasattr(ir_mod, "resolve_welch_window"):
+        eff_np, eff_nov = ir_mod.resolve_welch_window(
+            int(n_time), int(nperseg), int(noverlap)
+        )
+        return int(eff_np), int(eff_nov)
+    return _py_resolve_welch_window(n_time, nperseg=nperseg, noverlap=noverlap)
 
 
 def select_freq_band_mask(

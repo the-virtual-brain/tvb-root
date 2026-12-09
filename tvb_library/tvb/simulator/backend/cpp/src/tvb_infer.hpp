@@ -574,7 +574,7 @@ class NpePosterior {
            int64_t N, int F_in, cde::CdeKind est_kind,
            EstimatorParams est_params = EstimatorParams{},
            cde::TrainConfig train_cfg = cde::TrainConfig{}) {
-    prior.validate();
+    prior.validate(false);
     const int D = prior.dim();
     if (D <= 0 || N <= 0 || F_in < 0) {
       throw std::invalid_argument("NpePosterior::fit: invalid dimensions");
@@ -601,6 +601,9 @@ class NpePosterior {
         throw std::invalid_argument(
             "NpePosterior::fit(AttnMAF): seq_len * token_dim must equal F_in");
       }
+    } else if (!est_params.attn_bias.empty() || est_params.attn_bias_heads != 0) {
+      throw std::invalid_argument(
+          "NpePosterior::fit: attn_bias is only supported for AttnMAF");
     }
 
     // Filter rows: all finite AND strictly inside prior support.
@@ -713,9 +716,39 @@ class NpePosterior {
     n_train_ = n_ok;
   }
 
-  void sample(const double *x_obs, int64_t n_cond, int64_t n_samples,
-              uint64_t seed, double *out_theta_phys) const {
+  void validate_override_bias(const double *override_bias,
+                              int override_bias_heads) const {
+    if (override_bias == nullptr) {
+      if (override_bias_heads != 0) {
+        throw std::invalid_argument(
+            "NpePosterior: non-zero override_bias_heads with null override_bias");
+      }
+      return;
+    }
     ensure_ready();
+    if (est_kind() != cde::CdeKind::AttnMAF) {
+      throw std::invalid_argument(
+          "NpePosterior: attn_bias is only supported for AttnMAF");
+    }
+    if (members_[0].attn_type() == cde::AttnType::Linear) {
+      throw std::invalid_argument(
+          "NpePosterior: attn_bias requires attn_type=Softmax");
+    }
+    const int H = members_[0].n_heads();
+    if (override_bias_heads != 1 && override_bias_heads != H) {
+      throw std::invalid_argument(
+          "NpePosterior: override_bias_heads must be 1 or n_heads");
+    }
+  }
+
+  void sample(const double *x_obs, int64_t n_cond, int64_t n_samples,
+              uint64_t seed, double *out_theta_phys,
+              const double *override_bias = nullptr,
+              int override_bias_heads = 0) const {
+    ensure_ready();
+    std::vector<float> bias_f;
+    prepare_override_bias(override_bias, override_bias_heads, bias_f);
+    const float *bias_ptr = bias_f.empty() ? nullptr : bias_f.data();
     if (n_cond <= 0 || n_samples <= 0) return;
     const int F = scaler_.feature_dim;
     const int D = prior_.dim();
@@ -738,7 +771,8 @@ class NpePosterior {
 
     if (M == 1) {
       members_[0].sample(x_std.empty() ? nullptr : x_std.data(), n_cond,
-                         n_samples, seed, u_std.data());
+                         n_samples, seed, u_std.data(), bias_ptr,
+                         override_bias_heads);
     } else {
       const int64_t base_cnt = n_samples / M;
       const int64_t rem = n_samples % M;
@@ -763,7 +797,7 @@ class NpePosterior {
             seed, static_cast<uint64_t>(m) + 1000ull);
         members_[static_cast<size_t>(m)].sample(
             x_std.empty() ? nullptr : x_std.data(), n_cond, cnt, m_seed,
-            tmp.data());
+            tmp.data(), bias_ptr, override_bias_heads);
         for (int64_t n = 0; n < n_cond; ++n) {
           const float *src = tmp.data() + static_cast<size_t>(n) * cnt * D;
           float *dst = u_std.data() +
@@ -800,8 +834,13 @@ class NpePosterior {
   }
 
   void log_prob(const double *theta_phys, const double *x_obs, int64_t n_eval,
-                bool x_is_single, double *out_lp) const {
+                bool x_is_single, double *out_lp,
+                const double *override_bias = nullptr,
+                int override_bias_heads = 0) const {
     ensure_ready();
+    std::vector<float> bias_f;
+    prepare_override_bias(override_bias, override_bias_heads, bias_f);
+    const float *bias_ptr = bias_f.empty() ? nullptr : bias_f.data();
     if (n_eval <= 0) return;
     const int D = prior_.dim();
     const int F = scaler_.feature_dim;
@@ -852,7 +891,7 @@ class NpePosterior {
     for (int m = 0; m < M; ++m) {
       members_[static_cast<size_t>(m)].log_prob(
           u_std.data(), x_std.empty() ? nullptr : x_std.data(), n_ok,
-          lp_m[static_cast<size_t>(m)].data());
+          lp_m[static_cast<size_t>(m)].data(), bias_ptr, override_bias_heads);
     }
 
     const double log_M = std::log(static_cast<double>(M));
@@ -876,8 +915,13 @@ class NpePosterior {
 
   void grad_log_prob(const double *theta_phys, const double *x_obs,
                      int64_t n_eval, bool x_is_single, double *out_grad_theta,
-                     double *out_lp_opt = nullptr) const {
+                     double *out_lp_opt = nullptr,
+                     const double *override_bias = nullptr,
+                     int override_bias_heads = 0) const {
     ensure_ready();
+    std::vector<float> bias_f;
+    prepare_override_bias(override_bias, override_bias_heads, bias_f);
+    const float *bias_ptr = bias_f.empty() ? nullptr : bias_f.data();
     if (n_eval <= 0) return;
     const int D = prior_.dim();
     const int F = scaler_.feature_dim;
@@ -939,7 +983,7 @@ class NpePosterior {
       members_[static_cast<size_t>(m)].log_prob_and_grad_theta(
           u_std.data(), x_std.empty() ? nullptr : x_std.data(), n_ok,
           lp_m[static_cast<size_t>(m)].data(),
-          g_m[static_cast<size_t>(m)].data());
+          g_m[static_cast<size_t>(m)].data(), bias_ptr, override_bias_heads);
     }
 
     const double log_M = std::log(static_cast<double>(M));
@@ -989,13 +1033,25 @@ class NpePosterior {
     }
   }
 
+  void log_prob_and_score(const double *theta_phys, const double *x_obs,
+                          int64_t n_eval, bool x_is_single, double *out_lp,
+                          double *out_grad_theta,
+                          const double *override_bias = nullptr,
+                          int override_bias_heads = 0) const {
+    grad_log_prob(theta_phys, x_obs, n_eval, x_is_single, out_grad_theta,
+                  out_lp, override_bias, override_bias_heads);
+  }
+
   // Computes H = (1/S) sum_s grad log q(theta_s | x_obs) grad^T + Jacobi eigen
   // sorted descending.
   void active_subspace_matrix(const double *x_obs, const double *theta_samples,
                               int64_t n_samples, std::vector<double> &out_H,
                               std::vector<double> &out_evals_desc,
-                              std::vector<double> &out_evecs_col_desc) const {
+                              std::vector<double> &out_evecs_col_desc,
+                              const double *override_bias = nullptr,
+                              int override_bias_heads = 0) const {
     ensure_ready();
+    validate_override_bias(override_bias, override_bias_heads);
     if (n_samples <= 0) {
       throw std::invalid_argument(
           "NpePosterior::active_subspace_matrix: n_samples must be > 0");
@@ -1003,7 +1059,7 @@ class NpePosterior {
     const int D = prior_.dim();
     std::vector<double> grads(static_cast<size_t>(n_samples) * D);
     grad_log_prob(theta_samples, x_obs, n_samples, /*x_is_single=*/true,
-                  grads.data());
+                  grads.data(), nullptr, override_bias, override_bias_heads);
 
     out_H.assign(static_cast<size_t>(D) * D, 0.0);
     int64_t n_ok = 0;
@@ -1138,6 +1194,26 @@ class NpePosterior {
       throw std::runtime_error("NpePosterior: model is not trained");
     }
   }
+
+  void prepare_override_bias(const double *override_bias,
+                             int override_bias_heads,
+                             std::vector<float> &out_bias_f) const {
+    validate_override_bias(override_bias, override_bias_heads);
+    if (override_bias == nullptr) {
+      out_bias_f.clear();
+      return;
+    }
+    const size_t n_bias = cde::serde_detail::checked_mul(
+        static_cast<size_t>(override_bias_heads),
+        cde::serde_detail::checked_mul(static_cast<size_t>(seq_len()),
+                                       static_cast<size_t>(seq_len()),
+                                       "NpePosterior: T*T"),
+        "NpePosterior: attn_bias");
+    out_bias_f.resize(n_bias);
+    for (size_t i = 0; i < n_bias; ++i) {
+      out_bias_f[i] = static_cast<float>(override_bias[i]);
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -1148,10 +1224,12 @@ class NpePosterior {
 inline std::vector<int64_t> sbc_ranks_parallel(
     const NpePosterior &posterior, const double *theta_true,
     const double *x_obs, int64_t n_cal, int64_t n_posterior_samples,
-    uint64_t seed, int n_threads = 0) {
+    uint64_t seed, int n_threads = 0, const double *override_bias = nullptr,
+    int override_bias_heads = 0) {
   if (!posterior.is_trained()) {
     throw std::runtime_error("sbc_ranks_parallel: posterior not trained");
   }
+  posterior.validate_override_bias(override_bias, override_bias_heads);
   if (n_cal <= 0 || n_posterior_samples <= 0) {
     throw std::invalid_argument(
         "sbc_ranks_parallel: n_cal and n_posterior_samples must be > 0");
@@ -1168,7 +1246,8 @@ inline std::vector<int64_t> sbc_ranks_parallel(
     const double *xi = (F > 0) ? (x_obs + static_cast<size_t>(i) * F) : nullptr;
     const uint64_t row_seed =
         tvb::philox4x32_sweep_key(seed, static_cast<uint64_t>(i) + 1ull);
-    posterior.sample(xi, 1, n_posterior_samples, row_seed, draws.data());
+    posterior.sample(xi, 1, n_posterior_samples, row_seed, draws.data(),
+                     override_bias, override_bias_heads);
     const double *th_i = theta_true + static_cast<size_t>(i) * D;
     int64_t *r_i = ranks.data() + static_cast<size_t>(i) * D;
     for (int64_t s = 0; s < n_posterior_samples; ++s) {
@@ -1244,10 +1323,12 @@ inline std::vector<double> central_coverage(const double *samples,
 inline std::vector<double> hpd_coverage_parallel(
     const NpePosterior &posterior, const double *theta_true,
     const double *x_obs, int64_t n_cal, const double *levels, int n_levels,
-    int64_t n_samples, uint64_t seed, int n_threads = 0) {
+    int64_t n_samples, uint64_t seed, int n_threads = 0,
+    const double *override_bias = nullptr, int override_bias_heads = 0) {
   if (!posterior.is_trained()) {
     throw std::runtime_error("hpd_coverage_parallel: posterior not trained");
   }
+  posterior.validate_override_bias(override_bias, override_bias_heads);
   if (n_cal <= 0 || n_samples <= 0 || n_levels <= 0) {
     throw std::invalid_argument("hpd_coverage_parallel: invalid sizes");
   }
@@ -1264,12 +1345,15 @@ inline std::vector<double> hpd_coverage_parallel(
     std::vector<double> draws(static_cast<size_t>(n_samples) * D);
     const uint64_t row_seed =
         tvb::philox4x32_sweep_key(seed, static_cast<uint64_t>(i) + 100001ull);
-    posterior.sample(xi, 1, n_samples, row_seed, draws.data());
+    posterior.sample(xi, 1, n_samples, row_seed, draws.data(),
+                     override_bias, override_bias_heads);
 
     std::vector<double> lp_draws(static_cast<size_t>(n_samples));
-    posterior.log_prob(draws.data(), xi, n_samples, true, lp_draws.data());
+    posterior.log_prob(draws.data(), xi, n_samples, true, lp_draws.data(),
+                       override_bias, override_bias_heads);
     double lp_true = 0.0;
-    posterior.log_prob(th_i, xi, 1, true, &lp_true);
+    posterior.log_prob(th_i, xi, 1, true, &lp_true,
+                       override_bias, override_bias_heads);
 
     int64_t higher = 0;
     for (int64_t s = 0; s < n_samples; ++s) {
@@ -1289,6 +1373,122 @@ inline std::vector<double> hpd_coverage_parallel(
         static_cast<double>(cnt) / static_cast<double>(n_cal);
   }
   return cov;
+}
+
+struct CalibrationCoreResult {
+  std::vector<int64_t> sbc_ranks;        // [n_cal * D]
+  std::vector<double> central_coverage;  // [n_levels * D]
+  std::vector<double> hpd_coverage;      // [n_levels]
+  std::vector<double> shrinkage;         // [n_cal * D]
+  std::vector<double> zscore;            // [n_cal * D]
+};
+
+inline CalibrationCoreResult evaluate_calibration_core(
+    const NpePosterior &posterior, const double *theta_true,
+    const double *x_obs, int64_t n_cal, const double *levels, int n_levels,
+    int64_t n_samples, const double *prior_std, uint64_t seed,
+    int n_threads = 0, const double *override_bias = nullptr,
+    int override_bias_heads = 0) {
+  if (!posterior.is_trained()) {
+    throw std::runtime_error("evaluate_calibration_core: posterior not trained");
+  }
+  posterior.validate_override_bias(override_bias, override_bias_heads);
+  if (n_cal <= 0 || n_samples <= 0 || n_levels <= 0) {
+    throw std::invalid_argument(
+        "evaluate_calibration_core: n_cal, n_samples, and n_levels must be > 0");
+  }
+  const int D = posterior.param_dim();
+  const int F = posterior.feature_dim();
+  if (D <= 0) {
+    throw std::invalid_argument(
+        "evaluate_calibration_core: param_dim must be > 0");
+  }
+  if (theta_true == nullptr || (F > 0 && x_obs == nullptr) ||
+      levels == nullptr || prior_std == nullptr) {
+    throw std::invalid_argument("evaluate_calibration_core: null pointer");
+  }
+  for (int l = 0; l < n_levels; ++l) {
+    if (!std::isfinite(levels[l])) {
+      throw std::invalid_argument("evaluate_calibration_core: non-finite level");
+    }
+  }
+
+  const size_t cal_d = cde::serde_detail::checked_mul(
+      static_cast<size_t>(n_cal), static_cast<size_t>(D),
+      "evaluate_calibration_core: n_cal * D");
+  const size_t draw_d = cde::serde_detail::checked_mul(
+      static_cast<size_t>(n_samples), static_cast<size_t>(D),
+      "evaluate_calibration_core: n_samples * D");
+
+  CalibrationCoreResult res;
+  res.sbc_ranks.assign(cal_d, 0);
+  res.shrinkage.resize(cal_d);
+  res.zscore.resize(cal_d);
+  std::vector<double> fractions(static_cast<size_t>(n_cal), 0.0);
+
+  const double inv_s = 1.0 / static_cast<double>(n_samples);
+  infer_detail::parallel_for_index(n_cal, n_threads, [&](int64_t i) {
+    const double *xi = (F > 0) ? (x_obs + static_cast<size_t>(i) * F) : nullptr;
+    const double *th_i = theta_true + static_cast<size_t>(i) * D;
+    std::vector<double> draws(draw_d);
+    const uint64_t row_seed =
+        tvb::philox4x32_sweep_key(seed, static_cast<uint64_t>(i) + 1ull);
+    posterior.sample(xi, 1, n_samples, row_seed, draws.data(),
+                     override_bias, override_bias_heads);
+
+    int64_t *r_i = res.sbc_ranks.data() + static_cast<size_t>(i) * D;
+    for (int64_t s = 0; s < n_samples; ++s) {
+      const double *ds = draws.data() + static_cast<size_t>(s) * D;
+      for (int d = 0; d < D; ++d) {
+        if (ds[d] < th_i[d]) ++r_i[d];
+      }
+    }
+
+    for (int d = 0; d < D; ++d) {
+      double sum = 0.0;
+      for (int64_t s = 0; s < n_samples; ++s) {
+        sum += draws[static_cast<size_t>(s) * D + d];
+      }
+      const double mean = sum * inv_s;
+      double var_acc = 0.0;
+      for (int64_t s = 0; s < n_samples; ++s) {
+        const double dv = draws[static_cast<size_t>(s) * D + d] - mean;
+        var_acc += dv * dv;
+      }
+      const double var_post = var_acc * inv_s;
+      const double std_post = std::max(1e-12, std::sqrt(var_post));
+      const double pstd = std::max(1e-12, prior_std[d]);
+      const size_t out_idx = static_cast<size_t>(i) * D + d;
+      res.shrinkage[out_idx] = 1.0 - var_post / (pstd * pstd);
+      res.zscore[out_idx] = (mean - th_i[d]) / std_post;
+    }
+
+    std::vector<double> lp_draws(static_cast<size_t>(n_samples));
+    posterior.log_prob(draws.data(), xi, n_samples, true, lp_draws.data(),
+                       override_bias, override_bias_heads);
+    double lp_true = 0.0;
+    posterior.log_prob(th_i, xi, 1, true, &lp_true,
+                       override_bias, override_bias_heads);
+    int64_t higher = 0;
+    for (int64_t s = 0; s < n_samples; ++s) {
+      if (lp_draws[static_cast<size_t>(s)] > lp_true) ++higher;
+    }
+    fractions[static_cast<size_t>(i)] =
+        static_cast<double>(higher) / static_cast<double>(n_samples);
+  });
+
+  res.central_coverage = central_coverage_from_ranks(
+      res.sbc_ranks.data(), n_cal, D, n_samples, levels, n_levels);
+  res.hpd_coverage.assign(static_cast<size_t>(n_levels), 0.0);
+  for (int l = 0; l < n_levels; ++l) {
+    int64_t cnt = 0;
+    for (int64_t i = 0; i < n_cal; ++i) {
+      if (fractions[static_cast<size_t>(i)] < levels[l]) ++cnt;
+    }
+    res.hpd_coverage[static_cast<size_t>(l)] =
+        static_cast<double>(cnt) / static_cast<double>(n_cal);
+  }
+  return res;
 }
 
 // Posterior shrinkage = 1 - var_post / prior_std^2 and z-score = (mean - true) / std_post

@@ -314,13 +314,17 @@ inline std::vector<double> extract_npe_x_obs_batch(
 }
 
 template <typename T>
-void parse_attn_bias(nb::handle bias_h, int seq_len, int n_heads,
-                     std::vector<T> &out_bias, int &out_heads) {
-  out_bias.clear();
+void extract_attn_bias(nb::handle obj, int seq_len, int n_heads,
+                       std::vector<T> &out_vec, int &out_heads) {
+  out_vec.clear();
   out_heads = 0;
-  if (bias_h.is_none()) return;
+  if (obj.is_none()) return;
+  if (seq_len <= 0 || n_heads <= 0) {
+    throw std::invalid_argument(
+        "attn_bias requires positive seq_len and n_heads");
+  }
   std::vector<size_t> sh;
-  out_bias = extract_fp_array<T>(bias_h, sh);
+  out_vec = extract_fp_array<T>(obj, sh);
   if (sh.size() == 2 && sh[0] == static_cast<size_t>(seq_len) &&
       sh[1] == static_cast<size_t>(seq_len)) {
     out_heads = 1;
@@ -334,7 +338,124 @@ void parse_attn_bias(nb::handle bias_h, int seq_len, int n_heads,
     return;
   }
   throw std::invalid_argument(
-      "attn_bias must have shape (seq_len, seq_len) or (n_heads, seq_len, seq_len)");
+      "attn_bias must have shape (seq_len, seq_len) or (1|n_heads, seq_len, seq_len)");
+}
+
+inline void extract_amaf_attn_bias(const AttnMafEstimator<float> &est,
+                                   nb::handle bias_h,
+                                   std::vector<float> &out_bias,
+                                   int &out_heads) {
+  out_bias.clear();
+  out_heads = 0;
+  if (bias_h.is_none()) return;
+  if (est.attn_type() == AttnType::Linear) {
+    throw std::invalid_argument(
+        "AttnEncoder: attn_bias requires attn_type=Softmax");
+  }
+  extract_attn_bias<float>(bias_h, est.seq_len(), est.n_heads(), out_bias,
+                           out_heads);
+}
+
+inline void extract_npe_attn_bias(const tvb::infer::NpePosterior &p,
+                                  nb::handle bias_h,
+                                  std::vector<double> &out_bias,
+                                  int &out_heads) {
+  out_bias.clear();
+  out_heads = 0;
+  if (bias_h.is_none()) return;
+  if (p.est_kind() != CdeKind::AttnMAF) {
+    throw std::invalid_argument(
+        "attn_bias is only supported for AttnMAF NpePosterior");
+  }
+  if (p.members().empty()) {
+    throw std::runtime_error("NpePosterior: model is not trained");
+  }
+  if (p.members()[0].attn_type() == AttnType::Linear) {
+    throw std::invalid_argument(
+        "AttnEncoder: attn_bias requires attn_type=Softmax");
+  }
+  extract_attn_bias<double>(bias_h, p.seq_len(), p.members()[0].n_heads(),
+                            out_bias, out_heads);
+}
+
+inline void prepare_npe_eval_inputs(const tvb::infer::NpePosterior &self,
+                                    nb::handle theta_h, nb::handle x_obs_h,
+                                    std::vector<double> &th,
+                                    std::vector<double> &xv, int64_t &N,
+                                    bool &x_single) {
+  const int D = self.param_dim();
+  const int F = self.feature_dim();
+  std::vector<size_t> tsh, xsh;
+  th = extract_fp_array<double>(theta_h, tsh);
+  if (tsh.size() == 1 && static_cast<int>(tsh[0]) == D) N = 1;
+  else if (tsh.size() == 2 && static_cast<int>(tsh[1]) == D) {
+    N = static_cast<int64_t>(tsh[0]);
+  } else {
+    throw std::invalid_argument("theta shape mismatch");
+  }
+  xv.clear();
+  x_single = false;
+  if (!(F == 0 && x_obs_h.is_none())) {
+    xv = extract_fp_array<double>(x_obs_h, xsh);
+    if (self.is_token_mode() && xsh.size() == 2 &&
+        static_cast<int>(xsh[0]) == self.seq_len() &&
+        static_cast<int>(xsh[1]) == self.token_dim()) {
+      x_single = true;
+    } else if (self.is_token_mode() && xsh.size() == 3 &&
+               static_cast<int>(xsh[1]) == self.seq_len() &&
+               static_cast<int>(xsh[2]) == self.token_dim()) {
+      if (xsh[0] == 1u) x_single = true;
+      else if (static_cast<int64_t>(xsh[0]) != N) {
+        throw std::invalid_argument("x_obs batch size mismatch");
+      }
+    } else if (xsh.size() == 1 && static_cast<int>(xsh[0]) == F) {
+      x_single = true;
+    } else if (xsh.size() == 2 && static_cast<int>(xsh[1]) == F) {
+      if (xsh[0] == 1u) x_single = true;
+      else if (static_cast<int64_t>(xsh[0]) != N) {
+        throw std::invalid_argument("x_obs batch size mismatch");
+      }
+    } else {
+      throw std::invalid_argument("x_obs shape mismatch");
+    }
+  }
+}
+
+inline std::vector<double> extract_prior_theta(const tvb::infer::ProductPrior &self,
+                                               nb::handle theta_h,
+                                               int64_t &N_out, bool &is_1d_out,
+                                               const char *arg_name = "theta") {
+  std::vector<size_t> sh;
+  std::vector<double> th = extract_fp_array<double>(theta_h, sh);
+  const int D = self.dim();
+  if (sh.empty() && D == 1) {
+    is_1d_out = true;
+    N_out = 1;
+  } else if (sh.size() == 1 && static_cast<int>(sh[0]) == D) {
+    is_1d_out = true;
+    N_out = 1;
+  } else if (sh.size() == 2 && static_cast<int>(sh[1]) == D) {
+    is_1d_out = false;
+    N_out = static_cast<int64_t>(sh[0]);
+  } else {
+    throw std::invalid_argument(std::string(arg_name) + " shape mismatch");
+  }
+  return th;
+}
+
+template <typename Fn>
+auto make_prior_dim_mapper(Fn fn) {
+  return [fn](const tvb::infer::ProductPrior &self, nb::handle theta_h) {
+    int64_t N = 1;
+    bool is_1d = false;
+    auto th = extract_prior_theta(self, theta_h, N, is_1d, "theta");
+    const int D = self.dim();
+    std::vector<double> out(static_cast<size_t>(N) * D);
+    fn(self, N, th.data(), out.data());
+    return is_1d ? vec_to_ndarray(out, {static_cast<size_t>(D)})
+                 : vec_to_ndarray(
+                       out, {static_cast<size_t>(N), static_cast<size_t>(D)});
+  };
 }
 
 // Validate & reshape (theta, x) for 2D feature estimators (MDN / MAF / NSF).
@@ -804,7 +925,7 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
                                            n_hidden_layers, {32, 32});
             std::vector<float> ab;
             int ab_heads = 0;
-            parse_attn_bias<float>(attn_bias, seq_len, n_heads, ab, ab_heads);
+            extract_attn_bias<float>(attn_bias, seq_len, n_heads, ab, ab_heads);
             new (self) AttnMafEstimator<float>(
                 param_dim, seq_len, token_dim, d_model, n_heads, enc_blocks,
                 ffn_mult, flow_blocks, std::move(hdims),
@@ -823,6 +944,8 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def_prop_ro("feature_dim", &AttnMafEstimator<float>::feature_dim)
       .def_prop_ro("seq_len", &AttnMafEstimator<float>::seq_len)
       .def_prop_ro("token_dim", &AttnMafEstimator<float>::token_dim)
+      .def_prop_ro("n_heads", &AttnMafEstimator<float>::n_heads)
+      .def_prop_ro("attn_type", &AttnMafEstimator<float>::attn_type)
       .def_prop_ro("is_trained", &AttnMafEstimator<float>::is_trained)
       .def_prop_ro("history", &AttnMafEstimator<float>::history)
       .def_prop_ro("best_epoch",
@@ -839,24 +962,29 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def(
           "fit",
           [](nb::handle self_h, nb::handle theta_h, nb::handle x_seq_h,
-             const TrainConfig &cfg) -> nb::object {
+             const TrainConfig &cfg, nb::handle attn_bias_h) -> nb::object {
             auto &self = nb::cast<AttnMafEstimator<float> &>(self_h);
             std::vector<float> th, xv;
             int64_t N = 0;
             prepare_theta_x_seq<float>(theta_h, x_seq_h, self.param_dim(),
                                        self.seq_len(), self.token_dim(), th, xv,
                                        N, false);
+            std::vector<float> ab;
+            int ab_heads = 0;
+            extract_amaf_attn_bias(self, attn_bias_h, ab, ab_heads);
             {
               nb::gil_scoped_release nogil;
-              self.fit(th.data(), xv.data(), N, cfg);
+              self.fit(th.data(), xv.data(), N, cfg,
+                       ab.empty() ? nullptr : ab.data(), ab_heads);
             }
             return nb::borrow<nb::object>(self_h);
           },
-          nb::arg("theta"), nb::arg("x"), nb::arg("config") = TrainConfig{})
+          nb::arg("theta"), nb::arg("x"), nb::arg("config") = TrainConfig{},
+          nb::arg("attn_bias") = nb::none())
       .def(
           "sample",
           [](const AttnMafEstimator<float> &self, nb::handle x_seq_h,
-             int64_t n_samples, uint64_t seed) {
+             int64_t n_samples, uint64_t seed, nb::handle attn_bias_h) {
             if (n_samples <= 0) {
               throw std::invalid_argument("sample: n_samples must be > 0");
             }
@@ -885,6 +1013,12 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
               throw std::invalid_argument(
                   "x must have shape (seq_len, token_dim) or (M, seq_len, token_dim)");
             }
+            if (n_cond <= 0) {
+              throw std::invalid_argument("sample: n_cond must be > 0");
+            }
+            std::vector<float> ab;
+            int ab_heads = 0;
+            extract_amaf_attn_bias(self, attn_bias_h, ab, ab_heads);
             std::vector<float> out(checked_mul_sz(
                 checked_mul_sz(static_cast<size_t>(n_cond),
                                static_cast<size_t>(n_samples),
@@ -892,7 +1026,8 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
                 static_cast<size_t>(D), "sample: out"));
             {
               nb::gil_scoped_release nogil;
-              self.sample(xv.data(), n_cond, n_samples, seed, out.data());
+              self.sample(xv.data(), n_cond, n_samples, seed, out.data(),
+                          ab.empty() ? nullptr : ab.data(), ab_heads);
             }
             if (single) {
               return vec_to_ndarray(
@@ -902,33 +1037,41 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
                 out, {static_cast<size_t>(n_cond),
                       static_cast<size_t>(n_samples), static_cast<size_t>(D)});
           },
-          nb::arg("x"), nb::arg("n_samples"), nb::arg("seed") = uint64_t{0})
+          nb::arg("x"), nb::arg("n_samples"), nb::arg("seed") = uint64_t{0},
+          nb::arg("attn_bias") = nb::none())
       .def(
           "log_prob",
           [](const AttnMafEstimator<float> &self, nb::handle theta_h,
-             nb::handle x_seq_h) {
+             nb::handle x_seq_h, nb::handle attn_bias_h) {
             std::vector<float> th, xv;
             int64_t N = 0;
             prepare_theta_x_seq<float>(theta_h, x_seq_h, self.param_dim(),
                                        self.seq_len(), self.token_dim(), th, xv,
                                        N, true);
+            std::vector<float> ab;
+            int ab_heads = 0;
+            extract_amaf_attn_bias(self, attn_bias_h, ab, ab_heads);
             std::vector<float> lp(static_cast<size_t>(N));
             {
               nb::gil_scoped_release nogil;
-              self.log_prob(th.data(), xv.data(), N, lp.data());
+              self.log_prob(th.data(), xv.data(), N, lp.data(),
+                            ab.empty() ? nullptr : ab.data(), ab_heads);
             }
             return vec_to_ndarray(lp, {static_cast<size_t>(N)});
           },
-          nb::arg("theta"), nb::arg("x"))
+          nb::arg("theta"), nb::arg("x"), nb::arg("attn_bias") = nb::none())
       .def(
           "grad_log_prob_theta",
           [](const AttnMafEstimator<float> &self, nb::handle theta_h,
-             nb::handle x_seq_h) {
+             nb::handle x_seq_h, nb::handle attn_bias_h) {
             std::vector<float> th, xv;
             int64_t N = 0;
             prepare_theta_x_seq<float>(theta_h, x_seq_h, self.param_dim(),
                                        self.seq_len(), self.token_dim(), th, xv,
                                        N, true);
+            std::vector<float> ab;
+            int ab_heads = 0;
+            extract_amaf_attn_bias(self, attn_bias_h, ab, ab_heads);
             const int D = self.param_dim();
             std::vector<float> lp(static_cast<size_t>(N));
             std::vector<float> gth(checked_mul_sz(
@@ -937,21 +1080,26 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             {
               nb::gil_scoped_release nogil;
               self.log_prob_and_grad_theta(th.data(), xv.data(), N, lp.data(),
-                                           gth.data());
+                                           gth.data(),
+                                           ab.empty() ? nullptr : ab.data(),
+                                           ab_heads);
             }
             return vec_to_ndarray(
                 gth, {static_cast<size_t>(N), static_cast<size_t>(D)});
           },
-          nb::arg("theta"), nb::arg("x"))
+          nb::arg("theta"), nb::arg("x"), nb::arg("attn_bias") = nb::none())
       .def(
           "log_prob_and_grad_theta",
           [](const AttnMafEstimator<float> &self, nb::handle theta_h,
-             nb::handle x_seq_h) {
+             nb::handle x_seq_h, nb::handle attn_bias_h) {
             std::vector<float> th, xv;
             int64_t N = 0;
             prepare_theta_x_seq<float>(theta_h, x_seq_h, self.param_dim(),
                                        self.seq_len(), self.token_dim(), th, xv,
                                        N, true);
+            std::vector<float> ab;
+            int ab_heads = 0;
+            extract_amaf_attn_bias(self, attn_bias_h, ab, ab_heads);
             const int D = self.param_dim();
             std::vector<float> lp(static_cast<size_t>(N));
             std::vector<float> gth(checked_mul_sz(
@@ -960,23 +1108,28 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             {
               nb::gil_scoped_release nogil;
               self.log_prob_and_grad_theta(th.data(), xv.data(), N, lp.data(),
-                                           gth.data());
+                                           gth.data(),
+                                           ab.empty() ? nullptr : ab.data(),
+                                           ab_heads);
             }
             return nb::make_tuple(
                 vec_to_ndarray(lp, {static_cast<size_t>(N)}),
                 vec_to_ndarray(gth,
                                {static_cast<size_t>(N), static_cast<size_t>(D)}));
           },
-          nb::arg("theta"), nb::arg("x"))
+          nb::arg("theta"), nb::arg("x"), nb::arg("attn_bias") = nb::none())
       .def(
           "log_prob_and_grad_theta_x",
           [](const AttnMafEstimator<float> &self, nb::handle theta_h,
-             nb::handle x_seq_h) {
+             nb::handle x_seq_h, nb::handle attn_bias_h) {
             std::vector<float> th, xv;
             int64_t N = 0;
             prepare_theta_x_seq<float>(theta_h, x_seq_h, self.param_dim(),
                                        self.seq_len(), self.token_dim(), th, xv,
                                        N, true);
+            std::vector<float> ab;
+            int ab_heads = 0;
+            extract_amaf_attn_bias(self, attn_bias_h, ab, ab_heads);
             const int D = self.param_dim();
             const int TS = self.seq_len();
             const int FT = self.token_dim();
@@ -992,7 +1145,9 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             {
               nb::gil_scoped_release nogil;
               self.log_prob_and_grad_theta_x(th.data(), xv.data(), N, lp.data(),
-                                             gth.data(), gx.data());
+                                             gth.data(), gx.data(),
+                                             ab.empty() ? nullptr : ab.data(),
+                                             ab_heads);
             }
             return nb::make_tuple(
                 vec_to_ndarray(lp, {static_cast<size_t>(N)}),
@@ -1002,7 +1157,7 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
                                {static_cast<size_t>(N), static_cast<size_t>(TS),
                                 static_cast<size_t>(FT)}));
           },
-          nb::arg("theta"), nb::arg("x"))
+          nb::arg("theta"), nb::arg("x"), nb::arg("attn_bias") = nb::none())
       .def("to_bytes",
            [](const AttnMafEstimator<float> &self) {
              auto raw = self.to_bytes();
@@ -1047,7 +1202,8 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def_rw("name", &PriorSpec1D::name)
       .def_static("box_uniform", &PriorSpec1D::box_uniform, nb::arg("low"),
                   nb::arg("high"), nb::arg("name") = "",
-                  nb::arg("transform_kind") = ParamTransformKind::Identity)
+                  nb::arg("transform_kind") = ParamTransformKind::Identity,
+                  nb::arg("require_f32_interior") = true)
       .def_static("gamma", &PriorSpec1D::gamma, nb::arg("shape"),
                   nb::arg("rate"), nb::arg("name") = "",
                   nb::arg("transform_kind") = ParamTransformKind::Identity)
@@ -1060,8 +1216,11 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def_static("truncated_normal", &PriorSpec1D::truncated_normal,
                   nb::arg("mu"), nb::arg("sigma"), nb::arg("low"),
                   nb::arg("high"), nb::arg("name") = "",
-                  nb::arg("transform_kind") = ParamTransformKind::Identity)
-      .def("validate", &PriorSpec1D::validate)
+                  nb::arg("transform_kind") = ParamTransformKind::Identity,
+                  nb::arg("require_f32_interior") = true)
+      .def("validate", &PriorSpec1D::validate,
+           nb::arg("require_f32_interior") = true)
+      .def("validate_f32_support", &PriorSpec1D::validate_f32_support)
       .def("in_support", &PriorSpec1D::in_support, nb::arg("theta"),
            nb::arg("strict") = false)
       .def("log_prob", &PriorSpec1D::log_prob, nb::arg("theta"))
@@ -1073,22 +1232,33 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
            nb::arg("theta"))
       .def("d_log_abs_det_jacobian_dtheta",
            &PriorSpec1D::d_log_abs_det_jacobian_dtheta, nb::arg("theta"))
-      .def("apply_transform", &PriorSpec1D::apply_transform, nb::arg("theta"));
+      .def("apply_transform", &PriorSpec1D::apply_transform, nb::arg("theta"))
+      .def(
+          "physical_nll_and_grad",
+          [](const PriorSpec1D &self, double phys, double weight) {
+            double nll = 0.0, grad = 0.0;
+            self.physical_nll_and_grad(phys, weight, nll, grad);
+            return nb::make_tuple(nll, grad);
+          },
+          nb::arg("phys"), nb::arg("weight") = 1.0);
 
   nb::class_<ProductPrior>(inf_m, "ProductPrior")
       .def(nb::init<>())
       .def(
           "__init__",
-          [](ProductPrior *self, std::vector<PriorSpec1D> dims) {
+          [](ProductPrior *self, std::vector<PriorSpec1D> dims,
+             bool require_f32_interior) {
             ProductPrior tmp;
             tmp.dims = std::move(dims);
-            tmp.validate();
+            tmp.validate(require_f32_interior);
             new (self) ProductPrior(std::move(tmp));
           },
-          nb::arg("dims"))
+          nb::arg("dims"), nb::arg("require_f32_interior") = true)
       .def_rw("dims", &ProductPrior::dims)
       .def_prop_ro("dim", &ProductPrior::dim)
-      .def("validate", &ProductPrior::validate)
+      .def("validate", &ProductPrior::validate,
+           nb::arg("require_f32_interior") = true)
+      .def("validate_f32_support", &ProductPrior::validate_f32_support)
       .def(
           "sample",
           [](const ProductPrior &self, int64_t n_sims, uint64_t seed,
@@ -1108,69 +1278,104 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
           nb::arg("n_sims"), nb::arg("seed") = uint64_t{42},
           nb::arg("row_offset") = int64_t{0})
       .def(
+          "in_support",
+          [](const ProductPrior &self, nb::handle theta_h,
+             bool strict) -> nb::object {
+            int64_t N = 1;
+            bool is_1d = false;
+            auto th = extract_prior_theta(self, theta_h, N, is_1d, "theta");
+            std::vector<uint8_t> mask(static_cast<size_t>(N));
+            self.in_support_batch(N, th.data(), mask.data(), strict);
+            if (is_1d) {
+              return nb::bool_(mask[0] != 0u);
+            }
+            auto arr = make_owned_array<bool>({static_cast<size_t>(N)});
+            bool *dst = arr.data();
+            for (int64_t i = 0; i < N; ++i) {
+              dst[i] = (mask[static_cast<size_t>(i)] != 0u);
+            }
+            return nb::cast(arr, nb::rv_policy::move);
+          },
+          nb::arg("theta"), nb::arg("strict") = false)
+      .def(
           "log_prob",
           [](const ProductPrior &self, nb::handle theta_h) {
-            std::vector<size_t> sh;
-            std::vector<double> th = extract_fp_array<double>(theta_h, sh);
-            const int D = self.dim();
             int64_t N = 1;
-            if (sh.size() == 1 && static_cast<int>(sh[0]) == D) N = 1;
-            else if (sh.size() == 2 && static_cast<int>(sh[1]) == D) {
-              N = static_cast<int64_t>(sh[0]);
-            } else {
-              throw std::invalid_argument("theta shape mismatch");
-            }
+            bool is_1d = false;
+            auto th = extract_prior_theta(self, theta_h, N, is_1d, "theta");
+            (void)is_1d;
             std::vector<double> lp(static_cast<size_t>(N));
             self.log_prob_batch(N, th.data(), lp.data());
             return vec_to_ndarray(lp, {static_cast<size_t>(N)});
           },
           nb::arg("theta"))
       .def(
-          "to_unconstrained",
+          "grad_log_prob",
+          make_prior_dim_mapper([](const ProductPrior &self, int64_t N,
+                                   const double *th, double *out) {
+            self.grad_log_prob_batch(N, th, out);
+          }),
+          nb::arg("theta"))
+      .def(
+          "du_dtheta",
+          make_prior_dim_mapper([](const ProductPrior &self, int64_t N,
+                                   const double *th, double *out) {
+            self.du_dtheta_batch(N, th, out);
+          }),
+          nb::arg("theta"))
+      .def(
+          "log_abs_det_jacobian",
           [](const ProductPrior &self, nb::handle theta_h) {
-            std::vector<size_t> sh;
-            std::vector<double> th = extract_fp_array<double>(theta_h, sh);
-            const int D = self.dim();
             int64_t N = 1;
             bool is_1d = false;
-            if (sh.size() == 1 && static_cast<int>(sh[0]) == D) {
-              is_1d = true;
-              N = 1;
-            } else if (sh.size() == 2 && static_cast<int>(sh[1]) == D) {
-              N = static_cast<int64_t>(sh[0]);
-            } else {
-              throw std::invalid_argument("theta shape mismatch");
-            }
-            std::vector<double> u(static_cast<size_t>(N) * D);
-            self.to_unconstrained_batch(N, th.data(), u.data());
-            return is_1d ? vec_to_ndarray(u, {static_cast<size_t>(D)})
-                         : vec_to_ndarray(
-                               u, {static_cast<size_t>(N), static_cast<size_t>(D)});
+            auto th = extract_prior_theta(self, theta_h, N, is_1d, "theta");
+            (void)is_1d;
+            std::vector<double> ladj(static_cast<size_t>(N));
+            self.log_abs_det_jacobian_batch(N, th.data(), ladj.data());
+            return vec_to_ndarray(ladj, {static_cast<size_t>(N)});
           },
           nb::arg("theta"))
       .def(
-          "from_unconstrained",
-          [](const ProductPrior &self, nb::handle u_h) {
-            std::vector<size_t> sh;
-            std::vector<double> u = extract_fp_array<double>(u_h, sh);
-            const int D = self.dim();
+          "d_log_abs_det_jacobian_dtheta",
+          make_prior_dim_mapper([](const ProductPrior &self, int64_t N,
+                                   const double *th, double *out) {
+            self.d_log_abs_det_jacobian_dtheta_batch(N, th, out);
+          }),
+          nb::arg("theta"))
+      .def(
+          "apply_transform",
+          make_prior_dim_mapper([](const ProductPrior &self, int64_t N,
+                                   const double *th, double *out) {
+            self.apply_transform_batch(N, th, out);
+          }),
+          nb::arg("theta"))
+      .def(
+          "apply_transform_batch",
+          [](const ProductPrior &self, nb::handle theta_h) {
             int64_t N = 1;
             bool is_1d = false;
-            if (sh.size() == 1 && static_cast<int>(sh[0]) == D) {
-              is_1d = true;
-              N = 1;
-            } else if (sh.size() == 2 && static_cast<int>(sh[1]) == D) {
-              N = static_cast<int64_t>(sh[0]);
-            } else {
-              throw std::invalid_argument("u shape mismatch");
-            }
-            std::vector<double> th(static_cast<size_t>(N) * D);
-            self.from_unconstrained_batch(N, u.data(), th.data());
-            return is_1d ? vec_to_ndarray(th, {static_cast<size_t>(D)})
-                         : vec_to_ndarray(
-                               th,
-                               {static_cast<size_t>(N), static_cast<size_t>(D)});
+            auto th = extract_prior_theta(self, theta_h, N, is_1d, "theta");
+            (void)is_1d;
+            const int D = self.dim();
+            std::vector<double> out(static_cast<size_t>(N) * D);
+            self.apply_transform_batch(N, th.data(), out.data());
+            return vec_to_ndarray(
+                out, {static_cast<size_t>(N), static_cast<size_t>(D)});
           },
+          nb::arg("theta"))
+      .def(
+          "to_unconstrained",
+          make_prior_dim_mapper([](const ProductPrior &self, int64_t N,
+                                   const double *th, double *out) {
+            self.to_unconstrained_batch(N, th, out);
+          }),
+          nb::arg("theta"))
+      .def(
+          "from_unconstrained",
+          make_prior_dim_mapper([](const ProductPrior &self, int64_t N,
+                                   const double *u, double *out) {
+            self.from_unconstrained_batch(N, u, out);
+          }),
           nb::arg("u"))
       .def("to_bytes",
            [](const ProductPrior &self) {
@@ -1614,8 +1819,8 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
                 throw std::invalid_argument(
                     "EstimatorParams: seq_len > 0 required with attn_bias");
               }
-              parse_attn_bias<float>(attn_bias, seq_len, n_heads, ep.attn_bias,
-                                     ep.attn_bias_heads);
+              extract_attn_bias<float>(attn_bias, seq_len, n_heads, ep.attn_bias,
+                                       ep.attn_bias_heads);
             }
             ep.ensemble_size = ensemble_size;
             new (self) EstimatorParams(std::move(ep));
@@ -1699,13 +1904,17 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
               }
             }
             if (!attn_bias_h.is_none()) {
+              if (kind != CdeKind::AttnMAF) {
+                throw std::invalid_argument(
+                    "NpePosterior.fit: attn_bias is only supported for AttnMAF");
+              }
               if (est_params.seq_len <= 0) {
                 throw std::invalid_argument(
                     "NpePosterior.fit: seq_len must be > 0 when attn_bias is passed");
               }
-              parse_attn_bias<float>(attn_bias_h, est_params.seq_len,
-                                     est_params.n_heads, est_params.attn_bias,
-                                     est_params.attn_bias_heads);
+              extract_attn_bias<float>(attn_bias_h, est_params.seq_len,
+                                       est_params.n_heads, est_params.attn_bias,
+                                       est_params.attn_bias_heads);
             }
             {
               nb::gil_scoped_release nogil;
@@ -1722,7 +1931,7 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def(
           "sample",
           [](const NpePosterior &self, nb::handle x_obs_h, int64_t n_samples,
-             uint64_t seed) {
+             uint64_t seed, nb::handle attn_bias_h) {
             validate_npe_ready(self);
             if (n_samples <= 0) {
               throw std::invalid_argument("NpePosterior.sample: n_samples <= 0");
@@ -1758,6 +1967,9 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             if (n_cond <= 0) {
               throw std::invalid_argument("NpePosterior.sample: n_cond <= 0");
             }
+            std::vector<double> ab;
+            int ab_heads = 0;
+            extract_npe_attn_bias(self, attn_bias_h, ab, ab_heads);
             std::vector<double> out(checked_mul_sz(
                 checked_mul_sz(static_cast<size_t>(n_cond),
                                static_cast<size_t>(n_samples),
@@ -1766,7 +1978,8 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             {
               nb::gil_scoped_release nogil;
               self.sample(xv.empty() ? nullptr : xv.data(), n_cond, n_samples,
-                          seed, out.data());
+                          seed, out.data(),
+                          ab.empty() ? nullptr : ab.data(), ab_heads);
             }
             if (single) {
               return vec_to_ndarray(
@@ -1776,114 +1989,94 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
                 out, {static_cast<size_t>(n_cond),
                       static_cast<size_t>(n_samples), static_cast<size_t>(D)});
           },
-          nb::arg("x_obs"), nb::arg("n_samples"), nb::arg("seed") = uint64_t{0})
+          nb::arg("x_obs"), nb::arg("n_samples"), nb::arg("seed") = uint64_t{0},
+          nb::arg("attn_bias") = nb::none())
       .def(
           "log_prob",
-          [](const NpePosterior &self, nb::handle theta_h, nb::handle x_obs_h) {
+          [](const NpePosterior &self, nb::handle theta_h, nb::handle x_obs_h,
+             nb::handle attn_bias_h) {
             validate_npe_ready(self);
-            const int D = self.param_dim();
-            const int F = self.feature_dim();
-            std::vector<size_t> tsh, xsh;
-            auto th = extract_fp_array<double>(theta_h, tsh);
+            std::vector<double> th, xv;
             int64_t N = 0;
-            if (tsh.size() == 1 && static_cast<int>(tsh[0]) == D) N = 1;
-            else if (tsh.size() == 2 && static_cast<int>(tsh[1]) == D) {
-              N = static_cast<int64_t>(tsh[0]);
-            } else {
-              throw std::invalid_argument("theta shape mismatch");
-            }
-            std::vector<double> xv;
             bool x_single = false;
-            if (!(F == 0 && x_obs_h.is_none())) {
-              xv = extract_fp_array<double>(x_obs_h, xsh);
-              if (self.is_token_mode() && xsh.size() == 2 &&
-                  static_cast<int>(xsh[0]) == self.seq_len() &&
-                  static_cast<int>(xsh[1]) == self.token_dim()) {
-                x_single = true;
-              } else if (self.is_token_mode() && xsh.size() == 3 &&
-                         static_cast<int>(xsh[1]) == self.seq_len() &&
-                         static_cast<int>(xsh[2]) == self.token_dim()) {
-                if (xsh[0] == 1u) x_single = true;
-                else if (static_cast<int64_t>(xsh[0]) != N) {
-                  throw std::invalid_argument("x_obs batch size mismatch");
-                }
-              } else if (xsh.size() == 1 && static_cast<int>(xsh[0]) == F) {
-                x_single = true;
-              } else if (xsh.size() == 2 && static_cast<int>(xsh[1]) == F) {
-                if (xsh[0] == 1u) x_single = true;
-                else if (static_cast<int64_t>(xsh[0]) != N) {
-                  throw std::invalid_argument("x_obs batch size mismatch");
-                }
-              } else {
-                throw std::invalid_argument("x_obs shape mismatch");
-              }
-            }
+            prepare_npe_eval_inputs(self, theta_h, x_obs_h, th, xv, N,
+                                    x_single);
+            std::vector<double> ab;
+            int ab_heads = 0;
+            extract_npe_attn_bias(self, attn_bias_h, ab, ab_heads);
             std::vector<double> lp(static_cast<size_t>(N));
             {
               nb::gil_scoped_release nogil;
               self.log_prob(th.data(), xv.empty() ? nullptr : xv.data(), N,
-                            x_single, lp.data());
+                            x_single, lp.data(),
+                            ab.empty() ? nullptr : ab.data(), ab_heads);
             }
             return vec_to_ndarray(lp, {static_cast<size_t>(N)});
           },
-          nb::arg("theta"), nb::arg("x_obs"))
+          nb::arg("theta"), nb::arg("x_obs"), nb::arg("attn_bias") = nb::none())
       .def(
           "grad_log_prob",
-          [](const NpePosterior &self, nb::handle theta_h, nb::handle x_obs_h) {
+          [](const NpePosterior &self, nb::handle theta_h, nb::handle x_obs_h,
+             nb::handle attn_bias_h) {
             validate_npe_ready(self);
             const int D = self.param_dim();
-            const int F = self.feature_dim();
-            std::vector<size_t> tsh, xsh;
-            auto th = extract_fp_array<double>(theta_h, tsh);
+            std::vector<double> th, xv;
             int64_t N = 0;
-            if (tsh.size() == 1 && static_cast<int>(tsh[0]) == D) N = 1;
-            else if (tsh.size() == 2 && static_cast<int>(tsh[1]) == D) {
-              N = static_cast<int64_t>(tsh[0]);
-            } else {
-              throw std::invalid_argument("theta shape mismatch");
-            }
-            std::vector<double> xv;
             bool x_single = false;
-            if (!(F == 0 && x_obs_h.is_none())) {
-              xv = extract_fp_array<double>(x_obs_h, xsh);
-              if (xsh.size() == 1 && static_cast<int>(xsh[0]) == F) {
-                x_single = true;
-              } else if (xsh.size() == 2 && static_cast<int>(xsh[1]) == F) {
-                if (xsh[0] == 1u) x_single = true;
-                else if (static_cast<int64_t>(xsh[0]) != N) {
-                  throw std::invalid_argument("x_obs batch size mismatch");
-                }
-              } else if (self.is_token_mode() && xsh.size() == 2 &&
-                         static_cast<int>(xsh[0]) == self.seq_len() &&
-                         static_cast<int>(xsh[1]) == self.token_dim()) {
-                x_single = true;
-              } else if (self.is_token_mode() && xsh.size() == 3 &&
-                         static_cast<int>(xsh[1]) == self.seq_len() &&
-                         static_cast<int>(xsh[2]) == self.token_dim()) {
-                if (xsh[0] == 1u) x_single = true;
-                else if (static_cast<int64_t>(xsh[0]) != N) {
-                  throw std::invalid_argument("x_obs batch size mismatch");
-                }
-              } else {
-                throw std::invalid_argument("x_obs shape mismatch");
-              }
-            }
+            prepare_npe_eval_inputs(self, theta_h, x_obs_h, th, xv, N,
+                                    x_single);
+            std::vector<double> ab;
+            int ab_heads = 0;
+            extract_npe_attn_bias(self, attn_bias_h, ab, ab_heads);
             std::vector<double> grad(checked_mul_sz(
                 static_cast<size_t>(N), static_cast<size_t>(D),
                 "NpePosterior::grad_log_prob"));
             {
               nb::gil_scoped_release nogil;
               self.grad_log_prob(th.data(), xv.empty() ? nullptr : xv.data(), N,
-                                 x_single, grad.data());
+                                 x_single, grad.data(), nullptr,
+                                 ab.empty() ? nullptr : ab.data(), ab_heads);
             }
             return vec_to_ndarray(
                 grad, {static_cast<size_t>(N), static_cast<size_t>(D)});
           },
-          nb::arg("theta"), nb::arg("x_obs"))
+          nb::arg("theta"), nb::arg("x_obs"), nb::arg("attn_bias") = nb::none())
+      .def(
+          "log_prob_and_score",
+          [](const NpePosterior &self, nb::handle theta_h, nb::handle x_obs_h,
+             nb::handle attn_bias_h) {
+            validate_npe_ready(self);
+            const int D = self.param_dim();
+            std::vector<double> th, xv;
+            int64_t N = 0;
+            bool x_single = false;
+            prepare_npe_eval_inputs(self, theta_h, x_obs_h, th, xv, N,
+                                    x_single);
+            std::vector<double> ab;
+            int ab_heads = 0;
+            extract_npe_attn_bias(self, attn_bias_h, ab, ab_heads);
+            std::vector<double> lp(static_cast<size_t>(N));
+            std::vector<double> grad(checked_mul_sz(
+                static_cast<size_t>(N), static_cast<size_t>(D),
+                "NpePosterior::log_prob_and_score"));
+            {
+              nb::gil_scoped_release nogil;
+              self.log_prob_and_score(th.data(),
+                                      xv.empty() ? nullptr : xv.data(), N,
+                                      x_single, lp.data(), grad.data(),
+                                      ab.empty() ? nullptr : ab.data(),
+                                      ab_heads);
+            }
+            return nb::make_tuple(
+                vec_to_ndarray(lp, {static_cast<size_t>(N)}),
+                vec_to_ndarray(grad,
+                               {static_cast<size_t>(N), static_cast<size_t>(D)}));
+          },
+          nb::arg("theta"), nb::arg("x_obs"), nb::arg("attn_bias") = nb::none())
       .def(
           "active_subspace",
           [](const NpePosterior &self, nb::handle x_obs_h,
-             nb::handle theta_samples_h) {
+             nb::handle theta_samples_h, nb::handle attn_bias_h) {
             validate_npe_ready(self);
             const int D = self.param_dim();
             std::vector<size_t> tsh;
@@ -1893,18 +2086,24 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             }
             const int64_t S = static_cast<int64_t>(tsh[0]);
             std::vector<double> xv = extract_npe_x_obs_single(self, x_obs_h);
+            std::vector<double> ab;
+            int ab_heads = 0;
+            extract_npe_attn_bias(self, attn_bias_h, ab, ab_heads);
             std::vector<double> H, evals, evecs;
             {
               nb::gil_scoped_release nogil;
               self.active_subspace_matrix(xv.empty() ? nullptr : xv.data(),
-                                          th.data(), S, H, evals, evecs);
+                                          th.data(), S, H, evals, evecs,
+                                          ab.empty() ? nullptr : ab.data(),
+                                          ab_heads);
             }
             return nb::make_tuple(
                 vec_to_ndarray(evals, {static_cast<size_t>(D)}),
                 vec_to_ndarray(evecs,
                                {static_cast<size_t>(D), static_cast<size_t>(D)}));
           },
-          nb::arg("x_obs"), nb::arg("theta_samples"))
+          nb::arg("x_obs"), nb::arg("theta_samples"),
+          nb::arg("attn_bias") = nb::none())
       .def("to_bytes",
            [](const NpePosterior &self) {
              auto raw = self.to_bytes();
@@ -1923,7 +2122,7 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       "sbc_ranks",
       [](const NpePosterior &posterior, nb::handle theta_true_h,
          nb::handle x_obs_h, int64_t n_posterior_samples, uint64_t seed,
-         int n_threads) {
+         int n_threads, nb::handle attn_bias_h) {
         validate_npe_ready(posterior);
         const int D = posterior.param_dim();
         std::vector<size_t> tsh;
@@ -1933,25 +2132,29 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
         }
         const int64_t n_cal = static_cast<int64_t>(tsh[0]);
         auto xv = extract_npe_x_obs_batch(posterior, x_obs_h, n_cal);
+        std::vector<double> ab;
+        int ab_heads = 0;
+        extract_npe_attn_bias(posterior, attn_bias_h, ab, ab_heads);
         std::vector<int64_t> ranks;
         {
           nb::gil_scoped_release nogil;
           ranks = sbc_ranks_parallel(posterior, th.data(),
                                      xv.empty() ? nullptr : xv.data(), n_cal,
-                                     n_posterior_samples, seed, n_threads);
+                                     n_posterior_samples, seed, n_threads,
+                                     ab.empty() ? nullptr : ab.data(), ab_heads);
         }
         return vec_to_ndarray(
             ranks, {static_cast<size_t>(n_cal), static_cast<size_t>(D)});
       },
       nb::arg("posterior"), nb::arg("theta_true"), nb::arg("x_obs"),
       nb::arg("n_posterior_samples"), nb::arg("seed") = uint64_t{0},
-      nb::arg("n_threads") = 0);
+      nb::arg("n_threads") = 0, nb::arg("attn_bias") = nb::none());
 
   inf_m.def(
       "hpd_coverage",
       [](const NpePosterior &posterior, nb::handle theta_true_h,
          nb::handle x_obs_h, nb::handle levels_h, int64_t n_samples,
-         uint64_t seed, int n_threads) {
+         uint64_t seed, int n_threads, nb::handle attn_bias_h) {
         validate_npe_ready(posterior);
         const int D = posterior.param_dim();
         std::vector<size_t> tsh, lsh;
@@ -1965,19 +2168,77 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
         if (lvls.empty()) {
           throw std::invalid_argument("levels must not be empty");
         }
+        std::vector<double> ab;
+        int ab_heads = 0;
+        extract_npe_attn_bias(posterior, attn_bias_h, ab, ab_heads);
         std::vector<double> cov;
         {
           nb::gil_scoped_release nogil;
           cov = hpd_coverage_parallel(posterior, th.data(),
                                       xv.empty() ? nullptr : xv.data(), n_cal,
                                       lvls.data(), static_cast<int>(lvls.size()),
-                                      n_samples, seed, n_threads);
+                                      n_samples, seed, n_threads,
+                                      ab.empty() ? nullptr : ab.data(), ab_heads);
         }
         return vec_to_ndarray(cov, {lvls.size()});
       },
       nb::arg("posterior"), nb::arg("theta_true"), nb::arg("x_obs"),
       nb::arg("levels"), nb::arg("n_samples") = int64_t{200},
-      nb::arg("seed") = uint64_t{0}, nb::arg("n_threads") = 0);
+      nb::arg("seed") = uint64_t{0}, nb::arg("n_threads") = 0,
+      nb::arg("attn_bias") = nb::none());
+
+  inf_m.def(
+      "evaluate_calibration_core",
+      [](const NpePosterior &posterior, nb::handle theta_true_h,
+         nb::handle x_obs_h, nb::handle levels_h, int64_t n_samples,
+         nb::handle prior_std_h, uint64_t seed, int n_threads,
+         nb::handle attn_bias_h) -> nb::dict {
+        validate_npe_ready(posterior);
+        const int D = posterior.param_dim();
+        std::vector<size_t> tsh, lsh, psh;
+        auto th = extract_fp_array<double>(theta_true_h, tsh);
+        if (tsh.size() != 2 || tsh[1] != static_cast<size_t>(D)) {
+          throw std::invalid_argument("theta_true must have shape (N_cal, D)");
+        }
+        const int64_t n_cal = static_cast<int64_t>(tsh[0]);
+        auto xv = extract_npe_x_obs_batch(posterior, x_obs_h, n_cal);
+        auto lvls = extract_fp_array<double>(levels_h, lsh);
+        if (lsh.size() != 1 || lvls.empty()) {
+          throw std::invalid_argument("levels must be a non-empty 1D array");
+        }
+        auto pstd = extract_fp_array<double>(prior_std_h, psh);
+        if (!((psh.size() == 1 || (psh.empty() && D == 1)) &&
+              pstd.size() == static_cast<size_t>(D))) {
+          throw std::invalid_argument("prior_std must have shape (D,)");
+        }
+        std::vector<double> ab;
+        int ab_heads = 0;
+        extract_npe_attn_bias(posterior, attn_bias_h, ab, ab_heads);
+        CalibrationCoreResult res;
+        {
+          nb::gil_scoped_release nogil;
+          res = evaluate_calibration_core(
+              posterior, th.data(), xv.empty() ? nullptr : xv.data(), n_cal,
+              lvls.data(), static_cast<int>(lvls.size()), n_samples,
+              pstd.data(), seed, n_threads,
+              ab.empty() ? nullptr : ab.data(), ab_heads);
+        }
+        nb::dict out;
+        out["sbc_ranks"] = vec_to_ndarray(
+            res.sbc_ranks, {static_cast<size_t>(n_cal), static_cast<size_t>(D)});
+        out["central_coverage"] = vec_to_ndarray(
+            res.central_coverage, {lvls.size(), static_cast<size_t>(D)});
+        out["hpd_coverage"] = vec_to_ndarray(res.hpd_coverage, {lvls.size()});
+        out["shrinkage"] = vec_to_ndarray(
+            res.shrinkage, {static_cast<size_t>(n_cal), static_cast<size_t>(D)});
+        out["zscore"] = vec_to_ndarray(
+            res.zscore, {static_cast<size_t>(n_cal), static_cast<size_t>(D)});
+        return out;
+      },
+      nb::arg("posterior"), nb::arg("theta_true"), nb::arg("x_obs"),
+      nb::arg("levels"), nb::arg("n_samples"), nb::arg("prior_std"),
+      nb::arg("seed") = uint64_t{0}, nb::arg("n_threads") = 0,
+      nb::arg("attn_bias") = nb::none());
 
   // Overload 1 (checked first): central_coverage(ranks [N_cal, D], n_samples, levels)
   inf_m.def(
@@ -2081,7 +2342,7 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
   inf_m.def(
       "active_subspace",
       [](const NpePosterior &posterior, nb::handle x_obs_h,
-         nb::handle theta_samples_h) {
+         nb::handle theta_samples_h, nb::handle attn_bias_h) {
         validate_npe_ready(posterior);
         const int D = posterior.param_dim();
         std::vector<size_t> tsh;
@@ -2091,18 +2352,23 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
         }
         const int64_t S = static_cast<int64_t>(tsh[0]);
         std::vector<double> xv = extract_npe_x_obs_single(posterior, x_obs_h);
+        std::vector<double> ab;
+        int ab_heads = 0;
+        extract_npe_attn_bias(posterior, attn_bias_h, ab, ab_heads);
         std::vector<double> H, evals, evecs;
         {
           nb::gil_scoped_release nogil;
-          posterior.active_subspace_matrix(xv.empty() ? nullptr : xv.data(),
-                                           th.data(), S, H, evals, evecs);
+          posterior.active_subspace_matrix(
+              xv.empty() ? nullptr : xv.data(), th.data(), S, H, evals, evecs,
+              ab.empty() ? nullptr : ab.data(), ab_heads);
         }
         return nb::make_tuple(
             vec_to_ndarray(evals, {static_cast<size_t>(D)}),
             vec_to_ndarray(evecs,
                            {static_cast<size_t>(D), static_cast<size_t>(D)}));
       },
-      nb::arg("posterior"), nb::arg("x_obs"), nb::arg("theta_samples"));
+      nb::arg("posterior"), nb::arg("x_obs"), nb::arg("theta_samples"),
+      nb::arg("attn_bias") = nb::none());
 
   auto parse_chains_dims = [](nb::handle chains_h, std::vector<double> &buf,
                               int64_t &nc, int64_t &nd, int &dim) {

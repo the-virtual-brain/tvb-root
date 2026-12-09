@@ -5,12 +5,15 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +37,7 @@
 #include "tvb_dual.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_equations.hpp"
+#include "tvb_feature_registry.hpp"
 #include "tvb_ir_specs.hpp"
 #include "tvb_isa_dispatch.hpp"
 #include "tvb_model_ad.hpp"
@@ -871,6 +875,14 @@ void bind_ir_module(nb::module_ &parent) {
   // -------------------------------------------------------------------------
   // Layer 1: Declarative IR Specs
   // -------------------------------------------------------------------------
+
+  nb::class_<EquationInfo>(m, "EquationInfo")
+      .def_ro("kind", &EquationInfo::kind)
+      .def_ro("name", &EquationInfo::name)
+      .def_ro("param_names", &EquationInfo::param_names)
+      .def_ro("param_defaults", &EquationInfo::param_defaults);
+
+  m.def("list_equations", []() { return list_equations(); });
 
   nb::class_<EquationSpec>(m, "EquationSpec")
       .def(
@@ -2281,6 +2293,106 @@ void bind_ir_module(nb::module_ &parent) {
             ov.values = to_float_vec(v);
           });
 
+  nb::enum_<FeatureTier>(m, "FeatureTier")
+      .value("Tier1Scalar", FeatureTier::Tier1Scalar)
+      .value("Tier1Moments", FeatureTier::Tier1Moments)
+      .value("Tier1Peak", FeatureTier::Tier1Peak)
+      .value("Tier1Fc", FeatureTier::Tier1Fc)
+      .value("Tier2Order", FeatureTier::Tier2Order)
+      .value("Tier2Welch", FeatureTier::Tier2Welch)
+      .value("Tier2Coherence", FeatureTier::Tier2Coherence)
+      .value("Tier2Sbi", FeatureTier::Tier2Sbi)
+      .value("FitOnly", FeatureTier::FitOnly);
+
+  nb::class_<FeatureSpec>(m, "FeatureSpec")
+      .def_ro("canonical_name", &FeatureSpec::canonical_name)
+      .def_prop_ro("name",
+                   [](const FeatureSpec &s) { return s.canonical_name; })
+      .def_ro("aliases", &FeatureSpec::aliases)
+      .def_ro("tier", &FeatureSpec::tier)
+      .def_ro("min_space", &FeatureSpec::min_space)
+      .def_ro("requires_fs", &FeatureSpec::requires_fs)
+      .def_ro("scales_with_fs", &FeatureSpec::scales_with_fs)
+      .def_ro("is_welch", &FeatureSpec::is_welch)
+      .def_ro("is_coherence", &FeatureSpec::is_coherence)
+      .def_ro("is_pair_feature", &FeatureSpec::is_pair_feature)
+      .def_ro("is_multi_component", &FeatureSpec::is_multi_component)
+      .def_ro("fixed_n_components", &FeatureSpec::fixed_n_components)
+      .def_ro("supports_online", &FeatureSpec::supports_online)
+      .def_ro("supports_pipeline", &FeatureSpec::supports_pipeline)
+      .def_ro("supports_fit_target", &FeatureSpec::supports_fit_target)
+      .def_ro("is_differentiable", &FeatureSpec::is_differentiable)
+      .def_prop_ro("differentiable_alternative",
+                   [](const FeatureSpec &s) -> std::optional<std::string> {
+                     if (s.differentiable_alternative.empty()) {
+                       return std::nullopt;
+                     }
+                     return s.differentiable_alternative;
+                   });
+
+  nb::class_<tvb::detail::FeatureLayout>(m, "FeatureLayout")
+      .def_ro("n_components", &tvb::detail::FeatureLayout::n_components)
+      .def_ro("n_freq", &tvb::detail::FeatureLayout::n_freq)
+      .def_ro("n_space_out", &tvb::detail::FeatureLayout::n_space_out)
+      .def_ro("n_tokens", &tvb::detail::FeatureLayout::n_tokens)
+      .def_ro("d_tok", &tvb::detail::FeatureLayout::d_tok)
+      .def_ro("is_multi_component",
+              &tvb::detail::FeatureLayout::is_multi_component)
+      .def_ro("is_psd_raw", &tvb::detail::FeatureLayout::is_psd_raw)
+      .def_ro("is_stft_tokens", &tvb::detail::FeatureLayout::is_stft_tokens)
+      .def_ro("is_pair_feature", &tvb::detail::FeatureLayout::is_pair_feature)
+      .def_ro("per_win", &tvb::detail::FeatureLayout::per_win);
+
+  m.def("list_features", []() { return FeatureRegistry::instance().list_features(); });
+  m.def(
+      "get_feature_spec",
+      [](const std::string &name) -> std::optional<FeatureSpec> {
+        const FeatureSpec *sp = FeatureRegistry::instance().find(name);
+        if (sp == nullptr) return std::nullopt;
+        return *sp;
+      },
+      nb::arg("name"));
+  m.def(
+      "canonicalize_feature_name",
+      [](const std::string &name) {
+        return FeatureRegistry::instance().canonicalize(name);
+      },
+      nb::arg("name"));
+  m.def("feature_aliases", []() {
+    nb::dict out;
+    for (const auto &kv : FeatureRegistry::instance().aliases_map()) {
+      out[nb::str(kv.first.c_str())] = nb::str(kv.second.c_str());
+    }
+    return out;
+  });
+  m.def(
+      "resolve_welch_window",
+      [](int n_samples, int nperseg, int noverlap) {
+        return tvb::detail::resolve_welch_window(n_samples, nperseg, noverlap);
+      },
+      nb::arg("n_samples"), nb::arg("nperseg") = kDefaultWelchNperseg,
+      nb::arg("noverlap") = kDefaultWelchNoverlap);
+  m.def(
+      "resolve_feature_layout",
+      [](const std::string &name, int order, int n_sp_eff, size_t n_pairs_eff,
+         size_t ns_eff, size_t ng, int max_welch_nfreq, int max_welch_nsel,
+         int stft_n_f_tok, int max_stft_tokens, int d_tok) {
+        if (order < 0 || n_sp_eff < 0 || max_welch_nfreq < 0 ||
+            max_welch_nsel < 0 || stft_n_f_tok < 0 || max_stft_tokens < 0 ||
+            d_tok < 0) {
+          throw std::invalid_argument(
+              "resolve_feature_layout: integer dimensions must be >= 0");
+        }
+        return tvb::detail::resolve_feature_layout(
+            name, order, n_sp_eff, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+            max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok);
+      },
+      nb::arg("name"), nb::arg("order") = 4, nb::arg("n_sp_eff") = 1,
+      nb::arg("n_pairs_eff") = size_t{0}, nb::arg("ns_eff") = size_t{1},
+      nb::arg("ng") = size_t{1}, nb::arg("max_welch_nfreq") = 0,
+      nb::arg("max_welch_nsel") = 0, nb::arg("stft_n_f_tok") = 0,
+      nb::arg("max_stft_tokens") = 0, nb::arg("d_tok") = 0);
+
   nb::enum_<tvb::SpatialReduction>(m, "SpatialReduction")
       .value("None", tvb::SpatialReduction::None)
       .value("Mean", tvb::SpatialReduction::Mean)
@@ -2292,13 +2404,27 @@ void bind_ir_module(nb::module_ &parent) {
     tvb::SpatialReduction sr{};
     if (nb::try_cast(h, sr)) return sr;
     if (nb::isinstance<nb::str>(h)) {
-      const std::string s = nb::cast<std::string>(h);
-      if (s == "none" || s == "None") return tvb::SpatialReduction::None;
-      if (s == "mean" || s == "Mean" || s == "region_mean")
+      std::string s = nb::cast<std::string>(h);
+      size_t start = 0u;
+      while (start < s.size() &&
+             std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+      }
+      size_t end = s.size();
+      while (end > start &&
+             std::isspace(static_cast<unsigned char>(s[end - 1u]))) {
+        --end;
+      }
+      s = s.substr(start, end - start);
+      for (char &ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (s.empty() || s == "none") return tvb::SpatialReduction::None;
+      if (s == "mean" || s == "region_mean" || s == "regionmean")
         return tvb::SpatialReduction::Mean;
-      if (s == "mean_std" || s == "MeanStd" || s == "region_mean_std")
+      if (s == "mean_std" || s == "region_mean_std" || s == "regionmeanstd")
         return tvb::SpatialReduction::MeanStd;
-      if (s == "roi_subset" || s == "RoiSubset")
+      if (s == "roi_subset" || s == "roisubset")
         return tvb::SpatialReduction::RoiSubset;
     }
     throw std::invalid_argument(
@@ -2432,7 +2558,362 @@ void bind_ir_module(nb::module_ &parent) {
           [](tvb::FeatureParams &p, nb::handle v) {
             p.roi_indices =
                 v.is_none() ? std::vector<int32_t>{} : to_integer_vec<int32_t>(v);
-          });
+          })
+      .def_static(
+          "from_options",
+          [parse_spatial_reduction, parse_windows_ms](
+              nb::object options, nb::object features) -> tvb::FeatureParams {
+            bool needs_fs = false;
+            std::vector<std::string> feat_strs;
+            bool all_strs = true;
+            if (!features.is_none()) {
+              if (nb::isinstance<nb::str>(features)) {
+                feat_strs.push_back(nb::cast<std::string>(features));
+              } else {
+                for (nb::handle item : features) {
+                  if (nb::isinstance<nb::str>(item)) {
+                    feat_strs.push_back(nb::cast<std::string>(item));
+                  } else {
+                    all_strs = false;
+                  }
+                }
+              }
+              for (const std::string &fn : feat_strs) {
+                const FeatureSpec *sp = FeatureRegistry::instance().find(fn);
+                if (sp != nullptr && sp->requires_fs) {
+                  needs_fs = true;
+                  break;
+                }
+                const std::string canon =
+                    FeatureRegistry::instance().canonicalize(fn);
+                const FeatureSpec *sp_c =
+                    FeatureRegistry::instance().find(canon);
+                if (sp_c != nullptr && sp_c->requires_fs) {
+                  needs_fs = true;
+                  break;
+                }
+              }
+            }
+
+            if (options.is_none()) {
+              tvb::FeatureParams tmp;
+              tvb::validate_feature_params(tmp);
+              return tmp;
+            }
+            if (nb::isinstance<tvb::FeatureParams>(options)) {
+              tvb::FeatureParams tmp = nb::cast<tvb::FeatureParams>(options);
+              if (needs_fs && (!std::isfinite(tmp.fs) || tmp.fs <= 0.0)) {
+                throw std::invalid_argument(
+                    "fs must be finite and > 0 for spectral/coherence features");
+              }
+              tvb::validate_feature_params(tmp);
+              return tmp;
+            }
+
+            auto is_mapping_obj = [](nb::handle h) -> bool {
+              if (nb::isinstance<nb::dict>(h)) return true;
+              nb::object mapping_cls =
+                  nb::module_::import_("collections.abc").attr("Mapping");
+              const int r = PyObject_IsInstance(h.ptr(), mapping_cls.ptr());
+              if (r < 0) throw nb::python_error();
+              return r != 0;
+            };
+            if (!is_mapping_obj(options)) {
+              throw nb::type_error(
+                  "options must be a mapping, FeatureParams, or None");
+            }
+
+            auto get_opt = [&](const char *key) -> nb::object {
+              nb::object py_key = nb::str(key);
+              if (nb::isinstance<nb::dict>(options)) {
+                nb::dict d = nb::borrow<nb::dict>(options);
+                return d.get(py_key, nb::none());
+              }
+              return options.attr("get")(py_key, nb::none());
+            };
+
+            auto py_to_double = [](nb::handle h) -> double {
+              double v = 0.0;
+              if (!nb::isinstance<nb::bool_>(h) && nb::try_cast<double>(h, v)) {
+                return v;
+              }
+              nb::object float_fn = nb::builtins()["float"];
+              return nb::cast<double>(float_fn(h));
+            };
+
+            auto py_to_int = [](nb::handle h) -> int {
+              int v = 0;
+              if (!nb::isinstance<nb::bool_>(h) && nb::try_cast<int>(h, v)) {
+                return v;
+              }
+              nb::object int_fn = nb::builtins()["int"];
+              return nb::cast<int>(int_fn(h));
+            };
+
+            auto py_to_bool = [](nb::handle h) -> bool {
+              bool v = false;
+              if (nb::try_cast<bool>(h, v)) return v;
+              const int r = PyObject_IsTrue(h.ptr());
+              if (r < 0) throw nb::python_error();
+              return r != 0;
+            };
+
+            auto numeric_equal = [](double a, double b) -> bool {
+              if (std::isfinite(a) && std::isfinite(b)) {
+                return std::abs(a - b) <= 1e-12;
+              }
+              return a == b;
+            };
+
+            auto resolve_pair_double = [&](const char *canon_key,
+                                           const char *alias_key,
+                                           double default_val) -> double {
+              nb::object c_raw = get_opt(canon_key);
+              nb::object a_raw = get_opt(alias_key);
+              const bool has_c = !c_raw.is_none();
+              const bool has_a = !a_raw.is_none();
+              if (has_c && has_a) {
+                const double c_val = py_to_double(c_raw);
+                const double a_val = py_to_double(a_raw);
+                if (!numeric_equal(c_val, a_val)) {
+                  throw std::invalid_argument(
+                      std::string("Conflicting feature options: ") + canon_key +
+                      " vs " + alias_key);
+                }
+                return c_val;
+              }
+              if (has_c) return py_to_double(c_raw);
+              if (has_a) return py_to_double(a_raw);
+              return default_val;
+            };
+
+            auto resolve_pair_int = [&](const char *canon_key,
+                                        const char *alias_key,
+                                        int default_val) -> int {
+              nb::object c_raw = get_opt(canon_key);
+              nb::object a_raw = get_opt(alias_key);
+              const bool has_c = !c_raw.is_none();
+              const bool has_a = !a_raw.is_none();
+              if (has_c && has_a) {
+                const int c_val = py_to_int(c_raw);
+                const int a_val = py_to_int(a_raw);
+                if (c_val != a_val) {
+                  throw std::invalid_argument(
+                      std::string("Conflicting feature options: ") + canon_key +
+                      " vs " + alias_key);
+                }
+                return c_val;
+              }
+              if (has_c) return py_to_int(c_raw);
+              if (has_a) return py_to_int(a_raw);
+              return default_val;
+            };
+
+            auto resolve_pair_bool = [&](const char *canon_key,
+                                         const char *alias_key,
+                                         bool default_val) -> bool {
+              nb::object c_raw = get_opt(canon_key);
+              nb::object a_raw = get_opt(alias_key);
+              const bool has_c = !c_raw.is_none();
+              const bool has_a = !a_raw.is_none();
+              if (has_c && has_a) {
+                const bool c_val = py_to_bool(c_raw);
+                const bool a_val = py_to_bool(a_raw);
+                if (c_val != a_val) {
+                  throw std::invalid_argument(
+                      std::string("Conflicting feature options: ") + canon_key +
+                      " vs " + alias_key);
+                }
+                return c_val;
+              }
+              if (has_c) return py_to_bool(c_raw);
+              if (has_a) return py_to_bool(a_raw);
+              return default_val;
+            };
+
+            tvb::FeatureParams tmp;
+
+            // band=(lo, hi) -> lo, hi
+            bool has_lo = false;
+            double lo_val = 0.0;
+            bool has_hi = false;
+            double hi_val = 0.0;
+            nb::object lo_raw = get_opt("lo");
+            if (!lo_raw.is_none()) {
+              lo_val = py_to_double(lo_raw);
+              has_lo = true;
+            }
+            nb::object hi_raw = get_opt("hi");
+            if (!hi_raw.is_none()) {
+              hi_val = py_to_double(hi_raw);
+              has_hi = true;
+            }
+            nb::object band_raw = get_opt("band");
+            if (!band_raw.is_none()) {
+              if (nb::isinstance<nb::str>(band_raw) ||
+                  nb::isinstance<nb::bytes>(band_raw) ||
+                  nb::isinstance<nb::bytearray>(band_raw)) {
+                throw std::invalid_argument(
+                    "band option must be a 2-tuple (lo, hi)");
+              }
+              PyObject *raw_it = PyObject_GetIter(band_raw.ptr());
+              if (raw_it == nullptr) {
+                if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                  PyErr_Clear();
+                  throw std::invalid_argument(
+                      "band option must be a 2-tuple (lo, hi)");
+                }
+                throw nb::python_error();
+              }
+              nb::iterator it = nb::steal<nb::iterator>(raw_it);
+              std::vector<nb::object> band_seq;
+              while (it != nb::iterator::sentinel()) {
+                band_seq.push_back(nb::borrow<nb::object>(*it));
+                ++it;
+                if (band_seq.size() > 2u) break;
+              }
+              if (band_seq.size() != 2u) {
+                throw std::invalid_argument(
+                    "band option must be a 2-tuple (lo, hi)");
+              }
+              const double b_lo = py_to_double(band_seq[0]);
+              const double b_hi = py_to_double(band_seq[1]);
+              if (has_lo) {
+                if (!numeric_equal(lo_val, b_lo)) {
+                  throw std::invalid_argument(
+                      "Conflicting feature options: band[0] vs lo");
+                }
+              } else {
+                lo_val = b_lo;
+                has_lo = true;
+              }
+              if (has_hi) {
+                if (!numeric_equal(hi_val, b_hi)) {
+                  throw std::invalid_argument(
+                      "Conflicting feature options: band[1] vs hi");
+                }
+              } else {
+                hi_val = b_hi;
+                has_hi = true;
+              }
+            }
+            nb::object has_band_raw = get_opt("has_band");
+            tmp.has_band = has_band_raw.is_none() ? (has_lo && has_hi)
+                                                  : py_to_bool(has_band_raw);
+            tmp.lo = has_lo ? lo_val : 0.0;
+            tmp.hi = has_hi ? hi_val : 0.0;
+
+            // Paired aliases
+            tmp.fc_shrinkage = resolve_pair_double(
+                "fc_shrinkage", "shrinkage", kDefaultFcShrinkage);
+            tmp.welch_nperseg = resolve_pair_int(
+                "welch_nperseg", "nperseg", kDefaultWelchNperseg);
+            tmp.welch_noverlap = resolve_pair_int(
+                "welch_noverlap", "noverlap", kDefaultWelchNoverlap);
+            tmp.welch_log = resolve_pair_bool(
+                "welch_log", "log_psd", kDefaultWelchLog);
+
+            bool is_surrogates = false;
+            nb::object feat_opt = get_opt("feature");
+            if (!feat_opt.is_none() && nb::isinstance<nb::str>(feat_opt) &&
+                nb::cast<std::string>(feat_opt) == "surrogates") {
+              is_surrogates = true;
+            }
+            if (!is_surrogates && all_strs && feat_strs.size() == 1u &&
+                feat_strs[0] == "surrogates") {
+              is_surrogates = true;
+            }
+            if (is_surrogates) {
+              nb::object spt_raw = get_opt("soft_peak_temp");
+              tmp.soft_peak_temp = spt_raw.is_none()
+                                       ? kDefaultSoftPeakTemp
+                                       : py_to_double(spt_raw);
+            } else {
+              tmp.soft_peak_temp = resolve_pair_double(
+                  "soft_peak_temp", "temp", kDefaultSoftPeakTemp);
+            }
+
+            tmp.fcd_win_samples = resolve_pair_int(
+                "fcd_win_samples", "window_len", kDefaultFcdWinSamples);
+            tmp.fcd_step_samples = resolve_pair_int(
+                "fcd_step_samples", "window_step", kDefaultFcdStepSamples);
+
+            // Remaining scalar / vector / enum fields
+            nb::object fs_raw = get_opt("fs");
+            if (!fs_raw.is_none()) {
+              if (is_mapping_obj(fs_raw)) {
+                double sole_fs = 1.0;
+                size_t count = 0u;
+                nb::object items = fs_raw.attr("items")();
+                for (nb::handle kv : items) {
+                  nb::sequence pair = nb::borrow<nb::sequence>(kv);
+                  const double fval = py_to_double(pair[1]);
+                  if (needs_fs && (!std::isfinite(fval) || fval <= 0.0)) {
+                    throw std::invalid_argument(
+                        "fs must be finite and > 0 for spectral/coherence "
+                        "features");
+                  }
+                  if (count == 0u) sole_fs = fval;
+                  ++count;
+                }
+                if (count == 1u) {
+                  tmp.fs = sole_fs;
+                }
+              } else {
+                const double fs_val = py_to_double(fs_raw);
+                if (needs_fs && (!std::isfinite(fs_val) || fs_val <= 0.0)) {
+                  throw std::invalid_argument(
+                      "fs must be finite and > 0 for spectral/coherence "
+                      "features");
+                }
+                tmp.fs = fs_val;
+              }
+            }
+
+            nb::object bins_raw = get_opt("bins");
+            if (!bins_raw.is_none()) tmp.bins = py_to_int(bins_raw);
+
+            nb::object order_raw = get_opt("order");
+            if (!order_raw.is_none()) tmp.order = py_to_int(order_raw);
+
+            nb::object burn_raw = get_opt("burn_in_ms");
+            if (!burn_raw.is_none()) tmp.burn_in_ms = py_to_double(burn_raw);
+
+            nb::object win_raw = get_opt("windows_ms");
+            if (!win_raw.is_none()) tmp.windows_ms = parse_windows_ms(win_raw);
+
+            nb::object pt_raw = get_opt("peak_threshold");
+            if (!pt_raw.is_none()) tmp.peak_threshold = py_to_double(pt_raw);
+
+            nb::object pmd_raw = get_opt("peak_min_distance_ms");
+            if (!pmd_raw.is_none()) {
+              tmp.peak_min_distance_ms = py_to_double(pmd_raw);
+            }
+
+            nb::object sc_raw = get_opt("sc_tril");
+            if (!sc_raw.is_none()) tmp.sc_tril = to_double_vec(sc_raw);
+
+            nb::object sw_raw = get_opt("stft_win_samples");
+            if (!sw_raw.is_none()) tmp.stft_win_samples = py_to_int(sw_raw);
+
+            nb::object sh_raw = get_opt("stft_hop_samples");
+            if (!sh_raw.is_none()) tmp.stft_hop_samples = py_to_int(sh_raw);
+
+            nb::object sfm_raw = get_opt("stft_f_max_hz");
+            if (!sfm_raw.is_none()) tmp.stft_f_max_hz = py_to_double(sfm_raw);
+
+            tmp.spatial_reduction =
+                parse_spatial_reduction(get_opt("spatial_reduction"));
+
+            nb::object roi_raw = get_opt("roi_indices");
+            if (!roi_raw.is_none()) {
+              tmp.roi_indices = to_integer_vec<int32_t>(roi_raw);
+            }
+
+            tvb::validate_feature_params(tmp);
+            return tmp;
+          },
+          nb::arg("options") = nb::none(), nb::arg("features") = nb::none());
 
   nb::class_<SweepConfig>(m, "SweepConfig")
       .def(

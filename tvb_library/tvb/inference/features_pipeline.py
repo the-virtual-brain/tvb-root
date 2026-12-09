@@ -42,6 +42,7 @@ from tvb.simulator.backend.feature_schema import (
     DEFAULT_WELCH_LOG,
     DEFAULT_WELCH_NOVERLAP,
     DEFAULT_WELCH_NPERSEG,
+    _get_cpp_ir,
     normalize_feature_options,
 )
 
@@ -51,7 +52,7 @@ __all__ = [
     "compile_simulator_for_mc",
 ]
 
-_SCALAR_FEATURES = frozenset({
+_PY_SCALAR_FEATURES = frozenset({
     "abs_energy",
     "average_power",
     "log_power",
@@ -81,6 +82,24 @@ _SCALAR_FEATURES = frozenset({
     "mean_ibi",
     "spectrum_auc",
 })
+
+
+def _load_scalar_features() -> frozenset:
+    ir_mod = _get_cpp_ir()
+    if ir_mod is not None and hasattr(ir_mod, "list_features"):
+        return frozenset(
+            sp.canonical_name
+            for sp in ir_mod.list_features()
+            if sp.supports_pipeline
+            and not sp.is_multi_component
+            and not sp.is_pair_feature
+            and sp.fixed_n_components == 1
+            and sp.min_space == 1
+        )
+    return _PY_SCALAR_FEATURES
+
+
+_SCALAR_FEATURES = _load_scalar_features()
 
 
 def _get_cpp():
@@ -682,42 +701,30 @@ class FeaturePipeline:
                 return out_2d.reshape(n_sims, t_seq, d_tok)
         return out_2d
 
-    def _to_cpp_feature_params(self, fs_val: float):
+    def _to_cpp_feature_params(
+        self,
+        fs_val: float,
+        features: Optional[Sequence[Any]] = None,
+    ):
         cpp = _get_cpp()
         if cpp is None:
             raise ImportError("C++ extension '_cpp.ir' is unavailable.")
         ir = cpp.ir
-        sr_map = {
-            None: getattr(ir.SpatialReduction, "None"),
-            "mean": ir.SpatialReduction.Mean,
-            "mean_std": ir.SpatialReduction.MeanStd,
-            "roi_subset": ir.SpatialReduction.RoiSubset,
-        }
-        return ir.FeatureParams(
-            fs=float(fs_val),
-            bins=self.bins,
-            order=self.order,
-            has_band=bool(self.has_band and self.lo is not None and self.hi is not None),
-            lo=0.0 if self.lo is None else float(self.lo),
-            hi=0.0 if self.hi is None else float(self.hi),
-            burn_in_ms=self.burn_in_ms,
-            windows_ms=self.windows_ms,
-            peak_threshold=self.peak_threshold,
-            peak_min_distance_ms=self.peak_min_distance_ms,
-            sc_tril=self.sc_tril.tolist() if self.sc_tril is not None else None,
-            fcd_win_samples=self.fcd_win_samples,
-            fcd_step_samples=self.fcd_step_samples,
-            stft_win_samples=self.stft_win_samples,
-            stft_hop_samples=self.stft_hop_samples,
-            stft_f_max_hz=self.stft_f_max_hz,
-            fc_shrinkage=self.fc_shrinkage,
-            welch_nperseg=self.welch_nperseg,
-            welch_noverlap=self.welch_noverlap,
-            welch_log=self.welch_log,
-            soft_peak_temp=self.soft_peak_temp,
-            spatial_reduction=sr_map[self.spatial_reduction],
-            roi_indices=self.roi_indices,
-        )
+        opts = self._build_params_dict(fs_val)
+        has_band = bool(self.has_band and self.lo is not None and self.hi is not None)
+        opts["has_band"] = has_band
+        if not has_band:
+            if self.lo is not None:
+                opts["lo"] = self.lo
+            if self.hi is not None:
+                opts["hi"] = self.hi
+        if self.feature_params.get("feature") == "surrogates" or (
+            features is not None and len(features) == 1 and features[0] == "surrogates"
+        ):
+            opts["feature"] = "surrogates"
+            if "temp" in self.feature_params:
+                opts["temp"] = self.feature_params["temp"]
+        return ir.FeatureParams.from_options(opts, features=features)
 
     def _estimate_spec_dim(self, cm, fnames: Sequence[str], vois: Optional[Sequence[int]]) -> int:
         """Compute static flattened feature width when independent of ``n_steps``; else ``-1``."""
@@ -728,6 +735,36 @@ class FeaturePipeline:
         n_modes = int(cm.n_out_modes)
         n_pairs = (n_sp * (n_sp - 1) // 2) if n_sp >= 2 else 0
         n_win = max(1, len(self.windows_ms)) if self.windows_ms else 1
+
+        cpp = _get_cpp()
+        ir = getattr(cpp, "ir", None) if cpp is not None else None
+        if (
+            ir is not None
+            and hasattr(ir, "resolve_feature_layout")
+            and hasattr(ir, "get_feature_spec")
+            and int(self.order) >= 0
+            and n_sp >= 0
+        ):
+            ns_eff = max(0, n_voi * n_sp * n_modes)
+            ng = max(0, n_voi * n_modes)
+            total = 0
+            for fn in fnames:
+                if not isinstance(fn, str):
+                    return -1
+                sp = ir.get_feature_spec(fn)
+                if sp is None or not sp.supports_pipeline or sp.canonical_name != fn:
+                    return -1
+                fl = ir.resolve_feature_layout(
+                    fn,
+                    order=int(self.order),
+                    n_sp_eff=int(n_sp),
+                    n_pairs_eff=int(n_pairs),
+                    ns_eff=int(ns_eff),
+                    ng=int(ng),
+                )
+                total += n_win * int(fl.per_win)
+            return int(total)
+
         total = 0
         for fn in fnames:
             if fn in _SCALAR_FEATURES:
@@ -842,7 +879,7 @@ class FeaturePipeline:
             if canonical_name is not None:
                 resolved_mon_fs[str(canonical_name)] = float(eff_fs)
 
-            fp = self._to_cpp_feature_params(eff_fs)
+            fp = self._to_cpp_feature_params(eff_fs, features=ent["features"])
             vois = ent["voi_indices"] or []
 
             if mon_plan is not None:

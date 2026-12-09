@@ -77,6 +77,36 @@ class InferencePrior(BasePrior):
         if not np.isfinite(self.weight) or float(self.weight) < 0.0:
             raise ValueError(f"InferencePrior.weight must be finite >= 0, got {self.weight!r}")
         self._tkind = str(self.marginal.transforms[0])
+        self._cpp_spec = None
+        self._cpp_spec_key = None
+        self._get_active_cpp_spec()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_cpp_spec", None)
+        state.pop("_cpp_spec_key", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._cpp_spec = None
+        self._cpp_spec_key = None
+
+    def _get_active_cpp_spec(self):
+        from tvb.inference.priors import _get_cpp_infer
+
+        cpp_inf = _get_cpp_infer()
+        if cpp_inf is None:
+            return None
+        key = (
+            id(cpp_inf),
+            tuple(self.marginal.names),
+            tuple(self.marginal.transforms),
+        )
+        if self._cpp_spec is None or self._cpp_spec_key != key:
+            self._cpp_spec = self.marginal._to_cpp_specs(require_f32_interior=False)[0]
+            self._cpp_spec_key = key
+        return self._cpp_spec
 
     def nll_and_grad(
         self, theta_slice: np.ndarray, extra_aux: Optional[np.ndarray] = None
@@ -84,6 +114,28 @@ class InferencePrior(BasePrior):
         th = np.asarray(theta_slice, dtype=np.float64)
         flat = th.ravel()
         w = float(self.weight)
+
+        spec = self._get_active_cpp_spec()
+        if spec is not None:
+            if flat.size == 0:
+                return 0.0, np.zeros(th.shape, dtype=np.float64), None
+            if flat.size == 1:
+                nll_val, grad_val = spec.physical_nll_and_grad(float(flat[0]), w)
+                if not (math.isfinite(nll_val) and math.isfinite(grad_val)):
+                    return float("inf"), np.zeros(th.shape, dtype=np.float64), None
+                return float(nll_val), np.full(th.shape, float(grad_val), dtype=np.float64), None
+            total_nll = 0.0
+            out_flat = np.empty(flat.size, dtype=np.float64)
+            for idx, val in enumerate(flat):
+                nll_i, grad_i = spec.physical_nll_and_grad(float(val), w)
+                if not (math.isfinite(nll_i) and math.isfinite(grad_i)):
+                    return float("inf"), np.zeros(th.shape, dtype=np.float64), None
+                total_nll += float(nll_i)
+                out_flat[idx] = float(grad_i)
+            if not math.isfinite(total_nll):
+                return float("inf"), np.zeros(th.shape, dtype=np.float64), None
+            return float(total_nll), out_flat.reshape(th.shape), None
+
         if not np.all(np.isfinite(flat)):
             return float("inf"), np.zeros_like(th, dtype=np.float64), None
 

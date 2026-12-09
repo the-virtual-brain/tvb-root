@@ -409,14 +409,15 @@ struct PriorSpec1D {
 
   static PriorSpec1D box_uniform(
       double low_, double high_, std::string name_ = "",
-      ParamTransformKind tk = ParamTransformKind::Identity) {
+      ParamTransformKind tk = ParamTransformKind::Identity,
+      bool require_f32_interior = true) {
     PriorSpec1D p;
     p.kind = PriorKind::BoxUniform;
     p.low = low_;
     p.high = high_;
     p.transform_kind = tk;
     p.name = std::move(name_);
-    p.validate();
+    p.validate(require_f32_interior);
     return p;
   }
 
@@ -462,7 +463,8 @@ struct PriorSpec1D {
   static PriorSpec1D truncated_normal(
       double mu_, double sigma_, double low_, double high_,
       std::string name_ = "",
-      ParamTransformKind tk = ParamTransformKind::Identity) {
+      ParamTransformKind tk = ParamTransformKind::Identity,
+      bool require_f32_interior = true) {
     PriorSpec1D p;
     p.kind = PriorKind::TruncatedNormal;
     p.param_a = mu_;
@@ -471,7 +473,7 @@ struct PriorSpec1D {
     p.high = high_;
     p.transform_kind = tk;
     p.name = std::move(name_);
-    p.validate();
+    p.validate(require_f32_interior);
     return p;
   }
 
@@ -488,7 +490,9 @@ struct PriorSpec1D {
     return std::isfinite(cand) && static_cast<double>(cand) < hi;
   }
 
-  void validate() const {
+  void validate_f32_support() const { validate(true); }
+
+  void validate(bool require_f32_interior = true) const {
     if (!is_valid_prior_kind(kind)) {
       throw std::invalid_argument("PriorSpec1D: invalid PriorKind");
     }
@@ -501,9 +505,17 @@ struct PriorSpec1D {
           throw std::invalid_argument(
               "PriorSpec1D(BoxUniform): require finite low < high");
         }
-        if (!has_interior_f32(low, high)) {
-          throw std::invalid_argument(
-              "PriorSpec1D(BoxUniform): interval (low, high) has no strictly interior float32 value");
+        if (require_f32_interior) {
+          if (!has_interior_f32(low, high)) {
+            throw std::invalid_argument(
+                "PriorSpec1D(BoxUniform): interval (low, high) has no strictly interior float32 value");
+          }
+        } else {
+          if (!(std::nextafter(low, std::numeric_limits<double>::infinity()) <
+                high)) {
+            throw std::invalid_argument(
+                "PriorSpec1D(BoxUniform): interval (low, high) has no strictly interior float64 value");
+          }
         }
         break;
       case PriorKind::Gamma:
@@ -534,9 +546,17 @@ struct PriorSpec1D {
           throw std::invalid_argument(
               "PriorSpec1D(TruncatedNormal): require finite mu, sigma > 0, low < high");
         }
-        if (!has_interior_f32(low, high)) {
-          throw std::invalid_argument(
-              "PriorSpec1D(TruncatedNormal): interval (low, high) has no strictly interior float32 value");
+        if (require_f32_interior) {
+          if (!has_interior_f32(low, high)) {
+            throw std::invalid_argument(
+                "PriorSpec1D(TruncatedNormal): interval (low, high) has no strictly interior float32 value");
+          }
+        } else {
+          if (!(std::nextafter(low, std::numeric_limits<double>::infinity()) <
+                high)) {
+            throw std::invalid_argument(
+                "PriorSpec1D(TruncatedNormal): interval (low, high) has no strictly interior float64 value");
+          }
         }
         break;
     }
@@ -796,6 +816,100 @@ struct PriorSpec1D {
     return apply_param_transform(transform_kind, theta);
   }
 
+  // Exact physical-space negative log-density and derivative w.r.t. phys,
+  // matching tvb.simulator.fit.inference_bridge.InferencePrior.nll_and_grad.
+  void physical_nll_and_grad(double phys, double weight, double &out_nll,
+                             double &out_grad) const {
+    if (!std::isfinite(weight) || weight < 0.0) {
+      throw std::invalid_argument(
+          "PriorSpec1D::physical_nll_and_grad: weight must be finite >= 0");
+    }
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    if (!std::isfinite(phys)) {
+      out_nll = kInf;
+      out_grad = 0.0;
+      return;
+    }
+
+    double vartheta = 0.0;
+    double log_jac_inv = 0.0;
+    double dv_dth = 1.0;
+    double dlogjac_dth = 0.0;
+    switch (transform_kind) {
+      case ParamTransformKind::Identity:
+        vartheta = phys;
+        log_jac_inv = 0.0;
+        dv_dth = 1.0;
+        dlogjac_dth = 0.0;
+        break;
+      case ParamTransformKind::Exp:
+        if (!(phys > 0.0)) {
+          out_nll = kInf;
+          out_grad = 0.0;
+          return;
+        }
+        vartheta = std::log(phys);
+        log_jac_inv = vartheta;
+        dv_dth = 1.0 / phys;
+        dlogjac_dth = dv_dth;
+        break;
+      case ParamTransformKind::Softplus: {
+        if (!(phys > 0.0)) {
+          out_nll = kInf;
+          out_grad = 0.0;
+          return;
+        }
+        const double e_neg = std::exp(-phys);
+        if (phys > 32.0) {
+          vartheta = phys + std::log1p(-e_neg);
+          const double one_minus = 1.0 - e_neg;
+          log_jac_inv = std::log(one_minus);
+          dv_dth = 1.0 / one_minus;
+          dlogjac_dth = e_neg / one_minus;
+        } else {
+          vartheta = std::log(std::expm1(phys));
+          const double one_minus = -std::expm1(-phys);
+          log_jac_inv = std::log(one_minus);
+          dv_dth = 1.0 / one_minus;
+          dlogjac_dth = e_neg / one_minus;
+        }
+        break;
+      }
+      default:
+        throw std::invalid_argument(
+            "PriorSpec1D::physical_nll_and_grad: invalid ParamTransformKind");
+    }
+
+    if (!in_support(vartheta, /*strict=*/true)) {
+      out_nll = kInf;
+      out_grad = 0.0;
+      return;
+    }
+    const double lp = log_prob(vartheta);
+    const double glp = grad_log_prob(vartheta);
+    if (!std::isfinite(lp) || !std::isfinite(glp)) {
+      out_nll = kInf;
+      out_grad = 0.0;
+      return;
+    }
+    const double nll = -lp + log_jac_inv;
+    const double grad = -glp * dv_dth + dlogjac_dth;
+    if (!std::isfinite(nll) || !std::isfinite(grad)) {
+      out_nll = kInf;
+      out_grad = 0.0;
+      return;
+    }
+    const double w_nll = weight * nll;
+    const double w_grad = weight * grad;
+    if (!std::isfinite(w_nll) || !std::isfinite(w_grad)) {
+      out_nll = kInf;
+      out_grad = 0.0;
+      return;
+    }
+    out_nll = w_nll;
+    out_grad = w_grad;
+  }
+
   // Deterministic sample given Philox key and 3-word counter prefix
   // {row_lo, row_hi, dim_idx, attempt}. Strictly stateless / counter-based.
   double sample(std::array<uint32_t, 2> key,
@@ -1009,9 +1123,11 @@ struct ProductPrior {
 
   int dim() const { return static_cast<int>(dims.size()); }
 
-  void validate() const {
-    for (const auto &d : dims) d.validate();
+  void validate(bool require_f32_interior = true) const {
+    for (const auto &d : dims) d.validate(require_f32_interior);
   }
+
+  void validate_f32_support() const { validate(true); }
 
   bool in_support(const double *theta, bool strict = false) const {
     for (size_t j = 0; j < dims.size(); ++j) {
@@ -1064,7 +1180,7 @@ struct ProductPrior {
     if (n_sims < 0) {
       throw std::invalid_argument("ProductPrior::sample_batch: negative n_sims");
     }
-    validate();
+    validate_f32_support();
     const size_t D = dims.size();
     for (int64_t i = 0; i < n_sims; ++i) {
       sample_row_f32(master_seed, row_offset + i,
@@ -1077,7 +1193,7 @@ struct ProductPrior {
     if (n_sims < 0) {
       throw std::invalid_argument("ProductPrior::sample_batch: negative n_sims");
     }
-    validate();
+    validate(false);
     const size_t D = dims.size();
     for (int64_t i = 0; i < n_sims; ++i) {
       sample_row(master_seed, row_offset + i,
@@ -1086,7 +1202,38 @@ struct ProductPrior {
   }
 
   template <typename T>
+  void in_support_batch(int64_t n_sims, const T *theta, uint8_t *out_mask,
+                        bool strict = false) const {
+    if (n_sims < 0) {
+      throw std::invalid_argument(
+          "ProductPrior::in_support_batch: negative n_sims");
+    }
+    if (n_sims == 0) return;
+    if (out_mask == nullptr || (!dims.empty() && theta == nullptr)) {
+      throw std::invalid_argument(
+          "ProductPrior::in_support_batch: null pointer");
+    }
+    const size_t D = dims.size();
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const T *row = theta + static_cast<size_t>(i) * D;
+      bool ok = true;
+      for (size_t j = 0; j < D; ++j) {
+        if (!dims[j].in_support(static_cast<double>(row[j]), strict)) {
+          ok = false;
+          break;
+        }
+      }
+      out_mask[i] = ok ? uint8_t{1} : uint8_t{0};
+    }
+  }
+
+  template <typename T>
   void log_prob_batch(int64_t n_sims, const T *theta, double *out_lp) const {
+    if (n_sims < 0) {
+      throw std::invalid_argument(
+          "ProductPrior::log_prob_batch: negative n_sims");
+    }
+    if (n_sims == 0) return;
     const size_t D = dims.size();
     for (int64_t i = 0; i < n_sims; ++i) {
       double lp = 0.0;
@@ -1096,6 +1243,63 @@ struct ProductPrior {
       }
       out_lp[i] = lp;
     }
+  }
+
+  template <typename T>
+  void grad_log_prob_batch(int64_t n_sims, const T *theta,
+                           double *out_grad) const {
+    map_dims_batch(n_sims, theta, out_grad, "ProductPrior::grad_log_prob_batch",
+                   [](const PriorSpec1D &d, double v) {
+                     return d.grad_log_prob(v);
+                   });
+  }
+
+  template <typename T>
+  void du_dtheta_batch(int64_t n_sims, const T *theta, double *out_du) const {
+    map_dims_batch(
+        n_sims, theta, out_du, "ProductPrior::du_dtheta_batch",
+        [](const PriorSpec1D &d, double v) { return d.du_dtheta(v); });
+  }
+
+  template <typename T>
+  void log_abs_det_jacobian_batch(int64_t n_sims, const T *theta,
+                                  double *out_ladj) const {
+    if (n_sims < 0) {
+      throw std::invalid_argument(
+          "ProductPrior::log_abs_det_jacobian_batch: negative n_sims");
+    }
+    if (n_sims == 0) return;
+    if (out_ladj == nullptr || (!dims.empty() && theta == nullptr)) {
+      throw std::invalid_argument(
+          "ProductPrior::log_abs_det_jacobian_batch: null pointer");
+    }
+    const size_t D = dims.size();
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const T *row = theta + static_cast<size_t>(i) * D;
+      double acc = 0.0;
+      for (size_t j = 0; j < D; ++j) {
+        acc += dims[j].log_abs_det_jacobian(static_cast<double>(row[j]));
+      }
+      out_ladj[i] = acc;
+    }
+  }
+
+  template <typename T>
+  void d_log_abs_det_jacobian_dtheta_batch(int64_t n_sims, const T *theta,
+                                           double *out_dladj) const {
+    map_dims_batch(n_sims, theta, out_dladj,
+                   "ProductPrior::d_log_abs_det_jacobian_dtheta_batch",
+                   [](const PriorSpec1D &d, double v) {
+                     return d.d_log_abs_det_jacobian_dtheta(v);
+                   });
+  }
+
+  template <typename T>
+  void apply_transform_batch(int64_t n_sims, const T *theta,
+                             double *out_phys) const {
+    map_dims_batch(
+        n_sims, theta, out_phys, "ProductPrior::apply_transform_batch",
+        [](const PriorSpec1D &d, double v) { return d.apply_transform(v); });
   }
 
   template <typename T>
@@ -1125,7 +1329,7 @@ struct ProductPrior {
   }
 
   void serialize_into(std::vector<uint8_t> &out) const {
-    validate();
+    validate(false);
     // Magic "TVBP" + version=1 + dim
     out.push_back('T');
     out.push_back('V');
@@ -1195,7 +1399,7 @@ struct ProductPrior {
                     static_cast<size_t>(nlen));
       off += static_cast<size_t>(nlen);
     }
-    prior.validate();
+    prior.validate(false);
     return prior;
   }
 
@@ -1207,6 +1411,27 @@ struct ProductPrior {
           "ProductPrior::deserialize: unexpected trailing bytes");
     }
     return prior;
+  }
+
+ private:
+  template <typename T, typename Fn>
+  void map_dims_batch(int64_t n_sims, const T *theta, double *out,
+                      const char *ctx, Fn &&fn) const {
+    if (n_sims < 0) {
+      throw std::invalid_argument(std::string(ctx) + ": negative n_sims");
+    }
+    if (n_sims == 0) return;
+    const size_t D = dims.size();
+    if (D > 0u && (theta == nullptr || out == nullptr)) {
+      throw std::invalid_argument(std::string(ctx) + ": null pointer");
+    }
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const T *row = theta + static_cast<size_t>(i) * D;
+      double *dst = out + static_cast<size_t>(i) * D;
+      for (size_t j = 0; j < D; ++j) {
+        dst[j] = fn(dims[j], static_cast<double>(row[j]));
+      }
+    }
   }
 };
 

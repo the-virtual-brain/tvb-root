@@ -16,6 +16,7 @@
 #include "../tvb_rng.hpp"
 #include "../tvb_stim.hpp"
 #include "../src/tvb_equations.hpp"
+#include "../src/tvb_feature_registry.hpp"
 
 // ---------------------------------------------------------------------------
 // Minimal self-contained test runner (~35 lines)
@@ -896,6 +897,247 @@ TEST(equations_all_17_kinds_and_hrf_grids) {
     EquationSpec eq{EquationKind::MixtureOfGammas, {6.0, 13.0, 1.0, 0.4, 1.0, 1.0}};
     CHECK_NEAR(eval_equation(eq, 5.0), 0x1.648b3956432dep-3, 1e-15);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 8. FeatureRegistry, tvb_features predicates, resolve_welch_window & EquationInfo
+// ---------------------------------------------------------------------------
+TEST(feature_registry_and_equation_info) {
+  using tvb::ir::FeatureRegistry;
+  using tvb::ir::FeatureSpec;
+  using tvb::ir::FeatureTier;
+
+  const auto &reg = FeatureRegistry::instance();
+  const auto all_feats = reg.list_features();
+  CHECK(all_feats.size() == 52u);
+
+  // Lookup & alias behavior
+  const FeatureSpec *sp_mad = reg.find("mad");
+  const FeatureSpec *sp_med_ad = reg.find("median_abs_dev");
+  const FeatureSpec *sp_mean_ad = reg.find("mean_abs_dev");
+  CHECK(sp_mad != nullptr);
+  CHECK(sp_med_ad != nullptr);
+  CHECK(sp_mean_ad != nullptr);
+  CHECK(sp_mad != sp_med_ad);
+  CHECK(sp_mad->canonical_name == "mad");
+  CHECK(sp_med_ad->canonical_name == "median_abs_dev");
+  CHECK(sp_mean_ad == sp_mad);
+  CHECK(reg.canonicalize("mean_abs_dev") == "mad");
+  CHECK(reg.canonicalize("mad") == "mad");
+  CHECK(reg.canonicalize("median_abs_dev") == "median_abs_dev");
+  CHECK(reg.canonicalize("coherence") == "spectral_coherence");
+  CHECK(reg.canonicalize("kuramoto") == "kuramoto_sync");
+  CHECK(reg.canonicalize("fc_corrcoef_tril") == "fc_tril");
+  CHECK(reg.canonicalize("custom_unknown") == "custom_unknown");
+  CHECK(reg.find("nonexistent_feature") == nullptr);
+
+  const auto aliases = reg.aliases_map();
+  CHECK(aliases.size() == 4u);
+
+  // Distinct FitOnly vs pipeline specs
+  const FeatureSpec *sp_coh = reg.find("coherence");
+  const FeatureSpec *sp_scoh = reg.find("spectral_coherence");
+  CHECK(sp_coh != nullptr && sp_scoh != nullptr);
+  CHECK(sp_coh->canonical_name == "coherence");
+  CHECK(!sp_coh->supports_online);
+  CHECK(!sp_coh->supports_pipeline);
+  CHECK(sp_coh->supports_fit_target);
+  CHECK(sp_coh->requires_fs);
+  CHECK(sp_scoh->canonical_name == "spectral_coherence");
+  CHECK(sp_scoh->supports_online);
+  CHECK(sp_scoh->supports_pipeline);
+  CHECK(sp_scoh->is_coherence);
+  CHECK(sp_scoh->is_pair_feature);
+  CHECK(sp_scoh->is_multi_component);
+  CHECK(sp_scoh->fixed_n_components == 0);
+  CHECK(sp_scoh->min_space == 2);
+
+  // requires_fs vs scales_with_fs for auc_trapz
+  const FeatureSpec *sp_trapz = reg.find("auc_trapz");
+  CHECK(sp_trapz != nullptr);
+  CHECK(!sp_trapz->requires_fs);
+  CHECK(sp_trapz->scales_with_fs);
+
+  // Count online / pipeline / differentiable / fs flags across all 52 specs
+  int n_online = 0;
+  int n_pipeline = 0;
+  int n_nondiff = 0;
+  int n_req_fs = 0;
+  int n_scales_fs = 0;
+  for (const auto &sp : all_feats) {
+    if (sp.supports_online) ++n_online;
+    if (sp.supports_pipeline) ++n_pipeline;
+    if (!sp.is_differentiable) {
+      ++n_nondiff;
+      CHECK(!sp.supports_fit_target);
+      CHECK(!sp.differentiable_alternative.empty());
+    }
+    if (sp.requires_fs) ++n_req_fs;
+    if (sp.scales_with_fs) ++n_scales_fs;
+  }
+  CHECK(n_online == 44);
+  CHECK(n_pipeline == 44);
+  CHECK(n_nondiff == 13);
+  CHECK(n_req_fs == 13);
+  CHECK(n_scales_fs == 14);
+
+  // Exact predicate preservation on tvb::detail & OnlineFeatureAccum
+  const std::vector<std::string> online_44 = {
+      "mean", "var", "std", "min", "max", "rms", "abs_energy", "average_power",
+      "log_power", "auc", "auc_trapz", "zero_crossing", "burstiness",
+      "skewness", "kurtosis", "centroid", "temporal_centroid", "moments",
+      "temporal_moments", "n_peaks", "first_peak_time", "mean_ibi", "fc_tril",
+      "fc_fisher_z", "fc_summary", "fc_sc_corr", "fc_eigenspectrum", "median",
+      "mad", "median_abs_dev", "iqr", "entropy", "welch_psd", "psd_raw",
+      "spectrum_stats", "spectrum_auc", "spectrum_moments", "spectral_centroid",
+      "soft_peak_freq", "spectral_coherence", "band_coherence", "fcd_summary",
+      "kuramoto_sync", "stft_tokens",
+  };
+  for (const auto &fn : online_44) {
+    CHECK(tvb::detail::is_known_feature(fn));
+  }
+  const std::vector<std::string> non_online = {
+      "fc", "fc_corrcoef_tril", "fcd_wasserstein", "kuramoto",
+      "periodogram_psd", "psd", "coherence", "surrogates", "mean_abs_dev",
+      "unknown_feature",
+  };
+  for (const auto &fn : non_online) {
+    CHECK(!tvb::detail::is_known_feature(fn));
+    CHECK(!tvb::detail::is_order_feature(fn));
+    CHECK(!tvb::detail::is_welch_feature(fn));
+    CHECK(!tvb::detail::is_coherence_feature(fn));
+    CHECK(!tvb::detail::is_fc_feature(fn));
+    CHECK(!tvb::detail::is_multi_component_feature(fn));
+  }
+
+  CHECK(tvb::detail::is_tier1_scalar_feature("mean"));
+  CHECK(tvb::detail::is_tier1_scalar_feature("temporal_centroid"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("spectral_centroid"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("moments"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("temporal_moments"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("fc_fisher_z"));
+
+  CHECK(tvb::OnlineFeatureAccum<1>::is_online_feature("mean"));
+  CHECK(tvb::OnlineFeatureAccum<1>::is_online_feature("moments"));
+  CHECK(tvb::OnlineFeatureAccum<1>::is_online_feature("temporal_moments"));
+  CHECK(!tvb::OnlineFeatureAccum<1>::is_online_feature("spectral_centroid"));
+  CHECK(!tvb::OnlineFeatureAccum<1>::is_online_feature("fc_fisher_z"));
+
+  CHECK(tvb::detail::is_peak_feature("n_peaks"));
+  CHECK(tvb::detail::is_peak_feature("first_peak_time"));
+  CHECK(tvb::detail::is_peak_feature("mean_ibi"));
+  CHECK(!tvb::detail::is_peak_feature("soft_peak_freq"));
+
+  CHECK(tvb::detail::is_fc_feature("fc_tril"));
+  CHECK(tvb::detail::is_fc_feature("fc_fisher_z"));
+  CHECK(tvb::detail::is_fc_feature("fc_summary"));
+  CHECK(tvb::detail::is_fc_feature("fc_sc_corr"));
+  CHECK(tvb::detail::is_fc_feature("fc_eigenspectrum"));
+
+  CHECK(tvb::detail::is_order_feature("median"));
+  CHECK(tvb::detail::is_order_feature("mad"));
+  CHECK(tvb::detail::is_order_feature("median_abs_dev"));
+  CHECK(tvb::detail::is_order_feature("iqr"));
+  CHECK(tvb::detail::is_order_feature("entropy"));
+
+  CHECK(tvb::detail::is_welch_feature("psd_raw"));
+  CHECK(tvb::detail::is_welch_feature("welch_psd"));
+  CHECK(tvb::detail::is_welch_feature("spectrum_stats"));
+  CHECK(tvb::detail::is_welch_feature("spectrum_auc"));
+  CHECK(tvb::detail::is_welch_feature("spectrum_moments"));
+  CHECK(tvb::detail::is_welch_feature("spectral_centroid"));
+  CHECK(tvb::detail::is_welch_feature("soft_peak_freq"));
+
+  CHECK(tvb::detail::is_coherence_feature("spectral_coherence"));
+  CHECK(tvb::detail::is_coherence_feature("band_coherence"));
+
+  CHECK(tvb::detail::is_tier2_sbi_feature("fcd_summary"));
+  CHECK(tvb::detail::is_tier2_sbi_feature("kuramoto_sync"));
+  CHECK(tvb::detail::is_tier2_sbi_feature("stft_tokens"));
+
+  CHECK(tvb::detail::is_multi_component_feature("moments"));
+  CHECK(tvb::detail::is_multi_component_feature("temporal_moments"));
+  CHECK(tvb::detail::is_multi_component_feature("spectrum_stats"));
+  CHECK(tvb::detail::is_multi_component_feature("spectrum_moments"));
+  CHECK(tvb::detail::is_multi_component_feature("fc_summary"));
+  CHECK(tvb::detail::is_multi_component_feature("fcd_summary"));
+  CHECK(tvb::detail::is_multi_component_feature("kuramoto_sync"));
+  CHECK(tvb::detail::is_multi_component_feature("welch_psd"));
+  CHECK(tvb::detail::is_multi_component_feature("spectral_coherence"));
+  CHECK(!tvb::detail::is_multi_component_feature("psd_raw"));
+  CHECK(!tvb::detail::is_multi_component_feature("stft_tokens"));
+  CHECK(!tvb::detail::is_multi_component_feature("fc_fisher_z"));
+
+  // Component counts
+  CHECK(reg.find("temporal_moments")->fixed_n_components == 5);
+  CHECK(reg.find("fc_summary")->fixed_n_components == 5);
+  CHECK(reg.find("fcd_summary")->fixed_n_components == 5);
+  CHECK(reg.find("spectrum_stats")->fixed_n_components == 3);
+  CHECK(reg.find("kuramoto_sync")->fixed_n_components == 2);
+  CHECK(reg.find("moments")->fixed_n_components == 0);
+  CHECK(reg.find("spectrum_moments")->fixed_n_components == 0);
+  CHECK(reg.find("welch_psd")->fixed_n_components == 0);
+  CHECK(reg.find("psd_raw")->fixed_n_components == 0);
+  CHECK(reg.find("stft_tokens")->fixed_n_components == 0);
+  CHECK(reg.find("mean")->tier == FeatureTier::Tier1Scalar);
+
+  // resolve_welch_window edge cases
+  CHECK((tvb::ir::resolve_welch_window(100, 64, -1) ==
+         std::pair<int, int>{64, 32}));
+  CHECK((tvb::ir::resolve_welch_window(30, 64, -1) ==
+         std::pair<int, int>{30, 15}));
+  CHECK((tvb::ir::resolve_welch_window(30, 64, 40) ==
+         std::pair<int, int>{30, 29}));
+  CHECK((tvb::ir::resolve_welch_window(1, 16, 8) ==
+         std::pair<int, int>{1, 0}));
+  CHECK((tvb::ir::resolve_welch_window(0, 16, -1) ==
+         std::pair<int, int>{1, 0}));
+  CHECK((tvb::ir::resolve_welch_window(-5, 16, -1) ==
+         std::pair<int, int>{1, 0}));
+  CHECK((tvb::ir::resolve_welch_window(500, 0, -1) ==
+         std::pair<int, int>{256, 128}));
+
+  // list_equations(): 17 equations with exact names & defaults
+  const auto &eqs = tvb::ir::list_equations();
+  CHECK(eqs.size() == 17u);
+  const std::vector<std::string> expected_names = {
+      "Linear",
+      "RescaleInterval",
+      "Absolute",
+      "Identity",
+      "Logarithm",
+      "Gaussian",
+      "DoubleGaussian",
+      "Sigmoid",
+      "GeneralizedSigmoid",
+      "Sinusoid",
+      "Cosine",
+      "Alpha",
+      "PulseTrain",
+      "Gamma",
+      "DoubleExponential",
+      "FirstOrderVolterra",
+      "MixtureOfGammas",
+  };
+  for (size_t i = 0; i < eqs.size(); ++i) {
+    CHECK(static_cast<size_t>(eqs[i].kind) == i);
+    CHECK(eqs[i].name == expected_names[i]);
+    CHECK(eqs[i].param_names.size() == eqs[i].param_defaults.size());
+  }
+  CHECK((eqs[0].param_names == std::vector<std::string>{"a", "b"}));
+  CHECK((eqs[0].param_defaults == std::vector<double>{1.0, 0.0}));
+  CHECK(eqs[2].param_names.empty());
+  CHECK(eqs[3].param_names.empty());
+  CHECK(eqs[4].param_names.empty());
+  CHECK((eqs[14].param_names == std::vector<std::string>{
+                                    "tau_1", "f_1", "amp_1", "tau_2", "f_2",
+                                    "amp_2", "a", "pi"}));
+  CHECK_NEAR(eqs[14].param_defaults[7], 3.141592653589793, 1e-15);
+  CHECK((eqs[16].param_names == std::vector<std::string>{
+                                    "a_1", "a_2", "l", "c", "gamma_a_1",
+                                    "gamma_a_2"}));
+  CHECK((eqs[16].param_defaults ==
+         std::vector<double>{6.0, 13.0, 1.0, 0.4, 1.0, 1.0}));
 }
 
 }  // namespace

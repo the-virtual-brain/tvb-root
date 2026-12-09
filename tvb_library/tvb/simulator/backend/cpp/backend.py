@@ -4191,18 +4191,27 @@ class CppBackend:
     # sweeps: multithreaded SIMD batches (lanes = sweep members)
     # ------------------------------------------------------------------
 
-    _ONLINE_FEATURE_NAMES = frozenset({
-        "mean", "var", "std", "min", "max", "rms", "abs_energy", "log_power",
-        "average_power", "auc", "auc_trapz", "zero_crossing",
-        "burstiness", "moments", "temporal_moments", "skewness", "kurtosis",
-        "centroid", "temporal_centroid",
-        "n_peaks", "first_peak_time", "mean_ibi",
-        "fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr",
-        "fc_eigenspectrum", "fcd_summary", "kuramoto_sync", "stft_tokens",
-        "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments",
-        "welch_psd", "spectral_centroid", "soft_peak_freq",
-        "spectral_coherence", "band_coherence",
-    })
+    _ONLINE_FEATURE_NAMES = (
+        frozenset(
+            sp.canonical_name
+            for sp in _cpp.ir.list_features()
+            if sp.supports_online
+        )
+        if hasattr(_cpp, "ir") and hasattr(_cpp.ir, "list_features")
+        else frozenset({
+            "mean", "var", "std", "min", "max", "rms", "abs_energy", "log_power",
+            "average_power", "auc", "auc_trapz", "zero_crossing",
+            "burstiness", "moments", "temporal_moments", "skewness", "kurtosis",
+            "centroid", "temporal_centroid",
+            "n_peaks", "first_peak_time", "mean_ibi",
+            "fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr",
+            "fc_eigenspectrum", "fcd_summary", "kuramoto_sync", "stft_tokens",
+            "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments",
+            "welch_psd", "spectral_centroid", "soft_peak_freq",
+            "spectral_coherence", "band_coherence",
+            "median", "mad", "median_abs_dev", "iqr", "entropy",
+        })
+    )
 
     def _sweep_v2(
         self,

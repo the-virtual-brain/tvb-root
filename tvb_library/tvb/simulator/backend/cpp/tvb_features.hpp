@@ -38,6 +38,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/tvb_feature_registry.hpp"
+
 #ifndef TVB_M_PI
 #define TVB_M_PI 3.14159265358979323846
 #endif
@@ -126,42 +128,43 @@ inline size_t pair_count_tril(int N) {
          2u;
 }
 
+inline const tvb::ir::FeatureSpec *find_online_feature_spec(
+    const std::string &name) {
+  const auto *sp = tvb::ir::FeatureRegistry::instance().find(name);
+  if (sp == nullptr || !sp->supports_online || sp->canonical_name != name) {
+    return nullptr;
+  }
+  return sp;
+}
+
 inline bool is_tier1_scalar_feature(const std::string &name) {
-  return name == "mean" || name == "var" || name == "std" || name == "min" ||
-         name == "max" || name == "rms" || name == "abs_energy" ||
-         name == "average_power" || name == "log_power" || name == "auc" ||
-         name == "auc_trapz" || name == "zero_crossing" ||
-         name == "burstiness" || name == "skewness" ||
-         name == "kurtosis" || name == "centroid" ||
-         name == "temporal_centroid";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->tier == tvb::ir::FeatureTier::Tier1Scalar;
 }
 
 inline bool is_peak_feature(const std::string &name) {
-  return name == "n_peaks" || name == "first_peak_time" ||
-         name == "mean_ibi";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->tier == tvb::ir::FeatureTier::Tier1Peak;
 }
 
 inline bool is_fc_feature(const std::string &name) {
-  return name == "fc_tril" || name == "fc_fisher_z" ||
-         name == "fc_summary" || name == "fc_sc_corr" ||
-         name == "fc_eigenspectrum";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->tier == tvb::ir::FeatureTier::Tier1Fc;
 }
 
 inline bool is_coherence_feature(const std::string &name) {
-  return name == "spectral_coherence" || name == "band_coherence";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->is_coherence;
 }
 
 inline bool is_multi_component_feature(const std::string &name) {
-  return name == "moments" || name == "temporal_moments" ||
-         name == "spectrum_stats" || name == "spectrum_moments" ||
-         name == "fc_summary" || name == "fcd_summary" ||
-         name == "kuramoto_sync" || name == "welch_psd" ||
-         name == "spectral_coherence";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->is_multi_component;
 }
 
 inline bool is_tier2_sbi_feature(const std::string &name) {
-  return name == "fcd_summary" || name == "kuramoto_sync" ||
-         name == "stft_tokens";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->tier == tvb::ir::FeatureTier::Tier2Sbi;
 }
 
 struct FeatureLayout {
@@ -554,14 +557,10 @@ struct OnlineFeatureAccum {
   void update(const double *obs_row) { update_typed<double>(obs_row); }
 
   static bool is_online_feature(const std::string &name) {
-    return name == "mean" || name == "var" || name == "std" ||
-           name == "min" || name == "max" || name == "rms" ||
-           name == "abs_energy" || name == "average_power" ||
-           name == "log_power" || name == "auc" || name == "auc_trapz" ||
-           name == "zero_crossing" || name == "burstiness" ||
-           name == "moments" || name == "temporal_moments" ||
-           name == "skewness" || name == "kurtosis" ||
-           name == "centroid" || name == "temporal_centroid";
+    const auto *sp = detail::find_online_feature_spec(name);
+    return sp != nullptr &&
+           (sp->tier == tvb::ir::FeatureTier::Tier1Scalar ||
+            sp->tier == tvb::ir::FeatureTier::Tier1Moments);
   }
 
   static int feature_components(const std::string &name, int order = 4) {
@@ -1953,14 +1952,10 @@ struct WelchPlan {
       throw std::invalid_argument("WelchPlan: fs must be finite and > 0");
     }
     fs = fs_;
-    const int base_np = (req_nperseg > 0) ? req_nperseg : 256;
-    nperseg = (n_time < base_np) ? n_time : base_np;
-    if (nperseg < 1) nperseg = 1;
-    if (req_noverlap < 0) {
-      noverlap = nperseg / 2;
-    } else {
-      noverlap = std::min(req_noverlap, std::max(0, nperseg - 1));
-    }
+    const std::pair<int, int> eff_win =
+        detail::resolve_welch_window(n_time, req_nperseg, req_noverlap);
+    nperseg = eff_win.first;
+    noverlap = eff_win.second;
     step = nperseg - noverlap;
     if (step < 1) step = 1;
     n_freq = nperseg / 2 + 1;
@@ -2193,22 +2188,17 @@ WelchPsdResult compute_welch_psd(const T *ts, int n_series, int n_time,
 namespace detail {
 
 inline bool is_welch_feature(const std::string &name) {
-  return name == "psd_raw" || name == "welch_psd" ||
-         name == "spectrum_stats" || name == "spectrum_auc" ||
-         name == "spectrum_moments" || name == "spectral_centroid" ||
-         name == "soft_peak_freq";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->is_welch;
 }
 
 inline bool is_order_feature(const std::string &name) {
-  return name == "median" || name == "mad" || name == "median_abs_dev" ||
-         name == "iqr" || name == "entropy";
+  const auto *sp = find_online_feature_spec(name);
+  return sp != nullptr && sp->tier == tvb::ir::FeatureTier::Tier2Order;
 }
 
 inline bool is_known_feature(const std::string &name) {
-  return OnlineFeatureAccum<1>::is_online_feature(name) ||
-         is_peak_feature(name) || is_fc_feature(name) ||
-         is_order_feature(name) || is_welch_feature(name) ||
-         is_coherence_feature(name) || is_tier2_sbi_feature(name);
+  return find_online_feature_spec(name) != nullptr;
 }
 
 // Compute strict lower-triangle Pearson correlation vector
