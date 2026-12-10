@@ -100,6 +100,7 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   # < 3.11 guard here; nanobind needs Python::Interpreter and Python::Module,
   # while target Python in emscripten-forge is 3.13 (whose wasm binary cannot be
   # executed directly by CMake's FindPython Interpreter probe on the build host).
+  enable_language(C)
   enable_language(CXX)
   find_package(Python 3.8 QUIET COMPONENTS Interpreter Development.Module)
   if(NOT TARGET Python::Module)
@@ -176,6 +177,7 @@ else()
     set(_tvb_skip_extension ON)
   else()
     # From here on the extension is built: compiler and development headers
+    enable_language(C)
     enable_language(CXX)
     _tvb_detect_x86_64_multi_isa()
     find_package(Threads REQUIRED)
@@ -642,7 +644,74 @@ elseif(NOT TVB_CPP_GENERATE_MODELS)
   message(STATUS "TVB_CPP_GENERATE_MODELS=OFF: no build-time dfun generation")
 endif()
 
+if(NOT _tvb_skip_extension OR TVB_CPP_BUILD_TESTS)
+  enable_language(C)
+  # Vendored hardened AUTO2000 C continuation core (BSD-3-Clause; compiled
+  # WITHOUT -DSTATIC_ALLOC for safe multi-dimension re-use).
+  set(_tvb_auto2000_dir "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/third_party/auto2000")
+  set(_tvb_auto2000_sources
+    "${_tvb_auto2000_dir}/auto.c"
+    "${_tvb_auto2000_dir}/auto2000_runtime.c"
+    "${_tvb_auto2000_dir}/autlib1.c"
+    "${_tvb_auto2000_dir}/autlib2.c"
+    "${_tvb_auto2000_dir}/autlib3.c"
+    "${_tvb_auto2000_dir}/autlib4.c"
+    "${_tvb_auto2000_dir}/autlib5.c"
+    "${_tvb_auto2000_dir}/conpar.c"
+    "${_tvb_auto2000_dir}/dmatrix.c"
+    "${_tvb_auto2000_dir}/eispack.c"
+    "${_tvb_auto2000_dir}/reduce.c"
+    "${_tvb_auto2000_dir}/setubv.c"
+    "${_tvb_auto2000_dir}/libf2c/cabs.c"
+    "${_tvb_auto2000_dir}/libf2c/d_imag.c"
+    "${_tvb_auto2000_dir}/libf2c/d_lg10.c"
+    "${_tvb_auto2000_dir}/libf2c/d_sign.c"
+    "${_tvb_auto2000_dir}/libf2c/i_dnnt.c"
+    "${_tvb_auto2000_dir}/libf2c/i_nint.c"
+    "${_tvb_auto2000_dir}/libf2c/pow_dd.c"
+    "${_tvb_auto2000_dir}/libf2c/pow_di.c"
+    "${_tvb_auto2000_dir}/libf2c/pow_ii.c"
+    "${_tvb_auto2000_dir}/libf2c/r_lg10.c"
+    "${_tvb_auto2000_dir}/libf2c/z_abs.c"
+    "${_tvb_auto2000_dir}/libf2c/z_exp.c"
+    "${_tvb_auto2000_dir}/libf2c/z_log.c"
+  )
+  add_library(tvb_auto2000 STATIC ${_tvb_auto2000_sources})
+  set_target_properties(tvb_auto2000 PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(tvb_auto2000 PUBLIC
+    "${_tvb_auto2000_dir}/include"
+  )
+  if(MSVC)
+    target_compile_options(tvb_auto2000 PRIVATE /O2 /fp:precise /W0)
+  elseif(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -fPIC -fexceptions -w)
+  else()
+    target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -w)
+  endif()
+  if(TVB_CPP_BUILD_TESTS AND TVB_CPP_SANITIZERS AND NOT MSVC)
+    # Build a separate sanitized AUTO2000 archive for tvb_ir_unit_tests so
+    # enabling TVB_CPP_SANITIZERS never taints the non-sanitized _cpp target.
+    add_library(tvb_auto2000_san STATIC ${_tvb_auto2000_sources})
+    set_target_properties(tvb_auto2000_san PROPERTIES
+      C_STANDARD 11
+      C_STANDARD_REQUIRED ON
+      POSITION_INDEPENDENT_CODE ON
+    )
+    target_include_directories(tvb_auto2000_san PUBLIC
+      "${_tvb_auto2000_dir}/include"
+    )
+    target_compile_options(tvb_auto2000_san PRIVATE
+      -O2 -ffp-contract=off -w -fsanitize=address,undefined -fno-omit-frame-pointer
+    )
+  endif()
+endif()
+
 if(NOT _tvb_skip_extension)
+target_link_libraries(_cpp PRIVATE tvb_auto2000)
 set_target_properties(_cpp PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON
@@ -670,7 +739,10 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_isa_dispatch.hpp
   tvb/simulator/backend/cpp/src/tvb_feature_registry.hpp
   tvb/simulator/backend/cpp/src/tvb_model_registry.hpp
+  tvb/simulator/backend/cpp/src/tvb_model_node_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_model_ad.hpp
+  tvb/simulator/backend/cpp/src/tvb_bifurcation.hpp
+  tvb/simulator/backend/cpp/src/nb_bifurcation.hpp
   tvb/simulator/backend/cpp/src/tvb_ir_specs.hpp
   tvb/simulator/backend/cpp/src/tvb_compiled_network.hpp
   tvb/simulator/backend/cpp/src/tvb_monitor_plan.hpp
@@ -878,6 +950,11 @@ if(TVB_CPP_BUILD_TESTS)
   endif()
   if(CMAKE_DL_LIBS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(tvb_ir_unit_tests PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  if(TARGET tvb_auto2000_san)
+    target_link_libraries(tvb_ir_unit_tests PRIVATE tvb_auto2000_san)
+  elseif(TARGET tvb_auto2000)
+    target_link_libraries(tvb_ir_unit_tests PRIVATE tvb_auto2000)
   endif()
   if(_tvb_use_multi_isa_x86)
     target_compile_definitions(tvb_ir_unit_tests PRIVATE TVB_MULTI_ISA_X86=1)
