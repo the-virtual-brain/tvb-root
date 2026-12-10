@@ -4,6 +4,13 @@
 from __future__ import annotations
 
 from .linearized import LinearizedMoments
+from .neural_ode import (
+    estimate_time_derivatives,
+    fine_tune_neural_ode_whole_brain,
+    fit_neural_ode_derivatives,
+    fit_neural_ode_trajectories,
+    make_horizon_curriculum,
+)
 from .optimizers import AdamWOptimizer, ScipyOptimizer
 from ..backend.cpp.ir_adapters import pack_model_params
 from .params import (
@@ -59,5 +66,10 @@ __all__ = [
     "SoftplusSigma",
     "TrajectoryTarget",
     "available_fit_params",
+    "estimate_time_derivatives",
+    "fine_tune_neural_ode_whole_brain",
+    "fit_neural_ode_derivatives",
+    "fit_neural_ode_trajectories",
+    "make_horizon_curriculum",
     "pack_model_params",
 ]

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 from scipy import optimize as sp_optimize
@@ -32,6 +32,7 @@ class AdamWOptimizer:
         total_steps: Optional[int] = None,
         restore_best: bool = True,
         tol: float = 1e-9,
+        lr_multipliers: Optional[Mapping[str, float]] = None,
     ):
         self.lr = float(lr)
         self.beta1 = float(beta1)
@@ -43,6 +44,11 @@ class AdamWOptimizer:
         self.total_steps = total_steps
         self.restore_best = bool(restore_best)
         self.tol = float(tol)
+        self.lr_multipliers: Optional[Dict[str, float]] = (
+            {str(k): float(v) for k, v in lr_multipliers.items()}
+            if lr_multipliers is not None
+            else None
+        )
 
     def run(
         self,
@@ -59,20 +65,96 @@ class AdamWOptimizer:
             else np.ascontiguousarray(z0, dtype=np.float64).copy()
         )
         total_sched = int(self.total_steps) if self.total_steps is not None else int(n_steps)
-        opt = _cpp_fit.CppAdamW(
-            init_z,
-            lr=self.lr,
-            beta1=self.beta1,
-            beta2=self.beta2,
-            eps=self.eps,
-            weight_decay=self.weight_decay,
-            max_grad_norm=self.max_grad_norm,
-            warmup_steps=int(self.warmup_steps),
-            total_steps=total_sched,
-        )
-        frozen = getattr(problem, "frozen_indices", [])
-        if frozen:
-            opt.freeze(frozen)
+        use_groups = bool(self.lr_multipliers)
+        if use_groups:
+            layout = getattr(problem, "layout", None)
+            if layout is None or not hasattr(layout, "slot_by_path"):
+                raise ValueError(
+                    "AdamWOptimizer(lr_multipliers=...) requires a problem exposing layout.slot_by_path"
+                )
+            mult_vec = np.ones(init_z.size, dtype=np.float64)
+            for p_path, m_val in self.lr_multipliers.items():
+                if not np.isfinite(m_val) or m_val < 0.0:
+                    raise ValueError(
+                        f"lr_multipliers[{p_path!r}] must be finite and >= 0, got {m_val!r}"
+                    )
+                if p_path not in layout.slot_by_path:
+                    raise ValueError(
+                        f"Unknown parameter path {p_path!r} in lr_multipliers "
+                        f"(available: {list(layout.slot_by_path.keys())})"
+                    )
+                sl = layout.slot_by_path[p_path]
+                mult_vec[sl.z_start : sl.z_stop] = float(m_val)
+            # Group indices by unique multiplier
+            group_map: Dict[float, List[int]] = {}
+            for idx_i, mv in enumerate(mult_vec.tolist()):
+                group_map.setdefault(mv, []).append(idx_i)
+            groups = []
+            for mv, idxs in group_map.items():
+                idx_arr = np.asarray(idxs, dtype=np.intp)
+                sub_opt = _cpp_fit.CppAdamW(
+                    np.ascontiguousarray(init_z[idx_arr], dtype=np.float64),
+                    lr=self.lr * float(mv),
+                    beta1=self.beta1,
+                    beta2=self.beta2,
+                    eps=self.eps,
+                    weight_decay=self.weight_decay,
+                    max_grad_norm=0.0,  # global norm clipping applied across all groups below
+                    warmup_steps=int(self.warmup_steps),
+                    total_steps=total_sched,
+                )
+                groups.append((idx_arr, sub_opt))
+            opt = None
+        else:
+            groups = []
+            opt = _cpp_fit.CppAdamW(
+                init_z,
+                lr=self.lr,
+                beta1=self.beta1,
+                beta2=self.beta2,
+                eps=self.eps,
+                weight_decay=self.weight_decay,
+                max_grad_norm=self.max_grad_norm,
+                warmup_steps=int(self.warmup_steps),
+                total_steps=total_sched,
+            )
+            frozen = getattr(problem, "frozen_indices", [])
+            if frozen:
+                opt.freeze(frozen)
+
+        def _current_z() -> np.ndarray:
+            if not use_groups:
+                return np.asarray(opt.params, dtype=np.float64).copy()
+            z_out = np.empty(init_z.size, dtype=np.float64)
+            for idx_arr, sub_opt in groups:
+                z_out[idx_arr] = np.asarray(sub_opt.params, dtype=np.float64)
+            return z_out
+
+        def _sync_frozen(cur_frozen_set: set) -> None:
+            if not use_groups:
+                mask_cur = np.asarray(opt.frozen_mask, dtype=np.uint8)
+                all_idx = range(opt.dim)
+                unfrz = [i for i in all_idx if mask_cur[i] != 0 and i not in cur_frozen_set]
+                frz = [i for i in cur_frozen_set if mask_cur[i] == 0]
+                if unfrz:
+                    opt.unfreeze(unfrz)
+                if frz:
+                    opt.freeze(frz)
+                return
+            for idx_arr, sub_opt in groups:
+                mask_cur = np.asarray(sub_opt.frozen_mask, dtype=np.uint8)
+                unfrz = []
+                frz = []
+                for loc_i, glob_i in enumerate(idx_arr.tolist()):
+                    is_frz = glob_i in cur_frozen_set
+                    if mask_cur[loc_i] != 0 and not is_frz:
+                        unfrz.append(loc_i)
+                    elif mask_cur[loc_i] == 0 and is_frz:
+                        frz.append(loc_i)
+                if unfrz:
+                    sub_opt.unfreeze(unfrz)
+                if frz:
+                    sub_opt.freeze(frz)
 
         best_loss = float("inf")
         best_z = init_z.copy()
@@ -83,7 +165,7 @@ class AdamWOptimizer:
         took_step = False
         best_ev = None
         for step_i in range(int(n_steps)):
-            z_cur = np.asarray(opt.params, dtype=np.float64).copy()
+            z_cur = _current_z()
             ev = problem.evaluate(z_cur, compute_grad=True)
             last_ev = ev
             history_loss.append(float(ev.loss))
@@ -94,31 +176,38 @@ class AdamWOptimizer:
             if callback is not None:
                 callback(step_i, float(ev.loss), z_cur)
 
+            cur_frozen = set(getattr(problem, "frozen_indices", ()))
             if (
                 len(history_loss) >= 2
                 and abs(history_loss[-1] - history_loss[-2])
                 <= self.tol * max(1.0, abs(history_loss[-1]))
             ):
-                gnorm_pre = float(np.linalg.norm(ev.grad_z))
+                g_chk = np.asarray(ev.grad_z, dtype=np.float64)
+                if cur_frozen:
+                    g_chk = g_chk.copy()
+                    g_chk[list(cur_frozen)] = 0.0
+                gnorm_pre = float(np.linalg.norm(g_chk))
                 if gnorm_pre < 1e-6:
                     history_gnorm.append(gnorm_pre)
                     break
 
-            cur_frozen = getattr(problem, "frozen_indices", [])
-            mask_cur = np.asarray(opt.frozen_mask, dtype=np.uint8)
-            all_idx = set(range(opt.dim))
-            unfrz = [i for i in all_idx if mask_cur[i] != 0 and i not in cur_frozen]
-            frz = [i for i in cur_frozen if mask_cur[i] == 0]
-            if unfrz:
-                opt.unfreeze(unfrz)
-            if frz:
-                opt.freeze(frz)
+            _sync_frozen(cur_frozen)
 
-            gnorm, _ = opt.step(ev.grad_z)
+            if not use_groups:
+                gnorm, _ = opt.step(ev.grad_z)
+            else:
+                g_full = np.asarray(ev.grad_z, dtype=np.float64).copy()
+                if cur_frozen:
+                    g_full[list(cur_frozen)] = 0.0
+                gnorm = float(np.linalg.norm(g_full))
+                if self.max_grad_norm > 0.0 and np.isfinite(gnorm) and gnorm > self.max_grad_norm:
+                    g_full *= self.max_grad_norm / gnorm
+                for idx_arr, sub_opt in groups:
+                    sub_opt.step(np.ascontiguousarray(g_full[idx_arr], dtype=np.float64))
             took_step = True
             history_gnorm.append(float(gnorm))
 
-        z_post = np.asarray(opt.params, dtype=np.float64).copy()
+        z_post = _current_z()
         if took_step or last_ev is None:
             post_ev = problem.evaluate(z_post, compute_grad=False)
             if post_ev.loss < best_loss:
