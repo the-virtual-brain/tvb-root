@@ -27,9 +27,33 @@ from .inference_bridge import coerce_fit_priors
 from .params import FitParameter, ParamLayout, _CODIM3_ARC_NAMES, _sanitize_gain_base
 from .priors import BasePrior
 from .result import FitEvalResult
-from .targets import BaseTarget
+from .targets import BaseTarget, FeatureTarget, TrajectoryTarget
 
 _ir = _cpp.ir
+_fit = _cpp.fit
+
+
+def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
+    """Return ``True`` if *tgt* executes natively via ``_cpp.fit`` without Python overrides."""
+    inst_dict = getattr(tgt, "__dict__", None)
+    if inst_dict is not None and (
+        "loss_and_cotangent" in inst_dict or "to_cpp_spec" in inst_dict
+    ):
+        return False
+    cls = type(tgt)
+    if cls is TrajectoryTarget or cls is FeatureTarget:
+        return True
+    if isinstance(tgt, TrajectoryTarget):
+        return (
+            cls.loss_and_cotangent is TrajectoryTarget.loss_and_cotangent
+            and cls.to_cpp_spec is TrajectoryTarget.to_cpp_spec
+        )
+    if isinstance(tgt, FeatureTarget):
+        return (
+            cls.loss_and_cotangent is FeatureTarget.loss_and_cotangent
+            and cls.to_cpp_spec is FeatureTarget.to_cpp_spec
+        )
+    return False
 
 
 def _clone_ir_obj(cls: Any, src: Any) -> Any:
@@ -569,6 +593,23 @@ class FitProblem:
                 return self._seed_cache[sd]
         return self.compiled_net, self.monitor_plan
 
+    def _all_cpp_targets(self) -> bool:
+        return bool(self.targets) and all(_is_builtin_cpp_target(t) for t in self.targets)
+
+    def _build_cpp_target_specs(self) -> List[Any]:
+        specs: List[Any] = []
+        for tgt in self.targets:
+            if isinstance(tgt, TrajectoryTarget):
+                specs.append(tgt.to_cpp_spec())
+            elif isinstance(tgt, FeatureTarget):
+                # Leave fs unset unless configured in options so C++ infers it from monitor times.
+                specs.append(tgt.to_cpp_spec(auto_fs=False))
+            else:
+                raise TypeError(
+                    f"Target {type(tgt).__name__} cannot be lowered to a C++ target spec"
+                )
+        return specs
+
     def evaluate(
         self, z: Optional[np.ndarray] = None, *, compute_grad: bool = True
     ) -> FitEvalResult:
@@ -579,54 +620,91 @@ class FitProblem:
         seed_list = self.seeds if (self.seeds is not None and len(self.seeds) > 0) else [None]
         n_seeds = len(seed_list)
 
-        def _eval_one_seed(net_plan_pair):
-            net_s, plan_s = net_plan_pair
-            cfg = self._build_config(unpacked, compute_grad=compute_grad)
-            runner = _ir.AdjointRunner(net_s, plan_s, cfg)
-            fwd = runner.forward()
-            outputs_s = list(fwd.outputs)
-            finals_s = list(fwd.final_states)
-            d_loss, t_losses, mon_cotans = self._eval_targets(
-                outputs_s, compute_grad=compute_grad
+        if self._all_cpp_targets():
+            cpp_targets = self._build_cpp_target_specs()
+            tasks: List[Any] = []
+            for si, sd in enumerate(seed_list):
+                net_s, plan_s = self._seed_compiled_net(sd)
+                cfg_s = self._build_config(unpacked, compute_grad=compute_grad)
+                keep_last = si == (n_seeds - 1)
+                cfg_s.collect_outputs = keep_last
+                cfg_s.collect_final_states = keep_last
+                tasks.append(
+                    _fit.FusedAdjointSeedTask(net=net_s, plan=plan_s, config=cfg_s)
+                )
+            batch_cfg = _fit.AdjointBatchConfig(
+                pool_memory_budget_bytes=self.pool_memory_budget_bytes
             )
-            adj_s = None
-            grad_s = None
+            fused = _fit.run_fused_adjoint_targets(
+                self.compiled_net,
+                self.monitor_plan,
+                tasks,
+                cpp_targets,
+                compute_grad=compute_grad,
+                batch_cfg=batch_cfg,
+            )
+            data_loss = float(fused.data_loss)
+            target_losses = [float(tl) for tl in fused.target_losses]
+            last_seed = fused.seed_results[-1]
+            last_outputs = list(last_seed.outputs)
+            last_finals = list(last_seed.final_states)
+            last_adj = last_seed if compute_grad else None
+            acc_grad_z = np.zeros(self.dim, dtype=np.float64)
             if compute_grad:
-                adj_s = runner.backward_from_forward([], mon_cotans)
-                grad_s = self.layout.pack_grad_z(adj_s, unpacked)
-            return d_loss, t_losses, outputs_s, finals_s, adj_s, grad_s
-
-        if n_seeds == 1:
-            seed_results = [_eval_one_seed(self._seed_compiled_net(seed_list[0]))]
+                for sr in fused.seed_results:
+                    acc_grad_z += self.layout.pack_grad_z(sr, unpacked)
+                acc_grad_z *= 1.0 / float(n_seeds)
         else:
-            net_plans = [self._seed_compiled_net(sd) for sd in seed_list]
-            probe_cfg = self._build_config(unpacked, compute_grad=compute_grad)
-            est = _ir.AdjointRunner.estimate_memory_bytes(
-                net_plans[0][0], net_plans[0][1], probe_cfg
-            )
-            per_w = max(1, int(est.total_bytes))
-            max_w = max(1, min(n_seeds, int(self.pool_memory_budget_bytes // per_w)))
-            with ThreadPoolExecutor(max_workers=max_w) as pool:
-                seed_results = list(pool.map(_eval_one_seed, net_plans))
+            def _eval_one_seed(net_plan_pair):
+                net_s, plan_s = net_plan_pair
+                cfg = self._build_config(unpacked, compute_grad=compute_grad)
+                runner = _ir.AdjointRunner(net_s, plan_s, cfg)
+                fwd = runner.forward()
+                outputs_s = list(fwd.outputs)
+                finals_s = list(fwd.final_states)
+                d_loss, t_losses, mon_cotans = self._eval_targets(
+                    outputs_s, compute_grad=compute_grad
+                )
+                adj_s = None
+                grad_s = None
+                if compute_grad:
+                    adj_s = runner.backward_from_forward([], mon_cotans)
+                    grad_s = self.layout.pack_grad_z(adj_s, unpacked)
+                return d_loss, t_losses, outputs_s, finals_s, adj_s, grad_s
 
-        acc_data = 0.0
-        acc_target_losses = [0.0 for _ in self.targets]
-        acc_grad_z = np.zeros(self.dim, dtype=np.float64)
-        for d_loss, t_losses, _, _, _, grad_s in seed_results:
-            acc_data += d_loss
-            for i, tl in enumerate(t_losses):
-                acc_target_losses[i] += tl
-            if compute_grad and grad_s is not None:
-                acc_grad_z += grad_s
+            if n_seeds == 1:
+                seed_results = [_eval_one_seed(self._seed_compiled_net(seed_list[0]))]
+            else:
+                net_plans = [self._seed_compiled_net(sd) for sd in seed_list]
+                probe_cfg = self._build_config(unpacked, compute_grad=compute_grad)
+                est = _ir.AdjointRunner.estimate_memory_bytes(
+                    net_plans[0][0], net_plans[0][1], probe_cfg
+                )
+                per_w = max(1, int(est.total_bytes))
+                max_w = max(1, min(n_seeds, int(self.pool_memory_budget_bytes // per_w)))
+                with ThreadPoolExecutor(max_workers=max_w) as pool:
+                    seed_results = list(pool.map(_eval_one_seed, net_plans))
 
-        _, _, last_outputs, last_finals, last_adj, _ = seed_results[-1]
+            acc_data = 0.0
+            acc_target_losses = [0.0 for _ in self.targets]
+            acc_grad_z = np.zeros(self.dim, dtype=np.float64)
+            for d_loss, t_losses, _, _, _, grad_s in seed_results:
+                acc_data += d_loss
+                for i, tl in enumerate(t_losses):
+                    acc_target_losses[i] += tl
+                if compute_grad and grad_s is not None:
+                    acc_grad_z += grad_s
 
-        inv_n = 1.0 / float(n_seeds)
-        data_loss = acc_data * inv_n
-        target_losses = [tl * inv_n for tl in acc_target_losses]
+            _, _, last_outputs, last_finals, last_adj, _ = seed_results[-1]
+
+            inv_n = 1.0 / float(n_seeds)
+            data_loss = acc_data * inv_n
+            target_losses = [tl * inv_n for tl in acc_target_losses]
+            acc_grad_z *= inv_n
+
         prior_loss, grad_prior_theta = self._eval_priors(theta)
         grad_z = (
-            acc_grad_z * inv_n + self.layout.pullback_theta_grad(grad_prior_theta, unpacked)
+            acc_grad_z + self.layout.pullback_theta_grad(grad_prior_theta, unpacked)
             if compute_grad
             else np.zeros(0, dtype=np.float64)
         )
@@ -892,35 +970,54 @@ class FitProblem:
         top_k: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Evaluate ``FitProblem`` targets (and optional priors) across every row of a sweep."""
-        n_sw, traces = self._collect_sweep_traces(sweep_result)
-        if n_sw <= 0:
-            raise ValueError("score_sweep received an empty sweep (n_sweep=0)")
         tbl_info = self._sweep_param_table(sweep_result, param_grid)
-        empty_t = np.zeros((0,), dtype=np.float64)
-        empty_d = np.zeros((0, 1, 1, 1), dtype=np.float32)
+        if isinstance(sweep_result, _ir.SweepResult) and self._all_cpp_targets():
+            n_comp = int(getattr(sweep_result, "n_completed", 0))
+            n_sw_raw = int(getattr(sweep_result, "n_sweep", 0))
+            n_sw = min(n_sw_raw, n_comp) if n_comp > 0 else n_sw_raw
+            if n_sw <= 0:
+                raise ValueError("score_sweep received an empty sweep (n_sweep=0)")
+            if include_priors and self.priors and tbl_info is None:
+                raise ValueError(
+                    "score_sweep(..., include_priors=True) with priors requires param_keys on SweepResult or explicit param_grid=..."
+                )
+            cpp_targets = self._build_cpp_target_specs()
+            sw_score = _fit.score_targets_on_sweep(
+                sweep_result,
+                cpp_targets,
+                plan=self.monitor_plan,
+                burn_in_steps=self.burn_in_steps,
+                n_steps=self.n_steps,
+            )
+            n_sw = int(sw_score.n_sweep)
+            data_losses = np.asarray(sw_score.data_losses, dtype=np.float64).copy()
+        else:
+            n_sw, traces = self._collect_sweep_traces(sweep_result)
+            if n_sw <= 0:
+                raise ValueError("score_sweep received an empty sweep (n_sweep=0)")
+            if include_priors and self.priors and tbl_info is None:
+                raise ValueError(
+                    "score_sweep(..., include_priors=True) with priors requires param_keys on SweepResult or explicit param_grid=..."
+                )
+            empty_t = np.zeros((0,), dtype=np.float64)
+            empty_d = np.zeros((0, 1, 1, 1), dtype=np.float32)
+            data_losses = np.empty(n_sw, dtype=np.float64)
+            for ri in range(n_sw):
+                outputs_row: List[Tuple[np.ndarray, np.ndarray]] = []
+                for mi in range(len(self.mon_specs)):
+                    if mi in traces:
+                        t_m, a5_m = traces[mi]
+                        outputs_row.append((t_m, np.ascontiguousarray(a5_m[ri], dtype=np.float32)))
+                    else:
+                        outputs_row.append((empty_t, empty_d))
+                d_loss, _, _ = self._eval_targets(outputs_row, compute_grad=False)
+                data_losses[ri] = float(d_loss)
 
-        data_losses = np.empty(n_sw, dtype=np.float64)
         prior_losses = np.zeros(n_sw, dtype=np.float64)
         z_rows: Optional[List[np.ndarray]] = [] if tbl_info is not None else None
         clamped_params: Set[str] = set()
-
-        if include_priors and self.priors and tbl_info is None:
-            raise ValueError(
-                "score_sweep(..., include_priors=True) with priors requires param_keys on SweepResult or explicit param_grid=..."
-            )
-
-        for ri in range(n_sw):
-            outputs_row: List[Tuple[np.ndarray, np.ndarray]] = []
-            for mi in range(len(self.mon_specs)):
-                if mi in traces:
-                    t_m, a5_m = traces[mi]
-                    outputs_row.append((t_m, np.ascontiguousarray(a5_m[ri], dtype=np.float32)))
-                else:
-                    outputs_row.append((empty_t, empty_d))
-            d_loss, _, _ = self._eval_targets(outputs_row, compute_grad=False)
-            data_losses[ri] = float(d_loss)
-
-            if z_rows is not None:
+        if z_rows is not None:
+            for ri in range(n_sw):
                 z_r = self.z_from_sweep(
                     sweep_result,
                     ri,

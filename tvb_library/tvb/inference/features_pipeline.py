@@ -170,7 +170,7 @@ def _normalize_feature_spec_entries(
             entries.append(
                 {
                     "monitor": mkey,
-                    "features": [str(f) for f in fnames],
+                    "features": [f if callable(f) else str(f) for f in fnames],
                     "voi_indices": None if vois is None else [int(v) for v in vois],
                 }
             )
@@ -275,6 +275,39 @@ def _json_sanitize(obj: Any) -> Any:
     if isinstance(obj, (set, frozenset)):
         return [_json_sanitize(v) for v in sorted(obj, key=str)]
     return obj
+
+
+def _to_fp_array(arr_like: Any, *, preserve_f32: bool = False) -> np.ndarray:
+    """Convert ``arr_like`` to contiguous-compatible float64, or keep float32 when allowed."""
+    arr = np.asarray(arr_like)
+    if preserve_f32 and arr.dtype == np.float32:
+        return arr
+    if arr.dtype == np.float64:
+        return arr
+    return np.asarray(arr, dtype=np.float64)
+
+
+def _append_feature_names(out_names: List[str], lbl: str, width: int) -> None:
+    """Append flattened feature label(s) matching C++ ``extract_pipeline_batch`` ordering."""
+    if width == 1:
+        out_names.append(lbl)
+    else:
+        out_names.extend(f"{lbl}_{k}" for k in range(width))
+
+
+def _unwrap_py_feature_val(
+    fname, val, has_windows: bool
+) -> Tuple[np.ndarray, Optional[Tuple[int, int]]]:
+    """Normalize a Python ``compute_features`` output entry and extract optional STFT shape."""
+    v_arr = np.asarray(val, dtype=np.float64)
+    if fname == "psd_raw" and not has_windows:
+        # compute_features prepends frequency header row when not windowed
+        if v_arr.ndim >= 2 and v_arr.shape[0] > 1:
+            v_arr = v_arr[1:]
+    token_shape = None
+    if fname == "stft_tokens" and not has_windows and v_arr.ndim == 2:
+        token_shape = (int(v_arr.shape[0]), int(v_arr.shape[1]))
+    return v_arr.ravel(), token_shape
 
 
 def _normalize_times_spec(raw_times: Any) -> Optional[Union[np.ndarray, Dict[Any, np.ndarray]]]:
@@ -471,12 +504,23 @@ class FeaturePipeline:
             and not self.windows_ms
         )
 
-    def _normalize_single_trace(self, trace: np.ndarray, batch_first: Optional[bool]) -> np.ndarray:
+    def _normalize_single_trace(
+        self,
+        trace: np.ndarray,
+        batch_first: Optional[bool],
+        *,
+        preserve_f32: bool = False,
+    ) -> np.ndarray:
         """Normalize ``traces`` input to 5D ``(N, n_time, n_voi, n_space, n_modes)``."""
         if isinstance(trace, (list, tuple)):
-            arrs = [self._normalize_single_trace(np.asarray(x), batch_first=False) for x in trace]
+            arrs = [
+                self._normalize_single_trace(
+                    np.asarray(x), batch_first=False, preserve_f32=preserve_f32
+                )
+                for x in trace
+            ]
             return np.concatenate(arrs, axis=0)
-        arr = np.asarray(trace, dtype=np.float64)
+        arr = _to_fp_array(trace, preserve_f32=preserve_f32)
         if arr.ndim == 5:
             return arr
         if arr.ndim == 4:
@@ -576,25 +620,170 @@ class FeaturePipeline:
         return None
 
     def _normalize_trace_and_times(
-        self, obj: Any, batch_first: Optional[bool]
+        self,
+        obj: Any,
+        batch_first: Optional[bool],
+        *,
+        preserve_f32: bool = False,
     ) -> Tuple[np.ndarray, Optional[List[np.ndarray]]]:
         if _is_time_trace_pair(obj):
             t_arr = np.asarray(obj[0], dtype=np.float64).ravel()
-            d_arr = np.asarray(obj[1], dtype=np.float64)
+            d_arr = _to_fp_array(obj[1], preserve_f32=preserve_f32)
             eff_bf = False if (batch_first is None and d_arr.ndim == 3) else batch_first
-            return self._normalize_single_trace(d_arr, eff_bf), [t_arr]
+            return self._normalize_single_trace(d_arr, eff_bf, preserve_f32=preserve_f32), [t_arr]
         if isinstance(obj, (list, tuple)) and len(obj) > 0 and all(_is_time_trace_pair(el) for el in obj):
             arrs = []
             t_list = []
             for t_el, d_el in obj:
                 t_list.append(np.asarray(t_el, dtype=np.float64).ravel())
-                d_arr = np.asarray(d_el, dtype=np.float64)
+                d_arr = _to_fp_array(d_el, preserve_f32=preserve_f32)
                 eff_bf = False if (batch_first is None and d_arr.ndim == 3) else batch_first
-                arrs.append(self._normalize_single_trace(d_arr, eff_bf))
+                arrs.append(self._normalize_single_trace(d_arr, eff_bf, preserve_f32=preserve_f32))
             return np.concatenate(arrs, axis=0), t_list
-        return self._normalize_single_trace(obj, batch_first), None
+        return self._normalize_single_trace(obj, batch_first, preserve_f32=preserve_f32), None
 
-    def transform(
+    def _normalize_transform_inputs(
+        self,
+        traces,
+        batch_first: Optional[bool],
+        *,
+        preserve_f32: bool = False,
+    ) -> Tuple[
+        int,
+        Optional[np.ndarray],
+        Optional[Dict[Any, np.ndarray]],
+        Optional[Union[List[np.ndarray], Dict[Any, List[np.ndarray]]]],
+    ]:
+        """Normalize scalar or mapping ``traces`` into 5D arrays and optional tuple times."""
+        if isinstance(traces, Mapping):
+            norm_traces: Dict[Any, np.ndarray] = {}
+            t_map: Dict[Any, List[np.ndarray]] = {}
+            for k, v in traces.items():
+                arr_5d, t_list = self._normalize_trace_and_times(
+                    v, batch_first, preserve_f32=preserve_f32
+                )
+                norm_traces[k] = np.ascontiguousarray(arr_5d) if preserve_f32 else arr_5d
+                if t_list is not None:
+                    t_map[k] = t_list
+            n_sims = int(next(iter(norm_traces.values())).shape[0]) if norm_traces else 0
+            return n_sims, None, norm_traces, (t_map if t_map else None)
+        norm_single, t_list = self._normalize_trace_and_times(
+            traces, batch_first, preserve_f32=preserve_f32
+        )
+        if preserve_f32:
+            norm_single = np.ascontiguousarray(norm_single)
+        return int(norm_single.shape[0]), norm_single, None, t_list
+
+    def _resolve_entry_traces(
+        self,
+        entry_idx: int,
+        ent: Mapping[str, Any],
+        norm_single: Optional[np.ndarray],
+        norm_traces: Optional[Dict[Any, np.ndarray]],
+    ) -> np.ndarray:
+        """Select the normalized 5D trace array corresponding to pipeline entry ``entry_idx``."""
+        if norm_traces is None:
+            assert norm_single is not None
+            return norm_single
+        mkey = ent["monitor"]
+        ts_5d = _lookup_map_key(
+            norm_traces,
+            self._entry_lookup_keys(entry_idx, ent),
+            allow_sole=(mkey is None and len(norm_traces) == 1),
+        )
+        if ts_5d is None:
+            raise KeyError(
+                f"Monitor {mkey!r} not found in traces mapping keys {list(norm_traces.keys())}."
+            )
+        return ts_5d
+
+    def _resolve_entry_times_batch(
+        self,
+        entry_idx: int,
+        ent: Mapping[str, Any],
+        n_sims: int,
+        n_time: int,
+        tuple_times: Optional[Union[List[np.ndarray], Dict[Any, Any]]],
+        explicit_times: Optional[Any],
+    ) -> Tuple[Optional[np.ndarray], bool]:
+        """Resolve ``(times_ms, times_shared)`` for C++ ``PipelineBatchEntry``."""
+        mkey = ent["monitor"]
+        keys = self._entry_lookup_keys(entry_idx, ent)
+        allow_sole = mkey is None and len(self._entries) == 1
+
+        t_entry = None
+        if isinstance(tuple_times, Mapping):
+            t_entry = _lookup_map_key(tuple_times, keys, allow_sole=allow_sole)
+        elif isinstance(tuple_times, list) and tuple_times:
+            t_entry = tuple_times
+
+        if t_entry is not None:
+            if isinstance(t_entry, list):
+                if n_sims == 0:
+                    return None, True
+                if len(t_entry) == 1 and n_sims == 1:
+                    return np.ascontiguousarray(t_entry[0], dtype=np.float64).ravel(), True
+                if len(t_entry) != n_sims:
+                    raise ValueError(
+                        f"Per-simulation tuple_times length {len(t_entry)} != n_sims {n_sims}."
+                    )
+                rows = []
+                for t_el in t_entry:
+                    t_1d = np.asarray(t_el, dtype=np.float64).ravel()
+                    if t_1d.shape[0] != n_time:
+                        raise ValueError(
+                            f"times_ms length {t_1d.shape[0]} != n_time {n_time}."
+                        )
+                    rows.append(t_1d)
+                return np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float64), False
+            return np.ascontiguousarray(t_entry, dtype=np.float64).ravel(), True
+
+        t_shared = self._resolve_times_for_entry(entry_idx, ent, 0, None, explicit_times)
+        if t_shared is None:
+            return None, True
+        return np.ascontiguousarray(t_shared, dtype=np.float64).ravel(), True
+
+    @staticmethod
+    def _segment_entry_features(feats: Sequence[Any]) -> List[Tuple[str, Any]]:
+        """Partition entry features into contiguous built-in string runs and Python callables."""
+        segments: List[Tuple[str, Any]] = []
+        cur_cpp: List[str] = []
+        for f in feats:
+            if isinstance(f, str):
+                cur_cpp.append(f)
+            else:
+                if cur_cpp:
+                    segments.append(("cpp", cur_cpp))
+                    cur_cpp = []
+                segments.append(("py", f))
+        if cur_cpp:
+            segments.append(("cpp", cur_cpp))
+        return segments
+
+    def _finalize_transform_output(
+        self,
+        out_2d: np.ndarray,
+        n_sims: int,
+        feat_names_out: List[str],
+        token_shape_out: Optional[Tuple[int, int]],
+        flatten: Union[str, bool],
+    ) -> np.ndarray:
+        """Record pipeline metadata and optionally reshape unwindowed STFT tokens to 3D."""
+        self.last_feature_names = feat_names_out
+        self.last_token_shape = token_shape_out
+        want_3d = flatten is False or (flatten == "auto" and self.is_stft_only())
+        if (
+            want_3d
+            and token_shape_out is not None
+            and token_shape_out[0] > 0
+            and token_shape_out[1] > 0
+        ):
+            t_seq, d_tok = token_shape_out
+            if out_2d.shape[1] == t_seq * d_tok:
+                return out_2d.reshape(n_sims, t_seq, d_tok)
+        return out_2d
+
+    def _transform_python(
         self,
         traces,
         fs: Optional[Union[float, Mapping[Any, float]]] = None,
@@ -605,36 +794,14 @@ class FeaturePipeline:
         flatten: Union[str, bool] = "auto",
         nan_fill_value: Optional[float] = None,
     ) -> np.ndarray:
-        """Extract flattened ``[N, F]`` features or ``[N, T, d_tok]`` tokens offline.
-
-        Supports scalar or per-monitor mappings for ``fs`` and ``times_ms``,
-        direct ``(t_ms, data)`` tuples in ``traces`` or mapping values, and
-        optional ``nan_fill_value`` replacement on finite simulations.
-
-        Uses ``tvb.simulator.backend.cpp.features.compute_features`` and matches
-        the online C++ ``MonteCarloSweepRunner`` feature flattening order.
-        """
+        """Evaluate all pipeline entries row-by-row via ``features.compute_features``."""
         from tvb.simulator.backend.cpp import features as feat_mod
 
         eff_fill = self.nan_fill_value if nan_fill_value is None else float(nan_fill_value)
         has_windows = bool(self.windows_ms)
-
-        tuple_times: Optional[Union[List[np.ndarray], Dict[Any, List[np.ndarray]]]] = None
-        if isinstance(traces, Mapping):
-            norm_traces: Dict[Any, np.ndarray] = {}
-            t_map: Dict[Any, List[np.ndarray]] = {}
-            for k, v in traces.items():
-                arr_5d, t_list = self._normalize_trace_and_times(v, batch_first)
-                norm_traces[k] = arr_5d
-                if t_list is not None:
-                    t_map[k] = t_list
-            n_sims = int(next(iter(norm_traces.values())).shape[0])
-            tuple_times = t_map if t_map else None
-        else:
-            norm_single, t_list = self._normalize_trace_and_times(traces, batch_first)
-            n_sims = int(norm_single.shape[0])
-            norm_traces = None
-            tuple_times = t_list
+        n_sims, norm_single, norm_traces, tuple_times = self._normalize_transform_inputs(
+            traces, batch_first, preserve_f32=False
+        )
 
         rows_out = []
         feat_names_out: Optional[List[str]] = None
@@ -645,19 +812,7 @@ class FeaturePipeline:
             cur_names: List[str] = []
             sim_traces_finite = True
             for ei, ent in enumerate(self._entries):
-                if norm_traces is not None:
-                    mkey = ent["monitor"]
-                    ts_5d = _lookup_map_key(
-                        norm_traces,
-                        self._entry_lookup_keys(ei, ent),
-                        allow_sole=(mkey is None and len(norm_traces) == 1),
-                    )
-                    if ts_5d is None:
-                        raise KeyError(
-                            f"Monitor {mkey!r} not found in traces mapping keys {list(norm_traces.keys())}."
-                        )
-                else:
-                    ts_5d = norm_single
+                ts_5d = self._resolve_entry_traces(ei, ent, norm_single, norm_traces)
 
                 ts_4d = ts_5d[i]  # (n_time, n_voi, n_space, n_modes)
                 vois = ent["voi_indices"]
@@ -674,21 +829,13 @@ class FeaturePipeline:
                     ts_4d, ent["features"], use_cpp=use_cpp, **pdict_ei
                 )
                 for fname, val in res_pairs:
-                    v_arr = np.asarray(val, dtype=np.float64)
-                    if fname == "psd_raw" and not has_windows:
-                        # compute_features prepends frequency header row when not windowed
-                        if v_arr.ndim >= 2 and v_arr.shape[0] > 1:
-                            v_arr = v_arr[1:]
-                    if fname == "stft_tokens" and not has_windows and v_arr.ndim == 2:
-                        token_shape_out = (int(v_arr.shape[0]), int(v_arr.shape[1]))
-                    flat = v_arr.ravel()
+                    flat, tok_sh = _unwrap_py_feature_val(fname, val, has_windows)
+                    if tok_sh is not None:
+                        token_shape_out = tok_sh
                     row_chunks.append(flat)
                     if feat_names_out is None:
                         lbl = fname if isinstance(fname, str) else getattr(fname, "__name__", f"feat_{ei}")
-                        if flat.size == 1:
-                            cur_names.append(lbl)
-                        else:
-                            cur_names.extend([f"{lbl}_{k}" for k in range(flat.size)])
+                        _append_feature_names(cur_names, lbl, flat.size)
             if feat_names_out is None:
                 feat_names_out = cur_names
             row_vec = np.concatenate(row_chunks) if row_chunks else np.empty(0, dtype=np.float64)
@@ -696,26 +843,292 @@ class FeaturePipeline:
                 row_vec = np.where(np.isfinite(row_vec), row_vec, eff_fill)
             rows_out.append(row_vec)
 
-        self.last_feature_names = feat_names_out or []
-        self.last_token_shape = token_shape_out
         out_2d = np.vstack(rows_out).astype(np.float32) if rows_out else np.empty((0, 0), dtype=np.float32)
-
-        want_3d = (
-            flatten is False
-            or (flatten == "auto" and self.is_stft_only())
+        return self._finalize_transform_output(
+            out_2d,
+            n_sims,
+            feat_names_out or [],
+            token_shape_out,
+            flatten,
         )
-        if want_3d and token_shape_out is not None and token_shape_out[0] > 0 and token_shape_out[1] > 0:
-            t_seq, d_tok = token_shape_out
-            if out_2d.shape[1] == t_seq * d_tok:
-                return out_2d.reshape(n_sims, t_seq, d_tok)
-        return out_2d
+
+    def _transform_cpp_batch(
+        self,
+        cpp_mod,
+        traces,
+        fs: Optional[Union[float, Mapping[Any, float]]],
+        times_ms,
+        *,
+        use_cpp: bool,
+        n_threads: int,
+        batch_first: Optional[bool],
+        flatten: Union[str, bool],
+        nan_fill_value: Optional[float],
+    ) -> np.ndarray:
+        """Execute batched built-in features in C++ and interleave any Python callables."""
+        eff_fill = self.nan_fill_value if nan_fill_value is None else float(nan_fill_value)
+        n_sims, norm_single, norm_traces, tuple_times = self._normalize_transform_inputs(
+            traces, batch_first, preserve_f32=True
+        )
+
+        entry_segments = [
+            self._segment_entry_features(ent["features"]) for ent in self._entries
+        ]
+        any_callables = any(
+            kind == "py" for segs in entry_segments for kind, _ in segs
+        )
+
+        cpp_entries: List[Dict[str, Any]] = []
+        ordered_slots: List[Tuple[str, Any, Any]] = []
+        entry_runtime: List[Tuple[np.ndarray, Optional[List[int]], float, List[Tuple[int, Any]]]] = []
+
+        for ei, ent in enumerate(self._entries):
+            ts_5d = self._resolve_entry_traces(ei, ent, norm_single, norm_traces)
+            vois = ent["voi_indices"]
+            fs_ei = self._resolve_fs_for_entry(ei, ent, explicit_fs=fs)
+            n_time = int(ts_5d.shape[1])
+            t_arr, t_shared = self._resolve_entry_times_batch(
+                ei, ent, n_sims, n_time, tuple_times, times_ms
+            )
+
+            segs = entry_segments[ei]
+            if not any(kind == "cpp" for kind, _ in segs):
+                # Callable-only monitor entry: check VOI-sliced finiteness in the C++ pass.
+                fin_entry: Dict[str, Any] = {
+                    "data": ts_5d,
+                    "check_only_finiteness": True,
+                }
+                if vois is not None:
+                    fin_entry["voi_indices"] = vois
+                cpp_entries.append(fin_entry)
+
+            py_slots_for_entry: List[Tuple[int, Any]] = []
+            for kind, payload in segs:
+                if kind == "cpp":
+                    cpp_idx = len(cpp_entries)
+                    fp_cpp = self._to_cpp_feature_params(
+                        fs_ei, features=payload, cpp_mod=cpp_mod
+                    )
+                    c_entry: Dict[str, Any] = {
+                        "data": ts_5d,
+                        "feature_names": payload,
+                        "feature_params": fp_cpp,
+                        "times_shared": t_shared,
+                    }
+                    if vois is not None:
+                        c_entry["voi_indices"] = vois
+                    if t_arr is not None:
+                        c_entry["times_ms"] = t_arr
+                    cpp_entries.append(c_entry)
+                    ordered_slots.append(("cpp", cpp_idx, payload))
+                else:
+                    slot_idx = len(ordered_slots)
+                    ordered_slots.append(("py", ei, payload))
+                    py_slots_for_entry.append((slot_idx, payload))
+
+            entry_runtime.append((ts_5d, vois, fs_ei, py_slots_for_entry))
+
+        res = cpp_mod.ir.extract_pipeline_batch(
+            cpp_entries,
+            n_sims,
+            has_nan_fill=(not any_callables and eff_fill is not None),
+            nan_fill_value=(0.0 if eff_fill is None else float(eff_fill)),
+            n_threads=n_threads,
+        )
+
+        if n_sims == 0:
+            return self._finalize_transform_output(
+                np.empty((0, 0), dtype=np.float32),
+                0,
+                [],
+                None,
+                flatten,
+            )
+
+        widths_all = res["entry_feature_widths"]
+        if not any_callables:
+            feat_names_out: List[str] = []
+            for _kind, cpp_idx, seg_feats in ordered_slots:
+                for lbl, w in zip(seg_feats, widths_all[cpp_idx]):
+                    _append_feature_names(feat_names_out, lbl, int(w))
+            return self._finalize_transform_output(
+                res["features"],
+                n_sims,
+                feat_names_out,
+                res["stft_token_shape"],
+                flatten,
+            )
+
+        # Lazily import pure-Python/wrapped feature evaluator only when callables are present.
+        from tvb.simulator.backend.cpp import features as feat_mod
+
+        py_slot_rows: Dict[int, List[np.ndarray]] = {
+            slot_idx: []
+            for slot_idx, (kind, _a, _b) in enumerate(ordered_slots)
+            if kind == "py"
+        }
+        has_windows = bool(self.windows_ms)
+        py_token_shape: Optional[Tuple[int, int]] = None
+
+        for i in range(n_sims):
+            for ei, ent in enumerate(self._entries):
+                ts_5d, vois, fs_ei, py_slots_for_entry = entry_runtime[ei]
+                if not py_slots_for_entry:
+                    continue
+                ts_4d = np.asarray(ts_5d[i], dtype=np.float64)
+                if vois is not None:
+                    ts_4d = np.take(ts_4d, vois, axis=1)
+                t_ei = self._resolve_times_for_entry(ei, ent, i, tuple_times, times_ms)
+                pdict_ei = self._build_params_dict(fs_ei, times_ms=t_ei)
+                for slot_idx, fn in py_slots_for_entry:
+                    res_pairs = feat_mod.compute_features(
+                        ts_4d, [fn], use_cpp=use_cpp, **pdict_ei
+                    )
+                    fname, val = res_pairs[0]
+                    flat, tok_sh = _unwrap_py_feature_val(fname, val, has_windows)
+                    if tok_sh is not None:
+                        py_token_shape = tok_sh
+                    py_slot_rows[slot_idx].append(flat)
+
+        cpp_feats = res["features"]
+        cpp_offsets = res["entry_offsets"]
+        cpp_dims = res["entry_dims"]
+
+        feat_names_out = []
+        col_blocks: List[np.ndarray] = []
+        for slot_idx, (kind, ref, payload) in enumerate(ordered_slots):
+            if kind == "cpp":
+                cpp_idx = ref
+                off = int(cpp_offsets[cpp_idx])
+                dim = int(cpp_dims[cpp_idx])
+                col_blocks.append(cpp_feats[:, off : off + dim])
+                for lbl, w in zip(payload, widths_all[cpp_idx]):
+                    _append_feature_names(feat_names_out, lbl, int(w))
+            else:
+                ei = ref
+                fn = payload
+                block_f64 = np.vstack(py_slot_rows[slot_idx])
+                col_blocks.append(block_f64.astype(np.float32))
+                w_py = int(block_f64.shape[1])
+                lbl = fn if isinstance(fn, str) else getattr(fn, "__name__", f"feat_{ei}")
+                _append_feature_names(feat_names_out, lbl, w_py)
+
+        out_2d = (
+            np.concatenate(col_blocks, axis=1)
+            if col_blocks
+            else np.empty((n_sims, 0), dtype=np.float32)
+        )
+        if out_2d.dtype != np.float32:
+            out_2d = out_2d.astype(np.float32)
+
+        if eff_fill is not None:
+            fin_mask = np.asarray(res["sim_finite"], dtype=bool)
+            if np.any(fin_mask):
+                fill_f32 = np.float32(eff_fill)
+                out_2d[fin_mask] = np.where(
+                    np.isfinite(out_2d[fin_mask]), out_2d[fin_mask], fill_f32
+                )
+
+        token_shape_out = (
+            res["stft_token_shape"]
+            if res["stft_token_shape"] is not None
+            else py_token_shape
+        )
+        return self._finalize_transform_output(
+            out_2d,
+            n_sims,
+            feat_names_out,
+            token_shape_out,
+            flatten,
+        )
+
+    def transform(
+        self,
+        traces,
+        fs: Optional[Union[float, Mapping[Any, float]]] = None,
+        times_ms=None,
+        *,
+        use_cpp: bool = True,
+        backend: Optional[str] = None,
+        n_threads: int = 0,
+        batch_first: Optional[bool] = None,
+        flatten: Union[str, bool] = "auto",
+        nan_fill_value: Optional[float] = None,
+    ) -> np.ndarray:
+        """Extract flattened ``[N, F]`` features or ``[N, T, d_tok]`` tokens offline.
+
+        Supports scalar or per-monitor mappings for ``fs`` and ``times_ms``,
+        direct ``(t_ms, data)`` tuples in ``traces`` or mapping values, and
+        optional ``nan_fill_value`` replacement on finite simulations.
+
+        When ``backend`` is ``"cpp"`` or ``"auto"`` (with ``use_cpp=True``)
+        and ``_cpp.ir.extract_pipeline_batch`` is available, dispatches
+        built-in features in a single GIL-released C++ batch call (preserving
+        ``float32`` inputs zero-copy), interleaving any custom Python
+        callables if present. Otherwise falls back to
+        ``tvb.simulator.backend.cpp.features.compute_features``.
+        """
+        n_threads = int(n_threads)
+        if n_threads < 0:
+            raise ValueError(f"n_threads must be >= 0, got {n_threads}.")
+        if backend not in (None, "auto", "cpp", "numpy"):
+            raise ValueError(
+                f"Unsupported backend {backend!r}; expected 'auto', 'cpp', or 'numpy'."
+            )
+        if backend == "cpp" and not use_cpp:
+            raise ValueError(
+                "Conflicting arguments: backend='cpp' cannot be combined with use_cpp=False."
+            )
+
+        cpp_mod = _get_cpp()
+        has_batch_cpp = (
+            cpp_mod is not None
+            and hasattr(cpp_mod, "ir")
+            and hasattr(cpp_mod.ir, "extract_pipeline_batch")
+        )
+        if backend == "cpp":
+            if not has_batch_cpp:
+                raise ImportError(
+                    "C++ extension '_cpp.ir.extract_pipeline_batch' is unavailable."
+                )
+            use_cpp_eff = True
+            run_cpp_batch = True
+        elif backend == "numpy" or not use_cpp:
+            use_cpp_eff = False
+            run_cpp_batch = False
+        else:
+            use_cpp_eff = True
+            run_cpp_batch = has_batch_cpp
+
+        if run_cpp_batch:
+            return self._transform_cpp_batch(
+                cpp_mod,
+                traces,
+                fs=fs,
+                times_ms=times_ms,
+                use_cpp=use_cpp_eff,
+                n_threads=n_threads,
+                batch_first=batch_first,
+                flatten=flatten,
+                nan_fill_value=nan_fill_value,
+            )
+        return self._transform_python(
+            traces,
+            fs=fs,
+            times_ms=times_ms,
+            use_cpp=use_cpp_eff,
+            batch_first=batch_first,
+            flatten=flatten,
+            nan_fill_value=nan_fill_value,
+        )
 
     def _to_cpp_feature_params(
         self,
         fs_val: float,
         features: Optional[Sequence[Any]] = None,
+        cpp_mod=None,
     ):
-        cpp = _get_cpp()
+        cpp = cpp_mod if cpp_mod is not None else _get_cpp()
         if cpp is None:
             raise ImportError("C++ extension '_cpp.ir' is unavailable.")
         ir = cpp.ir

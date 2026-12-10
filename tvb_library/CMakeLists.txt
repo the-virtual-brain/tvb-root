@@ -654,6 +654,7 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_monitor_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_adjoint.hpp
   tvb/simulator/backend/cpp/src/tvb_features_ad.hpp
+  tvb/simulator/backend/cpp/src/tvb_fit_targets.hpp
   tvb/simulator/backend/cpp/src/tvb_optim.hpp
   tvb/simulator/backend/cpp/src/tvb_priors.hpp
   tvb/simulator/backend/cpp/src/tvb_mc_sampler.hpp
@@ -805,6 +806,10 @@ if(TVB_CPP_BUILD_TESTS)
         -fsanitize=address,undefined
       )
     endif()
+  endif()
+
+  if(TARGET Threads::Threads)
+    target_link_libraries(tvb_unit_tests PRIVATE Threads::Threads)
   endif()
 
   add_test(NAME tvb_unit_tests COMMAND tvb_unit_tests)

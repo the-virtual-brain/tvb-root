@@ -28,15 +28,22 @@
 //       per series).
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 
 #include "src/tvb_feature_registry.hpp"
 
@@ -3657,6 +3664,537 @@ inline std::vector<BatchFeatureOutput> compute_batch_features(
   FeatureParams p;
   p.fs = fs;
   return compute_batch_features<double>(ts, n_series, n_time, names, p);
+}
+
+// ------------------------------------------------------------------ //
+// Tier 2c: Batched multi-entry FeaturePipeline extraction kernel
+// ------------------------------------------------------------------ //
+
+struct PipelineBatchEntry {
+  // Contiguous time-first row-major 5D buffer: (n_sims, n_time, n_voi, n_space, n_modes)
+  // Either data_f64 != nullptr OR data_f32 != nullptr (or nullptr when n_sims == 0).
+  const double *data_f64 = nullptr;
+  const float *data_f32 = nullptr;
+  int64_t n_sims = 0;
+  int n_time = 0;
+  int n_voi = 0;
+  int n_space = 0;
+  int n_modes = 1;
+  std::vector<int32_t> voi_indices;  // empty => [0..n_voi)
+  bool check_only_finiteness = false;  // true for callable-only monitor entries so sim_finite still checks them
+  std::vector<std::string> feature_names;
+  FeatureParams params{};
+  const double *times_ms = nullptr;  // nullptr, or length n_time if times_shared, or length n_sims*n_time if !times_shared
+  bool times_shared = true;
+};
+
+struct PipelineBatchResult {
+  std::vector<float> features;       // (n_sims, feature_dim) row-major float32
+  std::vector<uint8_t> sim_finite;   // (n_sims,) 1 if EVERY entry's VOI-sliced trace for row i is finite
+  int64_t n_sims = 0;
+  int64_t feature_dim = 0;
+  std::vector<int64_t> entry_offsets;  // column offset per entry in `features`
+  std::vector<int64_t> entry_dims;     // column count per entry (`0` if check_only_finiteness)
+  std::vector<std::vector<int64_t>> entry_feature_widths;  // flattened width per feature per entry
+  std::vector<std::string> feature_names;
+  std::pair<int, int> stft_token_shape{0, 0};
+  bool has_stft_token_shape = false;
+};
+
+namespace detail {
+
+struct PipelineEntryMeta {
+  int V_eff = 0;
+  size_t sm = 0u;
+  size_t vsm = 0u;
+  size_t row_stride = 0u;
+  size_t work_elems = 0u;
+};
+
+inline int resolve_pipeline_threads(int n_threads) {
+  if (n_threads > 0) {
+#ifdef __EMSCRIPTEN__
+    return 1;
+#else
+    return n_threads;
+#endif
+  }
+#ifdef __EMSCRIPTEN__
+  return 1;
+#else
+  const unsigned hc = std::thread::hardware_concurrency();
+  return (hc > 0u) ? static_cast<int>(hc) : 1;
+#endif
+}
+
+template <typename Fn>
+inline void parallel_for_rows_with_work(int64_t begin, int64_t end,
+                                        int n_threads,
+                                        std::vector<double> &caller_work_4d,
+                                        Fn &&fn) {
+  if (begin >= end) return;
+#ifdef __EMSCRIPTEN__
+  (void)n_threads;
+  for (int64_t i = begin; i < end; ++i) {
+    fn(i, caller_work_4d);
+  }
+#else
+  const int64_t n_items = end - begin;
+  const int eff = resolve_pipeline_threads(n_threads);
+  const int n_workers =
+      static_cast<int>(std::min<int64_t>(eff, n_items));
+  if (n_workers <= 1) {
+    for (int64_t i = begin; i < end; ++i) {
+      fn(i, caller_work_4d);
+    }
+    return;
+  }
+
+  struct ThreadJoinGuard {
+    std::atomic<bool> &failed;
+    std::vector<std::thread> threads;
+    explicit ThreadJoinGuard(std::atomic<bool> &f, size_t cap) : failed(f) {
+      threads.reserve(cap);
+    }
+    ~ThreadJoinGuard() {
+      if (!joined) failed.store(true, std::memory_order_release);
+      join_all();
+    }
+    void join_all() {
+      joined = true;
+      for (auto &th : threads) {
+        if (th.joinable()) th.join();
+      }
+    }
+    ThreadJoinGuard(const ThreadJoinGuard &) = delete;
+    ThreadJoinGuard &operator=(const ThreadJoinGuard &) = delete;
+
+   private:
+    bool joined = false;
+  };
+
+  std::atomic<int64_t> cursor{begin};
+  std::atomic<bool> failed{false};
+  std::mutex err_mtx;
+  std::exception_ptr first_err = nullptr;
+
+  {
+    ThreadJoinGuard guard(failed, static_cast<size_t>(n_workers));
+    for (int w = 0; w < n_workers; ++w) {
+      guard.threads.emplace_back([&]() {
+        try {
+          std::vector<double> work_4d;
+          for (;;) {
+            if (failed.load(std::memory_order_acquire)) break;
+            const int64_t i = cursor.fetch_add(1, std::memory_order_relaxed);
+            if (i >= end) break;
+            fn(i, work_4d);
+          }
+        } catch (...) {
+          failed.store(true, std::memory_order_release);
+          std::lock_guard<std::mutex> lk(err_mtx);
+          if (!first_err) first_err = std::current_exception();
+        }
+      });
+    }
+    guard.join_all();
+  }
+  if (first_err) std::rethrow_exception(first_err);
+#endif
+}
+
+inline PipelineEntryMeta validate_pipeline_entry(const PipelineBatchEntry &e,
+                                                 int64_t n_sims) {
+  if (e.n_sims != n_sims) {
+    throw std::invalid_argument(
+        "extract_pipeline_batch: entry n_sims mismatch");
+  }
+  if (e.n_time < 0 || e.n_voi < 0 || e.n_space < 0 || e.n_modes < 1) {
+    throw std::invalid_argument(
+        "extract_pipeline_batch: invalid entry dimensions");
+  }
+  if (e.voi_indices.size() >
+      static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error(
+        "extract_pipeline_batch: voi_indices size exceeds INT_MAX");
+  }
+  for (int32_t v : e.voi_indices) {
+    if (v < 0 || v >= e.n_voi) {
+      throw std::out_of_range(
+          "extract_pipeline_batch: voi_indices entry out of [0, n_voi) range");
+    }
+  }
+  const int V_eff =
+      e.voi_indices.empty() ? e.n_voi : static_cast<int>(e.voi_indices.size());
+  if (e.data_f64 != nullptr && e.data_f32 != nullptr) {
+    throw std::invalid_argument(
+        "extract_pipeline_batch: specify at most one of data_f64 or data_f32");
+  }
+  if (n_sims > 0 && V_eff > 0 && e.n_time > 0 && e.n_space > 0 &&
+      (e.data_f64 != nullptr) == (e.data_f32 != nullptr)) {
+    throw std::invalid_argument(
+        "extract_pipeline_batch: non-empty entry requires exactly one of "
+        "data_f64 or data_f32");
+  }
+
+  PipelineEntryMeta meta;
+  meta.V_eff = V_eff;
+  meta.sm = checked_mul(static_cast<size_t>(e.n_space),
+                        static_cast<size_t>(e.n_modes),
+                        "extract_pipeline_batch: sm");
+  meta.vsm = checked_mul(static_cast<size_t>(e.n_voi), meta.sm,
+                         "extract_pipeline_batch: vsm");
+  meta.row_stride = checked_mul(static_cast<size_t>(e.n_time), meta.vsm,
+                                "extract_pipeline_batch: row_stride");
+  meta.work_elems = checked_mul(
+      static_cast<size_t>(V_eff),
+      checked_mul(meta.sm, static_cast<size_t>(e.n_time),
+                  "extract_pipeline_batch: sm*n_time"),
+      "extract_pipeline_batch: work_elems");
+  if (n_sims > 0 && (e.data_f64 != nullptr || e.data_f32 != nullptr)) {
+    (void)checked_mul(static_cast<size_t>(n_sims), meta.row_stride,
+                      "extract_pipeline_batch: total input elems");
+  }
+  if (n_sims > 0 && !e.times_shared && e.times_ms != nullptr) {
+    (void)checked_mul(static_cast<size_t>(n_sims),
+                      static_cast<size_t>(e.n_time),
+                      "extract_pipeline_batch: total times_ms elems");
+  }
+
+  if (!e.check_only_finiteness) {
+    if (e.feature_names.empty()) {
+      throw std::invalid_argument(
+          "extract_pipeline_batch: feature_names must not be empty");
+    }
+    if (e.params.order < 0) {
+      throw std::invalid_argument(
+          "extract_pipeline_batch: order must be >= 0");
+    }
+    validate_feature_params(e.params, e.n_space);
+    const int n_sp_eff = effective_spatial_count(e.params, e.n_space);
+    const size_t n_pairs_eff = pair_count_tril(n_sp_eff);
+    if (n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error(
+          "extract_pipeline_batch: n_pairs_eff exceeds INT_MAX");
+    }
+    for (const auto &name : e.feature_names) {
+      if (!is_known_feature(name)) {
+        throw std::invalid_argument(
+            "extract_pipeline_batch: unknown feature '" + name + "'");
+      }
+      if (name == "moments" && e.params.order > 4) {
+        throw std::invalid_argument(
+            "extract_pipeline_batch: moments order must be <= 4");
+      }
+      if (name == "spectrum_moments" && e.params.order > 64) {
+        throw std::invalid_argument(
+            "extract_pipeline_batch: spectrum_moments order must be <= 64");
+      }
+      if (name == "entropy" && e.params.bins <= 0) {
+        throw std::invalid_argument(
+            "extract_pipeline_batch: entropy bins must be > 0");
+      }
+      if ((is_welch_feature(name) || is_coherence_feature(name) ||
+           name == "stft_tokens") &&
+          (!(e.params.fs > 0.0) || !std::isfinite(e.params.fs))) {
+        throw std::invalid_argument(
+            "extract_pipeline_batch: spectral/stft features require fs > 0");
+      }
+      if (name == "fc_sc_corr" && !e.params.sc_tril.empty() &&
+          n_pairs_eff > 0u && e.params.sc_tril.size() != n_pairs_eff) {
+        throw std::invalid_argument(
+            "extract_pipeline_batch: sc_tril size does not match "
+            "n_space * (n_space - 1) / 2");
+      }
+    }
+  }
+  return meta;
+}
+
+template <typename T>
+inline bool check_row_finiteness_typed(const T *src_row,
+                                       const PipelineBatchEntry &e,
+                                       const PipelineEntryMeta &meta) {
+  if (meta.V_eff <= 0 || e.n_time <= 0 || meta.sm == 0u) return true;
+  if (e.voi_indices.empty()) {
+    const size_t n_elems = static_cast<size_t>(e.n_time) * meta.vsm;
+    for (size_t idx = 0; idx < n_elems; ++idx) {
+      if (!std::isfinite(static_cast<double>(src_row[idx]))) return false;
+    }
+    return true;
+  }
+  for (int t = 0; t < e.n_time; ++t) {
+    const size_t t_off = static_cast<size_t>(t) * meta.vsm;
+    for (int vi = 0; vi < meta.V_eff; ++vi) {
+      const int src_v = e.voi_indices[static_cast<size_t>(vi)];
+      const T *sp = src_row + t_off + static_cast<size_t>(src_v) * meta.sm;
+      for (size_t k = 0; k < meta.sm; ++k) {
+        if (!std::isfinite(static_cast<double>(sp[k]))) return false;
+      }
+    }
+  }
+  return true;
+}
+
+template <typename T>
+inline bool transpose_row_typed(const T *src_row,
+                                  const PipelineBatchEntry &e,
+                                  const PipelineEntryMeta &meta,
+                                  double *dst) {
+  if (meta.work_elems == 0u) return true;
+  const size_t n_t = static_cast<size_t>(e.n_time);
+  const size_t dst_v_stride = meta.sm * n_t;
+  const bool all_vois = e.voi_indices.empty();
+  uint8_t all_fin = 1u;
+  for (int t = 0; t < e.n_time; ++t) {
+    const size_t t_off = static_cast<size_t>(t) * meta.vsm;
+    const size_t t_dst = static_cast<size_t>(t);
+    for (int vi = 0; vi < meta.V_eff; ++vi) {
+      const int src_v =
+          all_vois ? vi : e.voi_indices[static_cast<size_t>(vi)];
+      const T *sp = src_row + t_off + static_cast<size_t>(src_v) * meta.sm;
+      double *dp = dst + static_cast<size_t>(vi) * dst_v_stride + t_dst;
+      for (size_t s = 0; s < meta.sm; ++s) {
+        const double val = static_cast<double>(sp[s]);
+        all_fin &= static_cast<uint8_t>(std::isfinite(val));
+        dp[s * n_t] = val;
+      }
+    }
+  }
+  return all_fin != 0u;
+}
+
+inline bool check_entry_row_finiteness(const PipelineBatchEntry &e,
+                                       const PipelineEntryMeta &meta,
+                                       int64_t row_idx) {
+  if (meta.V_eff <= 0 || e.n_time <= 0 || meta.sm == 0u) return true;
+  const size_t offset = static_cast<size_t>(row_idx) * meta.row_stride;
+  if (e.data_f64 != nullptr) {
+    return check_row_finiteness_typed<double>(e.data_f64 + offset, e, meta);
+  }
+  return check_row_finiteness_typed<float>(e.data_f32 + offset, e, meta);
+}
+
+inline bool transpose_entry_row_to_4d(const PipelineBatchEntry &e,
+                                      const PipelineEntryMeta &meta,
+                                      int64_t row_idx,
+                                      std::vector<double> &work_4d) {
+  work_4d.resize(meta.work_elems);
+  if (meta.work_elems == 0u) return true;
+  const size_t offset = static_cast<size_t>(row_idx) * meta.row_stride;
+  if (e.data_f64 != nullptr) {
+    return transpose_row_typed<double>(e.data_f64 + offset, e, meta,
+                                       work_4d.data());
+  }
+  return transpose_row_typed<float>(e.data_f32 + offset, e, meta,
+                                    work_4d.data());
+}
+
+inline const double *entry_row_times_ptr(const PipelineBatchEntry &e,
+                                         int64_t row_idx) {
+  if (e.times_ms == nullptr) return nullptr;
+  if (e.times_shared) return e.times_ms;
+  return e.times_ms +
+         static_cast<size_t>(row_idx) * static_cast<size_t>(e.n_time);
+}
+
+inline void apply_nan_fill_row(float *out_row, int64_t feature_dim,
+                               float nan_fill_value) {
+  for (int64_t c = 0; c < feature_dim; ++c) {
+    if (!std::isfinite(out_row[c])) {
+      out_row[c] = nan_fill_value;
+    }
+  }
+}
+
+inline std::vector<BatchFeatureOutput> compute_pipeline_entry_row(
+    const PipelineBatchEntry &e, const PipelineEntryMeta &meta, int64_t row_idx,
+    std::vector<double> &work_4d, bool &row_finite) {
+  if (e.check_only_finiteness) {
+    if (!check_entry_row_finiteness(e, meta, row_idx)) {
+      row_finite = false;
+    }
+    return {};
+  }
+  if (!transpose_entry_row_to_4d(e, meta, row_idx, work_4d)) {
+    row_finite = false;
+  }
+  const double *row_t = entry_row_times_ptr(e, row_idx);
+  return compute_batch_features_nd<double>(
+      work_4d.empty() ? nullptr : work_4d.data(), meta.V_eff, e.n_space,
+      e.n_modes, e.n_time, e.feature_names, e.params, row_t);
+}
+
+}  // namespace detail
+
+inline PipelineBatchResult extract_pipeline_batch(
+    const std::vector<PipelineBatchEntry> &entries, int64_t n_sims,
+    bool has_nan_fill = false, float nan_fill_value = 0.0f,
+    int n_threads = 0) {
+  if (n_sims < 0) {
+    throw std::invalid_argument(
+        "extract_pipeline_batch: n_sims must be >= 0");
+  }
+  if (n_threads < 0) {
+    throw std::invalid_argument(
+        "extract_pipeline_batch: n_threads must be >= 0");
+  }
+
+  const size_t n_entries = entries.size();
+  std::vector<detail::PipelineEntryMeta> metas;
+  metas.reserve(n_entries);
+  for (size_t ei = 0; ei < n_entries; ++ei) {
+    metas.push_back(detail::validate_pipeline_entry(entries[ei], n_sims));
+  }
+
+  PipelineBatchResult out;
+  out.n_sims = n_sims;
+  out.entry_offsets.assign(n_entries, 0);
+  out.entry_dims.assign(n_entries, 0);
+  out.entry_feature_widths.resize(n_entries);
+
+  if (n_sims == 0) {
+    return out;
+  }
+
+  out.sim_finite.assign(static_cast<size_t>(n_sims), uint8_t{0});
+
+  // Compute row 0 sequentially first to discover deterministic column widths,
+  // entry offsets, flattened labels, and unwindowed STFT token shape in a
+  // single pass with zero wasted probe work.
+  std::vector<double> work_4d;
+  std::vector<float> row0_buf;
+  int64_t running_offset = 0;
+  bool row0_finite = true;
+
+  for (size_t ei = 0; ei < n_entries; ++ei) {
+    const PipelineBatchEntry &e = entries[ei];
+    out.entry_offsets[ei] = running_offset;
+
+    const std::vector<BatchFeatureOutput> bos =
+        detail::compute_pipeline_entry_row(e, metas[ei], 0, work_4d,
+                                           row0_finite);
+    if (e.check_only_finiteness) {
+      out.entry_dims[ei] = 0;
+      continue;
+    }
+    if (bos.size() != e.feature_names.size()) {
+      throw std::runtime_error(
+          "extract_pipeline_batch: unexpected BatchFeatureOutput count");
+    }
+
+    int64_t e_dim = 0;
+    out.entry_feature_widths[ei].resize(bos.size());
+    for (size_t fi = 0; fi < bos.size(); ++fi) {
+      const BatchFeatureOutput &bo = bos[fi];
+      if (bo.data.size() >
+          static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        throw std::overflow_error(
+            "extract_pipeline_batch: feature width exceeds INT64_MAX");
+      }
+      const int64_t w = static_cast<int64_t>(bo.data.size());
+      if (running_offset > std::numeric_limits<int64_t>::max() - w) {
+        throw std::overflow_error(
+            "extract_pipeline_batch: feature_dim exceeds INT64_MAX");
+      }
+      out.entry_feature_widths[ei][fi] = w;
+      e_dim += w;
+      running_offset += w;
+
+      if (bo.is_stft_tokens && !bo.has_windows) {
+        out.stft_token_shape = {bo.n_tokens, bo.d_tok};
+        out.has_stft_token_shape = true;
+      }
+      if (w == 1) {
+        out.feature_names.push_back(bo.name);
+      } else {
+        for (int64_t k = 0; k < w; ++k) {
+          out.feature_names.push_back(bo.name + "_" + std::to_string(k));
+        }
+      }
+      const size_t prev_sz = row0_buf.size();
+      row0_buf.resize(prev_sz + bo.data.size());
+      for (size_t k = 0; k < bo.data.size(); ++k) {
+        row0_buf[prev_sz + k] = static_cast<float>(bo.data[k]);
+      }
+    }
+    out.entry_dims[ei] = e_dim;
+  }
+
+  out.feature_dim = running_offset;
+  const size_t total_out_elems = detail::checked_mul(
+      static_cast<size_t>(n_sims), static_cast<size_t>(out.feature_dim),
+      "extract_pipeline_batch: features");
+  out.features.resize(total_out_elems);
+
+  if (out.feature_dim > 0) {
+    std::memcpy(out.features.data(), row0_buf.data(),
+                row0_buf.size() * sizeof(float));
+  }
+  out.sim_finite[0] = row0_finite ? uint8_t{1} : uint8_t{0};
+  if (has_nan_fill && row0_finite && out.feature_dim > 0) {
+    detail::apply_nan_fill_row(out.features.data(), out.feature_dim,
+                               nan_fill_value);
+  }
+
+  if (n_sims <= 1) {
+    return out;
+  }
+
+  detail::parallel_for_rows_with_work(
+      1, n_sims, n_threads, work_4d,
+      [&](int64_t i, std::vector<double> &thr_work_4d) {
+        float *out_row =
+            (out.feature_dim > 0)
+                ? (out.features.data() +
+                   static_cast<size_t>(i) *
+                       static_cast<size_t>(out.feature_dim))
+                : nullptr;
+        bool row_finite = true;
+
+        for (size_t ei = 0; ei < n_entries; ++ei) {
+          const PipelineBatchEntry &e = entries[ei];
+          const std::vector<BatchFeatureOutput> bos =
+              detail::compute_pipeline_entry_row(e, metas[ei], i, thr_work_4d,
+                                                 row_finite);
+          if (e.check_only_finiteness) {
+            continue;
+          }
+          const auto &exp_widths = out.entry_feature_widths[ei];
+          if (bos.size() != exp_widths.size()) {
+            throw std::invalid_argument(
+                "Inconsistent feature width across rows");
+          }
+          int64_t col = out.entry_offsets[ei];
+          for (size_t fi = 0; fi < bos.size(); ++fi) {
+            const BatchFeatureOutput &bo = bos[fi];
+            const int64_t expected_w = exp_widths[fi];
+            if (bo.data.size() >
+                    static_cast<size_t>(
+                        std::numeric_limits<int64_t>::max()) ||
+                static_cast<int64_t>(bo.data.size()) != expected_w) {
+              throw std::invalid_argument(
+                  "Inconsistent feature width across rows");
+            }
+            if (expected_w > 0) {
+              float *dst = out_row + col;
+              for (size_t k = 0; k < bo.data.size(); ++k) {
+                dst[k] = static_cast<float>(bo.data[k]);
+              }
+              col += expected_w;
+            }
+          }
+        }
+
+        out.sim_finite[static_cast<size_t>(i)] =
+            row_finite ? uint8_t{1} : uint8_t{0};
+        if (has_nan_fill && row_finite && out.feature_dim > 0) {
+          detail::apply_nan_fill_row(out_row, out.feature_dim,
+                                     nan_fill_value);
+        }
+      });
+
+  return out;
 }
 
 }  // namespace tvb

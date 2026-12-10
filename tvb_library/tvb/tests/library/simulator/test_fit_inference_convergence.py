@@ -2291,3 +2291,126 @@ def test_inference_prior_nll_and_grad_edge_cases_cpp_numpy_parity(monkeypatch):
             nll_rt_p, g_rt_p, _ = ip_rt.nll_and_grad(x_probe)
         assert nll_rt_p == pytest.approx(nll_dyn_p, rel=1e-12, abs=1e-12)
         np.testing.assert_allclose(g_rt_p, g_dyn_p, rtol=1e-12, atol=1e-12)
+
+
+def test_tier2_fused_fit_problem_all_targets_and_aliases():
+    """Verify Tier 2a/2b fused FitProblem.evaluate, score_sweep, and FeatureTarget alias parity."""
+    from tvb.simulator.fit import AdamWOptimizer, TrajectoryTarget
+    from tvb.simulator.fit.targets import BaseTarget
+
+    # 1. "mean_abs_dev" canonicalizes to "mad" and matches FD gradients
+    rng = np.random.default_rng(701)
+    y_sig = rng.normal(loc=0.3, scale=0.9, size=(60, 1, 3, 1))
+    times_sig = np.arange(60, dtype=np.float64) * 2.0
+    ft_mad = FeatureTarget("mad", np.zeros(3), options={"eps": 1e-12})
+    ft_alias = FeatureTarget("mean_abs_dev", np.zeros(3), options={"eps": 1e-12})
+    assert ft_alias.to_cpp_spec().feature == "mad"
+    np.testing.assert_allclose(ft_alias.extract(y_sig, times_sig), ft_mad.extract(y_sig, times_sig), rtol=1e-12, atol=1e-12)
+    l_a, cot_a = ft_alias.loss_and_cotangent(times_sig, y_sig)
+    l_m, cot_m = ft_mad.loss_and_cotangent(times_sig, y_sig)
+    assert l_a == pytest.approx(l_m, rel=1e-12)
+    np.testing.assert_allclose(cot_a, cot_m, rtol=1e-12, atol=1e-12)
+    fd_mad = _fd_grad(lambda arr: ft_alias.loss_and_cotangent(times_sig, arr, compute_grad=False)[0], y_sig, eps=1e-6)
+    np.testing.assert_allclose(cot_a, fd_mad, rtol=1e-5, atol=1e-6)
+
+    # 2. Build stochastic RWW network and reference observation for fused single-seed & multi-seed FitProblem
+    net = _build_rww_network(n_nodes=3, coupling_a=0.35, cv=5.0)
+    # Attach Wiener noise so multi-seed path exercises parallel seed execution cleanly
+    for sn in net.subnets:
+        sn.scheme = integrators.HeunStochastic(
+            dt=float(sn.scheme.dt), noise=noise.Additive(nsig=np.array([0.002]))
+        )
+
+    obs_prob = FitProblem(
+        net,
+        targets=[FeatureTarget("mean", np.zeros(3))],
+        params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+        priors=[],
+        monitors=[monitors.TemporalAverage(period=2.0)],
+        n_steps=40,
+        burn_in_steps=10,
+        seeds=[5],
+    )
+    obs_t, obs_d = obs_prob.predict()[0]
+    ft_mean = FeatureTarget("mean", np.zeros(3))
+    obs_mean = ft_mean.extract(obs_d, obs_t)
+    ft_fc = FeatureTarget("fc_summary", np.zeros(5))
+    obs_fc = ft_fc.extract(obs_d, obs_t)
+    ft_coh = FeatureTarget("band_coherence", np.zeros(3), options={"band": (20.0, 200.0), "nperseg": 16, "noverlap": 8})
+    obs_coh = ft_coh.extract(obs_d, obs_t)
+
+    targets_fused = [
+        TrajectoryTarget(obs_d * 0.98, loss="huber", weight=0.4, delta=0.5),
+        FeatureTarget("mean", obs_mean, weight=0.6),
+        FeatureTarget("fc_summary", obs_fc, weight=0.3),
+        FeatureTarget("band_coherence", obs_coh, weight=0.25, options={"band": (20.0, 200.0), "nperseg": 16, "noverlap": 8}),
+    ]
+    class _NonFusedRefTarget(BaseTarget):
+        def __init__(self, inner):
+            self._inner = inner
+            self.monitor_idx = int(inner.monitor_idx)
+            self.weight = float(inner.weight)
+
+        def loss_and_cotangent(self, times, data, *, compute_grad=True):
+            return self._inner.loss_and_cotangent(times, data, compute_grad=compute_grad)
+
+    targets_custom = [_NonFusedRefTarget(tg) for tg in targets_fused]
+
+    for seed_list in ([11], [11, 23]):
+        prob_fused = FitProblem(
+            net,
+            targets=targets_fused,
+            params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+            priors=[Normal(0.6, 0.2, name="ctx.w")],
+            monitors=[monitors.TemporalAverage(period=2.0)],
+            n_steps=40,
+            burn_in_steps=10,
+            seeds=seed_list,
+        )
+        prob_ref = FitProblem(
+            net,
+            targets=targets_custom,
+            params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+            priors=[Normal(0.6, 0.2, name="ctx.w")],
+            monitors=[monitors.TemporalAverage(period=2.0)],
+            n_steps=40,
+            burn_in_steps=10,
+            seeds=seed_list,
+        )
+        assert prob_fused._all_cpp_targets() is True
+        assert prob_ref._all_cpp_targets() is False
+
+        z_test = np.array([0.15], dtype=np.float64)
+        ev_f = prob_fused.evaluate(z_test, compute_grad=True)
+        ev_r = prob_ref.evaluate(z_test, compute_grad=True)
+        assert ev_f.loss == pytest.approx(ev_r.loss, rel=1e-12, abs=1e-12)
+        assert ev_f.data_loss == pytest.approx(ev_r.data_loss, rel=1e-12, abs=1e-12)
+        assert ev_f.prior_loss == pytest.approx(ev_r.prior_loss, rel=1e-12, abs=1e-12)
+        np.testing.assert_allclose(ev_f.target_losses, ev_r.target_losses, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(ev_f.grad_z, ev_r.grad_z, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(ev_f.outputs[0][0], ev_r.outputs[0][0], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(ev_f.outputs[0][1], ev_r.outputs[0][1], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(ev_f.final_states[0], ev_r.final_states[0], rtol=1e-6, atol=1e-6)
+
+        if len(seed_list) == 1:
+            opt = AdamWOptimizer(lr=0.05)
+            opt_res = opt.run(prob_fused, z0=z_test, n_steps=3)
+            assert len(opt_res.history_loss) == 3
+            assert all(np.isfinite(val) for val in opt_res.history_loss)
+
+    # 3. score_sweep parity against _cpp.ir.SweepResult
+    from tvb.simulator.backend.cpp.ir_adapters import run_ir_sweep
+
+    sw_ir = run_ir_sweep(
+        net,
+        nstep=40,
+        param_grid={"ctx.w": [0.45, 0.60, 0.85]},
+        monitors=[monitors.TemporalAverage(period=2.0)],
+        retain_traces=True,
+    )
+    sc_fused = prob_fused.score_sweep(sw_ir, param_grid={"ctx.w": [0.45, 0.60, 0.85]}, top_k=2)
+    sc_ref = prob_ref.score_sweep(sw_ir, param_grid={"ctx.w": [0.45, 0.60, 0.85]}, top_k=2)
+    np.testing.assert_allclose(sc_fused["data_losses"], sc_ref["data_losses"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sc_fused["losses"], sc_ref["losses"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(sc_fused["ranking"], sc_ref["ranking"])
+    assert sc_fused["best_index"] == sc_ref["best_index"]
