@@ -48,7 +48,9 @@ import numpy as np
 from tvb.simulator.backend.cpp import dfungen
 try:
     from tvb.simulator.backend.cpp._cpp import balloon_windkessel_nominal_params, ir
+    _HAS_CPP_IR = True
 except ImportError:
+    _HAS_CPP_IR = False
     class _MissingIr:
         def __getattr__(self, name: str):
             raise RuntimeError(
@@ -123,13 +125,21 @@ _MODEL_DERIVED_PARAM_SLOTS = {
 }
 
 # Exact slot mapping for all 17 tvb.datatypes.equations classes derived from C++ IR.
-_EQUATION_PARAM_TABLE = {
-    eq.name: (eq.name, tuple(eq.param_names), tuple(eq.param_defaults))
-    for eq in ir.list_equations()
-}
+_EQUATION_PARAM_TABLE = (
+    {
+        eq.name: (eq.name, tuple(eq.param_names), tuple(eq.param_defaults))
+        for eq in ir.list_equations()
+    }
+    if _HAS_CPP_IR
+    else {}
+)
 
 # Nominal Balloon-Windkessel parameter attributes derived from C++ defaults.
-_BW_PARAM_DEFAULTS = tuple(balloon_windkessel_nominal_params().items())
+_BW_PARAM_DEFAULTS = (
+    tuple(balloon_windkessel_nominal_params().items())
+    if _HAS_CPP_IR
+    else ()
+)
 
 _CLASSIC_STOCK_MONITOR_KIND_NAMES = (
     "TemporalAverage",
@@ -5348,8 +5358,10 @@ def _normalize_sweep_feature_dict(
     return out
 
 
-_ONLINE_FEATURE_SPECS = tuple(
-    sp for sp in ir.list_features() if sp.supports_online
+_ONLINE_FEATURE_SPECS = (
+    tuple(sp for sp in ir.list_features() if sp.supports_online)
+    if _HAS_CPP_IR
+    else ()
 )
 _FS_DEPENDENT_FEATURES = frozenset(
     sp.canonical_name for sp in _ONLINE_FEATURE_SPECS if sp.scales_with_fs
