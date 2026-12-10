@@ -1,0 +1,154 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Feature shader 17 (SweepShaderId::FeatSpectralReduce):
+// Computes Tier-2b spectral outputs (`feat_code 21..24`):
+//   21: psd_raw (`(row, e, k)`)
+//   22: spectrum_stats (`[fmean, fpeak, total]` per `(row, e)`)
+//   23: spectrum_auc (`sum(psd)` over `f in [lo, hi]` or all bins)
+//   24: spectrum_moments (`M[0]=total, M[k]=sum(f^k * psd)/total` for `k=1..order`, NO k!)
+layout(local_size_x = 64) in;
+
+void main() {
+  uint slot = pc.idx0;
+  uint B_batch = ubo.dims.x;
+  uint n_series = fs_desc(slot, 1u);
+  uint n_emit = fs_desc(slot, 2u);
+  uint n_freq = fs_desc(slot, 10u);
+  uint wdesc = fs_desc(slot, 15u);
+  uint psd_base = fs_desc(slot, 19u);
+  uint ent_base = fs_desc(slot, 20u);
+  uint ent_cnt = fs_desc(slot, 21u);
+  if (n_series == 0u || ent_cnt == 0u) return;
+
+  fp64 nan_v = fp64_nan();
+  uint M = (wdesc != 0xFFFFFFFFu) ? static_words[wdesc + 0u] : 0u;
+  uint L = (wdesc != 0xFFFFFFFFu) ? static_words[wdesc + 1u] : 0u;
+  bool is_pow2 = (wdesc != 0xFFFFFFFFu) ? (static_words[wdesc + 2u] != 0u) : true;
+  uint freqs_off = (wdesc != 0xFFFFFFFFu)
+                       ? (wdesc + 6u + M * 2u + n_freq * 2u + (L >> 1u) * 4u +
+                          (is_pow2 ? 0u : (M * 4u + L * 4u)))
+                       : 0u;
+
+  bool has_band = (ubo.feat_cfg.w != 0u);
+  fp64 band_lo = f64_bits_to_fp64(uvec2(ubo.band_bits.x, ubo.band_bits.y));
+  fp64 band_hi = f64_bits_to_fp64(uvec2(ubo.band_bits.z, ubo.band_bits.w));
+  uint total_ser = n_series * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint ei = 0u; ei < ent_cnt; ++ei) {
+    uint fc = static_words[ent_base + ei * 4u + 0u];
+    if (fc < 21u || fc > 24u) continue;
+    uint out_off = static_words[ent_base + ei * 4u + 1u];
+    uint param0 = static_words[ent_base + ei * 4u + 2u];
+
+    if (fc == 21u) {  // psd_raw
+      if (n_emit == 0u || n_freq == 0u) continue;
+      uint total_bins = total_ser * n_freq;
+      for (uint tid = gl_GlobalInvocationID.x; tid < total_bins; tid += step_g) {
+        fp64 p = mf_fp64(psd_base + tid * 2u);
+        out_store_fp64(out_off + tid * 2u, p);
+      }
+      continue;
+    }
+
+    for (uint sid = gl_GlobalInvocationID.x; sid < total_ser; sid += step_g) {
+      uint row = sid / n_series;
+      uint e = sid - row * n_series;
+      uint sp_off = psd_base + sid * n_freq * 2u;
+
+      if (n_emit == 0u || n_freq == 0u || wdesc == 0xFFFFFFFFu) {
+        if (fc == 22u) {
+          for (uint c = 0u; c < 3u; ++c) {
+            out_store_fp64(out_off + ((row * 3u + c) * n_series + e) * 2u, nan_v);
+          }
+        } else if (fc == 23u) {
+          out_store_fp64(out_off + (row * n_series + e) * 2u, nan_v);
+        } else {
+          uint nc = param0 + 1u;
+          for (uint c = 0u; c < nc; ++c) {
+            out_store_fp64(out_off + ((row * nc + c) * n_series + e) * 2u, nan_v);
+          }
+        }
+        continue;
+      }
+
+      bool bad = false;
+      for (uint k = 0u; k < n_freq; ++k) {
+        if (!fp64_isfinite(mf_fp64(sp_off + k * 2u))) { bad = true; break; }
+      }
+      if (bad) {
+        if (fc == 22u) {
+          for (uint c = 0u; c < 3u; ++c) {
+            out_store_fp64(out_off + ((row * 3u + c) * n_series + e) * 2u, nan_v);
+          }
+        } else if (fc == 23u) {
+          out_store_fp64(out_off + (row * n_series + e) * 2u, nan_v);
+        } else {
+          uint nc = param0 + 1u;
+          for (uint c = 0u; c < nc; ++c) {
+            out_store_fp64(out_off + ((row * nc + c) * n_series + e) * 2u, nan_v);
+          }
+        }
+        continue;
+      }
+
+      if (fc == 23u) {  // spectrum_auc
+        fp64 sum_p = FP64_ZERO;
+        for (uint k = 0u; k < n_freq; ++k) {
+          fp64 fk = st_fp64(freqs_off + k * 2u);
+          if (!has_band || (fp64_ge(fk, band_lo) && fp64_le(fk, band_hi))) {
+            sum_p = fp64_add(sum_p, mf_fp64(sp_off + k * 2u));
+          }
+        }
+        out_store_fp64(out_off + (row * n_series + e) * 2u, sum_p);
+      } else if (fc == 22u) {  // spectrum_stats: [fmean, fpeak, total]
+        fp64 total_p = FP64_ZERO;
+        fp64 fp_sum = FP64_ZERO;
+        fp64 best_p = mf_fp64(sp_off);
+        fp64 fpeak = st_fp64(freqs_off);
+        for (uint k = 0u; k < n_freq; ++k) {
+          fp64 pk = mf_fp64(sp_off + k * 2u);
+          fp64 fk = st_fp64(freqs_off + k * 2u);
+          total_p = fp64_add(total_p, pk);
+          fp_sum = fp64_fma(fk, pk, fp_sum);
+          if (k > 0u && fp64_gt(pk, best_p)) {
+            best_p = pk;
+            fpeak = fk;
+          }
+        }
+        fp64 fmean = fp64_eq(total_p, FP64_ZERO) ? FP64_ZERO : fp64_div(fp_sum, total_p);
+        out_store_fp64(out_off + ((row * 3u + 0u) * n_series + e) * 2u, fmean);
+        out_store_fp64(out_off + ((row * 3u + 1u) * n_series + e) * 2u, fpeak);
+        out_store_fp64(out_off + ((row * 3u + 2u) * n_series + e) * 2u, total_p);
+      } else {  // 24: spectrum_moments
+        uint ord = param0;
+        uint nc = ord + 1u;
+        fp64 total_p = FP64_ZERO;
+        for (uint k = 0u; k < n_freq; ++k) {
+          total_p = fp64_add(total_p, mf_fp64(sp_off + k * 2u));
+        }
+        out_store_fp64(out_off + ((row * nc + 0u) * n_series + e) * 2u, total_p);
+        bool zero_tot = fp64_eq(total_p, FP64_ZERO);
+        for (uint m = 1u; m <= ord; ++m) {
+          if (zero_tot) {
+            out_store_fp64(out_off + ((row * nc + m) * n_series + e) * 2u, FP64_ZERO);
+            continue;
+          }
+          fp64 m_acc = FP64_ZERO;
+          for (uint k = 0u; k < n_freq; ++k) {
+            fp64 fk = st_fp64(freqs_off + k * 2u);
+            fp64 pk = mf_fp64(sp_off + k * 2u);
+            fp64 fpow = FP64_ONE;
+            for (uint p = 0u; p < m; ++p) fpow = fp64_mul(fpow, fk);
+            m_acc = fp64_fma(fpow, pk, m_acc);
+          }
+          out_store_fp64(out_off + ((row * nc + m) * n_series + e) * 2u,
+                         fp64_div(m_acc, total_p));
+        }
+      }
+    }
+  }
+}

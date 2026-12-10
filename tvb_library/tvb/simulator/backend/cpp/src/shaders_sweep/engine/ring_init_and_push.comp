@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Engine shader 0 (SweepShaderId::RingInitAndPush):
+//   pc.idx0 = subnet index `s`
+//   pc.idx1 = ring write slot `(t_step) & (H_cap - 1u)` when `pc.u0 == 1u`
+//   pc.idx2 = SimArena scratch offset holding pooled hist_cvars when `hist_is_roi != 0`
+//   pc.u0   = 0: broadcast slot 0 / current x (or pooled) across all H_cap ring slots
+//             1: push single slot `pc.idx1` from x (`pc.u1 == 0`) or xi (`pc.u1 == 1`)
+layout(local_size_x = 64) in;
+
+void main() {
+  uint s = pc.idx0;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint hist_n_nodes = sn_desc(s, 5u);
+  uint H_cap = sn_desc(s, 7u);
+  uint n_hc = sn_desc(s, 8u);
+  uint hist_is_roi = sn_desc(s, 9u);
+  if (n_hc == 0u || H_cap == 0u || hist_n_nodes == 0u) return;
+
+  uint st_hcv = sn_desc(s, 32u);
+  uint x_base = (pc.u0 == 1u && pc.u1 == 1u) ? sn_desc(s, 46u) : sn_desc(s, 45u);
+  uint ring_base = sn_desc(s, 59u);
+  uint nm_hist = hist_n_nodes * n_modes;
+  uint nm_node = n_nodes * n_modes;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (pc.u0 == 0u) {
+    uint total = n_hc * H_cap * nm_hist * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint rem = tid / B_batch;
+      uint hnm = rem % nm_hist;
+      uint rem2 = rem / nm_hist;
+      uint slot = rem2 % H_cap;
+      uint hc = rem2 / H_cap;
+      float val;
+      if (hist_is_roi != 0u) {
+        val = sim_f32(pc.idx2 + (hc * nm_hist + hnm) * B_stride + row);
+      } else {
+        uint sv = static_words[st_hcv + hc];
+        val = sim_f32(x_base + (sv * nm_node + hnm) * B_stride + row);
+      }
+      uint dst = ring_base + (((hc * H_cap + slot) * nm_hist) + hnm) * B_stride + row;
+      sim_store_f32(dst, val);
+    }
+  } else {
+    uint slot = pc.idx1;
+    uint total = n_hc * nm_hist * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint rem = tid / B_batch;
+      uint hnm = rem % nm_hist;
+      uint hc = rem / nm_hist;
+      float val;
+      if (hist_is_roi != 0u) {
+        val = sim_f32(pc.idx2 + (hc * nm_hist + hnm) * B_stride + row);
+      } else {
+        uint sv = static_words[st_hcv + hc];
+        val = sim_f32(x_base + (sv * nm_node + hnm) * B_stride + row);
+      }
+      uint dst = ring_base + (((hc * H_cap + slot) * nm_hist) + hnm) * B_stride + row;
+      sim_store_f32(dst, val);
+    }
+  }
+}

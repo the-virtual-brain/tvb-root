@@ -1,0 +1,118 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Auto-generated Vulkan GLSL kernel for model_id 120: ReducedSetFitzHughNagumo (precision=float)
+layout(local_size_x = 64) in;
+
+const float Aik_lit[9] = float[9](0.33281657099723816, 0.18525241315364838, 0.33281657099723816, 0.5984538197517395, 0.333111435174942, 0.5984538197517395, 0.33281657099723816, 0.18525241315364838, 0.33281657099723816);
+const float Bik_lit[9] = float[9](0.33281657099723816, 0.5984538197517395, 0.33281657099723816, 0.18525241315364838, 0.333111435174942, 0.18525241315364838, 0.33281657099723816, 0.5984538197517395, 0.33281657099723816);
+const float Cik_lit[9] = float[9](0.33281657099723816, 0.18525241315364838, 0.33281657099723816, 0.5984538197517395, 0.333111435174942, 0.5984538197517395, 0.33281657099723816, 0.18525241315364838, 0.33281657099723816);
+const float IE_i_lit[3] = float[3](-0.628052294254303, 6.938893903907228e-18, 0.628052294254303);
+const float II_i_lit[3] = float[3](-0.628052294254303, 6.938893903907228e-18, 0.628052294254303);
+const float e_i_lit[3] = float[3](1.0283128023147583, 3.3190009593963623, 1.0283128023147583);
+const float f_i_lit[3] = float[3](1.0283128023147583, 3.3190009593963623, 1.0283128023147583);
+const float m_i_lit[3] = float[3](0.44376176595687866, 0.24700674414634705, 0.44376176595687866);
+const float n_i_lit[3] = float[3](0.44376176595687866, 0.24700674414634705, 0.44376176595687866);
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+  uint derived_sz = sn_desc(s, 13u);
+  uint derived_base = sn_desc(s, 56u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+  uint dm_mat_sz = n_modes * n_modes;
+  uint dm_vec_sz = n_modes;
+  uint off_Aik = 0u;
+  uint off_Bik = off_Aik + dm_mat_sz;
+  uint off_Cik = off_Bik + dm_mat_sz;
+  uint off_IE_i = off_Cik + dm_mat_sz;
+  uint off_II_i = off_IE_i + dm_vec_sz;
+  uint off_e_i = off_II_i + dm_vec_sz;
+  uint off_f_i = off_e_i + dm_vec_sz;
+  uint off_m_i = off_f_i + dm_vec_sz;
+  uint off_n_i = off_m_i + dm_vec_sz;
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint mode = nm - node * n_modes;
+    uint nb0 = node * n_modes * B_stride + row;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    const float v_pi = TVB_PI_F;
+    float v_lc_0 = (has_lc != 0u && n_lc > 0u) ? sim_f32(lc_base + 0u * stride_sv + nb) : 0.0;
+    float v_tau = sim_f32(pk + 0u * B_stride);
+    float v_a = sim_f32(pk + 1u * B_stride);
+    float v_b = sim_f32(pk + 2u * B_stride);
+    float v_K11 = sim_f32(pk + 3u * B_stride);
+    float v_K12 = sim_f32(pk + 4u * B_stride);
+    float v_K21 = sim_f32(pk + 5u * B_stride);
+    float v_sigma = sim_f32(pk + 6u * B_stride);
+    float v_mu = sim_f32(pk + 7u * B_stride);
+    float v_xi = sim_f32(x_base + 0u * stride_sv + nb);
+    float v_eta = sim_f32(x_base + 1u * stride_sv + nb);
+    float v_alpha = sim_f32(x_base + 2u * stride_sv + nb);
+    float v_beta = sim_f32(x_base + 3u * stride_sv + nb);
+    float v_IE_i_f = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_IE_i + mode) * B_stride + row) : ((n_modes == 3u && mode < 3u) ? IE_i_lit[mode] : 0.0);
+    float v_IE_i = v_IE_i_f;
+    float v_II_i_f = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_II_i + mode) * B_stride + row) : ((n_modes == 3u && mode < 3u) ? II_i_lit[mode] : 0.0);
+    float v_II_i = v_II_i_f;
+    float v_e_i_f = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_e_i + mode) * B_stride + row) : ((n_modes == 3u && mode < 3u) ? e_i_lit[mode] : 0.0);
+    float v_e_i = v_e_i_f;
+    float v_f_i_f = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_f_i + mode) * B_stride + row) : ((n_modes == 3u && mode < 3u) ? f_i_lit[mode] : 0.0);
+    float v_f_i = v_f_i_f;
+    float v_m_i_f = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_m_i + mode) * B_stride + row) : ((n_modes == 3u && mode < 3u) ? m_i_lit[mode] : 0.0);
+    float v_m_i = v_m_i_f;
+    float v_n_i_f = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_n_i + mode) * B_stride + row) : ((n_modes == 3u && mode < 3u) ? n_i_lit[mode] : 0.0);
+    float v_n_i = v_n_i_f;
+    float v_c_xi_sum = 0.0;
+    for (uint jj = 0u; jj < n_modes; ++jj) {
+      v_c_xi_sum += sim_f32(c_base + 0u * stride_sv + nb0 + jj * B_stride);
+    }
+    float v_c_xi = v_c_xi_sum;
+    v_c_xi = (v_c_xi + (v_lc_0));
+    float v_c_alpha_sum = 0.0;
+    for (uint jj = 0u; jj < n_modes; ++jj) {
+      v_c_alpha_sum += sim_f32(c_base + 1u * stride_sv + nb0 + jj * B_stride);
+    }
+    float v_c_alpha = v_c_alpha_sum;
+    float v_Axi_sum = 0.0;
+    for (uint jj = 0u; jj < n_modes; ++jj) {
+      float _mval = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_Aik + jj * n_modes + mode) * B_stride + row) : ((n_modes == 3u && jj < 3u && mode < 3u) ? Aik_lit[jj * 3u + mode] : 0.0);
+      v_Axi_sum += _mval * sim_f32(x_base + 0u * stride_sv + nb0 + jj * B_stride);
+    }
+    float v_Axi = v_Axi_sum;
+    float v_Balpha_sum = 0.0;
+    for (uint jj = 0u; jj < n_modes; ++jj) {
+      float _mval = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_Bik + jj * n_modes + mode) * B_stride + row) : ((n_modes == 3u && jj < 3u && mode < 3u) ? Bik_lit[jj * 3u + mode] : 0.0);
+      v_Balpha_sum += _mval * sim_f32(x_base + 2u * stride_sv + nb0 + jj * B_stride);
+    }
+    float v_Balpha = v_Balpha_sum;
+    float v_Cxi_sum = 0.0;
+    for (uint jj = 0u; jj < n_modes; ++jj) {
+      float _mval = (derived_base != 0xFFFFFFFFu) ? sim_f32(derived_base + (off_Cik + jj * n_modes + mode) * B_stride + row) : ((n_modes == 3u && jj < 3u && mode < 3u) ? Cik_lit[jj * 3u + mode] : 0.0);
+      v_Cxi_sum += _mval * sim_f32(x_base + 0u * stride_sv + nb0 + jj * B_stride);
+    }
+    float v_Cxi = v_Cxi_sum;
+    sim_store_f32(dx_base + 0u * stride_sv + nb, ((((((((v_tau) * (((((v_xi) - (((((v_e_i) * (tvb_cb_f(v_xi)))) / (3.0))))) - (v_eta))))) + (((v_K11) * (((v_Axi) - (v_xi))))))) - (((v_K12) * (((v_Balpha) - (v_xi))))))) + (((v_tau) * (((v_IE_i) + (v_c_xi)))))));
+    sim_store_f32(dx_base + 1u * stride_sv + nb, ((((1.0) / (v_tau))) * (((((v_xi) - (((v_b) * (v_eta))))) + (v_m_i)))));
+    sim_store_f32(dx_base + 2u * stride_sv + nb, ((((((v_tau) * (((((v_alpha) - (((((v_f_i) * (tvb_cb_f(v_alpha)))) / (3.0))))) - (v_beta))))) + (((v_K21) * (((v_Cxi) - (v_alpha))))))) + (((v_tau) * (((v_II_i) + (v_c_xi)))))));
+    sim_store_f32(dx_base + 3u * stride_sv + nb, ((((1.0) / (v_tau))) * (((((v_alpha) - (((v_b) * (v_beta))))) + (v_n_i)))));
+  }
+}

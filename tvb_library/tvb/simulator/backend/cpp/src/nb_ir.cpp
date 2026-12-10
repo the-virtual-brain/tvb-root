@@ -3267,7 +3267,8 @@ void bind_ir_module(nb::module_ &parent) {
              int feature_monitor_idx, nb::object overrides,
              nb::object initial_states, size_t worker_scratch_budget_bytes,
              nb::object feature_monitor_indices, nb::object row_seeds,
-             nb::object has_seed) {
+             nb::object has_seed, nb::object device, bool device_explicit,
+             int64_t feature_t_start, int64_t feature_t_end) {
             SweepConfig tmp;
             tmp.n_sweep = n_sweep;
             tmp.width = width;
@@ -3292,6 +3293,15 @@ void bind_ir_module(nb::module_ &parent) {
             tmp.overrides = to_obj_vec<SweepOverrideSpec>(overrides);
             tmp.initial_states = to_float_vec_list(initial_states);
             tmp.worker_scratch_budget_bytes = worker_scratch_budget_bytes;
+            if (!device.is_none()) {
+              tmp.device = nb::cast<std::string>(device);
+              tmp.device_explicit = true;
+            }
+            if (device_explicit) {
+              tmp.device_explicit = true;
+            }
+            tmp.feature_t_start = feature_t_start;
+            tmp.feature_t_end = feature_t_end;
             new (self) SweepConfig(std::move(tmp));
           },
           nb::arg("n_sweep") = 1, nb::arg("width") = 8,
@@ -3304,7 +3314,9 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("worker_scratch_budget_bytes") =
               size_t{64ull * 1024ull * 1024ull},
           nb::arg("feature_monitor_indices") = nb::none(),
-          nb::arg("row_seeds") = nb::none(), nb::arg("has_seed") = nb::none())
+          nb::arg("row_seeds") = nb::none(), nb::arg("has_seed") = nb::none(),
+          nb::arg("device") = nb::none(), nb::arg("device_explicit") = false,
+          nb::arg("feature_t_start") = 0, nb::arg("feature_t_end") = -1)
       .def_rw("n_sweep", &SweepConfig::n_sweep)
       .def_rw("width", &SweepConfig::width)
       .def_rw("n_threads", &SweepConfig::n_threads)
@@ -3347,7 +3359,72 @@ void bind_ir_module(nb::module_ &parent) {
             cfg.initial_states = to_float_vec_list(v);
           })
       .def_rw("worker_scratch_budget_bytes",
-              &SweepConfig::worker_scratch_budget_bytes);
+              &SweepConfig::worker_scratch_budget_bytes)
+      .def_prop_rw(
+          "device", [](const SweepConfig &cfg) -> nb::object {
+            if (cfg.device.empty()) return nb::none();
+            return nb::str(cfg.device.c_str());
+          },
+          [](SweepConfig &cfg, nb::handle v) {
+            if (v.is_none()) {
+              cfg.device.clear();
+              cfg.device_explicit = false;
+            } else {
+              cfg.device = nb::cast<std::string>(v);
+              cfg.device_explicit = true;
+            }
+          })
+      .def_rw("device_explicit", &SweepConfig::device_explicit)
+      .def_rw("feature_t_start", &SweepConfig::feature_t_start)
+      .def_rw("feature_t_end", &SweepConfig::feature_t_end);
+
+  nb::enum_<SweepDeviceKind>(m, "SweepDeviceKind")
+      .value("CpuOpenMP", SweepDeviceKind::CpuOpenMP)
+      .value("Vulkan", SweepDeviceKind::Vulkan)
+      .value("Metal", SweepDeviceKind::Metal);
+
+  nb::class_<SweepDeviceInfo>(m, "SweepDeviceInfo")
+      .def_ro("id", &SweepDeviceInfo::id)
+      .def_ro("kind", &SweepDeviceInfo::kind)
+      .def_ro("device_index", &SweepDeviceInfo::device_index)
+      .def_ro("name", &SweepDeviceInfo::name)
+      .def_ro("is_hardware_gpu", &SweepDeviceInfo::is_hardware_gpu)
+      .def_ro("is_software_rasterizer", &SweepDeviceInfo::is_software_rasterizer)
+      .def_ro("supports_fp64", &SweepDeviceInfo::supports_fp64)
+      .def_ro("device_local_bytes", &SweepDeviceInfo::device_local_bytes)
+      .def_ro("max_storage_buffer_range",
+              &SweepDeviceInfo::max_storage_buffer_range)
+      .def_ro("max_memory_alloc_size", &SweepDeviceInfo::max_memory_alloc_size)
+      .def_ro("max_shared_memory_bytes",
+              &SweepDeviceInfo::max_shared_memory_bytes)
+      .def_prop_ro("max_workgroup_count",
+                   [](const SweepDeviceInfo &d) {
+                     return nb::make_tuple(d.max_workgroup_count[0],
+                                           d.max_workgroup_count[1],
+                                           d.max_workgroup_count[2]);
+                   })
+      .def_ro("subgroup_size", &SweepDeviceInfo::subgroup_size);
+
+  m.def("available_devices", &available_sweep_devices);
+  m.def("available_sweep_devices", &available_sweep_devices);
+  m.def("has_vulkan", &has_vulkan_device);
+  m.def("has_vulkan_device", &has_vulkan_device);
+  m.def("has_hardware_gpu", &has_hardware_gpu_device);
+  m.def("has_hardware_gpu_device", &has_hardware_gpu_device);
+  m.def("has_metal", &has_metal_device);
+  m.def("has_metal_device", &has_metal_device);
+
+  nb::object gpu_warn_cls;
+  {
+    PyObject *raw_warn = PyErr_NewException(
+        "tvb.simulator.backend.cpp._cpp.ir.TvbGpuAvailableWarning",
+        PyExc_UserWarning, nullptr);
+    if (raw_warn == nullptr) {
+      throw nb::python_error();
+    }
+    gpu_warn_cls = nb::steal(raw_warn);
+    m.attr("TvbGpuAvailableWarning") = gpu_warn_cls;
+  }
 
   auto features_vec_to_py_dict =
       [](const std::vector<SweepFeatureOutput> &fvec) -> nb::dict {
@@ -3389,6 +3466,12 @@ void bind_ir_module(nb::module_ &parent) {
       .def_ro("n_sweep", &SweepResult::n_sweep)
       .def_ro("n_completed", &SweepResult::n_completed)
       .def_ro("width", &SweepResult::width)
+      .def_ro("device_used", &SweepResult::device_used)
+      .def_ro("device_name", &SweepResult::device_name)
+      .def_ro("gpu_batch_size", &SweepResult::gpu_batch_size)
+      .def_ro("warn_gpu_available", &SweepResult::warn_gpu_available)
+      .def_ro("gpu_ds64", &SweepResult::gpu_ds64)
+      .def_ro("available_gpu_name", &SweepResult::available_gpu_name)
       .def_prop_ro(
           "monitor_outputs",
           [](const SweepResult &r) {
@@ -3500,12 +3583,37 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("data"));
 
   nb::class_<SweepRunner>(m, "SweepRunner")
-      .def(nb::init<std::shared_ptr<const CompiledNetwork>,
-                    std::shared_ptr<const MonitorPlan>, SweepConfig>(),
-           nb::arg("net"), nb::arg("plan") = nb::none(),
-           nb::arg("config") = SweepConfig{})
+      .def(
+          "__init__",
+          [gpu_warn_cls](SweepRunner *self,
+                         std::shared_ptr<const CompiledNetwork> net,
+                         std::shared_ptr<const MonitorPlan> plan,
+                         SweepConfig cfg) {
+            new (self)
+                SweepRunner(std::move(net), std::move(plan), std::move(cfg));
+            if (self->should_warn_gpu_available()) {
+              PyObject *warn_cls = gpu_warn_cls.is_valid()
+                                       ? gpu_warn_cls.ptr()
+                                       : PyExc_UserWarning;
+              const std::string msg =
+                  "Parameter sweep running on CPU ('cpu-openmp') by default, "
+                  "while hardware GPU '" +
+                  self->available_gpu_name() +
+                  "' is available via Vulkan. Pass device='vulkan' or "
+                  "device='auto' (or set TVB_SWEEP_DEVICE=auto) to run on "
+                  "GPU, or device='cpu' to silence this warning.";
+              if (PyErr_WarnEx(warn_cls, msg.c_str(), 2) < 0) {
+                self->~SweepRunner();
+                throw nb::python_error();
+              }
+            }
+          },
+          nb::arg("net"), nb::arg("plan") = nb::none(),
+          nb::arg("config") = SweepConfig{})
       .def_prop_ro("config_hash", &SweepRunner::config_hash)
       .def_prop_ro("sweep_experiment_hash", &SweepRunner::sweep_experiment_hash)
+      .def_prop_ro("device_used", &SweepRunner::device_used)
+      .def_prop_ro("device_name", &SweepRunner::device_name)
       .def(
           "run",
           [](SweepRunner &self) -> SweepResult {

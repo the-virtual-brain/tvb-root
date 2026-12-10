@@ -1,0 +1,165 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Handwritten Vulkan model_id 10: ZerlautAdaptationFirstOrder (fp64)
+layout(local_size_x = 64) in;
+
+fp64 z1_fluct_muV(
+    fp64 gL, fp64 Cm, fp64 Qe, fp64 te, fp64 Ee, fp64 Qi, fp64 ti, fp64 Ei,
+    fp64 Nt, fp64 pce, fp64 pci, fp64 g, fp64 Ke, fp64 Ki,
+    fp64 Fe, fp64 Fi, fp64 Fe_ext, fp64 Fi_ext, fp64 wad, fp64 E_L,
+    out fp64 muV, out fp64 sigV, out fp64 tV) {
+  fp64 eps = FP64_CONST(1.0e-6LF, 1.0e-6, 0.0);
+  fp64 fe = fp64_add(fp64_mul(fp64_mul(fp64_add(Fe, eps), fp64_sub(FP64_ONE, g)),
+                              fp64_mul(pce, Nt)),
+                     fp64_mul(Fe_ext, Ke));
+  fp64 fi = fp64_add(fp64_mul(fp64_mul(fp64_add(Fi, eps), g),
+                              fp64_mul(pci, Nt)),
+                     fp64_mul(Fi_ext, Ki));
+  fp64 muGe = fp64_mul(Qe, fp64_mul(te, fe));
+  fp64 muGi = fp64_mul(Qi, fp64_mul(ti, fi));
+  fp64 muG = fp64_add(gL, fp64_add(muGe, muGi));
+  fp64 Tm = fp64_div(Cm, muG);
+  muV = fp64_div(fp64_sub(fp64_add(fp64_mul(muGe, Ee),
+                                   fp64_add(fp64_mul(muGi, Ei), fp64_mul(gL, E_L))),
+                          wad),
+                 muG);
+  fp64 Ue = fp64_mul(fp64_div(Qe, muG), fp64_sub(Ee, muV));
+  fp64 Ui = fp64_mul(fp64_div(Qi, muG), fp64_sub(Ei, muV));
+  fp64 ue_te2 = fp64_sq(fp64_mul(Ue, te));
+  fp64 ui_ti2 = fp64_sq(fp64_mul(Ui, ti));
+  fp64 den_e = fp64_add(te, Tm);
+  fp64 den_i = fp64_add(ti, Tm);
+  sigV = fp64_sqrt(fp64_add(fp64_div(fp64_mul(fe, ue_te2), fp64_mul(FP64_TWO, den_e)),
+                            fp64_div(fp64_mul(fi, ui_ti2), fp64_mul(FP64_TWO, den_i))));
+  fp64 tvn = fp64_add(fp64_mul(fe, ue_te2), fp64_mul(fi, ui_ti2));
+  fp64 tvd = fp64_add(fp64_div(fp64_mul(fe, ue_te2), den_e),
+                      fp64_div(fp64_mul(fi, ui_ti2), den_i));
+  tV = fp64_ne(tvd, FP64_ZERO) ? fp64_div(tvn, tvd) : FP64_ONE;
+  return muV;
+}
+
+fp64 z1_TF(
+    fp64 gL, fp64 Cm, fp64 Qe, fp64 te, fp64 Ee, fp64 Qi, fp64 ti, fp64 Ei,
+    fp64 Nt, fp64 pce, fp64 pci, fp64 g, fp64 Ke, fp64 Ki,
+    fp64 Fe, fp64 Fi, fp64 Fe_ext, fp64 Fi_ext, fp64 wad, fp64 E_L,
+    fp64 P[10]) {
+  fp64 muV, sigV, tV;
+  z1_fluct_muV(gL, Cm, Qe, te, Ee, Qi, ti, Ei, Nt, pce, pci, g, Ke, Ki,
+               Fe, Fi, Fe_ext, Fi_ext, wad, E_L, muV, sigV, tV);
+  fp64 TvN = fp64_div(fp64_mul(tV, gL), Cm);
+  fp64 V = fp64_div(fp64_add(muV, FP64_CONST(60.0LF, 60.0, 0.0)), FP64_CONST(10.0LF, 10.0, 0.0));
+  fp64 S = fp64_div(fp64_sub(sigV, FP64_CONST(4.0LF, 4.0, 0.0)), FP64_CONST(6.0LF, 6.0, 0.0));
+  fp64 T = fp64_sub(TvN, FP64_HALF);
+  fp64 Vth_v = fp64_add(P[0], fp64_add(fp64_mul(P[1], V), fp64_add(fp64_mul(P[2], S), fp64_mul(P[3], T))));
+  Vth_v = fp64_add(Vth_v, fp64_add(fp64_mul(P[4], fp64_sq(V)), fp64_add(fp64_mul(P[5], fp64_sq(S)), fp64_mul(P[6], fp64_sq(T)))));
+  Vth_v = fp64_add(Vth_v, fp64_add(fp64_mul(P[7], fp64_mul(V, S)), fp64_add(fp64_mul(P[8], fp64_mul(V, T)), fp64_mul(P[9], fp64_mul(S, T)))));
+  fp64 Vth = fp64_mul(Vth_v, FP64_CONST(1000.0LF, 1000.0, 0.0));
+  fp64 arg = fp64_div(fp64_sub(Vth, muV), fp64_mul(FP64_SQRT2, sigV));
+  return fp64_div(fp64_erfc(arg), fp64_mul(FP64_TWO, tV));
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+
+    fp64 gL   = fp64_from_float(sim_f32(pk + 0u * B_stride));
+    fp64 ELe  = fp64_from_float(sim_f32(pk + 1u * B_stride));
+    fp64 ELi  = fp64_from_float(sim_f32(pk + 2u * B_stride));
+    fp64 Cm   = fp64_from_float(sim_f32(pk + 3u * B_stride));
+    fp64 be   = fp64_from_float(sim_f32(pk + 4u * B_stride));
+    fp64 ae   = fp64_from_float(sim_f32(pk + 5u * B_stride));
+    fp64 bi   = fp64_from_float(sim_f32(pk + 6u * B_stride));
+    fp64 ai   = fp64_from_float(sim_f32(pk + 7u * B_stride));
+    fp64 tw_e = fp64_from_float(sim_f32(pk + 8u * B_stride));
+    fp64 tw_i = fp64_from_float(sim_f32(pk + 9u * B_stride));
+    fp64 eE   = fp64_from_float(sim_f32(pk + 10u * B_stride));
+    fp64 eI   = fp64_from_float(sim_f32(pk + 11u * B_stride));
+    fp64 Qe   = fp64_from_float(sim_f32(pk + 12u * B_stride));
+    fp64 Qi   = fp64_from_float(sim_f32(pk + 13u * B_stride));
+    fp64 te   = fp64_from_float(sim_f32(pk + 14u * B_stride));
+    fp64 ti   = fp64_from_float(sim_f32(pk + 15u * B_stride));
+    fp64 Nt   = fp64_from_float(sim_f32(pk + 16u * B_stride));
+    fp64 pce  = fp64_from_float(sim_f32(pk + 17u * B_stride));
+    fp64 pci  = fp64_from_float(sim_f32(pk + 18u * B_stride));
+    fp64 g    = fp64_from_float(sim_f32(pk + 19u * B_stride));
+    fp64 Ke   = fp64_from_float(sim_f32(pk + 20u * B_stride));
+    fp64 Ki   = fp64_from_float(sim_f32(pk + 21u * B_stride));
+    fp64 T    = fp64_from_float(sim_f32(pk + 22u * B_stride));
+    fp64 exex = fp64_from_float(sim_f32(pk + 23u * B_stride));
+    fp64 exin = fp64_from_float(sim_f32(pk + 24u * B_stride));
+    fp64 inex = fp64_from_float(sim_f32(pk + 25u * B_stride));
+    fp64 inin = fp64_from_float(sim_f32(pk + 26u * B_stride));
+    fp64 tou  = fp64_from_float(sim_f32(pk + 27u * B_stride));
+    fp64 wn   = fp64_from_float(sim_f32(pk + 28u * B_stride));
+
+    fp64 Pe[10], Pi[10];
+    for (uint k = 0u; k < 10u; ++k) {
+      Pe[k] = fp64_from_float(sim_f32(pk + (29u + k) * B_stride));
+      Pi[k] = fp64_from_float(sim_f32(pk + (39u + k) * B_stride));
+    }
+
+    fp64 E  = fp64_from_float(sim_f32(x_base + 0u * stride_sv + nb));
+    fp64 I  = fp64_from_float(sim_f32(x_base + 1u * stride_sv + nb));
+    fp64 We = fp64_from_float(sim_f32(x_base + 2u * stride_sv + nb));
+    fp64 Wi = fp64_from_float(sim_f32(x_base + 3u * stride_sv + nb));
+    fp64 ou = fp64_from_float(sim_f32(x_base + 4u * stride_sv + nb));
+
+    fp64 lc_E = (has_lc != 0u && n_lc >= 1u) ? fp64_from_float(sim_f32(lc_base + 0u * stride_sv + nb)) : FP64_ZERO;
+    fp64 lc_I = (has_lc != 0u && n_lc >= 2u) ? fp64_from_float(sim_f32(lc_base + 1u * stride_sv + nb)) : FP64_ZERO;
+    fp64 c0_v = fp64_from_float(sim_f32(c_base + 0u * stride_sv + nb));
+
+    fp64 Fe_ext = fp64_add(fp64_add(c0_v, lc_E), fp64_mul(wn, ou));
+    if (fp64_lt(fp64_mul(Fe_ext, Ke), FP64_ZERO)) Fe_ext = FP64_ZERO;
+    fp64 Fi_ext = lc_I;
+
+    fp64 tf_e = z1_TF(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+                      E, I, fp64_add(Fe_ext, exex), fp64_add(Fi_ext, exin), We, ELe, Pe);
+    fp64 tf_i = z1_TF(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+                      E, I, fp64_add(Fe_ext, inex), fp64_add(Fi_ext, inin), Wi, ELi, Pi);
+
+    fp64 muV_e, muV_i, sig_d, tv_d;
+    z1_fluct_muV(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+                 E, I, fp64_add(Fe_ext, exex), fp64_add(Fi_ext, exin), We, ELe,
+                 muV_e, sig_d, tv_d);
+    z1_fluct_muV(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+                 E, I, fp64_add(Fe_ext, inex), fp64_add(Fi_ext, inin), Wi, ELi,
+                 muV_i, sig_d, tv_d);
+
+    sim_store_f32(dx_base + 0u * stride_sv + nb, fp64_to_float(fp64_div(fp64_sub(tf_e, E), T)));
+    sim_store_f32(dx_base + 1u * stride_sv + nb, fp64_to_float(fp64_div(fp64_sub(tf_i, I), T)));
+    fp64 dWe = fp64_add(fp64_div(fp64_neg(We), tw_e),
+                        fp64_add(fp64_mul(be, E), fp64_div(fp64_mul(ae, fp64_sub(muV_e, ELe)), tw_e)));
+    fp64 dWi = fp64_add(fp64_div(fp64_neg(Wi), tw_i),
+                        fp64_add(fp64_mul(bi, I), fp64_div(fp64_mul(ai, fp64_sub(muV_i, ELi)), tw_i)));
+    sim_store_f32(dx_base + 2u * stride_sv + nb, fp64_to_float(dWe));
+    sim_store_f32(dx_base + 3u * stride_sv + nb, fp64_to_float(dWi));
+    sim_store_f32(dx_base + 4u * stride_sv + nb, fp64_to_float(fp64_div(fp64_neg(ou), tou)));
+  }
+}

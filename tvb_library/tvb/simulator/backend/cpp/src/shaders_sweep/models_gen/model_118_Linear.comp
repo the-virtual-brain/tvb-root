@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Auto-generated Vulkan GLSL kernel for model_id 118: Linear (precision=float)
+layout(local_size_x = 64) in;
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    const float v_pi = TVB_PI_F;
+    float v_lc_0 = (has_lc != 0u && n_lc > 0u) ? sim_f32(lc_base + 0u * stride_sv + nb) : 0.0;
+    float v_gamma = sim_f32(pk + 0u * B_stride);
+    float v_x = sim_f32(x_base + 0u * stride_sv + nb);
+    float v_c = ((sim_f32(c_base + 0u * stride_sv + nb)) + (v_lc_0));
+    sim_store_f32(dx_base + 0u * stride_sv + nb, ((((v_gamma) * (v_x))) + (v_c)));
+  }
+}

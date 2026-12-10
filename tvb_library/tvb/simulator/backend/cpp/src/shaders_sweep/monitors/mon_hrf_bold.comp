@@ -1,0 +1,134 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_monitor_common.glsl"
+
+// Monitor shader 10 (SweepShaderId::MonHrfBold):
+// Bold (11) and BoldRegionROI (12):
+//   mf_state_off layout:
+//     [0 .. ii * src_elems * B_stride * 2u)       : interim_stock (fp64)
+//     [+  .. (+ S * src_elems * B_stride * 2u))  : hrf_stock (fp64)
+//     (if BoldRegionROI & emit: writes tmp vertex BOLD right before ROI pass, OR
+//      pc.u2 == 2u ROI-reduces tmp vertex BOLD, OR BoldRegionROI splits across two dispatches cleanly!)
+//   Dispatch sequence per Bold step (monitor clock tick `m_step >= 1`):
+//     1) pc.u0 == 0: write current sample to `interim_stock[slot_i]`;
+//                    if `(pc.u1 & 1u) != 0` push `mean(interim_stock)` -> `hrf_stock[srow]` (`pc.idx2 = srow`).
+//     2) if `(pc.u1 & 2u) != 0`:
+//        - Bold (kind==11): pc.u0 == 1 emits directly (`pc.idx1 = emit_idx`, `pc.idx2 = r`).
+//        - BoldRegionROI (kind==12):
+//          pc.u0 == 2 writes vertex convolved BOLD to `interim_stock` scratch slot 0?
+//          NO! Remember `interim_stock` is ZEROED / finished when emitting, OR use dedicated `roi_tmp_off` right after `hrf_stock` (`+ src_elems * B_stride * 2u`)!
+//          Using dedicated `vert_bold_tmp` at end of `mf_off`:
+//          pc.u0 == 2 computes vertex BOLD -> `vert_bold_tmp`;
+//          pc.u0 == 3 averages `vert_bold_tmp` over ROI (`roi_csr_off`) -> `mon_emit_elem`!
+layout(local_size_x = 64) in;
+
+void main() {
+  uint mi = pc.idx0;
+  uint emit_idx = pc.idx1;
+  uint srow_or_r = pc.idx2;
+  uint op = pc.u0;
+  uint flags = pc.u1;
+  uint slot_i = pc.u2;
+
+  uint kind = mn_desc(mi, 0u);
+  uint istep = mn_desc(mi, 2u);
+  uint n_voi = mn_desc(mi, 6u);
+  uint n_space = mn_desc(mi, 7u);
+  uint src_nodes = mn_desc(mi, 8u);
+  uint n_out_m = mn_desc(mi, 9u);
+  uint ii = mn_desc(mi, 13u);
+  uint S = mn_desc(mi, 14u);
+  bool first_ord = (mn_desc(mi, 15u) != 0u);
+  fp64 k1_v0 = f64_bits_to_fp64(uvec2(mn_desc(mi, 28u), mn_desc(mi, 29u)));
+  uint hrf_kern_off = mn_desc(mi, 41u);
+  uint mf_off = mn_desc(mi, 42u);
+  uint roi_aux_off = mn_desc(mi, 46u);
+
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint src_elems = n_voi * src_nodes * n_out_m;
+  uint out_elems = n_voi * n_space * n_out_m;
+  uint int_off = mf_off;
+  uint hrf_off = int_off + ii * src_elems * B_stride * 2u;
+  uint vtmp_off = hrf_off + S * src_elems * B_stride * 2u;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (op == 0u) {
+    uint total = src_elems * B_batch;
+    fp64 inv_ii = fp64_div(FP64_ONE, fp64_from_int(int(ii)));
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint e = tid / B_batch;
+      uint m_out = e % n_out_m;
+      uint rem = e / n_out_m;
+      uint node = rem % src_nodes;
+      uint v = rem / src_nodes;
+      float s_val = mon_read_src_node_mode(mi, v, node, m_out, row, B_stride);
+      mf_store_fp64(int_off + ((slot_i * src_elems + e) * B_stride + row) * 2u,
+                    fp64_from_float(s_val));
+      if ((flags & 1u) != 0u) {
+        fp64 acc = FP64_ZERO;
+        for (uint q = 0u; q < ii; ++q) {
+          acc = fp64_add(acc, mf_fp64(int_off + ((q * src_elems + e) * B_stride + row) * 2u));
+        }
+        mf_store_fp64(hrf_off + ((srow_or_r * src_elems + e) * B_stride + row) * 2u,
+                      fp64_mul(acc, inv_ii));
+      }
+    }
+    return;
+  }
+
+  if (op == 1u || op == 2u) {
+    uint total = src_elems * B_batch;
+    uint r_mod = (S > 0u) ? (srow_or_r % S) : 0u;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint e = tid / B_batch;
+      fp64 acc = FP64_ZERO;
+      for (uint q = 0u; q < S; ++q) {
+        uint hk = (q + S - r_mod) % S;
+        fp64 kw = st_fp64(hrf_kern_off + hk * 2u);
+        fp64 xv = mf_fp64(hrf_off + ((q * src_elems + e) * B_stride + row) * 2u);
+        acc = fp64_fma(kw, xv, acc);
+      }
+      if (first_ord) {
+        acc = fp64_mul(fp64_sub(acc, FP64_ONE), k1_v0);
+      }
+      if (op == 1u) {
+        mon_emit_elem(mi, emit_idx, e, out_elems, row, B_stride, fp64_to_float(acc));
+      } else {
+        mf_store_fp64(vtmp_off + (e * B_stride + row) * 2u, acc);
+      }
+    }
+    return;
+  }
+
+  // op == 3u: BoldRegionROI ROI reduction
+  // roi_aux_off: [0..src_nodes-1]: roi_mapping, [+..+2*n_space]: inv_roi_counts(fp64),
+  //              [+..+n_space+1]: roi_ptr, [+..+src_nodes]: roi_vert
+  uint inv_off = roi_aux_off + src_nodes;
+  uint ptr_off = inv_off + n_space * 2u;
+  uint vert_off = ptr_off + (n_space + 1u);
+  uint total = out_elems * B_batch;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint e = tid / B_batch;
+    uint m_out = e % n_out_m;
+    uint rem = e / n_out_m;
+    uint roi = rem % n_space;
+    uint v = rem / n_space;
+    uint eb = static_words[ptr_off + roi];
+    uint ee = static_words[ptr_off + roi + 1u];
+    fp64 acc = FP64_ZERO;
+    for (uint q = eb; q < ee; ++q) {
+      uint node = static_words[vert_off + q];
+      uint ve = (v * src_nodes + node) * n_out_m + m_out;
+      acc = fp64_add(acc, mf_fp64(vtmp_off + (ve * B_stride + row) * 2u));
+    }
+    fp64 inv_cnt = st_fp64(inv_off + roi * 2u);
+    mon_emit_elem(mi, emit_idx, e, out_elems, row, B_stride,
+                  fp64_to_float(fp64_mul(acc, inv_cnt)));
+  }
+}

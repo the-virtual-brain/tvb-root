@@ -2947,6 +2947,7 @@ class CompiledCppSim:
             cfg.retain_traces = True
             cfg.overrides = []
             cfg.initial_states = sweep_ics
+            cfg.device = "cpu"
 
             if noise_seeds is not None:
                 cfg.row_seeds = [
@@ -4237,6 +4238,7 @@ class CppBackend:
         retain_traces: bool,
         n_sweep: Optional[int] = None,
         feature_params: Optional[dict] = None,
+        device: Optional[str] = None,
     ) -> "SweepResult":
         """Execute ``sweep(...)`` via Layer 4 ``ir_adapters.run_ir_sweep_result``."""
         from . import ir_adapters as _ir_adapters
@@ -4427,10 +4429,12 @@ class CppBackend:
             n_sweep=n_sweep,
             flush_partial_tail=True,
             prefer_raw_feature_monitor=(monitor in ("raw", "subsample")),
+            device=device,
         )
 
-        eff_workers_label = eff_threads if eff_threads > 0 else _default_workers()
-        res.backend = f"cpp-simd(width={int(width)},workers={eff_workers_label})"
+        if not str(getattr(res, "backend", "")).startswith("cpp-vulkan"):
+            eff_workers_label = eff_threads if eff_threads > 0 else _default_workers()
+            res.backend = f"cpp-simd(width={int(width)},workers={eff_workers_label})"
 
         if call_feats:
             from . import features as _feat_mod
@@ -4505,6 +4509,7 @@ class CppBackend:
         n_steps: Optional[int] = None,
         simulation_length: Optional[float] = None,
         feature_params: Optional[dict] = None,
+        device: Optional[str] = None,
     ) -> "SweepResult":
         """Run a parameter sweep as multithreaded SIMD batches.
 
@@ -4675,6 +4680,7 @@ class CppBackend:
             bw=bw,
             retain_traces=bool(retain_traces),
             feature_params=feature_params,
+            device=device,
         )
 
     def run_sweep(
@@ -4688,6 +4694,7 @@ class CppBackend:
         bold_period: Optional[float] = None,
         print_source: bool = False,
         width: Optional[int] = None,
+        device: Optional[str] = None,
         **monitors,
     ):
         """Legacy mosaic sweep entry point (executed via v2 IR SweepRunner)."""
@@ -4868,6 +4875,7 @@ class CppBackend:
             bw=None,
             retain_traces=True,
             n_sweep=n_sweeps,
+            device=device,
         )
 
         subnets = list(network_set.subnets)

@@ -1302,9 +1302,9 @@ def test_generated_kernels_read_node_offset_parameters(emitted_stock):
     ``pk = p + node * n_parm * W``; the generated kernels must do the same.
     """
     src, _meta = emitted_stock
-    assert not re.search(r"= \(double\)parr\[", src), \
+    assert not re.search(r"= (?:\(double\))?parr\[", src), \
         "generated kernel reads parameters without the node offset"
-    assert re.search(r"= \(double\)pk\[", src), \
+    assert re.search(r"= (?:\(double\))?pk\[", src), \
         "generated kernel does not load parameters through pk"
     assert "(void)pk;" not in src
 

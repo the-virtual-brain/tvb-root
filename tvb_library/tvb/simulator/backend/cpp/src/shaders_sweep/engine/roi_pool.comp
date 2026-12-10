@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Engine shader 1 (SweepShaderId::RoiPool):
+// Pools vertex state buffer `SimArena[pc.idx1]` into ROI buffer `SimArena[pc.idx2]`.
+//   pc.idx0 = subnet `s`
+//   pc.idx1 = SimArena base offset of source `(n_var, n_nodes, n_modes)`
+//   pc.idx2 = SimArena base offset of destination `(n_slots, n_rois, n_modes)`
+//   pc.u0   = 0: pool single variable `pc.u1` into slot 0
+//             1: pool all `n_hc` history cvars into slots `0 .. n_hc-1`
+layout(local_size_x = 64) in;
+
+void main() {
+  uint s = pc.idx0;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_rois = sn_desc(s, 6u);
+  uint n_hc = sn_desc(s, 8u);
+  if (n_rois == 0u || n_nodes == 0u) return;
+
+  uint n_slots = (pc.u0 == 1u) ? n_hc : 1u;
+  if (n_slots == 0u) return;
+
+  uint st_hcv = sn_desc(s, 32u);
+  uint st_inv_roi = sn_desc(s, 39u);
+  uint st_roi_ptr = sn_desc(s, 40u);
+  uint st_roi_vert = sn_desc(s, 41u);
+  uint nm_vtx = n_nodes * n_modes;
+  uint nm_roi = n_rois * n_modes;
+  uint total = n_slots * nm_roi * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint rem = tid / B_batch;
+    uint rm = rem % nm_roi;
+    uint slot = rem / nm_roi;
+    uint roi = rm / n_modes;
+    uint mode = rm - roi * n_modes;
+
+    uint src_sv = (pc.u0 == 1u) ? static_words[st_hcv + slot] : pc.u1;
+    uint e_beg = static_words[st_roi_ptr + roi];
+    uint e_end = static_words[st_roi_ptr + roi + 1u];
+    fp64 acc = FP64_ZERO;
+    for (uint e = e_beg; e < e_end; ++e) {
+      uint v = static_words[st_roi_vert + e];
+      float x = sim_f32(pc.idx1 + ((src_sv * n_nodes + v) * n_modes + mode) * B_stride + row);
+      acc = fp64_add(acc, fp64_from_float(x));
+    }
+    fp64 inv = fp64_from_float(st_f32(st_inv_roi + roi));
+    float mean_v = fp64_to_float(fp64_mul(acc, inv));
+    sim_store_f32(pc.idx2 + (slot * nm_roi + rm) * B_stride + row, mean_v);
+  }
+}

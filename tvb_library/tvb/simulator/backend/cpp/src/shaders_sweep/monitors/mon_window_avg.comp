@@ -1,0 +1,117 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_monitor_common.glsl"
+
+// Monitor shader 9 (SweepShaderId::MonWindowAvg):
+// Handles SampleMode::WindowAverage (1) and ClassicZeroInitWindow (2).
+//   pc.idx0 = monitor index `mi`
+//   pc.idx1 = emit_idx (used when pc.u0 == 1)
+//   pc.u0   = 0: accumulate current sample (emit if full window reached)
+//             1: emit now (WindowAverage full window emit OR flush_partial_tail!)
+//   pc.u1   = window slot (for ClassicZeroInitWindow: `(m_step % istep)` 0-based)
+//             OR `accum_count` (>= 1) when emitting
+layout(local_size_x = 64) in;
+
+void main() {
+  uint mi = pc.idx0;
+  uint emit_idx = pc.idx1;
+  uint mode = pc.u0;
+  uint param = pc.u1;
+  uint smode = mn_desc(mi, 1u);
+  uint istep = mn_desc(mi, 2u);
+  uint n_voi = mn_desc(mi, 6u);
+  uint n_space = mn_desc(mi, 7u);
+  uint n_out_m = mn_desc(mi, 9u);
+  uint mf_off = mn_desc(mi, 42u);
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_elem = n_voi * n_space * n_out_m;
+  uint total = n_elem * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (smode == 2u) {  // ClassicZeroInitWindow
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint e = tid / B_batch;
+      uint m_out = e % n_out_m;
+      uint rem = e / n_out_m;
+      uint sp = rem % n_space;
+      uint v = rem / n_space;
+
+      float s_val = mon_eval_sample_elem(mi, v, sp, m_out, row, B_stride);
+      uint slot = param;  // 0 .. istep-1
+      mf_store_f32(mf_off + (slot * n_elem + e) * B_stride + row, s_val);
+
+      if (mode == 1u) {
+        fp64 acc = FP64_ZERO;
+        for (uint r = 0u; r < istep; ++r) {
+          acc = fp64_add(acc, fp64_from_float(mf_f32(mf_off + (r * n_elem + e) * B_stride + row)));
+        }
+        float out_v = fp64_to_float(fp64_div(acc, fp64_from_int(int(istep))));
+        mon_emit_elem(mi, emit_idx, e, n_elem, row, B_stride, out_v);
+      }
+    }
+    return;
+  }
+
+  // SampleMode::WindowAverage: `mf_off` stores fp64 `accum` (n_elem * B_stride pairs)
+  // Special mode `pc.u2 == 2u`: non-destructive flush_partial_tail ONLY (no sample record)
+  if (pc.u2 == 2u) {
+    fp64 inv = fp64_div(FP64_ONE, fp64_from_int(int(param)));
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint e = tid / B_batch;
+      fp64 acc = mf_fp64(mf_off + (e * B_stride + row) * 2u);
+      float out_v = fp64_to_float(fp64_mul(acc, inv));
+      mon_emit_elem(mi, emit_idx, e, n_elem, row, B_stride, out_v);
+    }
+    return;
+  }
+
+  // Special mode `pc.u2 == 1u`: 2-sample accumulation reading step `t` from xi_off (46u)
+  // and step `t+1` from x_off (45u), emitting iff `mode == 1u`.
+  if (pc.u2 == 1u) {
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint e = tid / B_batch;
+      uint m_out = e % n_out_m;
+      uint rem = e / n_out_m;
+      uint sp = rem % n_space;
+      uint v = rem / n_space;
+      float s0 = mon_eval_sample_elem_from(mi, v, sp, m_out, row, B_stride, 46u);
+      float s1 = mon_eval_sample_elem_from(mi, v, sp, m_out, row, B_stride, 45u);
+      uint aoff = mf_off + (e * B_stride + row) * 2u;
+      fp64 acc = fp64_add(fp64_add(mf_fp64(aoff), fp64_from_float(s0)),
+                          fp64_from_float(s1));
+      if (mode == 1u) {
+        float out_v = fp64_to_float(fp64_div(acc, fp64_from_int(int(istep))));
+        mon_emit_elem(mi, emit_idx, e, n_elem, row, B_stride, out_v);
+        mf_store_fp64(aoff, FP64_ZERO);
+      } else {
+        mf_store_fp64(aoff, acc);
+      }
+    }
+    return;
+  }
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint e = tid / B_batch;
+    uint m_out = e % n_out_m;
+    uint rem = e / n_out_m;
+    uint sp = rem % n_space;
+    uint v = rem / n_space;
+    float s_val = mon_eval_sample_elem(mi, v, sp, m_out, row, B_stride);
+    uint aoff = mf_off + (e * B_stride + row) * 2u;
+    fp64 acc = fp64_add(mf_fp64(aoff), fp64_from_float(s_val));
+    if (mode == 1u) {
+      float out_v = fp64_to_float(fp64_div(acc, fp64_from_int(int(istep))));
+      mon_emit_elem(mi, emit_idx, e, n_elem, row, B_stride, out_v);
+      mf_store_fp64(aoff, FP64_ZERO);
+    } else {
+      mf_store_fp64(aoff, acc);
+    }
+  }
+}

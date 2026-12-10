@@ -1,0 +1,94 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Auto-generated Vulkan GLSL kernel for model_id 126: ZetterbergJansen (precision=float)
+layout(local_size_x = 64) in;
+
+float h_sigm_zj(float v_sv, float v_e0, float v_rho_1, float v_rho_2) {
+  const float v_pi = TVB_PI_F;
+  return tvb_div_one_plus_exp_f(((2.0) * (v_e0)), ((v_rho_1) * (((v_rho_2) - (v_sv)))));
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    const float v_pi = TVB_PI_F;
+    float v_lc_0 = (has_lc != 0u && n_lc > 0u) ? sim_f32(lc_base + 0u * stride_sv + nb) : 0.0;
+    float v_He = sim_f32(pk + 0u * B_stride);
+    float v_Hi = sim_f32(pk + 1u * B_stride);
+    float v_ke = sim_f32(pk + 2u * B_stride);
+    float v_ki = sim_f32(pk + 3u * B_stride);
+    float v_e0 = sim_f32(pk + 4u * B_stride);
+    float v_rho_1 = sim_f32(pk + 5u * B_stride);
+    float v_rho_2 = sim_f32(pk + 6u * B_stride);
+    float v_gamma_1 = sim_f32(pk + 7u * B_stride);
+    float v_gamma_2 = sim_f32(pk + 8u * B_stride);
+    float v_gamma_3 = sim_f32(pk + 9u * B_stride);
+    float v_gamma_4 = sim_f32(pk + 10u * B_stride);
+    float v_gamma_5 = sim_f32(pk + 11u * B_stride);
+    float v_gamma_1T = sim_f32(pk + 12u * B_stride);
+    float v_gamma_2T = sim_f32(pk + 13u * B_stride);
+    float v_gamma_3T = sim_f32(pk + 14u * B_stride);
+    float v_P = sim_f32(pk + 15u * B_stride);
+    float v_U = sim_f32(pk + 16u * B_stride);
+    float v_Q = sim_f32(pk + 17u * B_stride);
+    float v_v1 = sim_f32(x_base + 0u * stride_sv + nb);
+    float v_y1 = sim_f32(x_base + 1u * stride_sv + nb);
+    float v_v2 = sim_f32(x_base + 2u * stride_sv + nb);
+    float v_y2 = sim_f32(x_base + 3u * stride_sv + nb);
+    float v_v3 = sim_f32(x_base + 4u * stride_sv + nb);
+    float v_y3 = sim_f32(x_base + 5u * stride_sv + nb);
+    float v_v4 = sim_f32(x_base + 6u * stride_sv + nb);
+    float v_y4 = sim_f32(x_base + 7u * stride_sv + nb);
+    float v_v5 = sim_f32(x_base + 8u * stride_sv + nb);
+    float v_y5 = sim_f32(x_base + 9u * stride_sv + nb);
+    float v_v6 = sim_f32(x_base + 10u * stride_sv + nb);
+    float v_v7 = sim_f32(x_base + 11u * stride_sv + nb);
+    float v_Coupling_Term = ((sim_f32(c_base + 0u * stride_sv + nb)) + (v_lc_0));
+    float v_Heke = ((v_He) * (v_ke));
+    float v_Hiki = ((v_Hi) * (v_ki));
+    float v_ke_2 = ((2.0) * (v_ke));
+    float v_ki_2 = ((2.0) * (v_ki));
+    float v_keke = ((v_ke) * (v_ke));
+    float v_kiki = ((v_ki) * (v_ki));
+    float v_sigm_v2_v3 = h_sigm_zj(((v_v2) - (v_v3)), v_e0, v_rho_1, v_rho_2);
+    float v_sigm_v1 = h_sigm_zj(v_v1, v_e0, v_rho_1, v_rho_2);
+    float v_sigm_v4_v5 = h_sigm_zj(((v_v4) - (v_v5)), v_e0, v_rho_1, v_rho_2);
+    float v_coupled_input = h_sigm_zj(v_Coupling_Term, v_e0, v_rho_1, v_rho_2);
+    sim_store_f32(dx_base + 0u * stride_sv + nb, v_y1);
+    sim_store_f32(dx_base + 1u * stride_sv + nb, ((((((v_Heke) * (((((v_gamma_1) * (v_sigm_v2_v3))) + (((v_gamma_1T) * (((v_U) + (v_coupled_input))))))))) - (((v_ke_2) * (v_y1))))) - (((v_keke) * (v_v1)))));
+    sim_store_f32(dx_base + 2u * stride_sv + nb, v_y2);
+    sim_store_f32(dx_base + 3u * stride_sv + nb, ((((((v_Heke) * (((((v_gamma_2) * (v_sigm_v1))) + (((v_gamma_2T) * (((v_P) + (v_coupled_input))))))))) - (((v_ke_2) * (v_y2))))) - (((v_keke) * (v_v2)))));
+    sim_store_f32(dx_base + 4u * stride_sv + nb, v_y3);
+    sim_store_f32(dx_base + 5u * stride_sv + nb, ((((((v_Hiki) * (((v_gamma_4) * (v_sigm_v4_v5))))) - (((v_ki_2) * (v_y3))))) - (((v_kiki) * (v_v3)))));
+    sim_store_f32(dx_base + 6u * stride_sv + nb, v_y4);
+    sim_store_f32(dx_base + 7u * stride_sv + nb, ((((((v_Heke) * (((((v_gamma_3) * (v_sigm_v2_v3))) + (((v_gamma_3T) * (((v_Q) + (v_coupled_input))))))))) - (((v_ke_2) * (v_y4))))) - (((v_keke) * (v_v4)))));
+    sim_store_f32(dx_base + 8u * stride_sv + nb, v_y5);
+    sim_store_f32(dx_base + 9u * stride_sv + nb, ((((((v_Hiki) * (((v_gamma_5) * (v_sigm_v4_v5))))) - (((v_ki_2) * (v_y5))))) - (((v_kiki) * (v_v5)))));
+    sim_store_f32(dx_base + 10u * stride_sv + nb, ((v_y2) - (v_y3)));
+    sim_store_f32(dx_base + 11u * stride_sv + nb, ((v_y4) - (v_y5)));
+  }
+}

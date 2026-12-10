@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -57,10 +58,12 @@
 #include "tvb_compiled_network.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_equations.hpp"
+#include "tvb_gpu_device.hpp"
 #include "tvb_isa_dispatch.hpp"
 #include "tvb_model_registry.hpp"
 #include "tvb_monitor_engines.hpp"
 #include "tvb_monitor_plan.hpp"
+#include "tvb_sweep_vk_spv.hpp"
 
 namespace tvb::ir {
 
@@ -184,6 +187,10 @@ struct SweepConfig {
   //   n_sweep * n_svar * n_nodes * n_modes (per-row ICs).
   std::vector<std::vector<float>> initial_states;
   size_t worker_scratch_budget_bytes = 64ull * 1024ull * 1024ull;
+  std::string device;
+  bool device_explicit = false;
+  int64_t feature_t_start = 0;
+  int64_t feature_t_end = -1;
 };
 
 struct SweepMonitorOutput {
@@ -234,6 +241,12 @@ struct SweepResult {
   std::vector<uint8_t> had_non_finite;
   std::pair<int, int> stft_token_shape{0, 0};
   std::vector<std::pair<int, int>> monitor_stft_token_shapes;
+  std::string device_used = "cpu-openmp";
+  std::string device_name = "CPU OpenMP";
+  int gpu_batch_size = 0;
+  bool warn_gpu_available = false;
+  bool gpu_ds64 = false;
+  std::string available_gpu_name;
 };
 
 struct SweepFeatureCheckpoint {
@@ -568,6 +581,12 @@ struct SweepCheckpoint {
     ckpt.had_non_finite.assign(data + off,
                                data + off + static_cast<size_t>(n_hnf));
     off += static_cast<size_t>(n_hnf);
+    for (uint8_t b : ckpt.had_non_finite) {
+      if (b > 1u) {
+        throw std::invalid_argument(
+            "SweepCheckpoint::from_bytes: invalid had_non_finite bit");
+      }
+    }
     ckpt.stft_token_shape.first =
         static_cast<int>(read_i32("stft_token_shape.first"));
     ckpt.stft_token_shape.second =
@@ -694,6 +713,30 @@ inline bool is_multi_component_feature(const std::string &name) {
   return tvb::detail::is_multi_component_feature(name);
 }
 
+inline bool is_vulkan_gpu_feature(const std::string &name) {
+  return is_tier1_feature(name) || tvb::detail::is_order_feature(name) ||
+         tvb::detail::is_welch_feature(name);
+}
+
+inline std::pair<int, int> resolve_feature_window(int n_emit,
+                                                  const SweepConfig &cfg) {
+  if (cfg.feature_t_start < 0) {
+    throw std::invalid_argument("SweepRunner: feature_t_start must be >= 0");
+  }
+  if (cfg.feature_t_end >= 0 && cfg.feature_t_end < cfg.feature_t_start) {
+    throw std::invalid_argument(
+        "SweepRunner: feature_t_end must be >= feature_t_start");
+  }
+  if (n_emit <= 0) return {0, 0};
+  const int64_t s =
+      std::min<int64_t>(cfg.feature_t_start, static_cast<int64_t>(n_emit));
+  const int64_t e = (cfg.feature_t_end < 0)
+                        ? static_cast<int64_t>(n_emit)
+                        : std::min<int64_t>(cfg.feature_t_end,
+                                            static_cast<int64_t>(n_emit));
+  return {static_cast<int>(s), static_cast<int>(std::max<int64_t>(s, e))};
+}
+
 inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
                                        std::vector<double> &times_out) {
   times_out.clear();
@@ -770,6 +813,9 @@ struct SweepPrecomputed {
   std::vector<std::string> unique_feature_names;
   std::vector<int> feature_monitor_indices;
   std::vector<std::vector<size_t>> mon_to_feat_slots;
+  std::vector<int> feat_mon_w_start;
+  std::vector<int> feat_mon_w_end;
+  std::vector<int> feat_mon_w_len;
   std::vector<int> feat_mon_n_freq;
   std::vector<int> feat_mon_n_welch_sel;
   std::vector<int> feat_mon_n_space_eff;
@@ -797,6 +843,11 @@ struct SweepPrecomputed {
 
   bool has_pre_step_afferent_mon = false;
   bool has_post_step_afferent_mon = false;
+
+  bool disable_fastpath = false;
+  bool net_can_2step_csr = false;
+  std::vector<uint8_t> proj_can_2step;
+  std::vector<uint8_t> subnet_can_fused_heun;
 
   std::vector<int> subnet_derived_size;
   std::vector<uint8_t> subnet_has_derived;
@@ -878,6 +929,9 @@ class SweepWorkerState {
       }
       sw.stim_dx.assign(state_w, 0.0f);
       sw.c.assign(c_w, 0.0f);
+      if (pre_.net_can_2step_csr) {
+        sw.c2.assign(c_w, 0.0f);
+      }
       if (pre_.has_pre_step_afferent_mon) {
         sw.pre_step_c.assign(c_w, 0.0f);
       }
@@ -939,8 +993,17 @@ class SweepWorkerState {
       sw.noise_scale.fill(1.0f);
       if (sw.noise_active) {
         sw.noise_buf.assign(state_w, 0.0f);
+        const size_t state_sz =
+            static_cast<size_t>(sn.n_svar) * node_modes;
         if (sw.has_nsig_ov) {
           sw.g_base_w.assign(state_w, 0.0);
+        } else {
+          sw.noise_g_base.resize(state_sz);
+          for (size_t fi = 0; fi < state_sz; ++fi) {
+            const float ns =
+                (fi < sn.noise.nsig_full.size()) ? sn.noise.nsig_full[fi] : 0.0f;
+            sw.noise_g_base[fi] = std::sqrt(2.0 * static_cast<double>(ns));
+          }
         }
         if (sn.noise.ntau > 0.0) {
           sw.E = std::exp(-sn.dt / sn.noise.ntau);
@@ -955,6 +1018,13 @@ class SweepWorkerState {
               0.0);
         } else {
           sw.sqrt_dt = std::sqrt(sn.dt);
+          if (!sw.has_nsig_ov) {
+            sw.noise_g_white_f32.resize(state_sz);
+            for (size_t fi = 0; fi < state_sz; ++fi) {
+              sw.noise_g_white_f32[fi] =
+                  static_cast<float>(sw.noise_g_base[fi] * sw.sqrt_dt);
+            }
+          }
         }
       }
     }
@@ -1062,19 +1132,18 @@ class SweepWorkerState {
               static_cast<size_t>(fm.n_out_modes),
               "SweepWorkerState: feat n_series_eff");
           if (n_series_eff > max_eff_elems) max_eff_elems = n_series_eff;
-          const size_t n_emit =
-              static_cast<size_t>(pre_.mon_n_emit[static_cast<size_t>(fmi)]);
+          const size_t w_len = static_cast<size_t>(pre_.feat_mon_w_len[slot]);
           const size_t elems = detail::checked_mul(
               detail::checked_mul(static_cast<size_t>(W), n_series_eff,
                                   "SweepWorkerState: worker_ts_buf"),
-              n_emit, "SweepWorkerState: worker_ts_buf");
+              w_len, "SweepWorkerState: worker_ts_buf");
           worker_ts_bufs_[slot].assign(elems, 0.0f);
         }
         if (has_sr && max_eff_elems > 0u) {
           lane_reduced_buf_.assign(max_eff_elems, 0.0f);
         }
       } else {
-        // Tier-2 with trace retention: single-row transpose scratch (n_series, n_emit).
+        // Tier-2 with trace retention: single-row transpose scratch (n_series, w_len).
         row_ts_bufs_.resize(n_fslots);
         for (size_t slot = 0; slot < n_fslots; ++slot) {
           const int fmi = pre_.feature_monitor_indices[slot];
@@ -1086,10 +1155,9 @@ class SweepWorkerState {
                                   "SweepWorkerState: feat n_series"),
               static_cast<size_t>(fm.n_out_modes),
               "SweepWorkerState: feat n_series");
-          const size_t n_emit =
-              static_cast<size_t>(pre_.mon_n_emit[static_cast<size_t>(fmi)]);
+          const size_t w_len = static_cast<size_t>(pre_.feat_mon_w_len[slot]);
           row_ts_bufs_[slot].assign(
-              detail::checked_mul(n_series, n_emit,
+              detail::checked_mul(n_series, w_len,
                                   "SweepWorkerState: row_ts_buf"),
               0.0f);
         }
@@ -1122,8 +1190,16 @@ class SweepWorkerState {
 
     uint64_t t_abs = 0u;
     uint64_t stim_step = 0u;
+    const bool single_step_fused_ok =
+        (net_.coupling_schedule == CouplingStageMode::OncePerStep) &&
+        !pre_.disable_fastpath && !pre_.has_pre_step_afferent_mon &&
+        !pre_.has_post_step_afferent_mon &&
+        std::all_of(pre_.subnet_can_fused_heun.begin(),
+                    pre_.subnet_can_fused_heun.end(),
+                    [](uint8_t f) { return f != 0u; });
+
     for (int step = 0; step < cfg_.n_steps; ++step) {
-      if ((step & 255) == 0) {
+      if ((step & 255) == 0 || ((step + 1) & 255) == 0) {
         if (cancel_flag != nullptr &&
             cancel_flag->load(std::memory_order_acquire)) {
           return false;
@@ -1132,13 +1208,81 @@ class SweepWorkerState {
           (*check_interrupt_cb)();
         }
       }
-      if (net_.coupling_schedule == CouplingStageMode::OncePerStep) {
+
+      if (pre_.net_can_2step_csr && (step + 1) < cfg_.n_steps) {
+        const size_t n_sn = net_.subnets.size();
+        for (size_t s = 0; s < n_sn; ++s) {
+          std::fill(subnets_[s].c.begin(), subnets_[s].c.end(), 0.0f);
+          std::fill(subnets_[s].c2.begin(), subnets_[s].c2.end(), 0.0f);
+        }
+        for (size_t pi = 0; pi < net_.projections.size(); ++pi) {
+          apply_projection_2step(pi, t_abs);
+        }
+
+        const bool all_fused = std::all_of(
+            pre_.subnet_can_fused_heun.begin(),
+            pre_.subnet_can_fused_heun.end(), [](uint8_t f) { return f != 0u; });
+        if (all_fused) {
+          const bool store_mid_xi = monitors_need_state_at_next_tick(t_abs);
+          for (size_t s = 0; s < n_sn; ++s) {
+            run_subnet_heun_fused(s, /*n_sub=*/2, store_mid_xi);
+          }
+          step_monitors(t_abs, base_row, active_lanes, result,
+                        /*read_from_xi=*/true);
+          step_monitors(t_abs + 1u, base_row, active_lanes, result,
+                        /*read_from_xi=*/false);
+        } else {
+          for (int sub = 0; sub < 2; ++sub) {
+            const uint64_t t_sub = t_abs + static_cast<uint64_t>(sub);
+            const uint64_t s_sub = stim_step + static_cast<uint64_t>(sub);
+            for (size_t s = 0; s < n_sn; ++s) {
+              if (sub == 1) {
+                subnets_[s].c.swap(subnets_[s].c2);
+              }
+              if (pre_.subnet_can_fused_heun[s] != 0u) {
+                run_subnet_heun_fused(s, /*n_sub=*/1, /*store_mid_xi=*/false);
+              } else {
+                const CompiledSubnet &sn = net_.subnets[s];
+                integrate_subnet_once_per_step(s, t_sub + 1u, s_sub);
+                record_subnet_nonfinite(s);
+                ++subnets_[s].subnet_step;
+                const uint32_t h_cap =
+                    pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
+                const uint32_t slot = static_cast<uint32_t>(
+                    (subnets_[s].subnet_step - 1u) &
+                    static_cast<uint64_t>(h_cap - 1u));
+                push_state_to_ring(s, slot);
+              }
+            }
+            step_monitors(t_sub, base_row, active_lanes, result,
+                          /*read_from_xi=*/false);
+          }
+        }
+        t_abs += 2u;
+        stim_step += 2u;
+        ++step;
+        continue;
+      }
+
+      if (single_step_fused_ok) {
+        const size_t n_sn = net_.subnets.size();
+        for (size_t s = 0; s < n_sn; ++s) {
+          std::fill(subnets_[s].c.begin(), subnets_[s].c.end(), 0.0f);
+        }
+        for (size_t pi = 0; pi < net_.projections.size(); ++pi) {
+          apply_projection(pi, t_abs, /*stage2=*/false,
+                           /*write_post_c=*/false);
+        }
+        for (size_t s = 0; s < n_sn; ++s) {
+          run_subnet_heun_fused(s, /*n_sub=*/1, /*store_mid_xi=*/false);
+        }
+      } else if (net_.coupling_schedule == CouplingStageMode::OncePerStep) {
         step_once_per_step(t_abs, stim_step);
       } else {
         step_per_stage(t_abs, stim_step);
       }
-      step_monitors(t_abs, base_row, active_lanes, result);
-      check_lane_states_finite(active_lanes);
+      step_monitors(t_abs, base_row, active_lanes, result,
+                    /*read_from_xi=*/false);
       ++t_abs;
       ++stim_step;
     }
@@ -1168,6 +1312,7 @@ class SweepWorkerState {
     std::vector<float> rk_k4;
     std::vector<float> stim_dx;
     std::vector<float> c;
+    std::vector<float> c2;
     std::vector<float> pre_step_c;
     std::vector<float> post_c;
     std::vector<float> p;
@@ -1186,6 +1331,8 @@ class SweepWorkerState {
     std::vector<float> noise_buf;
     std::vector<double> g_base_w;
     std::array<float, W> noise_scale{};
+    std::vector<float> noise_g_white_f32;
+    std::vector<double> noise_g_base;
     std::vector<double> ou_eta;
     std::array<tvb::NumPyMT19937, W> mt_lanes;
     std::array<uint64_t, W> lane_seed{};
@@ -1778,17 +1925,81 @@ class SweepWorkerState {
   }
 
   void generate_subnet_noise(size_t s, const float *x_cur,
-                             uint64_t subnet_local_step) {
+                             uint64_t subnet_local_step,
+                             float *out_override = nullptr) {
     const CompiledSubnet &sn = net_.subnets[s];
     SubnetWork &sw = subnets_[s];
     if (!sw.noise_active) return;
 
     const size_t node_modes =
         static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_modes);
-    float *out = sw.noise_buf.data();
+    float *out = (out_override != nullptr) ? out_override : sw.noise_buf.data();
     const bool coloured = (sn.noise.ntau > 0.0);
     const bool is_mul = (sn.noise.kind == NoiseKind::Multiplicative);
     const bool use_mt = (sw.eff_rng_kind == RngKind::NumPyMT19937);
+
+    // Pure float32 fast path for white additive Philox4x32 noise (no per-lane nsig override).
+    if (!coloured && !is_mul && !use_mt && !sw.has_nsig_ov &&
+        sn.all_svars_integrated) {
+      const uint32_t c0 = static_cast<uint32_t>(subnet_local_step & 0xFFFFFFFFull);
+      const uint32_t c1 = static_cast<uint32_t>(subnet_local_step >> 32);
+      const uint32_t c3 = static_cast<uint32_t>(s);
+      const size_t total_elems = static_cast<size_t>(sn.n_svar) * node_modes;
+      const size_t n_full = total_elems >> 2;
+      const size_t n_tail = total_elems & 3u;
+      const size_t n_blocks = n_full + (n_tail > 0u ? 1u : 0u);
+      if (cfg_.shared_noise) {
+        const uint64_t k = tvb::philox4x32_sweep_key(sw.lane_seed[0], 0u);
+        const std::array<uint32_t, 2> key = {
+            static_cast<uint32_t>(k & 0xFFFFFFFFull),
+            static_cast<uint32_t>(k >> 32)};
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+          const auto quad = tvb::philox4x32_normals(
+              {c0, c1, static_cast<uint32_t>(blk), c3}, key);
+          const size_t base_e = blk << 2;
+          const size_t n_q = (blk < n_full) ? 4u : n_tail;
+          for (size_t q = 0; q < n_q; ++q) {
+            const float gw = sw.noise_g_white_f32[base_e + q];
+            float *dst = out + (base_e + q) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              dst[l] = gw * sw.noise_scale[static_cast<size_t>(l)] * quad[q];
+            }
+          }
+        }
+      } else {
+        std::array<std::array<uint32_t, 2>, W> keys{};
+        for (int l = 0; l < W; ++l) {
+          const uint64_t k = tvb::philox4x32_sweep_key(
+              sw.lane_seed[static_cast<size_t>(l)],
+              sw.lane_sweep_idx[static_cast<size_t>(l)]);
+          keys[static_cast<size_t>(l)] = {
+              static_cast<uint32_t>(k & 0xFFFFFFFFull),
+              static_cast<uint32_t>(k >> 32)};
+        }
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+          const std::array<uint32_t, 4> ctr = {
+              c0, c1, static_cast<uint32_t>(blk), c3};
+          std::array<std::array<float, 4>, W> quads{};
+          for (int l = 0; l < W; ++l) {
+            quads[static_cast<size_t>(l)] =
+                tvb::philox4x32_normals(ctr, keys[static_cast<size_t>(l)]);
+          }
+          const size_t base_e = blk << 2;
+          const size_t n_q = (blk < n_full) ? 4u : n_tail;
+          for (size_t q = 0; q < n_q; ++q) {
+            const float gw = sw.noise_g_white_f32[base_e + q];
+            float *dst = out + (base_e + q) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              dst[l] = gw * sw.noise_scale[static_cast<size_t>(l)] *
+                       quads[static_cast<size_t>(l)][q];
+            }
+          }
+        }
+      }
+      return;
+    }
 
     std::array<std::array<float, 4>, W> philox_quads{};
     std::array<float, 4> shared_quad{};
@@ -1808,13 +2019,7 @@ class SweepWorkerState {
               static_cast<size_t>(node) * static_cast<size_t>(sn.n_modes) +
               static_cast<size_t>(mode);
           const double g_base_scalar =
-              sw.has_nsig_ov
-                  ? 0.0
-                  : std::sqrt(2.0 *
-                              static_cast<double>(
-                                  flat_idx < sn.noise.nsig_full.size()
-                                      ? sn.noise.nsig_full[flat_idx]
-                                      : 0.0f));
+              sw.has_nsig_ov ? 0.0 : sw.noise_g_base[flat_idx];
           const double *g_base_lane =
               sw.has_nsig_ov
                   ? (sw.g_base_w.data() + flat_idx * static_cast<size_t>(W))
@@ -2113,6 +2318,332 @@ class SweepWorkerState {
       }
     }
     return has_any;
+  }
+
+  bool monitors_need_state_at_next_tick(uint64_t t_abs_cur) const {
+    if (plan_.monitors.empty()) return false;
+    const uint64_t t1 = t_abs_cur + 1u;
+    for (size_t mi = 0; mi < plan_.monitors.size(); ++mi) {
+      const CompiledMonitor &cm = plan_.monitors[mi];
+      if (cm.cadence_K > 1u &&
+          (t1 % static_cast<uint64_t>(cm.cadence_K)) != 0u) {
+        continue;
+      }
+      if (const auto *pm0 = std::get_if<PointMon>(&mon_engines_[mi][0])) {
+        if (cm.istep > 1 &&
+            ((pm0->m_step + 1u) % static_cast<uint64_t>(cm.istep)) != 0u) {
+          continue;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  void run_subnet_heun_fused(size_t s, int n_sub, bool store_mid_xi) {
+    const CompiledSubnet &sn = net_.subnets[s];
+    SubnetWork &sw = subnets_[s];
+    const uint32_t h_cap =
+        pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
+    const uint32_t ring_slot0 = static_cast<uint32_t>(
+        sw.subnet_step & static_cast<uint64_t>(h_cap - 1u));
+    const float *nz0 = nullptr;
+    const float *nz1 = nullptr;
+    if (sw.noise_active) {
+      generate_subnet_noise(s, nullptr, sw.subnet_step + 1u,
+                            sw.noise_buf.data());
+      nz0 = sw.noise_buf.data();
+      if (n_sub == 2) {
+        generate_subnet_noise(s, nullptr, sw.subnet_step + 2u, sw.dxi.data());
+        nz1 = sw.dxi.data();
+      }
+    }
+    const float *sv_lo = sn.sv_lo.size() == static_cast<size_t>(sn.n_svar)
+                             ? sn.sv_lo.data()
+                             : nullptr;
+    const float *sv_hi = sn.sv_hi.size() == static_cast<size_t>(sn.n_svar)
+                             ? sn.sv_hi.data()
+                             : nullptr;
+    const int n_clamp = static_cast<int>(sn.clamp_idx.size());
+    const int *clamp_idx = n_clamp > 0 ? sn.clamp_idx.data() : nullptr;
+    const float *clamp_val = n_clamp > 0 ? sn.clamp_val.data() : nullptr;
+    const int n_hc = static_cast<int>(sn.hist_cvars.size());
+    const int *hist_cvars = n_hc > 0 ? sn.hist_cvars.data() : nullptr;
+    float *ring_ptr = sw.ring.empty() ? nullptr : sw.ring.data();
+    const float *c0_ptr = sw.c.empty() ? nullptr : sw.c.data();
+    const float *c1_ptr =
+        (n_sub == 2 && !sw.c2.empty()) ? sw.c2.data() : c0_ptr;
+    const float *p_ptr = sw.p.empty() ? nullptr : sw.p.data();
+
+    const int ok = tvb::eval_heun_fused_with_isa<W>(
+        exec_isa_, sn.model_id, sn.n_nodes, sn.n_parm, sn.n_svar, sn.n_cvar,
+        sn.dt_f32, n_sub, h_cap, ring_slot0, n_hc, hist_cvars,
+        store_mid_xi ? 1 : 0, sv_lo, sv_hi, n_clamp, clamp_idx, clamp_val,
+        sw.x.data(), sw.xi.data(), c0_ptr, c1_ptr, p_ptr, nz0, nz1, ring_ptr,
+        lane_nonfinite_.data());
+    if (ok == 0) {
+      throw std::runtime_error(
+          "SweepWorkerState::run_subnet_heun_fused: unsupported model_id " +
+          std::to_string(sn.model_id));
+    }
+    sw.subnet_step += static_cast<uint64_t>(n_sub);
+  }
+
+  void apply_projection_2step(size_t pi, uint64_t t_abs_cur) {
+    const CompiledProjection &p = net_.projections[pi];
+    const ProjWork &pw = projs_[pi];
+    const size_t src_i = static_cast<size_t>(p.src_subnet);
+    const size_t tgt_i = static_cast<size_t>(p.tgt_subnet);
+    const CompiledSubnet &src = net_.subnets[src_i];
+    const CompiledSubnet &tgt = net_.subnets[tgt_i];
+    const SubnetWork &src_w = subnets_[src_i];
+    SubnetWork &tgt_w = subnets_[tgt_i];
+
+    const float *src_ring = src_w.ring.data();
+    float *tgt_c0 = tgt_w.c.data();
+    float *tgt_c1 = tgt_w.c2.data();
+
+    const uint32_t src_H_cap =
+        pre_.eff_H_cap.empty() ? src.H_cap : pre_.eff_H_cap[src_i];
+    const uint64_t Hm1 = static_cast<uint64_t>(src_H_cap - 1u);
+    const uint32_t Hm1_u32 = src_H_cap - 1u;
+    const uint64_t t0_base = t_abs_cur - 1u;
+
+    const int n_rows = p.n_csr_rows;
+    const int n_src_ring = src.hist_n_nodes;
+    const int nn_tgt = tgt.n_nodes;
+    const int nms = src.n_modes;
+    const int nmt = tgt.n_modes;
+    const bool roi_rows = (p.csr_row_space == SpaceKind::RoiPooled);
+    const int cfun_id = static_cast<int>(p.coupling_kind);
+    const float *cfp = pw.cfp.data();
+
+    for (const CompiledChannel &ch : p.channels) {
+      const size_t out_off = static_cast<size_t>(ch.tgt_cvar) *
+                             static_cast<size_t>(nn_tgt) *
+                             static_cast<size_t>(nmt) * static_cast<size_t>(W);
+      float *out0 = tgt_c0 + out_off;
+      float *out1 = tgt_c1 + out_off;
+      const size_t n_scv = ch.src_cvars.size();
+
+      if (nms == 1 && nmt == 1 && n_scv == 1u) {
+        const float *sbuf =
+            src_ring + static_cast<size_t>(ch.hist_cvar_slots[0]) *
+                           static_cast<size_t>(n_src_ring) *
+                           static_cast<size_t>(src_H_cap) *
+                           static_cast<size_t>(W);
+        float ts_scale[W];
+        const float common_ts = ch.target_scale * p.mode_map[0];
+        for (int l = 0; l < W; ++l) {
+          ts_scale[l] = pw.scale[static_cast<size_t>(l)] * common_ts;
+        }
+        if (roi_rows) {
+          roi_c_buf_.resize(static_cast<size_t>(n_rows) *
+                            static_cast<size_t>(W));
+          roi_c2_buf_.resize(static_cast<size_t>(n_rows) *
+                             static_cast<size_t>(W));
+        }
+        for (int j = 0; j < n_rows; ++j) {
+          float cx0[W];
+          float cx1[W];
+          for (int l = 0; l < W; ++l) {
+            cx0[l] = 0.0f;
+            cx1[l] = 0.0f;
+          }
+          const int i0 = p.indptr[static_cast<size_t>(j)];
+          const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+          for (int nz = i0; nz < i1; ++nz) {
+            const uint64_t d =
+                static_cast<uint64_t>(p.idelays[static_cast<size_t>(nz)]);
+            const uint32_t slot0 = static_cast<uint32_t>((t0_base - d) & Hm1);
+            const uint32_t slot1 = (slot0 + 1u) & Hm1_u32;
+            const int src_node = p.indices[static_cast<size_t>(nz)];
+            const float wgt = p.weights[static_cast<size_t>(nz)];
+            const float *src_base = sbuf + static_cast<size_t>(src_node) *
+                                               static_cast<size_t>(src_H_cap) *
+                                               static_cast<size_t>(W);
+            const float *b0 =
+                src_base + static_cast<size_t>(slot0) * static_cast<size_t>(W);
+            const float *b1 =
+                src_base + static_cast<size_t>(slot1) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              cx0[l] += wgt * b0[l];
+              cx1[l] += wgt * b1[l];
+            }
+          }
+          tvb::cfun_post<W>(cfun_id, cx0, cfp);
+          tvb::cfun_post<W>(cfun_id, cx1, cfp);
+          if (roi_rows) {
+            float *dst0 = roi_c_buf_.data() +
+                          static_cast<size_t>(j) * static_cast<size_t>(W);
+            float *dst1 = roi_c2_buf_.data() +
+                          static_cast<size_t>(j) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              dst0[l] = ts_scale[l] * cx0[l];
+              dst1[l] = ts_scale[l] * cx1[l];
+            }
+          } else {
+            float *dst0 =
+                out0 + static_cast<size_t>(j) * static_cast<size_t>(W);
+            float *dst1 =
+                out1 + static_cast<size_t>(j) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              dst0[l] += ts_scale[l] * cx0[l];
+              dst1[l] += ts_scale[l] * cx1[l];
+            }
+          }
+        }
+        if (roi_rows) {
+          for (int v = 0; v < nn_tgt; ++v) {
+            const int r = tgt.region_mapping[static_cast<size_t>(v)];
+            const float *src_r0 =
+                roi_c_buf_.data() +
+                static_cast<size_t>(r) * static_cast<size_t>(W);
+            const float *src_r1 =
+                roi_c2_buf_.data() +
+                static_cast<size_t>(r) * static_cast<size_t>(W);
+            float *dst_v0 =
+                out0 + static_cast<size_t>(v) * static_cast<size_t>(W);
+            float *dst_v1 =
+                out1 + static_cast<size_t>(v) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              dst_v0[l] += src_r0[l];
+              dst_v1[l] += src_r1[l];
+            }
+          }
+        }
+        continue;
+      }
+
+      // General !has_pre 2-step path (multi-mode or multi-cvar)
+      const size_t nms_w = static_cast<size_t>(nms) * static_cast<size_t>(W);
+      if (cx_buf_.size() < nms_w) cx_buf_.resize(nms_w);
+      if (cx1_buf_.size() < nms_w) cx1_buf_.resize(nms_w);
+      if (roi_rows) {
+        const size_t rc_sz = static_cast<size_t>(n_rows) *
+                             static_cast<size_t>(nmt) * static_cast<size_t>(W);
+        roi_c_buf_.resize(rc_sz);
+        roi_c2_buf_.resize(rc_sz);
+      }
+
+      for (int j = 0; j < n_rows; ++j) {
+        std::fill_n(cx_buf_.data(), nms_w, 0.0f);
+        std::fill_n(cx1_buf_.data(), nms_w, 0.0f);
+        const int i0 = p.indptr[static_cast<size_t>(j)];
+        const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+        for (int nz = i0; nz < i1; ++nz) {
+          const uint64_t d =
+              static_cast<uint64_t>(p.idelays[static_cast<size_t>(nz)]);
+          const uint32_t slot0 = static_cast<uint32_t>((t0_base - d) & Hm1);
+          const uint32_t slot1 = (slot0 + 1u) & Hm1_u32;
+          const int src_node = p.indices[static_cast<size_t>(nz)];
+          const float wgt = p.weights[static_cast<size_t>(nz)];
+          for (int m = 0; m < nms; ++m) {
+            float *cx0_m =
+                cx_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W);
+            float *cx1_m =
+                cx1_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W);
+            for (size_t cv = 0; cv < n_scv; ++cv) {
+              const size_t hslot =
+                  static_cast<size_t>(ch.hist_cvar_slots[cv]);
+              const size_t base =
+                  ((hslot * static_cast<size_t>(n_src_ring) +
+                    static_cast<size_t>(src_node)) *
+                       static_cast<size_t>(nms) +
+                   static_cast<size_t>(m)) *
+                  static_cast<size_t>(src_H_cap);
+              const float *b0 =
+                  src_ring +
+                  (base + static_cast<size_t>(slot0)) * static_cast<size_t>(W);
+              const float *b1 =
+                  src_ring +
+                  (base + static_cast<size_t>(slot1)) * static_cast<size_t>(W);
+#pragma omp simd
+              for (int l = 0; l < W; ++l) {
+                cx0_m[l] += wgt * b0[l];
+                cx1_m[l] += wgt * b1[l];
+              }
+            }
+          }
+        }
+
+        for (int m = 0; m < nms; ++m) {
+          tvb::cfun_post<W>(
+              cfun_id,
+              cx_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W),
+              cfp);
+          tvb::cfun_post<W>(
+              cfun_id,
+              cx1_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W),
+              cfp);
+        }
+
+        for (int mt = 0; mt < nmt; ++mt) {
+          float acc0[W], acc1[W];
+          for (int l = 0; l < W; ++l) {
+            acc0[l] = 0.0f;
+            acc1[l] = 0.0f;
+          }
+          for (int m = 0; m < nms; ++m) {
+            const float mm =
+                p.mode_map[static_cast<size_t>(m) * static_cast<size_t>(nmt) +
+                           static_cast<size_t>(mt)];
+            const float *cx0_m =
+                cx_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W);
+            const float *cx1_m =
+                cx1_buf_.data() + static_cast<size_t>(m) * static_cast<size_t>(W);
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              acc0[l] += cx0_m[l] * mm;
+              acc1[l] += cx1_m[l] * mm;
+            }
+          }
+          const size_t el_off =
+              (static_cast<size_t>(j) * static_cast<size_t>(nmt) +
+               static_cast<size_t>(mt)) *
+              static_cast<size_t>(W);
+          if (roi_rows) {
+            float *dst0 = roi_c_buf_.data() + el_off;
+            float *dst1 = roi_c2_buf_.data() + el_off;
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              const float sc = pw.scale[static_cast<size_t>(l)] * ch.target_scale;
+              dst0[l] = sc * acc0[l];
+              dst1[l] = sc * acc1[l];
+            }
+          } else {
+            float *dst0 = out0 + el_off;
+            float *dst1 = out1 + el_off;
+#pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              const float sc = pw.scale[static_cast<size_t>(l)] * ch.target_scale;
+              dst0[l] += sc * acc0[l];
+              dst1[l] += sc * acc1[l];
+            }
+          }
+        }
+      }
+
+      if (roi_rows) {
+        const size_t nmtw = static_cast<size_t>(nmt) * static_cast<size_t>(W);
+        for (int v = 0; v < nn_tgt; ++v) {
+          const int r = tgt.region_mapping[static_cast<size_t>(v)];
+          const float *src_r0 = roi_c_buf_.data() + static_cast<size_t>(r) * nmtw;
+          const float *src_r1 = roi_c2_buf_.data() + static_cast<size_t>(r) * nmtw;
+          float *dst_v0 = out0 + static_cast<size_t>(v) * nmtw;
+          float *dst_v1 = out1 + static_cast<size_t>(v) * nmtw;
+#pragma omp simd
+          for (size_t k = 0; k < nmtw; ++k) {
+            dst_v0[k] += src_r0[k];
+            dst_v1[k] += src_r1[k];
+          }
+        }
+      }
+    }
   }
 
   void apply_projection(size_t pi, uint64_t t_abs_cur, bool stage2,
@@ -2933,6 +3464,26 @@ class SweepWorkerState {
     }
   }
 
+  void record_subnet_nonfinite(size_t s) {
+    const auto &x = subnets_[s].x;
+    const size_t n = x.size();
+    int any_bad = 0;
+    for (size_t k = 0; k < n; ++k) {
+      if (!std::isfinite(x[k])) {
+        any_bad = 1;
+        break;
+      }
+    }
+    if (any_bad == 0) return;
+    for (size_t k = 0; k < n; k += static_cast<size_t>(W)) {
+      for (int l = 0; l < W; ++l) {
+        if (!std::isfinite(x[k + static_cast<size_t>(l)])) {
+          lane_nonfinite_[static_cast<size_t>(l)] = 1u;
+        }
+      }
+    }
+  }
+
   void step_once_per_step(uint64_t t_abs_cur, uint64_t stim_step_cur) {
     const size_t n_sn = net_.subnets.size();
     for (size_t s = 0; s < n_sn; ++s) {
@@ -2952,6 +3503,7 @@ class SweepWorkerState {
       if ((t1 % static_cast<uint64_t>(sn.K)) == 0u) {
         const uint64_t subnet_local_step = t1 / static_cast<uint64_t>(sn.K);
         integrate_subnet_once_per_step(s, subnet_local_step, stim_step_cur);
+        record_subnet_nonfinite(s);
         ++subnets_[s].subnet_step;
         const uint32_t h_cap =
             pre_.eff_H_cap.empty() ? sn.H_cap : pre_.eff_H_cap[s];
@@ -3136,6 +3688,7 @@ class SweepWorkerState {
       } else {
         std::copy(xi, xi + n, x);
       }
+      record_subnet_nonfinite(s);
 
       ++sw.subnet_step;
       const uint32_t h_cap =
@@ -3147,14 +3700,15 @@ class SweepWorkerState {
   }
 
   float eval_voi_mode_lane(size_t s, const VoiTerm &vt, int local_node,
-                           int mode, int lane) const {
+                           int mode, int lane, bool read_from_xi = false) const {
     const CompiledSubnet &sn = net_.subnets[s];
     const size_t node_modes =
         static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_modes);
     const size_t nm =
         static_cast<size_t>(local_node) * static_cast<size_t>(sn.n_modes) +
         static_cast<size_t>(mode);
-    const float *x = subnets_[s].x.data();
+    const float *x =
+        (read_from_xi ? subnets_[s].xi : subnets_[s].x).data();
     const float va =
         x[(static_cast<size_t>(vt.a) * node_modes + nm) *
               static_cast<size_t>(W) +
@@ -3169,15 +3723,16 @@ class SweepWorkerState {
 
   float observe_node_value_lane(size_t s, int voi_idx, int local_node,
                                 ModeReduction red, int out_mode,
-                                int lane) const {
+                                int lane, bool read_from_xi = false) const {
     const CompiledSubnet &sn = net_.subnets[s];
     const VoiTerm &vt = sn.voi_specs[static_cast<size_t>(voi_idx)];
     if (red == ModeReduction::Preserve) {
-      return eval_voi_mode_lane(s, vt, local_node, out_mode, lane);
+      return eval_voi_mode_lane(s, vt, local_node, out_mode, lane,
+                                read_from_xi);
     }
     float sum = 0.0f;
     for (int m = 0; m < sn.n_modes; ++m) {
-      sum += eval_voi_mode_lane(s, vt, local_node, m, lane);
+      sum += eval_voi_mode_lane(s, vt, local_node, m, lane, read_from_xi);
     }
     return sum;
   }
@@ -3206,7 +3761,8 @@ class SweepWorkerState {
   }
 
   void observe_monitor_sample_lane(const CompiledMonitor &cm, int lane,
-                                   std::vector<float> &sample_out) {
+                                   std::vector<float> &sample_out,
+                                   bool read_from_xi = false) {
     if (detail::is_afferent_monitor(cm.kind)) {
       const size_t sample_elems =
           static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.src_n_nodes) *
@@ -3267,7 +3823,7 @@ class SweepWorkerState {
                              static_cast<size_t>(cm.n_out_modes) +
                          static_cast<size_t>(om)] =
                   observe_node_value_lane(s, src_v, j, cm.mode_reduction, om,
-                                          lane);
+                                          lane, read_from_xi);
             }
           }
         } else {
@@ -3280,7 +3836,8 @@ class SweepWorkerState {
                          static_cast<size_t>(om)] =
                   observe_node_value_lane(static_cast<size_t>(ge.subnet_idx),
                                           src_v, ge.local_node,
-                                          cm.mode_reduction, om, lane);
+                                          cm.mode_reduction, om, lane,
+                                          read_from_xi);
             }
           }
         }
@@ -3303,13 +3860,13 @@ class SweepWorkerState {
             const size_t s = static_cast<size_t>(cm.subnet_idx);
             for (int j = 0; j < cm.src_n_nodes; ++j) {
               acc += static_cast<double>(observe_node_value_lane(
-                  s, src_v, j, cm.mode_reduction, om, lane));
+                  s, src_v, j, cm.mode_reduction, om, lane, read_from_xi));
             }
           } else {
             for (const GlobalGatherEntry &ge : cm.gather_map) {
               acc += static_cast<double>(observe_node_value_lane(
                   static_cast<size_t>(ge.subnet_idx), src_v, ge.local_node,
-                  cm.mode_reduction, om, lane));
+                  cm.mode_reduction, om, lane, read_from_xi));
             }
           }
           sample_out[static_cast<size_t>(vi) *
@@ -3337,7 +3894,7 @@ class SweepWorkerState {
                               static_cast<size_t>(cm.n_out_modes) +
                           static_cast<size_t>(om)] =
                 observe_node_value_lane(s, src_v, j, cm.mode_reduction, om,
-                                        lane);
+                                        lane, read_from_xi);
           }
         }
       } else {
@@ -3350,7 +3907,7 @@ class SweepWorkerState {
                           static_cast<size_t>(om)] =
                 observe_node_value_lane(static_cast<size_t>(ge.subnet_idx),
                                         src_v, ge.local_node, cm.mode_reduction,
-                                        om, lane);
+                                        om, lane, read_from_xi);
           }
         }
       }
@@ -3385,7 +3942,7 @@ class SweepWorkerState {
   }
 
   void step_monitors(uint64_t t_abs_cur, size_t base_row, int active_lanes,
-                     SweepResult &result) {
+                     SweepResult &result, bool read_from_xi = false) {
     if (plan_.monitors.empty()) return;
 
     if (pre_.has_post_step_afferent_mon) {
@@ -3434,7 +3991,7 @@ class SweepWorkerState {
       bool emitted_any = false;
 
       for (int l = 0; l < active_lanes; ++l) {
-        observe_monitor_sample_lane(cm, l, mon_sample_buf_);
+        observe_monitor_sample_lane(cm, l, mon_sample_buf_, read_from_xi);
         tmp_drain_.times.clear();
         tmp_drain_.data.clear();
         tmp_drain_.n_emit = 0;
@@ -3476,7 +4033,15 @@ class SweepWorkerState {
     }
     if (is_feat_mon && sample_elems > 0u) {
       for (size_t slot : fslots) {
+        const int w_start = pre_.feat_mon_w_start[slot];
+        const int w_end = pre_.feat_mon_w_end[slot];
+        if (static_cast<int>(e_idx) < w_start ||
+            static_cast<int>(e_idx) >= w_end) {
+          continue;
+        }
         if (pre_.needs_tier2 && !cfg_.retain_traces) {
+          const size_t w_len = static_cast<size_t>(pre_.feat_mon_w_len[slot]);
+          const size_t t_rel = e_idx - static_cast<size_t>(w_start);
           const int n_sp_eff = pre_.feat_mon_n_space_eff[slot];
           const size_t eff_elems = static_cast<size_t>(cm.n_voi) *
                                    static_cast<size_t>(n_sp_eff) *
@@ -3489,9 +4054,9 @@ class SweepWorkerState {
             src_lane = lane_reduced_buf_.data();
           }
           float *lane_base = worker_ts_bufs_[slot].data() +
-                             static_cast<size_t>(l) * eff_elems * n_emit;
+                             static_cast<size_t>(l) * eff_elems * w_len;
           for (size_t s_idx = 0; s_idx < eff_elems; ++s_idx) {
-            lane_base[s_idx * n_emit + e_idx] = src_lane[s_idx];
+            lane_base[s_idx * w_len + t_rel] = src_lane[s_idx];
           }
         } else if (!pre_.needs_tier2) {
           for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
@@ -3514,6 +4079,10 @@ class SweepWorkerState {
     const size_t n_win = static_cast<size_t>(pre_.n_windows);
 
     for (size_t slot : fslots) {
+      if (static_cast<int>(e_idx) < pre_.feat_mon_w_start[slot] ||
+          static_cast<int>(e_idx) >= pre_.feat_mon_w_end[slot]) {
+        continue;
+      }
       if (active_lanes < W && sample_elems > 0u) {
         for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
           const float v0 =
@@ -3595,6 +4164,8 @@ class SweepWorkerState {
                                 static_cast<size_t>(fm.n_out_modes);
     const int n_emit = pre_.mon_n_emit[static_cast<size_t>(fmi)];
     const size_t n_win = static_cast<size_t>(pre_.n_windows);
+    const int w_start = pre_.feat_mon_w_start[slot];
+    const int w_len = pre_.feat_mon_w_len[slot];
     auto &slot_feats = result.monitor_features[slot];
 
     auto mirror_primary = [&](size_t fi, size_t row_elems) {
@@ -3667,26 +4238,29 @@ class SweepWorkerState {
       return;
     }
 
-    const double *times_ptr = pre_.mon_times[static_cast<size_t>(fmi)].empty()
-                                  ? nullptr
-                                  : pre_.mon_times[static_cast<size_t>(fmi)].data();
+    const auto &mtimes_slot = pre_.mon_times[static_cast<size_t>(fmi)];
+    const double *times_ptr =
+        (mtimes_slot.empty() || w_len <= 0 ||
+         static_cast<size_t>(w_start) >= mtimes_slot.size())
+            ? nullptr
+            : (mtimes_slot.data() + w_start);
 
     if (!cfg_.retain_traces) {
       // Tier-2 without trace retention: spatial reduction was already applied
-      // while streaming into worker_ts_bufs_[slot] as (active_lanes, n_series_eff, n_emit).
+      // while streaming into worker_ts_bufs_[slot] as (active_lanes, n_series_eff, w_len).
       tvb::FeatureParams fp_post = cfg_.feature_params;
       fp_post.spatial_reduction = tvb::SpatialReduction::None;
       fp_post.roi_indices.clear();
-      const size_t n_emit_sz = static_cast<size_t>(n_emit);
+      const size_t w_len_sz = static_cast<size_t>(w_len);
       for (int l = 0; l < active_lanes; ++l) {
         const size_t row = base_row + static_cast<size_t>(l);
         const float *lane_ptr =
-            (worker_ts_bufs_[slot].empty() || n_emit == 0 || n_series_eff == 0u)
+            (worker_ts_bufs_[slot].empty() || w_len == 0 || n_series_eff == 0u)
                 ? nullptr
                 : (worker_ts_bufs_[slot].data() +
-                   static_cast<size_t>(l) * n_series_eff * n_emit_sz);
+                   static_cast<size_t>(l) * n_series_eff * w_len_sz);
         const auto batch = tvb::compute_batch_features_nd<float>(
-            lane_ptr, fm.n_voi, n_sp_eff, fm.n_out_modes, n_emit,
+            lane_ptr, fm.n_voi, n_sp_eff, fm.n_out_modes, w_len,
             pre_.unique_feature_names, fp_post, times_ptr);
         for (size_t fi = 0; fi < slot_feats.size(); ++fi) {
           SweepFeatureOutput &fo = slot_feats[fi];
@@ -3713,21 +4287,23 @@ class SweepWorkerState {
     const SweepMonitorOutput &mo =
         result.monitor_outputs[static_cast<size_t>(fmi)];
     const size_t n_emit_sz = static_cast<size_t>(n_emit);
+    const size_t w_start_sz = static_cast<size_t>(w_start);
+    const size_t w_len_sz = static_cast<size_t>(w_len);
     auto &row_ts = row_ts_bufs_[slot];
     for (int l = 0; l < active_lanes; ++l) {
       const size_t row = base_row + static_cast<size_t>(l);
-      if (n_emit > 0 && n_series_raw > 0u) {
+      if (w_len > 0 && n_series_raw > 0u) {
         const float *src_row = mo.data.data() + row * n_emit_sz * n_series_raw;
-        for (size_t t = 0; t < n_emit_sz; ++t) {
-          const float *src_t = src_row + t * n_series_raw;
+        for (size_t t = 0; t < w_len_sz; ++t) {
+          const float *src_t = src_row + (w_start_sz + t) * n_series_raw;
           for (size_t s = 0; s < n_series_raw; ++s) {
-            row_ts[s * n_emit_sz + t] = src_t[s];
+            row_ts[s * w_len_sz + t] = src_t[s];
           }
         }
       }
       const auto batch = tvb::compute_batch_features_nd<float>(
           row_ts.empty() ? nullptr : row_ts.data(), fm.n_voi, fm.n_space,
-          fm.n_out_modes, n_emit, pre_.unique_feature_names,
+          fm.n_out_modes, w_len, pre_.unique_feature_names,
           cfg_.feature_params, times_ptr);
       for (size_t fi = 0; fi < slot_feats.size(); ++fi) {
         SweepFeatureOutput &fo = slot_feats[fi];
@@ -3770,6 +4346,7 @@ class SweepWorkerState {
   std::vector<float> src_xi_roi_buf_;
   std::vector<float> tgt_x_roi_buf_;
   std::vector<float> roi_c_buf_;
+  std::vector<float> roi_c2_buf_;
   std::vector<float> roi_c_scalar_buf_;
   std::vector<float> ps_theta_col_buf_;
   std::vector<float> ps_c0_buf_;
@@ -3777,6 +4354,7 @@ class SweepWorkerState {
   std::vector<float> gthr_buf_;
   std::vector<float> xi_tgt_buf_;
   std::vector<float> cx_buf_;
+  std::vector<float> cx1_buf_;
   std::vector<float> v_buf_;
   std::vector<float> node_obs_buf_;
   std::vector<float> mon_sample_buf_;
@@ -3795,6 +4373,13 @@ class SweepWorkerState {
 };
 
 }  // namespace sweep_detail
+
+}  // namespace tvb::ir
+
+#define TVB_SWEEP_HAS_PRECOMPUTED 1
+#include "tvb_sweep_vulkan.hpp"
+
+namespace tvb::ir {
 
 // ---------------------------------------------------------------------------
 // SweepRunner
@@ -3827,6 +4412,12 @@ class SweepRunner {
   const SweepConfig &config() const { return cfg_; }
   uint64_t config_hash() const { return config_hash_; }
   uint64_t sweep_experiment_hash() const { return sweep_experiment_hash_; }
+  const std::string &device_used() const { return result_.device_used; }
+  const std::string &device_name() const { return result_.device_name; }
+  bool should_warn_gpu_available() const { return resolved_device_.should_warn_gpu_available; }
+  const std::string &available_gpu_name() const {
+    return resolved_device_.available_gpu_name;
+  }
 
   bool is_done() const {
     BusyGuard guard(busy_);
@@ -3970,6 +4561,12 @@ class SweepRunner {
     if (ckpt.had_non_finite.size() != result_.had_non_finite.size()) {
       throw std::invalid_argument(
           "SweepRunner::restore: had_non_finite size mismatch");
+    }
+    for (uint8_t b : ckpt.had_non_finite) {
+      if (b > 1u) {
+        throw std::invalid_argument(
+            "SweepRunner::restore: invalid had_non_finite bit");
+      }
     }
     if (ckpt.stft_token_shape != result_.stft_token_shape ||
         ckpt.monitor_stft_token_shapes != result_.monitor_stft_token_shapes) {
@@ -4170,6 +4767,15 @@ class SweepRunner {
       return 0;
     }
 
+    if (resolved_device_.device.kind == SweepDeviceKind::Vulkan) {
+      execute_vulkan_groups(*net_, *plan_, cfg_, pre_, resolved_device_,
+                            groups_to_run, completed_groups_, result_,
+                            check_interrupt_cb);
+      done_.store(result_.n_completed == cfg_.n_sweep,
+                  std::memory_order_release);
+      return static_cast<int>(groups_to_run.size());
+    }
+
     switch (cfg_.width) {
       case 1:
         execute_groups<1>(groups_to_run, check_interrupt_cb);
@@ -4245,6 +4851,8 @@ class SweepRunner {
     h.update_i32(static_cast<int32_t>(cfg_.feature_params.spatial_reduction));
     h.update_u64(static_cast<uint64_t>(cfg_.feature_params.roi_indices.size()));
     for (int32_t ridx : cfg_.feature_params.roi_indices) h.update_i32(ridx);
+    h.update_u64(static_cast<uint64_t>(cfg_.feature_t_start));
+    h.update_u64(static_cast<uint64_t>(cfg_.feature_t_end));
     h.update_u64(static_cast<uint64_t>(cfg_.initial_states.size()));
     for (const auto &ic : cfg_.initial_states) {
       h.update_u64(static_cast<uint64_t>(ic.size()));
@@ -4317,7 +4925,8 @@ class SweepRunner {
                               "SweepRunner: budget c"),
           W, "SweepRunner: budget c_w");
       const size_t n_c_bufs =
-          1u + (pre_.has_pre_step_afferent_mon ? 1u : 0u) +
+          1u + (pre_.net_can_2step_csr ? 1u : 0u) +
+          (pre_.has_pre_step_afferent_mon ? 1u : 0u) +
           (pre_.has_post_step_afferent_mon ? 1u : 0u);
       add_bytes(detail::checked_mul(
           detail::checked_mul(n_c_bufs, c_w, "SweepRunner: budget c bufs"),
@@ -4378,6 +4987,11 @@ class SweepRunner {
               detail::checked_mul(W, sizeof(double),
                                   "SweepRunner: budget g_base_w elem"),
               "SweepRunner: budget g_base_w"));
+        } else {
+          add_bytes(detail::checked_mul(
+              detail::checked_mul(static_cast<size_t>(sn.n_svar), node_modes,
+                                  "SweepRunner: budget g_base"),
+              sizeof(double), "SweepRunner: budget g_base bytes"));
         }
         if (sn.noise.ntau > 0.0) {
           const size_t ou_w = detail::checked_mul(
@@ -4386,6 +5000,11 @@ class SweepRunner {
               W, "SweepRunner: budget ou_w");
           add_bytes(detail::checked_mul(ou_w, sizeof(double),
                                         "SweepRunner: budget ou bytes"));
+        } else if (pre_.subnet_has_nsig_ov[s] == 0u) {
+          add_bytes(detail::checked_mul(
+              detail::checked_mul(static_cast<size_t>(sn.n_svar), node_modes,
+                                  "SweepRunner: budget g_white_f32"),
+              sizeof(float), "SweepRunner: budget g_white_f32 bytes"));
         }
       }
     }
@@ -4579,7 +5198,10 @@ class SweepRunner {
       }
     }
     add_bytes(max_tgt_x_roi_bytes);
-    add_bytes(max_roi_c_bytes);
+    add_bytes(pre_.net_can_2step_csr
+                  ? detail::checked_mul(size_t{2u}, max_roi_c_bytes,
+                                        "SweepRunner: budget roi_c+roi_c2")
+                  : max_roi_c_bytes);
 
     size_t max_node_obs_bytes = 0u;
     size_t max_mon_sample_bytes = 0u;
@@ -4633,7 +5255,7 @@ class SweepRunner {
             static_cast<size_t>(fm.n_out_modes),
             "SweepRunner: budget feat n_series");
         const size_t n_emit =
-            static_cast<size_t>(pre_.mon_n_emit[static_cast<size_t>(fmi)]);
+            static_cast<size_t>(pre_.feat_mon_w_len[slot]);
         const size_t n_win = static_cast<size_t>(pre_.n_windows);
         if (!pre_.needs_tier2) {
           const size_t sw_raw = detail::checked_mul(
@@ -4988,6 +5610,24 @@ class SweepRunner {
           "SweepRunner: row_seeds length must equal n_sweep");
     }
 
+    {
+      const std::string norm_dev = gpu_detail::trim_lower_ascii(cfg_.device);
+      if (norm_dev == "cpu" || norm_dev == "cpu-openmp" ||
+          (norm_dev.empty() && cfg_.device_explicit)) {
+        resolved_device_.device = SweepDeviceInfo{};
+        resolved_device_.force_ds64 = false;
+        resolved_device_.device_explicit = true;
+        resolved_device_.should_warn_gpu_available = false;
+      } else {
+        std::string vk_reason;
+        const bool vk_ok = vulkan_supports_sweep(*net_, cfg_, &vk_reason);
+        const auto &probe = gpu_detail::cached_vulkan_probe();
+        resolved_device_ = resolve_sweep_device_from_list(
+            available_sweep_devices(), cfg_.device, cfg_.device_explicit, vk_ok,
+            vk_reason, probe.diagnostic);
+      }
+    }
+
     const size_t n_sn = net_->subnets.size();
     const size_t n_proj = net_->projections.size();
     const size_t n_mon = plan_->monitors.size();
@@ -5331,6 +5971,70 @@ class SweepRunner {
           cm, cfg_.n_steps, pre_.mon_times[m]);
     }
 
+    // Fast-path eligibility (2-step CSR ring-buffer retrieval + fused MPR/KIonEx Heun)
+    {
+      const char *dfp = std::getenv("TVB_SWEEP_DISABLE_FASTPATH");
+      pre_.disable_fastpath = (dfp != nullptr && std::strcmp(dfp, "1") == 0);
+
+      bool all_sn_k1_node_nostim = true;
+      for (size_t s = 0; s < n_sn; ++s) {
+        const CompiledSubnet &sn = net_->subnets[s];
+        if (sn.K != 1u || sn.hist_space != SpaceKind::Node) {
+          all_sn_k1_node_nostim = false;
+          break;
+        }
+        for (const CompiledStim &st : sn.stimuli) {
+          if (st.target == StimTarget::CouplingSlot &&
+              !st.target_indices.empty()) {
+            all_sn_k1_node_nostim = false;
+            break;
+          }
+        }
+        if (!all_sn_k1_node_nostim) break;
+      }
+
+      pre_.proj_can_2step.assign(n_proj, 0u);
+      bool all_proj_2step = true;
+      for (size_t pi = 0; pi < n_proj; ++pi) {
+        const CompiledProjection &p = net_->projections[pi];
+        const bool min_d_ge1 = std::all_of(
+            p.idelays.begin(), p.idelays.end(),
+            [](int32_t d) { return d >= 1; });
+        const bool ok = !pre_.disable_fastpath && all_sn_k1_node_nostim &&
+                        !p.has_pre &&
+                        p.coupling_kind != CouplingKind::PreSigmoidalMosaicDynamic &&
+                        p.coupling_kind != CouplingKind::PreSigmoidalClassicDynamic &&
+                        p.delay_interp == DelayInterp::Nearest &&
+                        pre_.proj_cv_ovs[pi].empty() && min_d_ge1;
+        pre_.proj_can_2step[pi] = ok ? 1u : 0u;
+        if (!ok) all_proj_2step = false;
+      }
+      pre_.net_can_2step_csr =
+          !pre_.disable_fastpath &&
+          (net_->coupling_schedule == CouplingStageMode::OncePerStep) &&
+          !pre_.has_pre_step_afferent_mon && !pre_.has_post_step_afferent_mon &&
+          all_sn_k1_node_nostim && all_proj_2step;
+
+      pre_.subnet_can_fused_heun.assign(n_sn, 0u);
+      for (size_t s = 0; s < n_sn; ++s) {
+        const CompiledSubnet &sn = net_->subnets[s];
+        const bool is_target_model =
+            (sn.model_id == 0 || sn.model_id == 115 || sn.model_id == 119);
+        const bool heun_ok =
+            (sn.integrator == IntegratorKind::Heun) ||
+            (sn.integrator == IntegratorKind::HeunStochastic &&
+             sn.noise.kind != NoiseKind::Multiplicative);
+        const bool ok =
+            !pre_.disable_fastpath && is_target_model &&
+            sn.custom_kernel == nullptr && pre_.subnet_has_derived[s] == 0u &&
+            sn.K == 1u && sn.n_modes == 1 && sn.n_svar > 0 && sn.n_svar <= 5 &&
+            sn.n_cvar > 0 && sn.n_cvar <= 2 && sn.all_svars_integrated &&
+            !sn.has_local_coupling && sn.stimuli.empty() &&
+            sn.hist_space == SpaceKind::Node && heun_ok;
+        pre_.subnet_can_fused_heun[s] = ok ? 1u : 0u;
+      }
+    }
+
     // Validate requested features & precompute Welch/STFT/window plans BEFORE
     // allocating result buffers so budget failures fail fast.
     pre_.unique_feature_names.clear();
@@ -5492,6 +6196,9 @@ class SweepRunner {
       }
 
       const size_t n_fslots = pre_.feature_monitor_indices.size();
+      pre_.feat_mon_w_start.assign(n_fslots, 0);
+      pre_.feat_mon_w_end.assign(n_fslots, 0);
+      pre_.feat_mon_w_len.assign(n_fslots, 0);
       pre_.feat_mon_n_freq.assign(n_fslots, 0);
       pre_.feat_mon_n_welch_sel.assign(n_fslots, 0);
       pre_.feat_mon_n_space_eff.assign(n_fslots, 0);
@@ -5502,6 +6209,13 @@ class SweepRunner {
       for (size_t slot = 0; slot < n_fslots; ++slot) {
         const int fmi = pre_.feature_monitor_indices[slot];
         const CompiledMonitor &fm = plan_->monitors[static_cast<size_t>(fmi)];
+        const int n_emit = pre_.mon_n_emit[static_cast<size_t>(fmi)];
+        const auto win = sweep_detail::resolve_feature_window(n_emit, cfg_);
+        pre_.feat_mon_w_start[slot] = win.first;
+        pre_.feat_mon_w_end[slot] = win.second;
+        const int w_len = win.second - win.first;
+        pre_.feat_mon_w_len[slot] = w_len;
+
         tvb::validate_feature_params(cfg_.feature_params, fm.n_space);
         const int n_sp_eff =
             tvb::effective_spatial_count(cfg_.feature_params, fm.n_space);
@@ -5524,10 +6238,15 @@ class SweepRunner {
         }
 
         const auto &mtimes = pre_.mon_times[static_cast<size_t>(fmi)];
+        const size_t w_start_sz =
+            std::min(static_cast<size_t>(win.first), mtimes.size());
+        const size_t w_end_sz =
+            std::min(static_cast<size_t>(win.second), mtimes.size());
         std::vector<int> win_counts(static_cast<size_t>(pre_.n_windows), 0);
         for (int wi = 0; wi < pre_.n_windows; ++wi) {
           int cnt = 0;
-          for (double tm : mtimes) {
+          for (size_t ti = w_start_sz; ti < w_end_sz; ++ti) {
+            const double tm = mtimes[ti];
             if (tm >= pre_.win_start_ms[static_cast<size_t>(wi)] &&
                 tm < pre_.win_end_ms[static_cast<size_t>(wi)]) {
               ++cnt;
@@ -5592,6 +6311,11 @@ class SweepRunner {
         }
       }
       pre_.n_freq = pre_.feat_mon_n_freq[0];
+    } else if (cfg_.feature_t_start < 0 ||
+               (cfg_.feature_t_end >= 0 &&
+                cfg_.feature_t_end < cfg_.feature_t_start)) {
+      throw std::invalid_argument(
+          "SweepRunner: invalid feature_t_start/feature_t_end");
     }
 
     // Enforce FULL per-worker scratch memory budget unconditionally BEFORE
@@ -5612,6 +6336,14 @@ class SweepRunner {
     result_.had_non_finite.assign(static_cast<size_t>(cfg_.n_sweep), uint8_t{0});
     result_.stft_token_shape = {0, 0};
     result_.monitor_stft_token_shapes.clear();
+    result_.device_used = resolved_device_.device.id;
+    result_.device_name = resolved_device_.device.name;
+    result_.gpu_batch_size = 0;
+    result_.warn_gpu_available = resolved_device_.should_warn_gpu_available;
+    result_.gpu_ds64 =
+        (resolved_device_.device.kind == SweepDeviceKind::Vulkan) &&
+        (!resolved_device_.device.supports_fp64 || resolved_device_.force_ds64);
+    result_.available_gpu_name = resolved_device_.available_gpu_name;
     result_.monitor_outputs.resize(n_mon);
     for (size_t m = 0; m < n_mon; ++m) {
       const CompiledMonitor &cm = plan_->monitors[m];
@@ -5741,6 +6473,12 @@ class SweepRunner {
     const size_t base = g * static_cast<size_t>(cfg_.width);
     const size_t active = static_cast<size_t>(group_active_lanes(g));
     if (active == 0u) return;
+    if (base + active <= result_.had_non_finite.size()) {
+      std::fill(result_.had_non_finite.begin() + static_cast<std::ptrdiff_t>(base),
+                result_.had_non_finite.begin() +
+                    static_cast<std::ptrdiff_t>(base + active),
+                uint8_t{0});
+    }
     for (auto &mo : result_.monitor_outputs) {
       if (!mo.retained || mo.data.empty()) continue;
       const size_t row_stride =
@@ -5957,6 +6695,7 @@ class SweepRunner {
   std::shared_ptr<const MonitorPlan> plan_;
   SweepConfig cfg_;
   tvb::IsaKind exec_isa_{};
+  ResolvedSweepDevice resolved_device_;
   sweep_detail::SweepPrecomputed pre_;
   uint64_t config_hash_ = 0u;
   uint64_t sweep_experiment_hash_ = 0u;

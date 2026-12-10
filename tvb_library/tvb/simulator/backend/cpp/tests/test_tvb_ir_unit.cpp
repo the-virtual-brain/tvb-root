@@ -7850,6 +7850,774 @@ TEST(tier2_code_review_fused_optim_and_sweep_regressions) {
   }
 }
 
+TEST(vulkan_device_discovery_and_resolution) {
+  const auto devs = available_sweep_devices();
+  CHECK(!devs.empty());
+  CHECK(devs[0].id == "cpu-openmp");
+  CHECK(devs[0].kind == SweepDeviceKind::CpuOpenMP);
+  CHECK(!devs[0].is_hardware_gpu);
+  CHECK(!has_metal_device());
+
+  SweepDeviceInfo cpu_d;
+  cpu_d.id = "cpu-openmp";
+  cpu_d.kind = SweepDeviceKind::CpuOpenMP;
+  cpu_d.name = "CPU OpenMP";
+  cpu_d.supports_fp64 = true;
+
+  SweepDeviceInfo sw_d;
+  sw_d.id = "vulkan:0";
+  sw_d.kind = SweepDeviceKind::Vulkan;
+  sw_d.device_index = 0;
+  sw_d.name = "llvmpipe (LLVM 19)";
+  sw_d.vk_api_version = tvb::sweep_vk::kApiVersion11;
+  sw_d.compute_queue_family = 0;
+  sw_d.is_software_rasterizer = true;
+  sw_d.is_hardware_gpu = false;
+  sw_d.supports_fp64 = true;
+
+  SweepDeviceInfo hw_d = sw_d;
+  hw_d.id = "vulkan:1";
+  hw_d.device_index = 1;
+  hw_d.name = "Tesla T4";
+  hw_d.is_software_rasterizer = false;
+  hw_d.is_hardware_gpu = true;
+
+  const std::vector<SweepDeviceInfo> mock_hw = {cpu_d, sw_d, hw_d};
+  const std::vector<SweepDeviceInfo> mock_sw = {cpu_d, sw_d};
+
+  // Default unspecified with HW GPU & supported network -> CPU + warning
+  {
+    const auto r = resolve_sweep_device_from_list(mock_hw, "", false, true);
+    CHECK(r.device.kind == SweepDeviceKind::CpuOpenMP);
+    CHECK(r.should_warn_gpu_available);
+    CHECK(r.available_gpu_name == "Tesla T4");
+  }
+  // Default with software rasterizer only -> CPU, NO warning
+  {
+    const auto r = resolve_sweep_device_from_list(mock_sw, "", false, true);
+    CHECK(r.device.kind == SweepDeviceKind::CpuOpenMP);
+    CHECK(!r.should_warn_gpu_available);
+  }
+  // Explicit device="cpu" -> CPU, NO warning
+  {
+    const auto r = resolve_sweep_device_from_list(mock_hw, "cpu", true, true);
+    CHECK(r.device.kind == SweepDeviceKind::CpuOpenMP);
+    CHECK(!r.should_warn_gpu_available);
+  }
+  // device_explicit_flag=true (e.g. CompiledCppSim width>1) -> NO warning
+  {
+    const auto r = resolve_sweep_device_from_list(mock_hw, "", true, true);
+    CHECK(r.device.kind == SweepDeviceKind::CpuOpenMP);
+    CHECK(!r.should_warn_gpu_available);
+  }
+  // Unsupported network -> CPU, NO warning
+  {
+    const auto r =
+        resolve_sweep_device_from_list(mock_hw, "", false, false, "custom kernel");
+    CHECK(r.device.kind == SweepDeviceKind::CpuOpenMP);
+    CHECK(!r.should_warn_gpu_available);
+  }
+  // "auto" selects HW GPU when supported
+  {
+    const auto r = resolve_sweep_device_from_list(mock_hw, "auto", true, true);
+    CHECK(r.device.kind == SweepDeviceKind::Vulkan);
+    CHECK(r.device.device_index == 1);
+  }
+  // "vulkan:0:ds64" selects index 0 & forces ds64
+  {
+    const auto r =
+        resolve_sweep_device_from_list(mock_hw, "vulkan:0:ds64", true, true);
+    CHECK(r.device.kind == SweepDeviceKind::Vulkan);
+    CHECK(r.device.device_index == 0);
+    CHECK(r.force_ds64);
+  }
+  // Metal stub throws clearly
+  CHECK_THROWS(resolve_sweep_device_from_list(mock_hw, "metal", true, true),
+               std::runtime_error);
+  CHECK_THROWS(resolve_sweep_device_from_list(mock_hw, "metal:0", true, true),
+               std::runtime_error);
+}
+
+TEST(vulkan_sweep_lavapipe_parity) {
+  if (!has_vulkan_device()) {
+    std::cout << "  [SKIP] No Vulkan 1.1 compute device in environment\n";
+    return;
+  }
+
+  // 1. Stochastic Linear + PreSigmoidalClassicDynamic + Multi-Monitor + All 25 Features
+  {
+    NetworkSpec ns = make_linear_spec(4, 1.0, -0.05f, IntegratorKind::HeunStochastic);
+    ns.coupling_schedule = CouplingStageMode::OncePerStep;
+    ns.subnets[0].noise.kind = NoiseKind::Additive;
+    ns.subnets[0].noise.rng_kind = RngKind::Philox4x32;
+    ns.subnets[0].noise.nsig = {0.01f};
+    ns.subnets[0].noise.seed = 123u;
+
+    ProjectionSpec p;
+    p.name = "intra";
+    p.src_subnet = 0;
+    p.tgt_subnet = 0;
+    p.indptr = {0, 2, 4, 6, 8};
+    p.indices = {0, 1, 1, 2, 2, 3, 3, 0};
+    p.weights = {0.2f, 0.4f, 0.3f, 0.5f, 0.1f, 0.6f, 0.4f, 0.25f};
+    p.idelays = {1, 2, 1, 0, 2, 1, 0, 2};
+    p.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    p.coupling_kind = CouplingKind::Linear;
+    p.coupling_params = {0.15f, 0.0f};
+    ns.projections = {p};
+    auto net = compile_network(ns);
+    CHECK(vulkan_supports_network(*net));
+
+    MonitorSpec m_tavg;
+    m_tavg.kind = MonitorKind::TemporalAverage;
+    m_tavg.period = 2.0;  // 2 steps -> partial tail at step 25!
+    m_tavg.flush_partial_tail = true;
+
+    MonitorSpec m_aff;
+    m_aff.kind = MonitorKind::AfferentCouplingTemporalAverage;
+    m_aff.period = 2.0;
+    m_aff.post_step = true;
+
+    MonitorSpec m_bold;
+    m_bold.kind = MonitorKind::Bold;
+    m_bold.period = 20.0;
+    m_bold.interim_istep = 4;
+    m_bold.hrf_kernel = {0.5, 0.3, 0.2};
+
+    MonitorSpec m_bold_roi = m_bold;
+    m_bold_roi.kind = MonitorKind::BoldRegionROI;
+    m_bold_roi.n_rois = 2;
+    m_bold_roi.roi_mapping = {0, 0, 1, 1};
+
+    MonitorSpec m_eeg;
+    m_eeg.kind = MonitorKind::EEG;
+    m_eeg.period = 2.0;
+    m_eeg.n_sensors = 2;
+    m_eeg.gain = {1.0f, 0.5f, 0.0f, 0.25f, 0.2f, 0.8f, 0.4f, 0.1f};
+    m_eeg.ref_vec = {0.5f, 0.5f};
+    m_eeg.obsnoise.kind = NoiseKind::Additive;
+    m_eeg.obsnoise.rng_kind = RngKind::Philox4x32;
+    m_eeg.obsnoise.nsig = {0.005f};
+    m_eeg.obsnoise.seed = 77u;
+
+    MonitorSpec m_bw;
+    m_bw.kind = MonitorKind::BalloonWindkessel;
+    m_bw.period = 20.0;
+    m_bw.bw_drive_baseline = 0.0;
+    m_bw.bw_drive_scale = 0.1;
+
+    auto plan = plan_monitors(net, {m_tavg, m_aff, m_bold, m_bold_roi, m_eeg, m_bw});
+
+    const std::vector<std::string> all_feats = {
+        "mean", "var", "std", "min", "max", "rms", "abs_energy",
+        "average_power", "auc", "auc_trapz", "zero_crossing", "burstiness",
+        "moments", "skewness", "kurtosis", "centroid", "median", "mad",
+        "median_abs_dev", "iqr", "entropy", "psd_raw", "spectrum_stats",
+        "spectrum_auc", "spectrum_moments"};
+
+    auto make_cfg = [&](const std::string &dev, bool retain) {
+      SweepConfig cfg;
+      cfg.n_sweep = 6;
+      cfg.width = 4;
+      cfg.n_steps = 25;
+      cfg.retain_traces = retain;
+      cfg.seed = 314u;
+      cfg.feature_names = all_feats;
+      cfg.feature_params.fs = 500.0;
+      cfg.feature_params.bins = 8;
+      cfg.feature_params.order = 3;
+      cfg.feature_params.has_band = true;
+      cfg.feature_params.lo = 0.0;
+      cfg.feature_params.hi = 150.0;
+      cfg.feature_monitor_indices = {0, 4};
+      SweepOverrideSpec ov;
+      ov.target = OverrideTarget::SubnetParam;
+      ov.index = 0;
+      ov.param_idx = 0;
+      ov.values = {-0.02f, -0.04f, -0.06f, -0.08f, -0.10f, -0.12f};
+      cfg.overrides = {ov};
+      cfg.initial_states = {{0.5f, -0.2f, 0.1f, 0.8f}};
+      cfg.device = dev;
+      cfg.device_explicit = true;
+      return cfg;
+    };
+
+    const auto res_cpu = SweepRunner(net, plan, make_cfg("cpu", true)).run();
+    for (const std::string &dev : {"vulkan:0", "vulkan:0:ds64"}) {
+      const auto res_gpu = SweepRunner(net, plan, make_cfg(dev, true)).run();
+      CHECK(res_gpu.n_completed == res_cpu.n_completed);
+      CHECK(res_gpu.gpu_batch_size > 0);
+      CHECK(res_gpu.had_non_finite == res_cpu.had_non_finite);
+
+      for (size_t mi = 0; mi < res_cpu.monitor_outputs.size(); ++mi) {
+        const auto &mc = res_cpu.monitor_outputs[mi];
+        const auto &mg = res_gpu.monitor_outputs[mi];
+        CHECK(mc.data.size() == mg.data.size());
+        for (size_t k = 0; k < mc.data.size(); ++k) {
+          CHECK_NEAR(mg.data[k], mc.data[k], 1e-4);
+        }
+      }
+      for (size_t slot = 0; slot < res_cpu.monitor_features.size(); ++slot) {
+        for (size_t fi = 0; fi < res_cpu.monitor_features[slot].size(); ++fi) {
+          const auto &fc = res_cpu.monitor_features[slot][fi];
+          const auto &fg = res_gpu.monitor_features[slot][fi];
+          CHECK(fc.data.size() == fg.data.size());
+          for (size_t k = 0; k < fc.data.size(); ++k) {
+            if (std::isnan(fc.data[k])) {
+              CHECK(std::isnan(fg.data[k]));
+            } else {
+              CHECK_NEAR(fg.data[k], fc.data[k],
+                         1e-3 * std::max(1.0, std::fabs(fc.data[k])));
+            }
+          }
+        }
+      }
+
+      // retain_traces = false: zero trace storage + exact same features
+      const auto res_notrace =
+          SweepRunner(net, plan, make_cfg(dev, false)).run();
+      for (size_t mi = 0; mi < res_notrace.monitor_outputs.size(); ++mi) {
+        CHECK(!res_notrace.monitor_outputs[mi].retained);
+        CHECK(res_notrace.monitor_outputs[mi].data.empty());
+      }
+      for (size_t fi = 0; fi < res_cpu.features.size(); ++fi) {
+        for (size_t k = 0; k < res_cpu.features[fi].data.size(); ++k) {
+          if (std::isnan(res_cpu.features[fi].data[k])) {
+            CHECK(std::isnan(res_notrace.features[fi].data[k]));
+          } else {
+            CHECK_NEAR(res_notrace.features[fi].data[k], res_cpu.features[fi].data[k],
+                       1e-3 * std::max(1.0, std::fabs(res_cpu.features[fi].data[k])));
+          }
+        }
+      }
+    }
+
+    // Windowed features check [feature_t_start=3, feature_t_end=11)
+    SweepConfig cfg_wc = make_cfg("cpu", false);
+    cfg_wc.feature_t_start = 3;
+    cfg_wc.feature_t_end = 11;
+    SweepConfig cfg_wg = cfg_wc;
+    cfg_wg.device = "vulkan:0";
+    const auto rwc = SweepRunner(net, plan, cfg_wc).run();
+    const auto rwg = SweepRunner(net, plan, cfg_wg).run();
+    CHECK(rwc.feature_freqs.size() == rwg.feature_freqs.size());
+    for (size_t fi = 0; fi < rwc.features.size(); ++fi) {
+      for (size_t k = 0; k < rwc.features[fi].data.size(); ++k) {
+        if (std::isnan(rwc.features[fi].data[k])) {
+          CHECK(std::isnan(rwg.features[fi].data[k]));
+        } else {
+          CHECK_NEAR(rwg.features[fi].data[k], rwc.features[fi].data[k],
+                     1e-3 * std::max(1.0, std::fabs(rwc.features[fi].data[k])));
+        }
+      }
+    }
+
+    // CPU <-> Vulkan SweepCheckpoint mid-sweep resume
+    SweepRunner vk_runner(net, plan, make_cfg("vulkan:0", true));
+    CHECK(vk_runner.run_groups(1) == 1);
+    CHECK(vk_runner.result().n_completed == 4);
+    const SweepCheckpoint ckpt = vk_runner.snapshot();
+    SweepRunner cpu_resumer(net, plan, make_cfg("cpu", true));
+    cpu_resumer.restore(ckpt);
+    CHECK(cpu_resumer.run_groups(0) == 1);
+    const auto &res_split = cpu_resumer.result();
+    CHECK(res_split.n_completed == 6);
+    for (size_t k = 0; k < res_cpu.monitor_outputs[0].data.size(); ++k) {
+      CHECK_NEAR(res_split.monitor_outputs[0].data[k],
+                 res_cpu.monitor_outputs[0].data[k], 1e-4);
+    }
+    for (size_t k = 0; k < res_cpu.features[0].data.size(); ++k) {
+      CHECK_NEAR(res_split.features[0].data[k], res_cpu.features[0].data[k], 1e-4);
+    }
+  }
+
+  // 2a. ZerlautAdaptationSecondOrder (fp64 jet) + MT19937 OU + Linear coupling
+  {
+    const ModelInfo *mi_z2 =
+        ModelRegistry::instance().find_by_name("ZerlautAdaptationSecondOrder");
+    CHECK(mi_z2 != nullptr);
+    NetworkSpec ns;
+    ns.coupling_schedule = CouplingStageMode::OncePerStep;
+    SubnetSpec sn;
+    sn.name = "z2";
+    sn.model_id = mi_z2->id;
+    sn.model_name = "ZerlautAdaptationSecondOrder";
+    sn.n_nodes = 2;
+    sn.n_modes = 1;
+    sn.dt = 0.05;
+    sn.integrator = IntegratorKind::HeunStochastic;
+    std::vector<float> zp = {
+        10.0f, -65.0f, -65.0f, 200.0f, 60.0f, 4.0f, 0.0f, 0.0f, 500.0f, 1.0f,
+        0.0f,  -80.0f, 1.5f,   5.0f,   5.0f,  5.0f, 10000.0f, 0.05f, 0.05f, 0.2f,
+        400.0f, 0.0f,  20.0f,  0.0f,   0.0f,  0.0f, 0.0f, 5.0f, 10.5f, 1.0f,
+        -0.04983106f, 0.00506355f, -0.02347012f, 0.00229515f, -0.00041053f,
+        0.01054705f,  -0.03659253f, 0.00743749f, 0.00126506f, -0.04072161f,
+        -0.05149122f, 0.00400369f, -0.00835201f, 0.00024142f, -0.00050706f,
+        0.00143454f,  -0.01468669f, 0.00450271f, 0.00284722f, -0.01535780f};
+    zp.resize(static_cast<size_t>(mi_z2->n_parm), 0.0f);
+    for (int j = 0; j < 2; ++j) {
+      sn.params.insert(sn.params.end(), zp.begin(), zp.end());
+    }
+    sn.noise.kind = NoiseKind::Additive;
+    sn.noise.rng_kind = RngKind::NumPyMT19937;
+    sn.noise.seed = 42u;
+    sn.noise.ntau = 1.0;
+    sn.noise.nsig = {1e-5f};
+    ns.subnets = {sn};
+
+    ProjectionSpec p;
+    p.name = "lin_z2";
+    p.src_subnet = 0;
+    p.tgt_subnet = 0;
+    p.indptr = {0, 1, 2};
+    p.indices = {1, 0};
+    p.weights = {0.2f, 0.3f};
+    p.idelays = {0, 0};
+    p.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    p.coupling_kind = CouplingKind::Linear;
+    p.coupling_params = {0.1f, 0.0f};
+    ns.projections = {p};
+
+    auto net = compile_network(ns);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.period = 0.05;
+    auto plan = plan_monitors(net, {ms});
+
+    std::vector<float> x0 = {0.02f, 0.025f, 0.02f, 0.025f, 0.0001f, 0.0001f,
+                             0.00004f, 0.00004f, 0.0001f, 0.0001f, 20.0f, 20.0f,
+                             4.0f, 4.0f, 0.01f, 0.01f};
+    x0.resize(static_cast<size_t>(mi_z2->n_svar) * 2u, 0.0f);
+
+    SweepConfig c_cpu;
+    c_cpu.n_sweep = 4;
+    c_cpu.width = 4;
+    c_cpu.n_steps = 8;
+    c_cpu.device = "cpu";
+    c_cpu.device_explicit = true;
+    c_cpu.initial_states = {x0};
+    const auto rz_cpu = SweepRunner(net, plan, c_cpu).run();
+    for (const std::string &dev : {"vulkan:0", "vulkan:0:ds64"}) {
+      SweepConfig c_g = c_cpu;
+      c_g.device = dev;
+      const auto rz_g = SweepRunner(net, plan, c_g).run();
+      for (size_t k = 0; k < rz_cpu.monitor_outputs[0].data.size(); ++k) {
+        CHECK_NEAR(rz_g.monitor_outputs[0].data[k],
+                   rz_cpu.monitor_outputs[0].data[k],
+                   1e-3 * std::max(1.0, static_cast<double>(std::fabs(
+                                            rz_cpu.monitor_outputs[0].data[k]))));
+      }
+    }
+  }
+
+  // 2b. MontbrioPazoRoxin (n_cvar=2) + PreSigmoidalClassicDynamic (globalT=0 & 1)
+  {
+    for (float global_t : {0.0f, 1.0f}) {
+      NetworkSpec ns;
+      SubnetSpec sn;
+      sn.name = "mpr";
+      sn.model_name = "MontbrioPazoRoxin";
+      sn.n_nodes = 3;
+      sn.n_modes = 1;
+      sn.dt = 0.01;
+      sn.integrator = IntegratorKind::Euler;
+      for (int n = 0; n < 3; ++n) {
+        const float pnode[] = {1.0f, 1.0f, -5.0f, 15.0f, 0.0f, 1.0f, 0.0f};
+        sn.params.insert(sn.params.end(), std::begin(pnode), std::end(pnode));
+      }
+      ns.subnets = {sn};
+
+      ProjectionSpec p;
+      p.name = "ps_classic";
+      p.src_subnet = 0;
+      p.tgt_subnet = 0;
+      p.indptr = {0, 1, 3, 4};
+      p.indices = {1, 0, 1, 1};
+      p.weights = {2.0f, 3.0f, 0.5f, 4.0f};
+      p.idelays = {0, 0, 0, 0};
+      p.channels = {ChannelSpec{{0, 1}, 0, 1.0f, 0}};
+      p.coupling_kind = CouplingKind::PreSigmoidalClassicDynamic;
+      p.coupling_params = {0.5f, 1.0f, 2.0f, 1.5f, 0.0f, global_t};
+      ns.projections = {p};
+
+      auto net = compile_network(ns);
+      MonitorSpec ms;
+      ms.kind = MonitorKind::Raw;
+      ms.scope = MonitorScope::Global;
+      ms.period = 0.01;
+      auto plan = plan_monitors(net, {ms});
+
+      const std::vector<float> x0 = {0.2f, 0.5f, 0.3f, -1.0f, 0.4f, 0.2f};
+      SweepConfig c_cpu;
+      c_cpu.n_sweep = 4;
+      c_cpu.width = 4;
+      c_cpu.n_steps = 10;
+      c_cpu.device = "cpu";
+      c_cpu.device_explicit = true;
+      c_cpu.initial_states = {x0};
+      const auto rm_cpu = SweepRunner(net, plan, c_cpu).run();
+      for (const std::string &dev : {"vulkan:0", "vulkan:0:ds64"}) {
+        SweepConfig c_g = c_cpu;
+        c_g.device = dev;
+        const auto rm_g = SweepRunner(net, plan, c_g).run();
+        for (size_t k = 0; k < rm_cpu.monitor_outputs[0].data.size(); ++k) {
+          CHECK_NEAR(rm_g.monitor_outputs[0].data[k],
+                     rm_cpu.monitor_outputs[0].data[k],
+                     1e-4 * std::max(1.0, static_cast<double>(std::fabs(
+                                              rm_cpu.monitor_outputs[0].data[k]))));
+        }
+      }
+    }
+  }
+
+  // 3. had_non_finite per-row tracking on diverging sweep
+  {
+    NetworkSpec ns = make_linear_spec(2, 1.0, 100.0f, IntegratorKind::Euler);
+    auto net = compile_network(ns);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.period = 1.0;
+    auto plan = plan_monitors(net, {ms});
+
+    SweepConfig cfg;
+    cfg.n_sweep = 4;
+    cfg.width = 4;
+    cfg.n_steps = 25;
+    SweepOverrideSpec ov;
+    ov.target = OverrideTarget::SubnetParam;
+    ov.index = 0;
+    ov.param_idx = 0;
+    ov.values = {-0.1f, 1000.0f, -0.2f, 1000.0f};
+    cfg.overrides = {ov};
+    cfg.initial_states = {{1.0f, 1.0f}};
+    cfg.device = "cpu";
+    cfg.device_explicit = true;
+    const auto r_cpu = SweepRunner(net, plan, cfg).run();
+    cfg.device = "vulkan:0";
+    const auto r_gpu = SweepRunner(net, plan, cfg).run();
+    CHECK(r_cpu.had_non_finite.size() == 4u);
+    CHECK(r_gpu.had_non_finite == r_cpu.had_non_finite);
+    CHECK(r_cpu.had_non_finite[0] == 0u);
+    CHECK(r_cpu.had_non_finite[1] == 1u);
+    CHECK(r_cpu.had_non_finite[2] == 0u);
+    CHECK(r_cpu.had_non_finite[3] == 1u);
+  }
+}
+
+template <int W>
+void check_heun_fused_isa_width(int model_id, int n_parm, int n_svar, int n_cvar,
+                                const std::vector<float> &x_init,
+                                const std::vector<float> &p_base,
+                                const std::vector<float> &c0_base,
+                                const std::vector<float> &c1_base,
+                                const std::vector<float> &sv_lo,
+                                const std::vector<float> &sv_hi,
+                                float dt, bool with_noise) {
+  constexpr uint32_t kHCap = 8u;
+  constexpr uint32_t kSlot0 = 3u;
+  constexpr int kNode = 1;
+  constexpr int kNHc = 1;
+  const int hist_cvars[1] = {0};
+
+  auto fill_w = [&](const std::vector<float> &base) {
+    std::vector<float> out(base.size() * static_cast<size_t>(W));
+    for (size_t k = 0; k < base.size(); ++k) {
+      for (int l = 0; l < W; ++l) {
+        out[k * static_cast<size_t>(W) + static_cast<size_t>(l)] =
+            base[k] + 0.001f * static_cast<float>(l);
+      }
+    }
+    return out;
+  };
+
+  const std::vector<float> p_w = fill_w(p_base);
+  const std::vector<float> c0_w = fill_w(c0_base);
+  const std::vector<float> c1_w = fill_w(c1_base);
+  std::vector<float> nz0_w, nz1_w;
+  if (with_noise) {
+    nz0_w.assign(static_cast<size_t>(n_svar * W), 0.002f);
+    nz1_w.assign(static_cast<size_t>(n_svar * W), -0.0015f);
+  }
+
+  std::vector<tvb::IsaKind> isas;
+#ifdef TVB_MULTI_ISA_X86
+  if (tvb::hardware_supports_sse42()) isas.push_back(tvb::IsaKind::Sse42);
+  if (tvb::hardware_supports_avx2()) isas.push_back(tvb::IsaKind::Avx2);
+#else
+  isas.push_back(tvb::hardware_isa());
+#endif
+  CHECK(!isas.empty());
+
+  std::vector<float> ref_x1, ref_x2, ref_xi, ref_ring;
+  for (tvb::IsaKind isa : isas) {
+    // 1. n_sub = 1
+    std::vector<float> x1 = fill_w(x_init);
+    std::vector<float> ring1(static_cast<size_t>(kNHc * kNode) * kHCap * W,
+                             0.0f);
+    std::vector<uint8_t> nf1(static_cast<size_t>(W), 0u);
+    const int rc1 = tvb::eval_heun_fused_with_isa<W>(
+        isa, model_id, kNode, n_parm, n_svar, n_cvar, dt, /*n_sub=*/1, kHCap,
+        kSlot0, kNHc, hist_cvars, /*store_mid_xi=*/0, sv_lo.data(),
+        sv_hi.data(), /*n_clamp=*/0, nullptr, nullptr, x1.data(), nullptr,
+        c0_w.data(), c1_w.data(), p_w.data(),
+        with_noise ? nz0_w.data() : nullptr, nullptr, ring1.data(),
+        nf1.data());
+    CHECK(rc1 == 1);
+    for (int l = 0; l < W; ++l) CHECK(nf1[static_cast<size_t>(l)] == 0u);
+    for (float v : x1) CHECK(std::isfinite(v));
+
+    // 2. n_sub = 2 with mid-step xi storage
+    std::vector<float> x2 = fill_w(x_init);
+    std::vector<float> xi2(static_cast<size_t>(n_svar * W), 0.0f);
+    std::vector<float> ring2(static_cast<size_t>(kNHc * kNode) * kHCap * W,
+                             0.0f);
+    std::vector<uint8_t> nf2(static_cast<size_t>(W), 0u);
+    const int rc2 = tvb::eval_heun_fused_with_isa<W>(
+        isa, model_id, kNode, n_parm, n_svar, n_cvar, dt, /*n_sub=*/2, kHCap,
+        kSlot0, kNHc, hist_cvars, /*store_mid_xi=*/1, sv_lo.data(),
+        sv_hi.data(), /*n_clamp=*/0, nullptr, nullptr, x2.data(), xi2.data(),
+        c0_w.data(), c1_w.data(), p_w.data(),
+        with_noise ? nz0_w.data() : nullptr,
+        with_noise ? nz1_w.data() : nullptr, ring2.data(), nf2.data());
+    CHECK(rc2 == 1);
+    for (int l = 0; l < W; ++l) CHECK(nf2[static_cast<size_t>(l)] == 0u);
+    for (float v : x2) CHECK(std::isfinite(v));
+
+    // Mid-step state x^(t+1) stored in xi2 must match 1-substep result x1
+    for (size_t k = 0; k < x1.size(); ++k) {
+      CHECK_NEAR(xi2[k], x1[k], 1e-6);
+    }
+    // Ring slots kSlot0 and (kSlot0 + 1) & (kHCap - 1) must match xi2 and x2
+    for (int l = 0; l < W; ++l) {
+      CHECK_NEAR(ring2[static_cast<size_t>(kSlot0) * W + l], xi2[l], 1e-6);
+      CHECK_NEAR(ring2[static_cast<size_t>((kSlot0 + 1u) & (kHCap - 1u)) * W + l],
+                 x2[l], 1e-6);
+    }
+
+    if (ref_x2.empty()) {
+      ref_x1 = std::move(x1);
+      ref_x2 = std::move(x2);
+      ref_xi = std::move(xi2);
+      ref_ring = std::move(ring2);
+    } else {
+      for (size_t k = 0; k < x2.size(); ++k) {
+        CHECK_NEAR(x1[k], ref_x1[k], 1e-5);
+        CHECK_NEAR(x2[k], ref_x2[k], 1e-5);
+        CHECK_NEAR(xi2[k], ref_xi[k], 1e-5);
+      }
+      for (size_t k = 0; k < ring2.size(); ++k) {
+        CHECK_NEAR(ring2[k], ref_ring[k], 1e-5);
+      }
+    }
+
+    // Fallback: unsupported models/substeps must return 0 cleanly
+    CHECK(tvb::eval_heun_fused_with_isa<W>(
+              isa, /*model_id=*/10, kNode, 16, 2, 2, dt, 2, kHCap, kSlot0, kNHc,
+              hist_cvars, 1, sv_lo.data(), sv_hi.data(), 0, nullptr, nullptr,
+              x2.data(), xi2.data(), c0_w.data(), c1_w.data(), p_w.data(),
+              nullptr, nullptr, ring2.data(), nf2.data()) == 0);
+    CHECK(tvb::eval_heun_fused_with_isa<W>(
+              isa, /*model_id=*/105, kNode, 5, 2, 1, dt, 2, kHCap, kSlot0, kNHc,
+              hist_cvars, 1, sv_lo.data(), sv_hi.data(), 0, nullptr, nullptr,
+              x2.data(), xi2.data(), c0_w.data(), c1_w.data(), p_w.data(),
+              nullptr, nullptr, ring2.data(), nf2.data()) == 0);
+    CHECK(tvb::eval_heun_fused_with_isa<W>(
+              isa, model_id, kNode, n_parm, n_svar, n_cvar, dt, /*n_sub=*/3,
+              kHCap, kSlot0, kNHc, hist_cvars, 1, sv_lo.data(), sv_hi.data(),
+              0, nullptr, nullptr, x2.data(), xi2.data(), c0_w.data(),
+              c1_w.data(), p_w.data(), nullptr, nullptr, ring2.data(),
+              nf2.data()) == 0);
+  }
+}
+
+TEST(kionex_f32_exp_log_stability_and_multi_isa_fused_dispatch) {
+  // 1. KIonEx (model_id 115) extreme exp/log stability across active x86 ISAs
+  const std::vector<float> kion_p_1 = {0.0f,   5.5f,  0.1f,  0.0f,  1.0f,
+                                       -40.0f, 0.5f,  -20.0f, -0.5f, -31.0f,
+                                       1.0f,   4.0f,  0.04f, 0.001f};
+  std::vector<float> kion_p4(14u * 4u, 0.0f);
+  for (size_t pi = 0; pi < 14u; ++pi) {
+    for (int l = 0; l < 4; ++l) kion_p4[pi * 4u + l] = kion_p_1[pi];
+  }
+  const float c4[4] = {0.1f, 0.2f, 0.0f, 0.05f};
+  // Lanes: 0=V=-2000 (large positive Boltzmann arg), 1=V=+2000 & n=-50,
+  // 2=overshot DKi=+25 Kg=-30 (raw Na_i<0, K_o<0), 3=overshot DKi=-150 (K_i<0)
+  float x_ext[5 * 4] = {
+      0.3f,    0.3f,   0.3f,   0.3f,     // x
+      -2000.f, 2000.f, -58.0f, -58.0f,   // V
+      0.3f,    -50.0f, 0.3f,   0.3f,     // n
+      -3.5f,   -3.5f,  25.0f,  -150.0f,  // DKi
+      -11.0f,  -11.0f, -30.0f, 0.0f,     // Kg
+  };
+  std::vector<tvb::IsaKind> isas4;
+#ifdef TVB_MULTI_ISA_X86
+  if (tvb::hardware_supports_sse42()) isas4.push_back(tvb::IsaKind::Sse42);
+  if (tvb::hardware_supports_avx2()) isas4.push_back(tvb::IsaKind::Avx2);
+#else
+  isas4.push_back(tvb::hardware_isa());
+#endif
+  float dx_ref[5 * 4]{};
+  bool have_ref = false;
+  for (tvb::IsaKind isa : isas4) {
+    float dx_ext[5 * 4]{};
+    const int ok = tvb::eval_dfun_with_isa<4>(isa, 115, 1, 1, 14, 5, 1, x_ext,
+                                             c4, kion_p4.data(), nullptr,
+                                             nullptr, 0, dx_ext);
+    CHECK(ok == 1);
+    for (float v : dx_ext) CHECK(std::isfinite(v));
+    if (!have_ref) {
+      std::memcpy(dx_ref, dx_ext, sizeof(dx_ext));
+      have_ref = true;
+    } else {
+      for (int k = 0; k < 20; ++k) CHECK_NEAR(dx_ext[k], dx_ref[k], 1e-5);
+    }
+
+    // Genuine NaN input must still propagate NaN
+    float x_nan[5 * 4];
+    std::memcpy(x_nan, x_ext, sizeof(x_ext));
+    x_nan[1 * 4 + 0] = std::numeric_limits<float>::quiet_NaN();
+    float dx_nan[5 * 4]{};
+    CHECK(tvb::eval_dfun_with_isa<4>(isa, 115, 1, 1, 14, 5, 1, x_nan, c4,
+                                     kion_p4.data(), nullptr, nullptr, 0,
+                                     dx_nan) == 1);
+    CHECK(std::isnan(dx_nan[1 * 4 + 0]));
+    for (int l = 1; l < 4; ++l) {
+      for (int sv = 0; sv < 5; ++sv) {
+        CHECK(std::isfinite(dx_nan[sv * 4 + l]));
+      }
+    }
+  }
+
+  // 2. Multi-ISA fused Heun loop across W in {1, 4, 8, 16}, models {0, 119, 115}
+  const float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<float> kion_x = {0.34f, -59.0f, 0.34f, 22.0f, -20.0f};
+  const std::vector<float> kion_lo = {0.0f, -500.0f, 0.0f, -100.0f, -100.0f};
+  const std::vector<float> kion_hi = {kInf, kInf, kInf, kInf, kInf};
+
+  const std::vector<float> mpr_x = {0.25f, -0.8f};
+  const std::vector<float> mpr_gen_p = {1.0f, 1.0f, -5.0f, 15.0f, 0.0f, 1.0f, 0.0f};
+  const std::vector<float> mpr_leg_p = {1.0f, 0.0f, 1.0f, 15.0f, -5.0f, 1.0f, 0.0f};
+  const std::vector<float> mpr_lo = {-kInf, -kInf};
+  const std::vector<float> mpr_hi = {kInf, kInf};
+
+  auto run_all_models = [&](auto w_tag, bool stoch) {
+    constexpr int W = decltype(w_tag)::value;
+    check_heun_fused_isa_width<W>(0, 7, 2, 2, mpr_x, mpr_leg_p, {0.1f, -0.1f},
+                                  {0.12f, -0.08f}, mpr_lo, mpr_hi, 0.02f, stoch);
+    check_heun_fused_isa_width<W>(119, 7, 2, 2, mpr_x, mpr_gen_p, {0.1f, -0.1f},
+                                  {0.12f, -0.08f}, mpr_lo, mpr_hi, 0.02f, stoch);
+    check_heun_fused_isa_width<W>(115, 14, 5, 1, kion_x, kion_p_1, {0.05f},
+                                  {0.07f}, kion_lo, kion_hi, 0.005f, stoch);
+  };
+  for (bool stoch : {false, true}) {
+    run_all_models(std::integral_constant<int, 1>{}, stoch);
+    run_all_models(std::integral_constant<int, 4>{}, stoch);
+    run_all_models(std::integral_constant<int, 8>{}, stoch);
+    run_all_models(std::integral_constant<int, 16>{}, stoch);
+  }
+}
+
+#ifndef __EMSCRIPTEN__
+TEST(vulkan_arena_default_features_stay_on_gpu) {
+  using namespace tvb::ir;
+  SubnetSpec sn;
+  sn.name = "lin";
+  sn.model_name = "Linear";
+  sn.n_nodes = 2;
+  sn.n_modes = 1;
+  sn.dt = 0.05;
+  sn.params = {-0.2f, -0.3f};
+  NetworkSpec ns;
+  ns.subnets = {sn};
+  auto net = compile_network(ns);
+
+  MonitorSpec ms;
+  ms.kind = MonitorKind::Raw;
+  ms.scope = MonitorScope::Global;
+  ms.period = 0.05;
+  auto plan = plan_monitors(net, {ms});
+
+  auto make_pre = [&](const SweepConfig &cfg) {
+    sweep_detail::SweepPrecomputed pre;
+    pre.subnet_derived_size.assign(1u, 0);
+    pre.subnet_has_derived.assign(1u, 0u);
+    pre.subnet_noise_active.assign(1u, 0u);
+    pre.subnet_has_nsig_ov.assign(1u, 0u);
+    pre.subnet_eff_rng_kind.assign(1u, RngKind::None);
+    pre.subnet_param_ovs.resize(1u);
+    pre.subnet_stim_ovs.resize(1u);
+    pre.subnet_derived_ovs.resize(1u);
+    pre.subnet_nsig_ovs.resize(1u);
+    pre.subnet_noise_scale_ovs.resize(1u);
+    pre.mon_obsnoise_scale_ovs.resize(1u);
+    pre.eff_H_cap = {net->subnets[0].H_cap};
+    pre.mon_n_emit = {16};
+    pre.mon_times.resize(1u);
+    for (int i = 0; i < 16; ++i) pre.mon_times[0].push_back(0.05 * (i + 1));
+    pre.unique_feature_names = cfg.feature_names;
+    pre.feature_monitor_indices = {0};
+    pre.mon_to_feat_slots = {{0u}};
+    pre.feat_mon_w_start = {0};
+    pre.feat_mon_w_end = {16};
+    pre.feat_mon_w_len = {16};
+    pre.feat_mon_n_freq = {9};
+    pre.feat_mon_n_space_eff = {2};
+    pre.has_windows = !cfg.feature_params.windows_ms.empty();
+    return pre;
+  };
+
+  // 1) Default FeatureParams (welch_nperseg=256, welch_noverlap=-1): ALL 25-family GPU features stay on GPU
+  {
+    SweepConfig cfg;
+    cfg.n_sweep = 4;
+    cfg.n_steps = 16;
+    cfg.feature_names = {"mean", "median", "psd_raw", "spectrum_auc"};
+    cfg.feature_params.fs = 20.0;
+    const auto pre = make_pre(cfg);
+    vulkan_detail::ArenaPlan ap;
+    ap.build_static(*net, *plan, cfg, pre);
+    CHECK(!ap.has_hybrid_host_feats);
+    CHECK(ap.fslots[0].has_tier1);
+    CHECK(ap.fslots[0].has_order);
+    CHECK(ap.fslots[0].has_welch);
+    for (const auto &em : ap.fslots[0].entries) CHECK(em.on_gpu);
+  }
+
+  // 2) Custom welch_nperseg=8: Tier-1 + Order stay on GPU, only Welch moves to host
+  {
+    SweepConfig cfg;
+    cfg.n_sweep = 4;
+    cfg.n_steps = 16;
+    cfg.feature_names = {"mean", "median", "psd_raw"};
+    cfg.feature_params.fs = 20.0;
+    cfg.feature_params.welch_nperseg = 8;
+    const auto pre = make_pre(cfg);
+    vulkan_detail::ArenaPlan ap;
+    ap.build_static(*net, *plan, cfg, pre);
+    CHECK(ap.has_hybrid_host_feats);
+    CHECK(ap.fslots[0].entries[0].on_gpu);   // mean
+    CHECK(ap.fslots[0].entries[1].on_gpu);   // median
+    CHECK(!ap.fslots[0].entries[2].on_gpu);  // psd_raw -> host
+  }
+
+  // 3) burn_in_ms > 0: all features route cleanly to host ND
+  {
+    SweepConfig cfg;
+    cfg.n_sweep = 4;
+    cfg.n_steps = 16;
+    cfg.feature_names = {"mean", "std"};
+    cfg.feature_params.burn_in_ms = 0.2;
+    const auto pre = make_pre(cfg);
+    vulkan_detail::ArenaPlan ap;
+    ap.build_static(*net, *plan, cfg, pre);
+    CHECK(ap.has_hybrid_host_feats);
+    CHECK(!ap.fslots[0].entries[0].on_gpu);
+    CHECK(!ap.fslots[0].entries[1].on_gpu);
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {

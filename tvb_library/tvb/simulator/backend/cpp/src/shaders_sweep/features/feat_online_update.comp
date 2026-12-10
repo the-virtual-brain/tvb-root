@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Feature shader 13 (SweepShaderId::FeatOnlineUpdate):
+// Consumes newly emitted monitor sample in `staging_off` (`[e * B_stride + row]`)
+// for feature slot `slot = pc.idx0` at relative window index `t_rel = pc.u0`.
+layout(local_size_x = 64) in;
+
+void main() {
+  uint slot = pc.idx0;
+  uint t_rel = pc.u0;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+
+  uint mi = fs_desc(slot, 0u);
+  uint n_series = fs_desc(slot, 1u);
+  uint n_emit_win = fs_desc(slot, 2u);
+  uint has_tier1 = fs_desc(slot, 4u);
+  uint mf_online = fs_desc(slot, 13u);
+  uint mf_ts = fs_desc(slot, 14u);
+  uint stag_off = mn_desc(mi, 45u);
+  if (n_series == 0u || n_emit_win == 0u || t_rel >= n_emit_win || stag_off == 0xFFFFFFFFu) return;
+
+  fp64 dt_samp = f64_bits_to_fp64(uvec2(fs_desc(slot, 17u), fs_desc(slot, 18u)));
+  uint total = n_series * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  uint stride_sr = n_series * B_stride;
+  uint nf_base = mf_online + 24u * stride_sr;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint e = tid / B_batch;
+    float xf = mf_f32(stag_off + e * B_stride + row);
+
+    if (mf_ts != 0xFFFFFFFFu) {
+      mf_store_f32(mf_ts + ((row * n_series + e) * n_emit_win + t_rel), xf);
+    }
+
+    if (has_tier1 == 0u || mf_online == 0xFFFFFFFFu) continue;
+
+    uint sr_idx = e * B_stride + row;
+    fp64 x = fp64_from_float(xf);
+    fp64 x2 = fp64_sq(x);
+    bool bad = !fp64_isfinite(x) || !fp64_isfinite(x2);
+
+    if (t_rel == 0u) {
+      mf_words[nf_base + sr_idx] = bad ? 1u : 0u;
+      mf_store_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u, x);          // mean
+      mf_store_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u, FP64_ZERO);  // M2
+      mf_store_fp64(mf_online + (2u * stride_sr + sr_idx) * 2u, FP64_ZERO);  // M3
+      mf_store_fp64(mf_online + (3u * stride_sr + sr_idx) * 2u, FP64_ZERO);  // M4
+      mf_store_fp64(mf_online + (4u * stride_sr + sr_idx) * 2u, x);          // min_v
+      mf_store_fp64(mf_online + (5u * stride_sr + sr_idx) * 2u, x);          // max_v
+      mf_store_fp64(mf_online + (6u * stride_sr + sr_idx) * 2u, fp64_abs(x));// sum_abs
+      mf_store_fp64(mf_online + (7u * stride_sr + sr_idx) * 2u, x2);         // sum_sq
+      mf_store_fp64(mf_online + (8u * stride_sr + sr_idx) * 2u, FP64_ZERO);  // sum_t_x
+      mf_store_fp64(mf_online + (9u * stride_sr + sr_idx) * 2u, x);          // prev_x
+      mf_store_fp64(mf_online + (10u * stride_sr + sr_idx) * 2u, FP64_ZERO); // zero_crossings
+      mf_store_fp64(mf_online + (11u * stride_sr + sr_idx) * 2u, FP64_ZERO); // sum_trapz
+    } else {
+      if (bad) mf_words[nf_base + sr_idx] = 1u;
+
+      fp64 n0 = fp64_from_int(int(t_rel));
+      fp64 n1 = fp64_from_int(int(t_rel + 1u));
+      fp64 inv_n1 = fp64_div(FP64_ONE, n1);
+      fp64 c4 = fp64_add(fp64_sub(fp64_sq(n1), fp64_mul(FP64_CONST(3.0LF, 3.0, 0.0), n1)),
+                         FP64_CONST(3.0LF, 3.0, 0.0));
+      fp64 c3 = fp64_sub(n1, FP64_TWO);
+      fp64 half_dt = fp64_mul(FP64_HALF, dt_samp);
+
+      fp64 mu = mf_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u);
+      fp64 m2 = mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u);
+      fp64 m3 = mf_fp64(mf_online + (2u * stride_sr + sr_idx) * 2u);
+      fp64 m4 = mf_fp64(mf_online + (3u * stride_sr + sr_idx) * 2u);
+      fp64 min_v = mf_fp64(mf_online + (4u * stride_sr + sr_idx) * 2u);
+      fp64 max_v = mf_fp64(mf_online + (5u * stride_sr + sr_idx) * 2u);
+      fp64 sabs = mf_fp64(mf_online + (6u * stride_sr + sr_idx) * 2u);
+      fp64 ssq = mf_fp64(mf_online + (7u * stride_sr + sr_idx) * 2u);
+      fp64 stx = mf_fp64(mf_online + (8u * stride_sr + sr_idx) * 2u);
+      fp64 px = mf_fp64(mf_online + (9u * stride_sr + sr_idx) * 2u);
+      fp64 zc = mf_fp64(mf_online + (10u * stride_sr + sr_idx) * 2u);
+      fp64 trapz = mf_fp64(mf_online + (11u * stride_sr + sr_idx) * 2u);
+
+      fp64 delta = fp64_sub(x, mu);
+      fp64 delta_n = fp64_mul(delta, inv_n1);
+      fp64 delta_n2 = fp64_sq(delta_n);
+      fp64 term1 = fp64_mul(delta, fp64_mul(delta_n, n0));
+
+      fp64 new_mu = fp64_add(mu, delta_n);
+      fp64 new_m4 = fp64_add(m4, fp64_sub(fp64_add(fp64_mul(fp64_mul(term1, delta_n2), c4),
+                                                   fp64_mul(FP64_CONST(6.0LF, 6.0, 0.0), fp64_mul(delta_n2, m2))),
+                                          fp64_mul(FP64_CONST(4.0LF, 4.0, 0.0), fp64_mul(delta_n, m3))));
+      fp64 new_m3 = fp64_sub(fp64_add(m3, fp64_mul(fp64_mul(term1, delta_n), c3)),
+                             fp64_mul(FP64_CONST(3.0LF, 3.0, 0.0), fp64_mul(delta_n, m2)));
+      fp64 new_m2 = fp64_add(m2, term1);
+
+      if (fp64_lt(x, min_v)) min_v = x;
+      if (fp64_gt(x, max_v)) max_v = x;
+      sabs = fp64_add(sabs, fp64_abs(x));
+      ssq = fp64_add(ssq, x2);
+      stx = fp64_fma(n0, x, stx);
+
+      if (fp64_signbit(px) != fp64_signbit(x)) {
+        zc = fp64_add(zc, FP64_ONE);
+      }
+      trapz = fp64_fma(fp64_add(px, x), half_dt, trapz);
+
+      if (!fp64_isfinite(new_m2) || !fp64_isfinite(new_m3) ||
+          !fp64_isfinite(new_m4) || !fp64_isfinite(ssq)) {
+        mf_words[nf_base + sr_idx] = 1u;
+      }
+
+      mf_store_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u, new_mu);
+      mf_store_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u, new_m2);
+      mf_store_fp64(mf_online + (2u * stride_sr + sr_idx) * 2u, new_m3);
+      mf_store_fp64(mf_online + (3u * stride_sr + sr_idx) * 2u, new_m4);
+      mf_store_fp64(mf_online + (4u * stride_sr + sr_idx) * 2u, min_v);
+      mf_store_fp64(mf_online + (5u * stride_sr + sr_idx) * 2u, max_v);
+      mf_store_fp64(mf_online + (6u * stride_sr + sr_idx) * 2u, sabs);
+      mf_store_fp64(mf_online + (7u * stride_sr + sr_idx) * 2u, ssq);
+      mf_store_fp64(mf_online + (8u * stride_sr + sr_idx) * 2u, stx);
+      mf_store_fp64(mf_online + (9u * stride_sr + sr_idx) * 2u, x);
+      mf_store_fp64(mf_online + (10u * stride_sr + sr_idx) * 2u, zc);
+      mf_store_fp64(mf_online + (11u * stride_sr + sr_idx) * 2u, trapz);
+    }
+  }
+}
