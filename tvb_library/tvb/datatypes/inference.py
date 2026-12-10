@@ -181,14 +181,19 @@ def _decode_h5_str(val):
 
 
 def _try_neocom_h5(cls):
-    """Return ``(neocom_h5, h5_class_or_sentinel)`` when ``tvb_framework`` H5 is importable."""
+    """Return ``(neocom_h5, h5_class_or_sentinel)`` when a dedicated ``tvb_framework`` H5 class is registered."""
     try:
         from tvb.core.neocom import h5 as neocom_h5
 
+        base_h5 = getattr(neocom_h5, "H5File", None)
         if cls is _InferenceDataType:
-            return neocom_h5, _InferenceDataType
+            for sub in _DATATYPE_REGISTRY.values():
+                sub_h5 = neocom_h5.REGISTRY.get_h5file_for_datatype(sub)
+                if sub_h5 is not None and sub_h5 is not base_h5:
+                    return neocom_h5, _InferenceDataType
+            return None, None
         h5_cls = neocom_h5.REGISTRY.get_h5file_for_datatype(cls)
-        if h5_cls is not None:
+        if h5_cls is not None and h5_cls is not base_h5:
             return neocom_h5, h5_cls
     except Exception:
         pass
