@@ -834,8 +834,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
                 self.mosaic_controller.context.mosaic_simulator
             )
 
-            # Cross-project load_burst must be rejected without clobbering local session
-            bad_rules = self.mosaic_controller.load_burst(other_burst.id)
+            # Cross-project load_burst must be rejected without clobbering local session (and accepts cache-buster _)
+            bad_rules = self.mosaic_controller.load_burst(other_burst.id, _="1700000002")
             assert bad_rules['renderer'].load_error
             assert "Could not load Mosaic burst" in bad_rules['renderer'].load_error
             assert self.mosaic_controller.context.mosaic_simulator.simulation_name == "LocalKeep"

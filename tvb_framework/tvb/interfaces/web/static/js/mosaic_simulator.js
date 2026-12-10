@@ -229,8 +229,13 @@ function _scheduleMosaicHistoryPoll() {
     const pendingElem = _mosaicPendingBurstId
         ? document.getElementById("mosaic_burst_id_" + _mosaicPendingBurstId)
         : null;
+    let pendingFinished = false;
     if (pendingElem !== null && !pendingElem.classList.contains("burst-started")) {
         _mosaicPendingBurstId = null;
+        pendingFinished = true;
+    }
+    if (pendingFinished) {
+        displayMosaicResultsTree();
     }
     const runningItems = document.querySelectorAll("#mosaic-burst-history li.burst-started");
     if (runningItems.length === 0 && _mosaicPendingBurstId === null) {
