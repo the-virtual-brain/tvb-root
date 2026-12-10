@@ -1549,7 +1549,7 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
         }
         eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
                          c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data());
-        for (size_t s = 0; s < sv; ++s) {
+          for (size_t s = 0; s < sv; ++s) {
           for (int m = 0; m < n_modes; ++m) {
             const double g = static_cast<double>(
                 adj_dx[(s * nn + static_cast<size_t>(j)) * nm +
@@ -1566,6 +1566,228 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
       }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Neural ODE Exact Forward-Mode Jacobians (float32 / float64)
+// ---------------------------------------------------------------------------
+
+template <typename Scalar>
+inline ModelJacobianResult<Scalar> eval_neural_ode_jacobian(
+    const CompiledNeuralOde &cnode, int n_node, int n_modes, const Scalar *x,
+    const Scalar *c, const Scalar *p, const Scalar *lc, bool want_x,
+    bool want_c, bool want_p, bool want_lc) {
+  constexpr size_t K = 8u;
+  using D = Dual<Scalar, 8>;
+
+  const size_t nn = static_cast<size_t>(n_node);
+  const size_t nm = static_cast<size_t>(n_modes);
+  const size_t sv = static_cast<size_t>(cnode.desc.n_svar);
+  const size_t cv = static_cast<size_t>(cnode.desc.n_cvar);
+  const size_t np = static_cast<size_t>(cnode.desc.n_parm);
+  const size_t nlc = static_cast<size_t>(cnode.desc.n_lc);
+
+  ModelJacobianResult<Scalar> out;
+  out.dx.assign(sv * nn * nm, Scalar(0));
+  if (want_x) out.J_x.assign(nn * nm * sv * sv, Scalar(0));
+  if (want_c) out.J_c.assign(nn * nm * sv * cv, Scalar(0));
+  if (want_p) out.J_p.assign(nn * nm * sv * np, Scalar(0));
+  if (want_lc) out.J_lc.assign(nn * nm * sv * nlc, Scalar(0));
+
+  std::vector<D> w_d(cnode.weights.size());
+  for (size_t i = 0; i < cnode.weights.size(); ++i) {
+    w_d[i] = D(static_cast<Scalar>(cnode.weights[i]));
+  }
+
+  std::vector<D> x_d(sv * nm), dx_d(sv * nm), c_d(cv * nm), p_d(np),
+      lc_d(nlc * nm);
+  const D *c_ptr = c_d.empty() ? nullptr : c_d.data();
+  const D *p_ptr = p_d.empty() ? nullptr : p_d.data();
+  const D *lc_ptr = (nlc > 0u && (lc != nullptr || want_lc)) ? lc_d.data() : nullptr;
+
+  for (int j = 0; j < n_node; ++j) {
+    bool wrote_dx = false;
+    auto reset_node = [&]() {
+      for (size_t s = 0; s < sv; ++s) {
+        for (int m = 0; m < n_modes; ++m) {
+          x_d[s * nm + static_cast<size_t>(m)] =
+              D(x[(s * nn + static_cast<size_t>(j)) * nm +
+                  static_cast<size_t>(m)]);
+        }
+      }
+      for (size_t q = 0; q < cv; ++q) {
+        for (int m = 0; m < n_modes; ++m) {
+          c_d[q * nm + static_cast<size_t>(m)] =
+              (c != nullptr)
+                  ? D(c[(q * nn + static_cast<size_t>(j)) * nm +
+                        static_cast<size_t>(m)])
+                  : D(Scalar(0));
+        }
+      }
+      for (size_t k = 0; k < np; ++k) {
+        p_d[k] = (p != nullptr) ? D(p[static_cast<size_t>(j) * np + k])
+                                : D(Scalar(0));
+      }
+      if (lc_ptr != nullptr) {
+        for (size_t l = 0; l < nlc; ++l) {
+          for (int m = 0; m < n_modes; ++m) {
+            lc_d[l * nm + static_cast<size_t>(m)] =
+                (lc != nullptr)
+                    ? D(lc[(l * nn + static_cast<size_t>(j)) * nm +
+                           static_cast<size_t>(m)])
+                    : D(Scalar(0));
+          }
+        }
+      }
+    };
+    auto store_primal_dx = [&]() {
+      for (size_t s = 0; s < sv; ++s) {
+        for (int m = 0; m < n_modes; ++m) {
+          out.dx[(s * nn + static_cast<size_t>(j)) * nm +
+                 static_cast<size_t>(m)] =
+              dx_d[s * nm + static_cast<size_t>(m)].val;
+        }
+      }
+    };
+
+    if (want_x) {
+      for (size_t base = 0; base < sv; base += K) {
+        reset_node();
+        const int chunk = static_cast<int>(std::min<size_t>(K, sv - base));
+        for (int q = 0; q < chunk; ++q) {
+          for (int m = 0; m < n_modes; ++m) {
+            x_d[(base + static_cast<size_t>(q)) * nm + static_cast<size_t>(m)]
+                .dot[q] = Scalar(1);
+          }
+        }
+        ::tvb::neural_ode_dfun_ad<D>(&cnode.desc, w_d.data(), 1, n_modes,
+                                     x_d.data(), c_ptr, p_ptr, lc_ptr,
+                                     dx_d.data());
+        if (!wrote_dx && base == 0u) {
+          store_primal_dx();
+          wrote_dx = true;
+        }
+        for (int m = 0; m < n_modes; ++m) {
+          for (size_t s_out = 0; s_out < sv; ++s_out) {
+            for (int q = 0; q < chunk; ++q) {
+              const size_t dst =
+                  (((static_cast<size_t>(j) * nm + static_cast<size_t>(m)) *
+                        sv +
+                    s_out) *
+                   sv) +
+                  base + static_cast<size_t>(q);
+              out.J_x[dst] = dx_d[s_out * nm + static_cast<size_t>(m)].dot[q];
+            }
+          }
+        }
+      }
+    }
+
+    if (want_c && cv > 0u) {
+      for (size_t base = 0; base < cv; base += K) {
+        reset_node();
+        const int chunk = static_cast<int>(std::min<size_t>(K, cv - base));
+        for (int q = 0; q < chunk; ++q) {
+          for (int m = 0; m < n_modes; ++m) {
+            c_d[(base + static_cast<size_t>(q)) * nm + static_cast<size_t>(m)]
+                .dot[q] = Scalar(1);
+          }
+        }
+        ::tvb::neural_ode_dfun_ad<D>(&cnode.desc, w_d.data(), 1, n_modes,
+                                     x_d.data(), c_ptr, p_ptr, lc_ptr,
+                                     dx_d.data());
+        if (!wrote_dx && base == 0u) {
+          store_primal_dx();
+          wrote_dx = true;
+        }
+        for (int m = 0; m < n_modes; ++m) {
+          for (size_t s_out = 0; s_out < sv; ++s_out) {
+            for (int q = 0; q < chunk; ++q) {
+              const size_t dst =
+                  (((static_cast<size_t>(j) * nm + static_cast<size_t>(m)) *
+                        sv +
+                    s_out) *
+                   cv) +
+                  base + static_cast<size_t>(q);
+              out.J_c[dst] = dx_d[s_out * nm + static_cast<size_t>(m)].dot[q];
+            }
+          }
+        }
+      }
+    }
+
+    if (want_p && np > 0u) {
+      for (size_t base = 0; base < np; base += K) {
+        reset_node();
+        const int chunk = static_cast<int>(std::min<size_t>(K, np - base));
+        for (int q = 0; q < chunk; ++q) {
+          p_d[base + static_cast<size_t>(q)].dot[q] = Scalar(1);
+        }
+        ::tvb::neural_ode_dfun_ad<D>(&cnode.desc, w_d.data(), 1, n_modes,
+                                     x_d.data(), c_ptr, p_ptr, lc_ptr,
+                                     dx_d.data());
+        if (!wrote_dx && base == 0u) {
+          store_primal_dx();
+          wrote_dx = true;
+        }
+        for (int m = 0; m < n_modes; ++m) {
+          for (size_t s_out = 0; s_out < sv; ++s_out) {
+            for (int q = 0; q < chunk; ++q) {
+              const size_t dst =
+                  (((static_cast<size_t>(j) * nm + static_cast<size_t>(m)) *
+                        sv +
+                    s_out) *
+                   np) +
+                  base + static_cast<size_t>(q);
+              out.J_p[dst] = dx_d[s_out * nm + static_cast<size_t>(m)].dot[q];
+            }
+          }
+        }
+      }
+    }
+
+    if (want_lc && nlc > 0u) {
+      for (size_t base = 0; base < nlc; base += K) {
+        reset_node();
+        const int chunk = static_cast<int>(std::min<size_t>(K, nlc - base));
+        for (int q = 0; q < chunk; ++q) {
+          for (int m = 0; m < n_modes; ++m) {
+            lc_d[(base + static_cast<size_t>(q)) * nm + static_cast<size_t>(m)]
+                .dot[q] = Scalar(1);
+          }
+        }
+        ::tvb::neural_ode_dfun_ad<D>(&cnode.desc, w_d.data(), 1, n_modes,
+                                     x_d.data(), c_ptr, p_ptr, lc_ptr,
+                                     dx_d.data());
+        if (!wrote_dx && base == 0u) {
+          store_primal_dx();
+          wrote_dx = true;
+        }
+        for (int m = 0; m < n_modes; ++m) {
+          for (size_t s_out = 0; s_out < sv; ++s_out) {
+            for (int q = 0; q < chunk; ++q) {
+              const size_t dst =
+                  (((static_cast<size_t>(j) * nm + static_cast<size_t>(m)) *
+                        sv +
+                    s_out) *
+                   nlc) +
+                  base + static_cast<size_t>(q);
+              out.J_lc[dst] = dx_d[s_out * nm + static_cast<size_t>(m)].dot[q];
+            }
+          }
+        }
+      }
+    }
+
+    if (!wrote_dx) {
+      reset_node();
+      ::tvb::neural_ode_dfun_ad<D>(&cnode.desc, w_d.data(), 1, n_modes,
+                                   x_d.data(), c_ptr, p_ptr, lc_ptr,
+                                   dx_d.data());
+      store_primal_dx();
+    }
+  }
+  return out;
 }
 
 }  // namespace tvb::ir::ad

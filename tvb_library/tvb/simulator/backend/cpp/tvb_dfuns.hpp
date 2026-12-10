@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "tvb_abi.hpp"
+#include "tvb_neural_ode_desc.hpp"
 #include "src/tvb_dual.hpp"
 
 #ifdef TVB_HAVE_GEN_KERNELS_HPP
@@ -68,6 +69,7 @@ static constexpr int MOD_MPR = 0;      // legacy alias -> dfun_MontbrioPazoRoxin
 static constexpr int MOD_ZER1 = 10;    // ZerlautAdaptationFirstOrder
 static constexpr int MOD_ZER2 = 11;    // ZerlautAdaptationSecondOrder
 static constexpr int MOD_CRBL = 12;    // CerebellarMF
+static constexpr int MOD_NEURAL_ODE = 13;  // Built-in small MLP Neural ODE
 
 // state access helper: (svar, node, mode, lane) layout
 #define XOFF(sv) (((size_t)(sv) * (size_t)n_node * (size_t)n_modes + (size_t)node * (size_t)n_modes + (size_t)mode) * (size_t)W)
@@ -85,6 +87,7 @@ TVB_NOINLINE static void clamp_mpr(float *x, int node, int mode, int n_node,
 // Hand-written Zerlaut1, Zerlaut2, CerebellarMF, and legacy MPR kernels
 // shared identically with tvb_isa_sse42.cpp and tvb_isa_avx2.cpp.
 #include "tvb_handwritten_dfuns.inc"
+#include "tvb_neural_ode_kernel.inc"
 
 template <int W>
 TVB_NOINLINE static void dfun_dispatch(

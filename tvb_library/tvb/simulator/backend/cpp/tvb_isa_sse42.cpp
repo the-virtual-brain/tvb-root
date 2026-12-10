@@ -26,6 +26,8 @@
 
 #define TVB_ISA_ISOLATED_TU 1
 
+#include "tvb_neural_ode_desc.hpp"
+
 namespace {
 
 #include "src/tvb_dual.hpp"
@@ -35,6 +37,7 @@ namespace {
 #endif
 
 #include "tvb_handwritten_dfuns.inc"
+#include "tvb_neural_ode_kernel.inc"
 
 template <int W>
 int dfun_dispatch_all(int model_id, int n_node, int n_modes, int n_parm,
@@ -240,6 +243,34 @@ int tvb_heun_fused_w16_sse42(
       model_id, n_node, n_parm, n_svar, n_cvar, dt, n_sub, H_cap, ring_slot0,
       n_hc, hist_cvars, store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx,
       clamp_val, x, xi_mid, c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+}
+
+void tvb_neural_ode_dfun_w1_sse42(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx) {
+  neural_ode_dfun_w<1>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
+}
+
+void tvb_neural_ode_dfun_w4_sse42(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx) {
+  neural_ode_dfun_w<4>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
+}
+
+void tvb_neural_ode_dfun_w8_sse42(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx) {
+  neural_ode_dfun_w<8>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
+}
+
+void tvb_neural_ode_dfun_w16_sse42(const tvb_neural_ode_desc *desc,
+                                   const float *weights, int n_node,
+                                   int n_modes, const float *x, const float *c,
+                                   const float *p, const float *lc, float *dx) {
+  neural_ode_dfun_w<16>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
 }
 
 }  // extern "C"

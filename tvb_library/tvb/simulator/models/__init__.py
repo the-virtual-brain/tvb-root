@@ -160,6 +160,8 @@ def _delay_model_imports():
     for mod, models in _module_models.items():
         for model in models:
             setattr(_Module, model.value, _delay_import_one(mod, model.value))
+    # Dynamic-architecture Neural ODE neural mass model (outside fixed-equation ModelsEnum)
+    setattr(_Module, "NeuralODE", _delay_import_one("neural_ode", "NeuralODE"))
     # register module object
     import sys
     module._module = sys.modules[module.__name__]

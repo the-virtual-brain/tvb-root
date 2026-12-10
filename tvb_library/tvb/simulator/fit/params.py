@@ -663,6 +663,9 @@ class ParamLayout:
         self.want_grad_subnet_params = any(
             sl.kind in ("subnet_param", "codim3_arc") for sl in self.slots
         )
+        self.want_grad_neural_ode_weights = any(
+            sl.kind == "neural_ode_weights" for sl in self.slots
+        )
         self.want_grad_codim3_arcs = any(sl.kind == "codim3_arc" for sl in self.slots)
         self.want_grad_coupling_params = any(sl.kind == "coupling_param" for sl in self.slots)
         self.want_grad_coupling_scale = any(sl.kind == "proj_scale" for sl in self.slots)
@@ -959,11 +962,92 @@ class ParamLayout:
         head, attr, idx_str = m_sub_idx.group(1), m_sub_idx.group(2), m_sub_idx.group(3)
 
         # Subnet parameter?
-        if head in subnet_by_name and idx_str is not None or (
-            head in subnet_by_name and attr not in ("weights", "scale", "cv", "lengths")
+        _is_node_weights = (
+            head in subnet_by_name
+            and attr == "weights"
+            and getattr(self.net_spec.subnets[subnet_by_name[head]], "neural_ode", None)
+            is not None
+        )
+        if (
+            _is_node_weights
+            or (head in subnet_by_name and idx_str is not None)
+            or (head in subnet_by_name and attr not in ("weights", "scale", "cv", "lengths"))
         ):
             si = subnet_by_name[head]
             sn = self.net_spec.subnets[si]
+            node_spec = getattr(sn, "neural_ode", None)
+            if node_spec is not None:
+                if attr == "weights":
+                    if idx_str is not None or fp.per_node:
+                        raise ValueError(
+                            f"NeuralODE weights parameter {path!r} is shared across nodes; per-node indexing is invalid"
+                        )
+                    w_base = np.asarray(node_spec.weights, dtype=np.float64)
+                    return _ResolvedSlot(
+                        spec=fp,
+                        kind="neural_ode_weights",
+                        index=si,
+                        shape=w_base.shape,
+                        base_values=w_base.copy(),
+                    )
+                pnames = list(node_spec.parm_names)
+                if not pnames and int(node_spec.n_parm) > 0:
+                    pnames = [f"p{k}" for k in range(int(node_spec.n_parm))]
+                if attr not in pnames:
+                    raise ValueError(
+                        f"Parameter {attr!r} not in NeuralODE subnet {head!r} "
+                        f"(available: {['weights'] + pnames})"
+                    )
+                pidx = pnames.index(attr)
+                n_parm_sn = int(node_spec.n_parm)
+                raw_p = np.asarray(sn.params, dtype=np.float64)
+                if raw_p.size == n_parm_sn:
+                    col_vals = np.full(sn.n_nodes, float(raw_p[pidx]), dtype=np.float64)
+                else:
+                    col_vals = raw_p.reshape(sn.n_nodes, n_parm_sn)[:, pidx].copy()
+                if idx_str is None:
+                    if fp.per_node:
+                        return _ResolvedSlot(
+                            spec=fp,
+                            kind="subnet_param",
+                            index=si,
+                            sub_idx=pidx,
+                            node_idx=-2,
+                            shape=(sn.n_nodes,),
+                            base_values=col_vals,
+                        )
+                    return _ResolvedSlot(
+                        spec=fp,
+                        kind="subnet_param",
+                        index=si,
+                        sub_idx=pidx,
+                        node_idx=-1,
+                        shape=(1,),
+                        base_values=np.array([float(col_vals[0])], dtype=np.float64),
+                    )
+                if idx_str == ":":
+                    return _ResolvedSlot(
+                        spec=fp,
+                        kind="subnet_param",
+                        index=si,
+                        sub_idx=pidx,
+                        node_idx=-2,
+                        shape=(sn.n_nodes,),
+                        base_values=col_vals,
+                    )
+                nidx = int(idx_str)
+                if nidx < 0 or nidx >= sn.n_nodes:
+                    raise ValueError(f"Node index {nidx} out of bounds for {head!r}")
+                return _ResolvedSlot(
+                    spec=fp,
+                    kind="subnet_param",
+                    index=si,
+                    sub_idx=pidx,
+                    node_idx=nidx,
+                    shape=(1,),
+                    base_values=np.array([float(col_vals[nidx])], dtype=np.float64),
+                )
+
             minfo = (
                 _ir.find_model_by_id(sn.model_id)
                 if sn.model_id >= 0
@@ -1410,6 +1494,7 @@ class ParamLayout:
         overrides: List[Any] = []
         proj_weight_overrides: List[Any] = []
         proj_length_overrides: List[Any] = []
+        neural_ode_weight_overrides: List[Any] = []
         monitor_gain_overrides: List[Any] = []
         monitor_hrf_overrides: List[Any] = []
         monitor_bw_overrides: List[Any] = []
@@ -1476,6 +1561,10 @@ class ParamLayout:
             elif sl.kind == "proj_lengths":
                 proj_length_overrides.append(
                     _ir.ProjFloatOverride(sl.index, np.ascontiguousarray(th, dtype=np.float32))
+                )
+            elif sl.kind == "neural_ode_weights":
+                neural_ode_weight_overrides.append(
+                    _ir.SubnetFloatOverride(sl.index, np.ascontiguousarray(th, dtype=np.float32))
                 )
             elif sl.kind == "stim_scale":
                 overrides.append(
@@ -1556,6 +1645,7 @@ class ParamLayout:
             "overrides": overrides,
             "proj_weight_overrides": proj_weight_overrides,
             "proj_length_overrides": proj_length_overrides,
+            "neural_ode_weight_overrides": neural_ode_weight_overrides,
             "monitor_gain_overrides": monitor_gain_overrides,
             "monitor_hrf_overrides": monitor_hrf_overrides,
             "monitor_bw_overrides": monitor_bw_overrides,
@@ -1616,6 +1706,10 @@ class ParamLayout:
                     g_sl[0] += float(adj_res.grad_proj_cv[pi_cv])
             elif sl.kind == "proj_lengths":
                 g_sl[:] += np.asarray(adj_res.grad_proj_lengths[sl.index], dtype=np.float64)
+            elif sl.kind == "neural_ode_weights":
+                g_sl[:] += np.asarray(
+                    adj_res.grad_neural_ode_weights[sl.index], dtype=np.float64
+                )
             elif sl.kind == "stim_scale":
                 g_sl[0] += float(adj_res.grad_stim_scales[sl.index][sl.sub_idx])
             elif sl.kind == "proj_weights":
@@ -1777,31 +1871,42 @@ def available_fit_params(
 
     has_any_stimuli = any(len(sn.stimuli) > 0 for sn in net_spec.subnets)
     for sn in net_spec.subnets:
-        minfo = (
-            _ir.find_model_by_id(sn.model_id)
-            if sn.model_id >= 0
-            else _ir.find_model_by_name(sn.model_name)
-        )
-        seen_sn_params = set()
-        if minfo is not None:
-            for pname in minfo.parm_names:
-                if _ir.is_discrete_param(minfo.id, pname):
-                    continue
-                if sn.model_name == "EpileptorCodim3SlowMod" and pname in _CODIM3_SLOWMOD_UNSUPPORTED:
-                    continue
-                seen_sn_params.add(pname)
-                mpath = f"{sn.name}.{pname}"
-                model_paths.append(mpath)
-                if _ir.find_model_by_name(sn.model_name) is not None:
-                    pclass = _ir.classify_sweep_param(sn.model_name, pname)
-                    if pclass == _ir.SweepParamClass.DerivedRecompute:
-                        annotations[mpath] = "derived recompute"
-        if sn.model_name == "EpileptorCodim3":
-            for arc_p in _CODIM3_ARC_NAMES:
-                if arc_p not in seen_sn_params:
-                    apath = f"{sn.name}.{arc_p}"
-                    model_paths.append(apath)
-                    annotations[apath] = "great-arc"
+        node_spec = getattr(sn, "neural_ode", None)
+        if node_spec is not None:
+            wpath = f"{sn.name}.weights"
+            model_paths.append(wpath)
+            annotations[wpath] = f"NeuralODE MLP weights ({len(node_spec.weights)} params)"
+            pnames_n = list(node_spec.parm_names)
+            if not pnames_n and int(node_spec.n_parm) > 0:
+                pnames_n = [f"p{k}" for k in range(int(node_spec.n_parm))]
+            for pname in pnames_n:
+                model_paths.append(f"{sn.name}.{pname}")
+        else:
+            minfo = (
+                _ir.find_model_by_id(sn.model_id)
+                if sn.model_id >= 0
+                else _ir.find_model_by_name(sn.model_name)
+            )
+            seen_sn_params = set()
+            if minfo is not None:
+                for pname in minfo.parm_names:
+                    if _ir.is_discrete_param(minfo.id, pname):
+                        continue
+                    if sn.model_name == "EpileptorCodim3SlowMod" and pname in _CODIM3_SLOWMOD_UNSUPPORTED:
+                        continue
+                    seen_sn_params.add(pname)
+                    mpath = f"{sn.name}.{pname}"
+                    model_paths.append(mpath)
+                    if _ir.find_model_by_name(sn.model_name) is not None:
+                        pclass = _ir.classify_sweep_param(sn.model_name, pname)
+                        if pclass == _ir.SweepParamClass.DerivedRecompute:
+                            annotations[mpath] = "derived recompute"
+            if sn.model_name == "EpileptorCodim3":
+                for arc_p in _CODIM3_ARC_NAMES:
+                    if arc_p not in seen_sn_params:
+                        apath = f"{sn.name}.{arc_p}"
+                        model_paths.append(apath)
+                        annotations[apath] = "great-arc"
         if not eff_shooting:
             for st_i in range(len(sn.stimuli)):
                 spath = f"{sn.name}.stim.{st_i}.scale"

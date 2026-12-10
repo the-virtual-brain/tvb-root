@@ -41,6 +41,13 @@ inline bool vulkan_supports_network(const CompiledNetwork &net,
     return false;
   }
   for (const CompiledSubnet &sn : net.subnets) {
+    if (sn.has_neural_ode) {
+      if (reason_out != nullptr) {
+        *reason_out = "subnet '" + sn.name +
+                      "' uses NeuralODE (CPU-only; no Vulkan SPIR-V shader)";
+      }
+      return false;
+    }
     if (sn.custom_kernel != nullptr) {
       if (reason_out != nullptr) {
         *reason_out = "subnet '" + sn.name +

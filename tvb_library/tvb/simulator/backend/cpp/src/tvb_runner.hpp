@@ -1923,6 +1923,12 @@ class IrRunner {
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *c_ptr = coupling_[s].empty() ? nullptr : coupling_[s].data();
     const float *p_ptr = sn.params.empty() ? nullptr : sn.params.data();
+    if (sn.has_neural_ode) {
+      tvb::eval_neural_ode_dfun_with_isa<1>(
+          exec_isa_, &sn.neural_ode.desc, sn.neural_ode.weights.data(),
+          sn.n_nodes, sn.n_modes, x_in, c_ptr, p_ptr, lc, dx_out);
+      return;
+    }
     if (sn.custom_kernel != nullptr && sn.custom_kernel->fn != nullptr) {
       const tvb::tvb_generic_fn_t fn = sn.custom_kernel->fn;
       for (int j = 0; j < sn.n_nodes; ++j) {
