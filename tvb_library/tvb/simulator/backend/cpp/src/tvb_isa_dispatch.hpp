@@ -56,6 +56,40 @@ int tvb_dfun_dispatch_w16_avx2(int model_id, int n_node, int n_modes,
                                const float *x, const float *c, const float *p,
                                const float *derived, const float *lc, int n_lc,
                                float *dx);
+
+void tvb_neural_ode_dfun_w1_sse42(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx);
+void tvb_neural_ode_dfun_w4_sse42(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx);
+void tvb_neural_ode_dfun_w8_sse42(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx);
+void tvb_neural_ode_dfun_w16_sse42(const tvb_neural_ode_desc *desc,
+                                   const float *weights, int n_node,
+                                   int n_modes, const float *x, const float *c,
+                                   const float *p, const float *lc, float *dx);
+
+void tvb_neural_ode_dfun_w1_avx2(const tvb_neural_ode_desc *desc,
+                                 const float *weights, int n_node, int n_modes,
+                                 const float *x, const float *c, const float *p,
+                                 const float *lc, float *dx);
+void tvb_neural_ode_dfun_w4_avx2(const tvb_neural_ode_desc *desc,
+                                 const float *weights, int n_node, int n_modes,
+                                 const float *x, const float *c, const float *p,
+                                 const float *lc, float *dx);
+void tvb_neural_ode_dfun_w8_avx2(const tvb_neural_ode_desc *desc,
+                                 const float *weights, int n_node, int n_modes,
+                                 const float *x, const float *c, const float *p,
+                                 const float *lc, float *dx);
+void tvb_neural_ode_dfun_w16_avx2(const tvb_neural_ode_desc *desc,
+                                  const float *weights, int n_node, int n_modes,
+                                  const float *x, const float *c,
+                                  const float *p, const float *lc, float *dx);
 }
 #endif
 
@@ -229,12 +263,77 @@ inline int eval_dfun(int model_id, int n_node, int n_modes, int n_parm,
                               x, c, p, derived, lc, n_lc, dx);
 }
 
+template <int W>
+inline void eval_neural_ode_dfun_with_isa(IsaKind isa,
+                                          const tvb_neural_ode_desc *desc,
+                                          const float *weights, int n_node,
+                                          int n_modes, const float *x,
+                                          const float *c, const float *p,
+                                          const float *lc, float *dx) {
+  (void)isa;
+#ifdef TVB_MULTI_ISA_X86
+  if (isa == IsaKind::Avx2) {
+    if constexpr (W == 1) {
+      ::tvb_neural_ode_dfun_w1_avx2(desc, weights, n_node, n_modes, x, c, p, lc,
+                                    dx);
+      return;
+    } else if constexpr (W == 4) {
+      ::tvb_neural_ode_dfun_w4_avx2(desc, weights, n_node, n_modes, x, c, p, lc,
+                                    dx);
+      return;
+    } else if constexpr (W == 8) {
+      ::tvb_neural_ode_dfun_w8_avx2(desc, weights, n_node, n_modes, x, c, p, lc,
+                                    dx);
+      return;
+    } else if constexpr (W == 16) {
+      ::tvb_neural_ode_dfun_w16_avx2(desc, weights, n_node, n_modes, x, c, p,
+                                     lc, dx);
+      return;
+    }
+  } else if (isa == IsaKind::Sse42) {
+    if constexpr (W == 1) {
+      ::tvb_neural_ode_dfun_w1_sse42(desc, weights, n_node, n_modes, x, c, p,
+                                     lc, dx);
+      return;
+    } else if constexpr (W == 4) {
+      ::tvb_neural_ode_dfun_w4_sse42(desc, weights, n_node, n_modes, x, c, p,
+                                     lc, dx);
+      return;
+    } else if constexpr (W == 8) {
+      ::tvb_neural_ode_dfun_w8_sse42(desc, weights, n_node, n_modes, x, c, p,
+                                     lc, dx);
+      return;
+    } else if constexpr (W == 16) {
+      ::tvb_neural_ode_dfun_w16_sse42(desc, weights, n_node, n_modes, x, c, p,
+                                      lc, dx);
+      return;
+    }
+  } else {
+    throw std::runtime_error(
+        "TVB C++ backend requires SSE4.2 or AVX2 on x86_64; detected baseline SSE2 "
+        "only");
+  }
+#endif
+  neural_ode_dfun_w<W>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
+}
+
+template <int W>
+inline void eval_neural_ode_dfun(const tvb_neural_ode_desc *desc,
+                                 const float *weights, int n_node, int n_modes,
+                                 const float *x, const float *c, const float *p,
+                                 const float *lc, float *dx) {
+  eval_neural_ode_dfun_with_isa<W>(resolve_executor_isa(), desc, weights,
+                                   n_node, n_modes, x, c, p, lc, dx);
+}
+
 namespace ir {
 using ::tvb::cpp_executor_supported;
 using ::tvb::dispatch_dfun_isa;
 using ::tvb::dispatch_dfun_isa_with_isa;
 using ::tvb::eval_dfun;
 using ::tvb::eval_dfun_with_isa;
+using ::tvb::eval_neural_ode_dfun;
+using ::tvb::eval_neural_ode_dfun_with_isa;
 using ::tvb::IsaKind;
 using ::tvb::require_supported_isa;
 using ::tvb::resolve_executor_isa;

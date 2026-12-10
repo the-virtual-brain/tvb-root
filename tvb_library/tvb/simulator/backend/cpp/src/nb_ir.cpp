@@ -714,6 +714,13 @@ void bind_ir_module(nb::module_ &parent) {
       .value("Linear", DelayInterp::Linear)
       .value("CubicHermite", DelayInterp::CubicHermite);
 
+  nb::enum_<NeuralOdeActivation>(m, "NeuralOdeActivation")
+      .value("Tanh", NeuralOdeActivation::Tanh)
+      .value("SiLU", NeuralOdeActivation::SiLU)
+      .value("LeakyReLU", NeuralOdeActivation::LeakyReLU)
+      .value("Softplus", NeuralOdeActivation::Softplus)
+      .value("ELU", NeuralOdeActivation::ELU);
+
   nb::class_<ModelInfo>(m, "ModelInfo")
       .def_ro("id", &ModelInfo::id)
       .def_ro("name", &ModelInfo::name)
@@ -1168,6 +1175,67 @@ void bind_ir_module(nb::module_ &parent) {
       .def_prop_ro("signature", &CustomDfunHandle::signature)
       .def_prop_ro("fingerprint", &CustomDfunHandle::fingerprint);
 
+  nb::class_<NeuralOdeSpec>(m, "NeuralOdeSpec")
+      .def(
+          "__init__",
+          [](NeuralOdeSpec *self, int n_svar, int n_cvar, int n_lc, int n_parm,
+             nb::object hidden_dims, NeuralOdeActivation activation,
+             float leaky_slope, nb::object weights, nb::object parm_names,
+             nb::object in_mean, nb::object in_inv_std, nb::object out_scale,
+             nb::object out_bias) {
+            NeuralOdeSpec tmp;
+            tmp.n_svar = n_svar;
+            tmp.n_cvar = n_cvar;
+            tmp.n_lc = n_lc;
+            tmp.n_parm = n_parm;
+            tmp.hidden_dims = to_int_vec(hidden_dims);
+            tmp.activation = activation;
+            tmp.leaky_slope = leaky_slope;
+            tmp.weights = to_float_vec(weights);
+            if (!parm_names.is_none()) {
+              for (nb::handle item : parm_names) {
+                tmp.parm_names.push_back(nb::cast<std::string>(item));
+              }
+            }
+            tmp.in_mean = to_float_vec(in_mean);
+            tmp.in_inv_std = to_float_vec(in_inv_std);
+            tmp.out_scale = to_float_vec(out_scale);
+            tmp.out_bias = to_float_vec(out_bias);
+            new (self) NeuralOdeSpec(std::move(tmp));
+          },
+          nb::arg("n_svar") = 0, nb::arg("n_cvar") = 0, nb::arg("n_lc") = 0,
+          nb::arg("n_parm") = 0, nb::arg("hidden_dims") = nb::none(),
+          nb::arg("activation") = NeuralOdeActivation::SiLU,
+          nb::arg("leaky_slope") = 0.01f, nb::arg("weights") = nb::none(),
+          nb::arg("parm_names") = nb::none(), nb::arg("in_mean") = nb::none(),
+          nb::arg("in_inv_std") = nb::none(), nb::arg("out_scale") = nb::none(),
+          nb::arg("out_bias") = nb::none())
+      .def_rw("n_svar", &NeuralOdeSpec::n_svar)
+      .def_rw("n_cvar", &NeuralOdeSpec::n_cvar)
+      .def_rw("n_lc", &NeuralOdeSpec::n_lc)
+      .def_rw("n_parm", &NeuralOdeSpec::n_parm)
+      .def_prop_rw(
+          "hidden_dims", [](const NeuralOdeSpec &s) { return s.hidden_dims; },
+          [](NeuralOdeSpec &s, nb::handle v) { s.hidden_dims = to_int_vec(v); })
+      .def_rw("activation", &NeuralOdeSpec::activation)
+      .def_rw("leaky_slope", &NeuralOdeSpec::leaky_slope)
+      .def_prop_rw(
+          "weights", [](const NeuralOdeSpec &s) { return s.weights; },
+          [](NeuralOdeSpec &s, nb::handle v) { s.weights = to_float_vec(v); })
+      .def_rw("parm_names", &NeuralOdeSpec::parm_names)
+      .def_prop_rw(
+          "in_mean", [](const NeuralOdeSpec &s) { return s.in_mean; },
+          [](NeuralOdeSpec &s, nb::handle v) { s.in_mean = to_float_vec(v); })
+      .def_prop_rw(
+          "in_inv_std", [](const NeuralOdeSpec &s) { return s.in_inv_std; },
+          [](NeuralOdeSpec &s, nb::handle v) { s.in_inv_std = to_float_vec(v); })
+      .def_prop_rw(
+          "out_scale", [](const NeuralOdeSpec &s) { return s.out_scale; },
+          [](NeuralOdeSpec &s, nb::handle v) { s.out_scale = to_float_vec(v); })
+      .def_prop_rw(
+          "out_bias", [](const NeuralOdeSpec &s) { return s.out_bias; },
+          [](NeuralOdeSpec &s, nb::handle v) { s.out_bias = to_float_vec(v); });
+
   nb::class_<SubnetSpec>(m, "SubnetSpec")
       .def(
           "__init__",
@@ -1179,7 +1247,7 @@ void bind_ir_module(nb::module_ &parent) {
              nb::object local_coupling, nb::object surface_map,
              nb::object derived_data, nb::object noise,
              nb::object state_variable_mask, int min_horizon,
-             nb::object custom_kernel) {
+             nb::object custom_kernel, nb::object neural_ode) {
             SubnetSpec tmp;
             tmp.name = std::move(name);
             tmp.model_name = std::move(model_name);
@@ -1216,6 +1284,9 @@ void bind_ir_module(nb::module_ &parent) {
               }
               tmp.custom_kernel = std::move(h.desc);
             }
+            if (!neural_ode.is_none()) {
+              tmp.neural_ode = nb::cast<NeuralOdeSpec>(neural_ode);
+            }
             new (self) SubnetSpec(std::move(tmp));
           },
           nb::arg("name") = "", nb::arg("model_name") = "",
@@ -1230,7 +1301,8 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("surface_map") = nb::none(),
           nb::arg("derived_data") = nb::none(), nb::arg("noise") = nb::none(),
           nb::arg("state_variable_mask") = nb::none(),
-          nb::arg("min_horizon") = 0, nb::arg("custom_kernel") = nb::none())
+          nb::arg("min_horizon") = 0, nb::arg("custom_kernel") = nb::none(),
+          nb::arg("neural_ode") = nb::none())
       .def_rw("name", &SubnetSpec::name)
       .def_rw("model_name", &SubnetSpec::model_name)
       .def_rw("model_id", &SubnetSpec::model_id)
@@ -1296,6 +1368,18 @@ void bind_ir_module(nb::module_ &parent) {
                   "SubnetSpec.custom_kernel: invalid CustomDfunHandle");
             }
             s.custom_kernel = std::move(h.desc);
+          })
+      .def_prop_rw(
+          "neural_ode",
+          [](const SubnetSpec &s) -> std::optional<NeuralOdeSpec> {
+            return s.neural_ode;
+          },
+          [](SubnetSpec &s, nb::handle v) {
+            if (v.is_none()) {
+              s.neural_ode.reset();
+              return;
+            }
+            s.neural_ode = nb::cast<NeuralOdeSpec>(v);
           });
 
   nb::class_<ProjectionSpec>(m, "ProjectionSpec")
@@ -1591,7 +1675,18 @@ void bind_ir_module(nb::module_ &parent) {
           [](const CompiledSubnet &sn) -> std::optional<CustomDfunHandle> {
             if (!sn.custom_kernel) return std::nullopt;
             return CustomDfunHandle(sn.custom_kernel);
-          });
+          })
+      .def_ro("has_neural_ode", &CompiledSubnet::has_neural_ode)
+      .def_prop_ro("neural_ode_weights",
+                   [](const CompiledSubnet &sn) {
+                     return sn.has_neural_ode ? sn.neural_ode.weights
+                                              : std::vector<float>{};
+                   })
+      .def_prop_ro("neural_ode_parm_names",
+                   [](const CompiledSubnet &sn) {
+                     return sn.has_neural_ode ? sn.neural_ode.parm_names
+                                              : std::vector<std::string>{};
+                   });
 
   nb::class_<CompiledProjection>(m, "CompiledProjection")
       .def_ro("name", &CompiledProjection::name)
@@ -3385,6 +3480,21 @@ void bind_ir_module(nb::module_ &parent) {
           "values", [](const ProjFloatOverride &o) { return o.values; },
           [](ProjFloatOverride &o, nb::handle v) { o.values = to_float_vec(v); });
 
+  nb::class_<SubnetFloatOverride>(m, "SubnetFloatOverride")
+      .def(
+          "__init__",
+          [](SubnetFloatOverride *self, int subnet_idx, nb::handle values) {
+            SubnetFloatOverride tmp;
+            tmp.subnet_idx = subnet_idx;
+            tmp.values = to_float_vec(values);
+            new (self) SubnetFloatOverride(std::move(tmp));
+          },
+          nb::arg("subnet_idx") = 0, nb::arg("values") = nb::none())
+      .def_rw("subnet_idx", &SubnetFloatOverride::subnet_idx)
+      .def_prop_rw(
+          "values", [](const SubnetFloatOverride &o) { return o.values; },
+          [](SubnetFloatOverride &o, nb::handle v) { o.values = to_float_vec(v); });
+
   nb::class_<DerivedRecomputeSpec>(m, "DerivedRecomputeSpec")
       .def(
           "__init__",
@@ -3540,7 +3650,9 @@ void bind_ir_module(nb::module_ &parent) {
              bool want_grad_coupling_scale, bool want_grad_proj_weights,
              bool want_grad_proj_cv, bool want_grad_proj_lengths,
              bool want_grad_monitor_params, nb::object initial_histories,
-             bool want_grad_stim_scales) {
+             bool want_grad_stim_scales,
+             nb::object neural_ode_weight_overrides,
+             bool want_grad_neural_ode_weights) {
             AdjointConfig tmp;
             tmp.n_steps = n_steps;
             tmp.burn_in_steps = burn_in_steps;
@@ -3557,6 +3669,8 @@ void bind_ir_module(nb::module_ &parent) {
                 to_obj_vec<ProjFloatOverride>(proj_weight_overrides);
             tmp.proj_length_overrides =
                 to_obj_vec<ProjFloatOverride>(proj_length_overrides);
+            tmp.neural_ode_weight_overrides =
+                to_obj_vec<SubnetFloatOverride>(neural_ode_weight_overrides);
             tmp.derived_recompute =
                 to_obj_vec<DerivedRecomputeSpec>(derived_recompute);
             tmp.monitor_gain_overrides =
@@ -3567,6 +3681,7 @@ void bind_ir_module(nb::module_ &parent) {
                 to_obj_vec<MonitorBwOverride>(monitor_bw_overrides);
             tmp.want_grad_initial_states = want_grad_initial_states;
             tmp.want_grad_subnet_params = want_grad_subnet_params;
+            tmp.want_grad_neural_ode_weights = want_grad_neural_ode_weights;
             tmp.want_grad_coupling_params = want_grad_coupling_params;
             tmp.want_grad_coupling_scale = want_grad_coupling_scale;
             tmp.want_grad_proj_weights = want_grad_proj_weights;
@@ -3599,7 +3714,9 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("want_grad_proj_lengths") = true,
           nb::arg("want_grad_monitor_params") = true,
           nb::arg("initial_histories") = nb::none(),
-          nb::arg("want_grad_stim_scales") = true)
+          nb::arg("want_grad_stim_scales") = true,
+          nb::arg("neural_ode_weight_overrides") = nb::none(),
+          nb::arg("want_grad_neural_ode_weights") = true)
       .def_rw("n_steps", &AdjointConfig::n_steps)
       .def_rw("burn_in_steps", &AdjointConfig::burn_in_steps)
       .def_rw("segment_length", &AdjointConfig::segment_length)
@@ -3638,6 +3755,13 @@ void bind_ir_module(nb::module_ &parent) {
             c.proj_length_overrides = to_obj_vec<ProjFloatOverride>(v);
           })
       .def_prop_rw(
+          "neural_ode_weight_overrides",
+          [](const AdjointConfig &c) { return c.neural_ode_weight_overrides; },
+          [](AdjointConfig &c, nb::handle v) {
+            c.neural_ode_weight_overrides =
+                to_obj_vec<SubnetFloatOverride>(v);
+          })
+      .def_prop_rw(
           "derived_recompute",
           [](const AdjointConfig &c) { return c.derived_recompute; },
           [](AdjointConfig &c, nb::handle v) {
@@ -3665,6 +3789,8 @@ void bind_ir_module(nb::module_ &parent) {
               &AdjointConfig::want_grad_initial_states)
       .def_rw("want_grad_subnet_params",
               &AdjointConfig::want_grad_subnet_params)
+      .def_rw("want_grad_neural_ode_weights",
+              &AdjointConfig::want_grad_neural_ode_weights)
       .def_rw("want_grad_coupling_params",
               &AdjointConfig::want_grad_coupling_params)
       .def_rw("want_grad_coupling_scale",
@@ -3770,6 +3896,10 @@ void bind_ir_module(nb::module_ &parent) {
       .def_prop_ro("grad_subnet_derived",
                    [f64_vec_list_to_py](const AdjointResult &r) {
                      return f64_vec_list_to_py(r.grad_subnet_derived);
+                   })
+      .def_prop_ro("grad_neural_ode_weights",
+                   [f64_vec_list_to_py](const AdjointResult &r) {
+                     return f64_vec_list_to_py(r.grad_neural_ode_weights);
                    })
       .def_ro("grad_codim3_arcs", &AdjointResult::grad_codim3_arcs)
       .def_prop_ro("grad_coupling_params",
@@ -4651,7 +4781,388 @@ void bind_ir_module(nb::module_ &parent) {
           }
           return nb::make_tuple(info.first, info.second);
         });
+
+    fit.def(
+        "neural_ode_deriv_loss_grad",
+        [vec_to_f64_shaped](
+            const NeuralOdeSpec &spec, nb::handle weights_h, nb::handle x_h,
+            nb::handle dx_target_h, nb::object c_h, nb::object params_h,
+            nb::object lc_h, nb::object sample_weights_h, double l2_reg) {
+          CompiledNeuralOde cnode = compile_neural_ode_spec(spec);
+          std::vector<float> w_vec;
+          if (!weights_h.is_none()) {
+            w_vec = to_float_vec(weights_h);
+            if (w_vec.size() != cnode.weights.size()) {
+              throw std::invalid_argument(
+                  "neural_ode_deriv_loss_grad: weights length mismatch");
+            }
+            for (float v : w_vec) {
+              if (!std::isfinite(v)) {
+                throw std::invalid_argument(
+                    "neural_ode_deriv_loss_grad: non-finite weight");
+              }
+            }
+          } else {
+            w_vec = cnode.weights;
+          }
+
+          const size_t sv = static_cast<size_t>(cnode.desc.n_svar);
+          const size_t cv = static_cast<size_t>(cnode.desc.n_cvar);
+          const size_t nlc = static_cast<size_t>(cnode.desc.n_lc);
+          const size_t np = static_cast<size_t>(cnode.desc.n_parm);
+
+          std::vector<float> x_vec = to_float_vec(x_h);
+          if (x_vec.empty() || (x_vec.size() % sv) != 0u) {
+            throw std::invalid_argument(
+                "neural_ode_deriv_loss_grad: x size must be non-empty multiple of n_svar");
+          }
+          const size_t n_samples = x_vec.size() / sv;
+          if (n_samples > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error(
+                "neural_ode_deriv_loss_grad: n_samples overflow");
+          }
+
+          std::vector<float> y_vec = to_float_vec(dx_target_h);
+          if (y_vec.size() != x_vec.size()) {
+            throw std::invalid_argument(
+                "neural_ode_deriv_loss_grad: dx_target size must match x");
+          }
+
+          std::vector<float> c_vec;
+          if (cv > 0u && !c_h.is_none()) {
+            c_vec = to_float_vec(c_h);
+            if (c_vec.size() != n_samples * cv) {
+              throw std::invalid_argument(
+                  "neural_ode_deriv_loss_grad: c size must equal n_samples * n_cvar");
+            }
+          }
+          std::vector<float> p_vec;
+          if (np > 0u && !params_h.is_none()) {
+            p_vec = to_float_vec(params_h);
+            if (p_vec.size() != n_samples * np) {
+              throw std::invalid_argument(
+                  "neural_ode_deriv_loss_grad: params size must equal n_samples * n_parm");
+            }
+          }
+          std::vector<float> lc_vec;
+          if (nlc > 0u && !lc_h.is_none()) {
+            lc_vec = to_float_vec(lc_h);
+            if (lc_vec.size() != n_samples * nlc) {
+              throw std::invalid_argument(
+                  "neural_ode_deriv_loss_grad: lc size must equal n_samples * n_lc");
+            }
+          }
+          if (!std::isfinite(l2_reg) || l2_reg < 0.0) {
+            throw std::invalid_argument(
+                "neural_ode_deriv_loss_grad: l2_reg must be finite and >= 0");
+          }
+          std::vector<float> sw_vec;
+          if (!sample_weights_h.is_none()) {
+            sw_vec = to_float_vec(sample_weights_h);
+            if (sw_vec.size() != n_samples) {
+              throw std::invalid_argument(
+                  "neural_ode_deriv_loss_grad: sample_weights size must equal n_samples");
+            }
+            double wsum_chk = 0.0;
+            for (float sw_v : sw_vec) {
+              if (!std::isfinite(sw_v) || sw_v < 0.0f) {
+                throw std::invalid_argument(
+                    "neural_ode_deriv_loss_grad: sample_weights must be finite and >= 0");
+              }
+              wsum_chk += static_cast<double>(sw_v);
+            }
+            if (!(wsum_chk > 0.0)) {
+              throw std::invalid_argument(
+                  "neural_ode_deriv_loss_grad: sample_weights sum must be > 0");
+            }
+          }
+
+          std::vector<double> grad(w_vec.size(), 0.0);
+          double loss = 0.0;
+          {
+            nb::gil_scoped_release nogil;
+            loss = ::tvb::neural_ode_deriv_mse_vjp(
+                &cnode.desc, w_vec.data(), static_cast<int>(n_samples),
+                x_vec.data(), c_vec.empty() ? nullptr : c_vec.data(),
+                lc_vec.empty() ? nullptr : lc_vec.data(),
+                p_vec.empty() ? nullptr : p_vec.data(), y_vec.data(),
+                sw_vec.empty() ? nullptr : sw_vec.data(), l2_reg, grad.data());
+          }
+          return nb::make_tuple(loss, vec_to_f64_shaped(grad, {grad.size()}));
+        },
+        nb::arg("spec"), nb::arg("weights"), nb::arg("x"),
+        nb::arg("dx_target"), nb::arg("c") = nb::none(),
+        nb::arg("params") = nb::none(), nb::arg("lc") = nb::none(),
+        nb::arg("sample_weights") = nb::none(), nb::arg("l2_reg") = 0.0);
   }
+
+  // Standalone NeuralODE forward, VJP, and Dual Jacobian entry points on `_cpp.ir`
+  m.def(
+      "eval_neural_ode_dfun",
+      [](const NeuralOdeSpec &spec,
+         nb::ndarray<nb::numpy, const float, nb::ndim<3>, nb::c_contig> x,
+         nb::object c_obj, nb::object params_obj, nb::object lc_obj) {
+        CompiledNeuralOde cnode = compile_neural_ode_spec(spec);
+        const size_t sv = static_cast<size_t>(cnode.desc.n_svar);
+        const size_t cv = static_cast<size_t>(cnode.desc.n_cvar);
+        const size_t nlc = static_cast<size_t>(cnode.desc.n_lc);
+        const size_t np = static_cast<size_t>(cnode.desc.n_parm);
+        if (x.shape(0) != sv || x.shape(1) == 0u || x.shape(2) == 0u) {
+          throw std::invalid_argument(
+              "eval_neural_ode_dfun: x must have shape (n_svar, n_node>=1, n_modes>=1)");
+        }
+        const int n_node = static_cast<int>(x.shape(1));
+        const int n_modes = static_cast<int>(x.shape(2));
+        const size_t nm = x.shape(1) * x.shape(2);
+
+        std::vector<float> c_vec;
+        if (cv > 0u && !c_obj.is_none()) {
+          c_vec = to_float_vec(c_obj);
+          if (c_vec.size() != cv * nm) {
+            throw std::invalid_argument(
+                "eval_neural_ode_dfun: c size mismatch");
+          }
+        }
+        std::vector<float> p_vec;
+        if (np > 0u && !params_obj.is_none()) {
+          p_vec = to_float_vec(params_obj);
+          if (p_vec.size() == np) {
+            std::vector<float> p_full(static_cast<size_t>(n_node) * np);
+            for (int j = 0; j < n_node; ++j) {
+              std::copy(p_vec.begin(), p_vec.end(),
+                        p_full.begin() + static_cast<ptrdiff_t>(j) *
+                                             static_cast<ptrdiff_t>(np));
+            }
+            p_vec = std::move(p_full);
+          } else if (p_vec.size() != static_cast<size_t>(n_node) * np) {
+            throw std::invalid_argument(
+                "eval_neural_ode_dfun: params size mismatch");
+          }
+        }
+        std::vector<float> lc_vec;
+        if (nlc > 0u && !lc_obj.is_none()) {
+          lc_vec = to_float_vec(lc_obj);
+          if (lc_vec.size() != nlc * nm) {
+            throw std::invalid_argument(
+                "eval_neural_ode_dfun: lc size mismatch");
+          }
+        }
+
+        auto dx = make_owned_array<float>({sv, x.shape(1), x.shape(2)});
+        const float *x_ptr = x.data();
+        float *dx_ptr = dx.data();
+        {
+          nb::gil_scoped_release nogil;
+          ::tvb::eval_neural_ode_dfun<1>(
+              &cnode.desc, cnode.weights.data(), n_node, n_modes, x_ptr,
+              c_vec.empty() ? nullptr : c_vec.data(),
+              p_vec.empty() ? nullptr : p_vec.data(),
+              lc_vec.empty() ? nullptr : lc_vec.data(), dx_ptr);
+        }
+        return nb::cast(dx, nb::rv_policy::move);
+      },
+      nb::arg("spec"), nb::arg("x"), nb::arg("c") = nb::none(),
+      nb::arg("params") = nb::none(), nb::arg("lc") = nb::none());
+
+  m.def(
+      "eval_neural_ode_vjp",
+      [](const NeuralOdeSpec &spec,
+         nb::ndarray<nb::numpy, const float, nb::ndim<3>, nb::c_contig> x,
+         nb::ndarray<nb::numpy, const float, nb::ndim<3>, nb::c_contig> adj_dx,
+         nb::object c_obj, nb::object params_obj, nb::object lc_obj) {
+        CompiledNeuralOde cnode = compile_neural_ode_spec(spec);
+        const size_t sv = static_cast<size_t>(cnode.desc.n_svar);
+        const size_t cv = static_cast<size_t>(cnode.desc.n_cvar);
+        const size_t nlc = static_cast<size_t>(cnode.desc.n_lc);
+        const size_t np = static_cast<size_t>(cnode.desc.n_parm);
+        if (x.shape(0) != sv || x.shape(1) == 0u || x.shape(2) == 0u) {
+          throw std::invalid_argument(
+              "eval_neural_ode_vjp: x must have shape (n_svar, n_node>=1, n_modes>=1)");
+        }
+        if (adj_dx.shape(0) != sv || adj_dx.shape(1) != x.shape(1) ||
+            adj_dx.shape(2) != x.shape(2)) {
+          throw std::invalid_argument(
+              "eval_neural_ode_vjp: adj_dx shape must match x");
+        }
+        const int n_node = static_cast<int>(x.shape(1));
+        const int n_modes = static_cast<int>(x.shape(2));
+        const size_t nm = x.shape(1) * x.shape(2);
+
+        std::vector<float> c_vec;
+        if (cv > 0u && !c_obj.is_none()) {
+          c_vec = to_float_vec(c_obj);
+          if (c_vec.size() != cv * nm) {
+            throw std::invalid_argument("eval_neural_ode_vjp: c size mismatch");
+          }
+        }
+        std::vector<float> p_vec;
+        if (np > 0u && !params_obj.is_none()) {
+          p_vec = to_float_vec(params_obj);
+          if (p_vec.size() == np) {
+            std::vector<float> p_full(static_cast<size_t>(n_node) * np);
+            for (int j = 0; j < n_node; ++j) {
+              std::copy(p_vec.begin(), p_vec.end(),
+                        p_full.begin() + static_cast<ptrdiff_t>(j) *
+                                             static_cast<ptrdiff_t>(np));
+            }
+            p_vec = std::move(p_full);
+          } else if (p_vec.size() != static_cast<size_t>(n_node) * np) {
+            throw std::invalid_argument(
+                "eval_neural_ode_vjp: params size mismatch");
+          }
+        }
+        std::vector<float> lc_vec;
+        if (nlc > 0u && !lc_obj.is_none()) {
+          lc_vec = to_float_vec(lc_obj);
+          if (lc_vec.size() != nlc * nm) {
+            throw std::invalid_argument(
+                "eval_neural_ode_vjp: lc size mismatch");
+          }
+        }
+
+        auto adj_x = make_owned_array<float>({sv, x.shape(1), x.shape(2)});
+        auto adj_c = make_owned_array<float>({cv, x.shape(1), x.shape(2)});
+        auto adj_p = make_owned_array<double>({x.shape(1), np});
+        auto adj_lc = make_owned_array<float>({nlc, x.shape(1), x.shape(2)});
+        auto adj_w = make_owned_array<double>({cnode.weights.size()});
+
+        const float *x_ptr = x.data();
+        const float *adj_dx_ptr = adj_dx.data();
+        float *adj_x_ptr = adj_x.data();
+        float *adj_c_ptr = cv > 0u ? adj_c.data() : nullptr;
+        double *adj_p_ptr = np > 0u ? adj_p.data() : nullptr;
+        float *adj_lc_ptr = nlc > 0u ? adj_lc.data() : nullptr;
+        double *adj_w_ptr = adj_w.data();
+        {
+          nb::gil_scoped_release nogil;
+          ::tvb::neural_ode_vjp(
+              &cnode.desc, cnode.weights.data(), n_node, n_modes, x_ptr,
+              c_vec.empty() ? nullptr : c_vec.data(),
+              p_vec.empty() ? nullptr : p_vec.data(),
+              lc_vec.empty() ? nullptr : lc_vec.data(), adj_dx_ptr,
+              adj_x_ptr, adj_c_ptr, adj_p_ptr, adj_lc_ptr, adj_w_ptr);
+        }
+
+        nb::dict out;
+        out["adj_x"] = nb::cast(adj_x, nb::rv_policy::move);
+        out["adj_c"] = nb::cast(adj_c, nb::rv_policy::move);
+        out["adj_p"] = nb::cast(adj_p, nb::rv_policy::move);
+        out["adj_lc"] = nb::cast(adj_lc, nb::rv_policy::move);
+        out["adj_weights"] = nb::cast(adj_w, nb::rv_policy::move);
+        return out;
+      },
+      nb::arg("spec"), nb::arg("x"), nb::arg("adj_dx"),
+      nb::arg("c") = nb::none(), nb::arg("params") = nb::none(),
+      nb::arg("lc") = nb::none());
+
+  m.def(
+      "eval_neural_ode_jacobian",
+      [](const NeuralOdeSpec &spec, nb::handle x_h, nb::object c_obj,
+         nb::object params_obj, nb::object lc_obj, const std::string &wrt,
+         const std::string &dtype) {
+        CompiledNeuralOde cnode = compile_neural_ode_spec(spec);
+        const bool want_x = (wrt == "state" || wrt == "all");
+        const bool want_c = (wrt == "coupling" || wrt == "all");
+        const bool want_p = (wrt == "params" || wrt == "all");
+        const bool want_lc = (wrt == "local_coupling" || wrt == "all");
+        if (!want_x && !want_c && !want_p && !want_lc) {
+          throw std::invalid_argument(
+              "eval_neural_ode_jacobian: wrt must be 'state', 'coupling', 'params', 'local_coupling', or 'all'");
+        }
+        const bool use_f64 = (dtype == "float64");
+        if (!use_f64 && dtype != "float32") {
+          throw std::invalid_argument(
+              "eval_neural_ode_jacobian: dtype must be 'float32' or 'float64'");
+        }
+
+        const size_t sv = static_cast<size_t>(cnode.desc.n_svar);
+        const size_t cv = static_cast<size_t>(cnode.desc.n_cvar);
+        const size_t nlc = static_cast<size_t>(cnode.desc.n_lc);
+        const size_t np = static_cast<size_t>(cnode.desc.n_parm);
+
+        auto x_shape_obj = nb::getattr(x_h, "shape");
+        auto x_shape_tup = nb::cast<std::vector<size_t>>(x_shape_obj);
+        if (x_shape_tup.size() != 3u || x_shape_tup[0] != sv ||
+            x_shape_tup[1] == 0u || x_shape_tup[2] == 0u) {
+          throw std::invalid_argument(
+              "eval_neural_ode_jacobian: x must have shape (n_svar, n_node>=1, n_modes>=1)");
+        }
+        const int n_node = static_cast<int>(x_shape_tup[1]);
+        const int n_modes = static_cast<int>(x_shape_tup[2]);
+        const size_t nm = x_shape_tup[1] * x_shape_tup[2];
+
+        auto run_typed = [&](auto tag) -> nb::dict {
+          using S = decltype(tag);
+          auto to_s = [](nb::handle h) -> std::vector<S> {
+            auto dv = to_double_vec(h);
+            std::vector<S> out(dv.size());
+            for (size_t i = 0; i < dv.size(); ++i) out[i] = static_cast<S>(dv[i]);
+            return out;
+          };
+          auto xv = to_s(x_h);
+          std::vector<S> cv_vec, pv_vec, lcv_vec;
+          if (cv > 0u && !c_obj.is_none()) {
+            cv_vec = to_s(c_obj);
+            if (cv_vec.size() != cv * nm) {
+              throw std::invalid_argument(
+                  "eval_neural_ode_jacobian: c size mismatch");
+            }
+          }
+          if (np > 0u && !params_obj.is_none()) {
+            pv_vec = to_s(params_obj);
+            if (pv_vec.size() == np) {
+              std::vector<S> pf(static_cast<size_t>(n_node) * np);
+              for (int j = 0; j < n_node; ++j) {
+                std::copy(pv_vec.begin(), pv_vec.end(),
+                          pf.begin() + static_cast<ptrdiff_t>(j) *
+                                           static_cast<ptrdiff_t>(np));
+              }
+              pv_vec = std::move(pf);
+            } else if (pv_vec.size() != static_cast<size_t>(n_node) * np) {
+              throw std::invalid_argument(
+                  "eval_neural_ode_jacobian: params size mismatch");
+            }
+          }
+          if (nlc > 0u && !lc_obj.is_none()) {
+            lcv_vec = to_s(lc_obj);
+            if (lcv_vec.size() != nlc * nm) {
+              throw std::invalid_argument(
+                  "eval_neural_ode_jacobian: lc size mismatch");
+            }
+          }
+
+          ad::ModelJacobianResult<S> res;
+          {
+            nb::gil_scoped_release nogil;
+            res = ad::eval_neural_ode_jacobian<S>(
+                cnode, n_node, n_modes, xv.data(),
+                cv_vec.empty() ? nullptr : cv_vec.data(),
+                pv_vec.empty() ? nullptr : pv_vec.data(),
+                lcv_vec.empty() ? nullptr : lcv_vec.data(), want_x, want_c,
+                want_p, want_lc);
+          }
+
+          auto pack = [](const std::vector<S> &v,
+                         const std::vector<size_t> &sh) {
+            auto a = make_owned_array<S>(sh);
+            if (!v.empty()) std::memcpy(a.data(), v.data(), v.size() * sizeof(S));
+            return nb::cast(a, nb::rv_policy::move);
+          };
+          nb::dict d;
+          d["dx"] = pack(res.dx, {sv, x_shape_tup[1], x_shape_tup[2]});
+          if (want_x) d["J_x"] = pack(res.J_x, {x_shape_tup[1], x_shape_tup[2], sv, sv});
+          if (want_c) d["J_c"] = pack(res.J_c, {x_shape_tup[1], x_shape_tup[2], sv, cv});
+          if (want_p) d["J_p"] = pack(res.J_p, {x_shape_tup[1], x_shape_tup[2], sv, np});
+          if (want_lc) d["J_lc"] = pack(res.J_lc, {x_shape_tup[1], x_shape_tup[2], sv, nlc});
+          return d;
+        };
+
+        if (use_f64) return run_typed(double{});
+        return run_typed(float{});
+      },
+      nb::arg("spec"), nb::arg("x"), nb::arg("c") = nb::none(),
+      nb::arg("params") = nb::none(), nb::arg("lc") = nb::none(),
+      nb::arg("wrt") = "state", nb::arg("dtype") = "float64");
 }
 
 }  // namespace tvb::ir

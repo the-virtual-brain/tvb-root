@@ -633,6 +633,8 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/tvb_coupling.hpp
   tvb/simulator/backend/cpp/tvb_dfuns.hpp
   tvb/simulator/backend/cpp/tvb_handwritten_dfuns.inc
+  tvb/simulator/backend/cpp/tvb_neural_ode_desc.hpp
+  tvb/simulator/backend/cpp/tvb_neural_ode_kernel.inc
   tvb/simulator/backend/cpp/tvb_stim.hpp
   tvb/simulator/backend/cpp/tvb_rng.hpp
   tvb/simulator/backend/cpp/tvb_features.hpp

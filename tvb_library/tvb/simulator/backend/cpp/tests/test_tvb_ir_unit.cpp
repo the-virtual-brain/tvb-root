@@ -5382,6 +5382,374 @@ TEST(m7_review_regression_guards) {
   }
 }
 
+TEST(neural_ode_forward_activations_vjp_and_dual_jacobian) {
+  const NeuralOdeActivation acts[5] = {
+      NeuralOdeActivation::Tanh,     NeuralOdeActivation::SiLU,
+      NeuralOdeActivation::LeakyReLU, NeuralOdeActivation::Softplus,
+      NeuralOdeActivation::ELU,
+  };
+  for (NeuralOdeActivation act : acts) {
+    NeuralOdeSpec spec;
+    spec.n_svar = 2;
+    spec.n_cvar = 1;
+    spec.n_lc = 0;
+    spec.n_parm = 2;
+    spec.hidden_dims = {12, 8};
+    spec.activation = act;
+    spec.leaky_slope = 0.05f;
+    spec.parm_names = {"tau", "eta"};
+    spec.in_mean = {0.1f, -0.2f, 0.05f, 1.0f, -1.0f};
+    spec.in_inv_std = {1.2f, 0.8f, 1.5f, 0.5f, 0.7f};
+    spec.out_scale = {1.3f, 0.9f};
+    spec.out_bias = {0.02f, -0.03f};
+
+    // Total weights: (12*5+12) + (8*12+8) + (2*8+2) = 72 + 104 + 18 = 194
+    spec.weights.resize(194u);
+    for (size_t i = 0; i < spec.weights.size(); ++i) {
+      spec.weights[i] = 0.15f * std::sin(static_cast<float>(i + 1u) * 0.73f);
+    }
+
+    const CompiledNeuralOde cnode = compile_neural_ode_spec(spec);
+    CHECK(cnode.desc.total_weights == 194);
+
+    // Test n_node = 11 (8-wide tile + 3-node tail) and n_modes = 1
+    const int n_node = 11;
+    const int n_modes = 1;
+    std::vector<float> x(2u * 11u), c(1u * 11u), p(11u * 2u), adj_dx(2u * 11u);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = 0.3f * std::cos(static_cast<float>(i) * 0.41f);
+    for (size_t i = 0; i < c.size(); ++i) c[i] = 0.25f * std::sin(static_cast<float>(i) * 0.57f);
+    for (size_t i = 0; i < p.size(); ++i) p[i] = 1.1f + 0.2f * std::sin(static_cast<float>(i) * 0.33f);
+    for (size_t i = 0; i < adj_dx.size(); ++i) adj_dx[i] = 0.5f * std::cos(static_cast<float>(i) * 0.91f);
+
+    std::vector<float> dx_w1(2u * 11u, 0.0f);
+    ::tvb::eval_neural_ode_dfun<1>(&cnode.desc, cnode.weights.data(), n_node,
+                                   n_modes, x.data(), c.data(), p.data(),
+                                   nullptr, dx_w1.data());
+
+    // Compare W=8 lane-interleaved forward vs W=1 tiled forward
+    constexpr int W = 8;
+    std::vector<float> xw(x.size() * W), cw(c.size() * W), pw(p.size() * W),
+        dxw(dx_w1.size() * W, 0.0f);
+    for (size_t i = 0; i < x.size(); ++i)
+      for (int l = 0; l < W; ++l) xw[i * W + l] = x[i];
+    for (size_t i = 0; i < c.size(); ++i)
+      for (int l = 0; l < W; ++l) cw[i * W + l] = c[i];
+    for (size_t i = 0; i < p.size(); ++i)
+      for (int l = 0; l < W; ++l) pw[i * W + l] = p[i];
+    ::tvb::eval_neural_ode_dfun<W>(&cnode.desc, cnode.weights.data(), n_node,
+                                   n_modes, xw.data(), cw.data(), pw.data(),
+                                   nullptr, dxw.data());
+    for (size_t i = 0; i < dx_w1.size(); ++i) {
+      CHECK(std::isfinite(dx_w1[i]));
+      CHECK_NEAR(dxw[i * W], dx_w1[i], 1e-6);
+    }
+
+    // Compare analytical VJP against Dual<double, 8> Jacobians
+    std::vector<float> adj_x(x.size(), 0.0f), adj_c(c.size(), 0.0f);
+    std::vector<double> adj_p(p.size(), 0.0), adj_w(cnode.weights.size(), 0.0);
+    ::tvb::neural_ode_vjp(&cnode.desc, cnode.weights.data(), n_node, n_modes,
+                          x.data(), c.data(), p.data(), nullptr, adj_dx.data(),
+                          adj_x.data(), adj_c.data(), adj_p.data(), nullptr,
+                          adj_w.data());
+
+    std::vector<double> xd(x.begin(), x.end()), cd(c.begin(), c.end()),
+        pd(p.begin(), p.end());
+    const auto jac = ::tvb::ir::ad::eval_neural_ode_jacobian<double>(
+        cnode, n_node, n_modes, xd.data(), cd.data(), pd.data(), nullptr, true,
+        true, true, false);
+    for (size_t i = 0; i < dx_w1.size(); ++i) {
+      CHECK_NEAR(jac.dx[i], static_cast<double>(dx_w1[i]), 1e-5);
+    }
+    for (int j = 0; j < n_node; ++j) {
+      for (int s_in = 0; s_in < 2; ++s_in) {
+        double ref = 0.0;
+        for (int s_out = 0; s_out < 2; ++s_out) {
+          ref += static_cast<double>(adj_dx[static_cast<size_t>(s_out) * n_node + j]) *
+                 jac.J_x[(static_cast<size_t>(j) * 2u + s_out) * 2u + s_in];
+        }
+        CHECK_NEAR(static_cast<double>(adj_x[static_cast<size_t>(s_in) * n_node + j]),
+                   ref, 1e-5);
+      }
+      double ref_c = 0.0;
+      for (int s_out = 0; s_out < 2; ++s_out) {
+        ref_c += static_cast<double>(adj_dx[static_cast<size_t>(s_out) * n_node + j]) *
+                 jac.J_c[static_cast<size_t>(j) * 2u + s_out];
+      }
+      CHECK_NEAR(static_cast<double>(adj_c[static_cast<size_t>(j)]), ref_c, 1e-5);
+      for (int pk = 0; pk < 2; ++pk) {
+        double ref_p = 0.0;
+        for (int s_out = 0; s_out < 2; ++s_out) {
+          ref_p += static_cast<double>(adj_dx[static_cast<size_t>(s_out) * n_node + j]) *
+                   jac.J_p[(static_cast<size_t>(j) * 2u + s_out) * 2u + pk];
+        }
+        CHECK_NEAR(adj_p[static_cast<size_t>(j) * 2u + pk], ref_p, 1e-5);
+      }
+    }
+
+    // Spot-check weight gradient via central FD in double precision
+    const double eps = 1e-5;
+    const size_t check_indices[4] = {0u, 35u, 110u, 193u};
+    std::vector<double> w_d(cnode.weights.begin(), cnode.weights.end());
+    std::vector<double> dx_p(x.size()), dx_m(x.size());
+    for (size_t wi : check_indices) {
+      std::vector<double> wp = w_d, wm = w_d;
+      wp[wi] += eps;
+      wm[wi] -= eps;
+      ::tvb::neural_ode_dfun_ad<double>(&cnode.desc, wp.data(), n_node, n_modes,
+                                        xd.data(), cd.data(), pd.data(), nullptr,
+                                        dx_p.data());
+      ::tvb::neural_ode_dfun_ad<double>(&cnode.desc, wm.data(), n_node, n_modes,
+                                        xd.data(), cd.data(), pd.data(), nullptr,
+                                        dx_m.data());
+      double lp = 0.0, lm = 0.0;
+      for (size_t k = 0; k < x.size(); ++k) {
+        lp += static_cast<double>(adj_dx[k]) * dx_p[k];
+        lm += static_cast<double>(adj_dx[k]) * dx_m[k];
+      }
+      const double fd = (lp - lm) / (2.0 * eps);
+      CHECK_NEAR(adj_w[wi], fd, 1e-4);
+    }
+
+    // Check batched Stage-1 derivative MSE + L2 gradient vs FD
+    const int n_samp = 7;
+    std::vector<float> xs(n_samp * 2), cs(n_samp * 1), ps(n_samp * 2),
+        yt(n_samp * 2), sw(n_samp, 1.0f);
+    for (size_t i = 0; i < xs.size(); ++i) xs[i] = 0.2f * std::sin(static_cast<float>(i + 1u));
+    for (size_t i = 0; i < cs.size(); ++i) cs[i] = 0.1f * std::cos(static_cast<float>(i + 2u));
+    for (size_t i = 0; i < ps.size(); ++i) ps[i] = 1.0f + 0.1f * static_cast<float>(i);
+    for (size_t i = 0; i < yt.size(); ++i) yt[i] = 0.4f * std::sin(static_cast<float>(i + 3u));
+    sw[0] = 2.0f;
+    std::vector<double> grad_mse(cnode.weights.size(), 0.0);
+    const double l2 = 1e-2;
+    const double loss0 = ::tvb::neural_ode_deriv_mse_vjp(
+        &cnode.desc, cnode.weights.data(), n_samp, xs.data(), cs.data(), nullptr,
+        ps.data(), yt.data(), sw.data(), l2, grad_mse.data());
+    CHECK(std::isfinite(loss0) && loss0 > 0.0);
+    const float eps_f = 1e-3f;
+    for (size_t wi : check_indices) {
+      std::vector<float> wp = cnode.weights, wm = cnode.weights;
+      wp[wi] += eps_f;
+      wm[wi] -= eps_f;
+      const double lp = ::tvb::neural_ode_deriv_mse_vjp(
+          &cnode.desc, wp.data(), n_samp, xs.data(), cs.data(), nullptr,
+          ps.data(), yt.data(), sw.data(), l2, nullptr);
+      const double lm = ::tvb::neural_ode_deriv_mse_vjp(
+          &cnode.desc, wm.data(), n_samp, xs.data(), cs.data(), nullptr,
+          ps.data(), yt.data(), sw.data(), l2, nullptr);
+      const double fd = (lp - lm) / (2.0 * static_cast<double>(eps_f));
+      CHECK_NEAR(grad_mse[wi], fd, 5e-3);
+    }
+  }
+}
+
+TEST(neural_ode_ir_runner_sweep_and_revolve_adjoint_fd) {
+  NeuralOdeSpec nspec;
+  nspec.n_svar = 2;
+  nspec.n_cvar = 1;
+  nspec.n_lc = 0;
+  nspec.n_parm = 1;
+  nspec.hidden_dims = {10, 8};
+  nspec.activation = NeuralOdeActivation::SiLU;
+  nspec.parm_names = {"tau"};
+  // (10*4+10) + (8*10+8) + (2*8+2) = 50 + 88 + 18 = 156
+  nspec.weights.resize(156u);
+  for (size_t i = 0; i < nspec.weights.size(); ++i) {
+    nspec.weights[i] = 0.08f * std::sin(static_cast<float>(i + 1u) * 0.61f);
+  }
+
+  NetworkSpec ns;
+  ns.profile = ScientificProfile::UnifiedV2;
+  ns.coupling_schedule = CouplingStageMode::OncePerStep;
+
+  SubnetSpec sn;
+  sn.name = "node";
+  sn.model_name = "NeuralODE";
+  sn.n_nodes = 3;
+  sn.n_modes = 1;
+  sn.dt = 0.1;
+  sn.integrator = IntegratorKind::Heun;
+  sn.params = {1.2f, 1.5f, 1.8f};  // per-node tau
+  sn.sv_lo = {0.0f, std::numeric_limits<float>::quiet_NaN()};
+  sn.sv_hi = {std::numeric_limits<float>::quiet_NaN(),
+              std::numeric_limits<float>::quiet_NaN()};
+  sn.neural_ode = nspec;
+  ns.subnets.push_back(sn);
+
+  ProjectionSpec proj;
+  proj.name = "p0";
+  proj.src_subnet = 0;
+  proj.tgt_subnet = 0;
+  proj.weights = {0.2f, 0.3f, 0.15f};
+  proj.indices = {1, 2, 0};
+  proj.indptr = {0, 1, 2, 3};
+  proj.idelays = {1, 2, 1};
+  proj.coupling_kind = CouplingKind::Linear;
+  proj.coupling_params = {0.5f, 0.0f};
+  proj.scale = 1.0f;
+  ChannelSpec ch;
+  ch.src_cvars = {0};
+  ch.tgt_cvar = 0;
+  proj.channels = {ch};
+  ns.projections.push_back(proj);
+
+  auto net = compile_network(ns);
+  CHECK(net->subnets[0].has_neural_ode);
+  CHECK(net->subnets[0].n_svar == 2);
+  CHECK(net->subnets[0].n_cvar == 1);
+  CHECK(net->subnets[0].n_parm == 1);
+
+  MonitorSpec ms;
+  ms.kind = MonitorKind::Raw;
+  ms.scope = MonitorScope::Global;
+  ms.subnet_idx = 0;
+  ms.period = 0.1;
+  auto plan = plan_monitors(net, {ms});
+
+  const std::vector<float> x0 = {0.2f, 0.3f, 0.4f, -0.5f, -0.3f, -0.1f};
+  const int n_steps = 16;
+
+  // 1. IrRunner vs SweepRunner parity (W = 4)
+  IrRunner runner(net, plan);
+  runner.set_initial_state(0, x0.data(), x0.size());
+  const auto ir_out = runner.run(n_steps);
+  CHECK(ir_out.size() == 1u);
+  CHECK(ir_out[0].data.size() == static_cast<size_t>(n_steps) * 6u);
+
+  SweepConfig scfg;
+  scfg.n_sweep = 4;
+  scfg.width = 4;
+  scfg.n_threads = 1;
+  scfg.n_steps = n_steps;
+  scfg.retain_traces = true;
+  scfg.initial_states = {x0};
+  SweepOverrideSpec ov_tau;
+  ov_tau.target = OverrideTarget::SubnetParam;
+  ov_tau.index = 0;
+  ov_tau.param_idx = 0;
+  ov_tau.node_idx = 0;
+  ov_tau.values = {1.2f, 1.4f, 1.6f, 1.8f};
+  scfg.overrides = {ov_tau};
+  const auto sres = SweepRunner(net, plan, scfg).run();
+  CHECK(sres.monitor_outputs.size() == 1u);
+  for (size_t k = 0; k < ir_out[0].data.size(); ++k) {
+    CHECK_NEAR(sres.monitor_outputs[0].data[k], ir_out[0].data[k], 1e-6);
+  }
+
+  // 2. AdjointRunner multi-step Revolve VJP vs central FD
+  AdjointConfig acfg;
+  acfg.n_steps = n_steps;
+  acfg.segment_length = 4;
+  acfg.max_checkpoints = 2;
+  acfg.initial_states = {x0};
+  const std::vector<float> cot(static_cast<size_t>(n_steps) * 6u, 1.0f);
+  const auto ares = AdjointRunner(net, plan, acfg).run_adjoint({}, {cot});
+  CHECK(ares.grad_neural_ode_weights.size() == 1u);
+  CHECK(ares.grad_neural_ode_weights[0].size() == nspec.weights.size());
+  CHECK(ares.grad_subnet_params[0].size() == 3u);
+
+  auto eval_loss = [&](const std::vector<float> &w_ov,
+                       const std::vector<float> &tau_ov) -> double {
+    AdjointConfig c2 = acfg;
+    c2.want_grad_initial_states = false;
+    c2.want_grad_subnet_params = false;
+    c2.want_grad_neural_ode_weights = false;
+    SubnetFloatOverride nw;
+    nw.subnet_idx = 0;
+    nw.values = w_ov;
+    c2.neural_ode_weight_overrides = {nw};
+    if (!tau_ov.empty()) {
+      for (int j = 0; j < 3; ++j) {
+        SweepOverrideSpec sov;
+        sov.target = OverrideTarget::SubnetParam;
+        sov.index = 0;
+        sov.param_idx = 0;
+        sov.node_idx = j;
+        sov.values = {tau_ov[static_cast<size_t>(j)]};
+        c2.overrides.push_back(sov);
+      }
+    }
+    const auto fr = AdjointRunner(net, plan, c2).forward();
+    double acc = 0.0;
+    for (float v : fr.outputs[0].data) acc += static_cast<double>(v);
+    return acc;
+  };
+
+  const float eps = 1e-3f;
+  const size_t w_checks[3] = {2u, 60u, 150u};
+  for (size_t wi : w_checks) {
+    std::vector<float> wp = nspec.weights, wm = nspec.weights;
+    wp[wi] += eps;
+    wm[wi] -= eps;
+    const double fd = (eval_loss(wp, {}) - eval_loss(wm, {})) / (2.0 * eps);
+    CHECK_NEAR(ares.grad_neural_ode_weights[0][wi], fd, 5e-3);
+  }
+  // Check per-node conditioning param tau[1] gradient
+  {
+    std::vector<float> tp = {1.2f, 1.5f + eps, 1.8f};
+    std::vector<float> tm = {1.2f, 1.5f - eps, 1.8f};
+    const double fd = (eval_loss(nspec.weights, tp) -
+                       eval_loss(nspec.weights, tm)) / (2.0 * eps);
+    CHECK_NEAR(ares.grad_subnet_params[0][1], fd, 5e-3);
+  }
+
+  // Review regression: weights-only neural_ode_vjp with d_in > dims[1] and input norm
+  // must not read uninitialized input gradients and must match full VJP bit-identically.
+  {
+    NeuralOdeSpec narrow;
+    narrow.n_svar = 2;
+    narrow.n_cvar = 2;
+    narrow.n_lc = 0;
+    narrow.n_parm = 2;  // d_in = 6 > dims[1] = 3
+    narrow.hidden_dims = {3};
+    narrow.activation = NeuralOdeActivation::SiLU;
+    const int n_w_narrow = 3 * 6 + 3 + 2 * 3 + 2;
+    narrow.weights.resize(static_cast<size_t>(n_w_narrow));
+    for (int i = 0; i < n_w_narrow; ++i) {
+      narrow.weights[static_cast<size_t>(i)] =
+          0.1f * std::sin(static_cast<float>(i + 1) * 1.1f);
+    }
+    narrow.in_mean = {0.1f, -0.2f, 0.3f, -0.1f, 0.5f, 0.2f};
+    narrow.in_inv_std = {1.1f, 0.9f, 1.2f, 0.8f, 1.3f, 0.7f};
+    CompiledNeuralOde cn = compile_neural_ode_spec(narrow);
+    const float x_n[2] = {0.4f, -0.7f};
+    const float c_n[2] = {0.2f, 0.5f};
+    const float p_n[2] = {1.2f, 0.8f};
+    const float adj_dx_n[2] = {0.9f, -0.4f};
+    std::vector<double> adj_w_only(cn.weights.size(), 0.0);
+    std::vector<double> adj_w_full(cn.weights.size(), 0.0);
+    float adj_x_full[2] = {0.0f, 0.0f};
+    float adj_c_full[2] = {0.0f, 0.0f};
+    double adj_p_full[2] = {0.0, 0.0};
+    ::tvb::neural_ode_vjp(&cn.desc, cn.weights.data(), 1, 1, x_n, c_n, p_n,
+                          nullptr, adj_dx_n, nullptr, nullptr, nullptr, nullptr,
+                          adj_w_only.data());
+    ::tvb::neural_ode_vjp(&cn.desc, cn.weights.data(), 1, 1, x_n, c_n, p_n,
+                          nullptr, adj_dx_n, adj_x_full, adj_c_full, adj_p_full,
+                          nullptr, adj_w_full.data());
+    for (size_t i = 0; i < adj_w_only.size(); ++i) {
+      CHECK_NEAR(adj_w_only[i], adj_w_full[i], 1e-12);
+    }
+  }
+
+  // Review regression: SubnetSpec with both custom_kernel and neural_ode must be rejected.
+  {
+    NetworkSpec bad_ns;
+    SubnetSpec bad_sn = sn;
+    auto dummy_desc = std::make_shared<CustomDfunDescriptor>();
+    dummy_desc->model_id = 100;
+    dummy_desc->n_svar = 2;
+    bad_sn.custom_kernel = dummy_desc;
+    bad_ns.subnets = {bad_sn};
+    bool threw = false;
+    try {
+      (void)compile_network(bad_ns);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+}
+
 }  // namespace
 
 int main() {

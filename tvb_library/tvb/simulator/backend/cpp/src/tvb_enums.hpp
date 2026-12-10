@@ -117,4 +117,12 @@ enum class DelayInterp : int {
   CubicHermite = 2,
 };
 
+enum class NeuralOdeActivation : int32_t {
+  Tanh = 0,
+  SiLU = 1,
+  LeakyReLU = 2,
+  Softplus = 3,
+  ELU = 4,
+};
+
 }  // namespace tvb::ir

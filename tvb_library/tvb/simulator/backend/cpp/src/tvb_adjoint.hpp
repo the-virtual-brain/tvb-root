@@ -47,6 +47,11 @@ struct ProjFloatOverride {
   std::vector<float> values;
 };
 
+struct SubnetFloatOverride {
+  int subnet_idx = 0;
+  std::vector<float> values;
+};
+
 struct DerivedRecomputeSpec {
   int subnet_idx = 0;
   int nu = 0;
@@ -110,6 +115,7 @@ struct AdjointConfig {
   std::vector<SweepOverrideSpec> overrides;
   std::vector<ProjFloatOverride> proj_weight_overrides;
   std::vector<ProjFloatOverride> proj_length_overrides;
+  std::vector<SubnetFloatOverride> neural_ode_weight_overrides;
   std::vector<DerivedRecomputeSpec> derived_recompute;
 
   // M3 monitor parameter overrides
@@ -119,6 +125,7 @@ struct AdjointConfig {
 
   bool want_grad_initial_states = true;
   bool want_grad_subnet_params = true;
+  bool want_grad_neural_ode_weights = true;
   bool want_grad_coupling_params = true;
   bool want_grad_coupling_scale = true;
   bool want_grad_proj_weights = true;
@@ -136,6 +143,7 @@ struct AdjointResult {
   std::vector<std::vector<double>> grad_initial_states;
   std::vector<std::vector<double>> grad_subnet_params;
   std::vector<std::vector<double>> grad_subnet_derived;
+  std::vector<std::vector<double>> grad_neural_ode_weights;
   std::vector<std::array<double, 6>> grad_codim3_arcs;
 
   std::vector<std::vector<double>> grad_coupling_params;
@@ -836,8 +844,11 @@ class AdjointRunner {
           (net.coupling_schedule == CouplingStageMode::PerStage);
 
       // Working net copy buffers + live float32 states/stages + double adjoints.
+      const size_t node_w_sz =
+          sn.has_neural_ode ? sn.neural_ode.weights.size() : 0u;
       const size_t f32_work =
-          parm_sz + static_cast<size_t>(sn.derived_size) + sn.lc_weights.size();
+          parm_sz + static_cast<size_t>(sn.derived_size) + sn.lc_weights.size() +
+          node_w_sz;
       const size_t f32_live_cnt = ad_detail::checked_add_sz(
           f32_work,
           ad_detail::checked_add_sz(
@@ -853,6 +864,7 @@ class AdjointRunner {
       const size_t f64_live_cnt = ad_detail::checked_add_sz(
           ad_detail::checked_mul_sz(state_sz, rk4 ? 9u : 6u, "B_live"),
           c_sz + ring_sz + parm_sz + static_cast<size_t>(sn.derived_size) +
+              (cfg.want_grad_neural_ode_weights ? node_w_sz : 0u) +
               (cfg.want_grad_stim_scales ? sn.stimuli.size() : 0u) + sd_adj_cnt,
           "B_live");
       B_live = ad_detail::checked_add_sz(
@@ -1310,6 +1322,29 @@ class AdjointRunner {
       has_length_override[static_cast<size_t>(pl.proj_idx)] = 1u;
     }
 
+    for (const SubnetFloatOverride &nw : cfg_.neural_ode_weight_overrides) {
+      if (nw.subnet_idx < 0 || static_cast<size_t>(nw.subnet_idx) >= n_sn) {
+        throw std::invalid_argument(
+            "AdjointRunner: neural_ode_weight_overrides subnet_idx out of range");
+      }
+      CompiledSubnet &sn = work_net_.subnets[static_cast<size_t>(nw.subnet_idx)];
+      if (!sn.has_neural_ode) {
+        throw std::invalid_argument(
+            "AdjointRunner: neural_ode_weight_overrides targets non-NeuralODE subnet");
+      }
+      if (nw.values.size() != sn.neural_ode.weights.size()) {
+        throw std::invalid_argument(
+            "AdjointRunner: neural_ode_weight_overrides length mismatch");
+      }
+      for (float v : nw.values) {
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument(
+              "AdjointRunner: neural_ode_weight_overrides non-finite");
+        }
+      }
+      sn.neural_ode.weights = nw.values;
+    }
+
     // Recompute integer delays or dynamically grow H_cap after cv / length changes.
     for (size_t p_idx = 0; p_idx < n_pr; ++p_idx) {
       CompiledProjection &pr = work_net_.projections[p_idx];
@@ -1550,6 +1585,7 @@ class AdjointRunner {
 
     grad_subnet_params_.resize(n_sn);
     grad_subnet_derived_.resize(n_sn);
+    grad_neural_ode_weights_.resize(n_sn);
     grad_codim3_arcs_.assign(n_sn, {});
     grad_stim_scales_.resize(n_sn);
     size_t max_state_sz = 0u;
@@ -1596,6 +1632,11 @@ class AdjointRunner {
       grad_subnet_params_[s].assign(
           static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_parm), 0.0);
       grad_subnet_derived_[s].assign(static_cast<size_t>(sn.derived_size), 0.0);
+      grad_neural_ode_weights_[s].assign(
+          (sn.has_neural_ode && cfg_.want_grad_neural_ode_weights)
+              ? sn.neural_ode.weights.size()
+              : 0u,
+          0.0);
       grad_stim_scales_[s].assign(
           cfg_.want_grad_stim_scales ? sn.stimuli.size() : 0u, 0.0);
       if (state_sz > max_state_sz) max_state_sz = state_sz;
@@ -2135,6 +2176,12 @@ class AdjointRunner {
     const float *lc = sn.has_local_coupling ? lc_val_buf_.data() : nullptr;
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *p_ptr = sn.params.empty() ? nullptr : sn.params.data();
+    if (sn.has_neural_ode) {
+      tvb::eval_neural_ode_dfun_with_isa<1>(
+          exec_isa_, &sn.neural_ode.desc, sn.neural_ode.weights.data(),
+          sn.n_nodes, sn.n_modes, x_in, c_in, p_ptr, lc, dx_out);
+      return;
+    }
     if (sn.custom_kernel != nullptr && sn.custom_kernel->fn != nullptr) {
       const tvb::tvb_generic_fn_t fn = sn.custom_kernel->fn;
       for (int j = 0; j < sn.n_nodes; ++j) {
@@ -2200,12 +2247,24 @@ class AdjointRunner {
         (sn.has_local_coupling && !adj_lc_[s].empty()) ? adj_lc_[s].data()
                                                        : nullptr;
 
-    ad::eval_model_vjp(
-        sn.model_id, sn.n_nodes, sn.n_modes, sn.n_svar, sn.n_cvar, sn.n_parm,
-        n_lc, x_in, c_in, p_ptr, derived, sn.derived_data.size(), lc,
-        tmp_adj_dx_f32_.data(), tmp_adj_x_f32_.data(),
-        c_sz > 0u ? tmp_adj_c_f32_.data() : nullptr, adj_p, adj_lc_ptr, nullptr,
-        adj_drv);
+    if (sn.has_neural_ode) {
+      double *adj_w = (cfg_.want_grad_neural_ode_weights &&
+                       !grad_neural_ode_weights_[s].empty())
+                          ? grad_neural_ode_weights_[s].data()
+                          : nullptr;
+      tvb::neural_ode_vjp(
+          &sn.neural_ode.desc, sn.neural_ode.weights.data(), sn.n_nodes,
+          sn.n_modes, x_in, c_in, p_ptr, lc, tmp_adj_dx_f32_.data(),
+          tmp_adj_x_f32_.data(), c_sz > 0u ? tmp_adj_c_f32_.data() : nullptr,
+          adj_p, adj_lc_ptr, adj_w);
+    } else {
+      ad::eval_model_vjp(
+          sn.model_id, sn.n_nodes, sn.n_modes, sn.n_svar, sn.n_cvar, sn.n_parm,
+          n_lc, x_in, c_in, p_ptr, derived, sn.derived_data.size(), lc,
+          tmp_adj_dx_f32_.data(), tmp_adj_x_f32_.data(),
+          c_sz > 0u ? tmp_adj_c_f32_.data() : nullptr, adj_p, adj_lc_ptr, nullptr,
+          adj_drv);
+    }
 
     if (sn.has_local_coupling && adj_lc_ptr != nullptr) {
       ad::eval_subnet_local_coupling_vjp(sn, x_in, adj_lc_ptr,
@@ -5679,6 +5738,8 @@ class AdjointRunner {
       std::fill(adj_hist_rings_[s].begin(), adj_hist_rings_[s].end(), 0.0);
       std::fill(grad_subnet_params_[s].begin(), grad_subnet_params_[s].end(), 0.0);
       std::fill(grad_subnet_derived_[s].begin(), grad_subnet_derived_[s].end(), 0.0);
+      std::fill(grad_neural_ode_weights_[s].begin(),
+                grad_neural_ode_weights_[s].end(), 0.0);
       std::fill(grad_stim_scales_[s].begin(), grad_stim_scales_[s].end(), 0.0);
       grad_codim3_arcs_[s].fill(0.0);
       if (s < final_state_cotangents.size() &&
@@ -5847,6 +5908,9 @@ class AdjointRunner {
         cfg_.want_grad_subnet_params ? grad_subnet_params_
                                      : std::vector<std::vector<double>>{};
     result_.grad_subnet_derived = grad_subnet_derived_;
+    result_.grad_neural_ode_weights =
+        cfg_.want_grad_neural_ode_weights ? grad_neural_ode_weights_
+                                          : std::vector<std::vector<double>>{};
     result_.grad_codim3_arcs = grad_codim3_arcs_;
     result_.grad_coupling_params =
         cfg_.want_grad_coupling_params ? grad_coupling_params_
@@ -5922,7 +5986,8 @@ class AdjointRunner {
       adj_hist_rings_;
   std::vector<std::vector<float>> adj_lc_;
 
-  std::vector<std::vector<double>> grad_subnet_params_, grad_subnet_derived_;
+  std::vector<std::vector<double>> grad_subnet_params_, grad_subnet_derived_,
+      grad_neural_ode_weights_;
   std::vector<std::array<double, 6>> grad_codim3_arcs_;
   std::vector<std::vector<double>> grad_coupling_params_, grad_proj_weights_,
       grad_proj_lengths_;

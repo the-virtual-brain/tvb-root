@@ -1703,6 +1703,12 @@ class SweepWorkerState {
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *p_ptr = sw.p.empty() ? nullptr : sw.p.data();
     const float *c_ptr = sw.c.empty() ? nullptr : sw.c.data();
+    if (sn.has_neural_ode) {
+      tvb::eval_neural_ode_dfun_with_isa<W>(
+          exec_isa_, &sn.neural_ode.desc, sn.neural_ode.weights.data(),
+          sn.n_nodes, sn.n_modes, x_in, c_ptr, p_ptr, lc, dx_out);
+      return;
+    }
     if (sn.custom_kernel != nullptr && sn.custom_kernel->fn != nullptr) {
       const tvb::tvb_generic_fn_t fn = sn.custom_kernel->fn;
       for (int j = 0; j < sn.n_nodes; ++j) {
@@ -4423,7 +4429,7 @@ class SweepRunner {
         pre_.subnet_has_derived[s] = 1u;
       } else if (sn.derived_size > 0) {
         pre_.subnet_derived_size[s] = sn.derived_size;
-      } else if (sn.custom_kernel == nullptr) {
+      } else if (sn.custom_kernel == nullptr && !sn.has_neural_ode) {
         const ModelInfo *mi = reg.find_by_id(sn.model_id);
         if (mi != nullptr && mi->derived_size > 0) {
           pre_.subnet_derived_size[s] = mi->derived_size;
