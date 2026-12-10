@@ -1,0 +1,213 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Feature shader 15 (SweepShaderId::FeatOrderStats):
+// Tier-2a order statistics & entropy (`feat_code 16..20`):
+//   16: median, 17: mad, 18: median_abs_dev, 19: iqr, 20: entropy
+// Uses iterative bottom-up in-place heapsort inside MonFeatArena scratch
+// (`mf_order_scratch_off`) so shared memory usage is 0 B and arbitrary
+// `n_emit_win` & dynamic `bins` are supported uniformly.
+layout(local_size_x = 64) in;
+
+void heap_sift_down(uint w_off, uint start, uint end_sz) {
+  uint root = start;
+  while (root * 2u + 1u < end_sz) {
+    uint child = root * 2u + 1u;
+    fp64 v_root = mf_fp64(w_off + root * 2u);
+    fp64 v_child = mf_fp64(w_off + child * 2u);
+    uint swap_idx = root;
+    fp64 v_swap = v_root;
+    if (fp64_lt(v_swap, v_child)) {
+      swap_idx = child;
+      v_swap = v_child;
+    }
+    if (child + 1u < end_sz) {
+      fp64 v_right = mf_fp64(w_off + (child + 1u) * 2u);
+      if (fp64_lt(v_swap, v_right)) {
+        swap_idx = child + 1u;
+        v_swap = v_right;
+      }
+    }
+    if (swap_idx == root) break;
+    mf_store_fp64(w_off + root * 2u, v_swap);
+    mf_store_fp64(w_off + swap_idx * 2u, v_root);
+    root = swap_idx;
+  }
+}
+
+void heapsort_fp64(uint w_off, uint n) {
+  if (n <= 1u) return;
+  for (uint start = n / 2u; start > 0u; --start) {
+    heap_sift_down(w_off, start - 1u, n);
+  }
+  for (uint end_sz = n; end_sz > 1u; --end_sz) {
+    fp64 v0 = mf_fp64(w_off);
+    fp64 vlast = mf_fp64(w_off + (end_sz - 1u) * 2u);
+    mf_store_fp64(w_off, vlast);
+    mf_store_fp64(w_off + (end_sz - 1u) * 2u, v0);
+    heap_sift_down(w_off, 0u, end_sz - 1u);
+  }
+}
+
+fp64 sorted_median(uint w_off, uint n) {
+  if (n == 0u) return fp64_nan();
+  if ((n & 1u) != 0u) return mf_fp64(w_off + (n >> 1u) * 2u);
+  fp64 a = mf_fp64(w_off + ((n >> 1u) - 1u) * 2u);
+  fp64 b = mf_fp64(w_off + (n >> 1u) * 2u);
+  return fp64_add(fp64_mul(FP64_HALF, a), fp64_mul(FP64_HALF, b));
+}
+
+fp64 sorted_pct(uint w_off, uint n, fp64 p_frac) {
+  if (n == 0u) return fp64_nan();
+  if (n == 1u) return mf_fp64(w_off);
+  fp64 idx = fp64_mul(p_frac, fp64_from_int(int(n - 1u)));
+  fp64 flo = fp64_floor(idx);
+  fp64 fhi = fp64_ceil(idx);
+  uint lo = uint(int(fp64_to_float(flo)));
+  uint hi = uint(int(fp64_to_float(fhi)));
+  if (hi >= n) hi = n - 1u;
+  fp64 frac = fp64_sub(idx, flo);
+  fp64 vlo = mf_fp64(w_off + lo * 2u);
+  fp64 vhi = mf_fp64(w_off + hi * 2u);
+  return fp64_add(fp64_mul(vlo, fp64_sub(FP64_ONE, frac)), fp64_mul(vhi, frac));
+}
+
+void main() {
+  uint slot = pc.idx0;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_series = fs_desc(slot, 1u);
+  uint n = fs_desc(slot, 2u);
+  uint omask = fs_desc(slot, 6u);
+  uint bins = fs_desc(slot, 8u);
+  uint ts_base = fs_desc(slot, 14u);
+  uint ent_base = fs_desc(slot, 20u);
+  uint ent_cnt = fs_desc(slot, 21u);
+  uint scratch_base = fs_desc(slot, 22u);
+  if (n_series == 0u || ent_cnt == 0u) return;
+
+  uint total = n_series * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  fp64 nan_v = fp64_nan();
+  uint hist_base = scratch_base + total * n * 2u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid / n_series;
+    uint e = tid - row * n_series;
+    uint w_off = scratch_base + tid * n * 2u;
+    uint h_off = hist_base + tid * bins;
+    uint ts_off = ts_base + tid * n;
+
+    fp64 v_med = nan_v, v_mad = nan_v, v_mdad = nan_v, v_iqr = nan_v, v_ent = nan_v;
+    bool all_fin = (n > 0u);
+    fp64 sum_x = FP64_ZERO;
+    fp64 lo = FP64_ZERO, hi = FP64_ZERO;
+
+    if (all_fin) {
+      for (uint t = 0u; t < n; ++t) {
+        fp64 xv = fp64_from_float(mf_f32(ts_off + t));
+        if (!fp64_isfinite(xv)) {
+          all_fin = false;
+          break;
+        }
+        mf_store_fp64(w_off + t * 2u, xv);
+        sum_x = fp64_add(sum_x, xv);
+        if (t == 0u) { lo = xv; hi = xv; }
+        else {
+          if (fp64_lt(xv, lo)) lo = xv;
+          if (fp64_gt(xv, hi)) hi = xv;
+        }
+      }
+    }
+
+    if (all_fin) {
+      fp64 inv_n = fp64_div(FP64_ONE, fp64_from_int(int(n)));
+
+      if ((omask & 2u) != 0u) {  // ORDER_MAD
+        fp64 mu = fp64_div(sum_x, fp64_from_int(int(n)));
+        if (!fp64_isfinite(mu)) {
+          mu = FP64_ZERO;
+          for (uint t = 0u; t < n; ++t) mu = fp64_fma(mf_fp64(w_off + t * 2u), inv_n, mu);
+        }
+        fp64 asum = FP64_ZERO;
+        for (uint t = 0u; t < n; ++t) asum = fp64_add(asum, fp64_abs(fp64_sub(mf_fp64(w_off + t * 2u), mu)));
+        v_mad = fp64_mul(asum, inv_n);
+        if (!fp64_isfinite(v_mad)) v_mad = nan_v;
+      }
+
+      if ((omask & 16u) != 0u && bins > 0u) {  // ORDER_ENTROPY
+        fp64 rng = fp64_sub(hi, lo);
+        fp64 scale = FP64_ONE;
+        fp64 lo_eff = lo;
+        if (!fp64_isfinite(rng)) {
+          scale = FP64_HALF;
+          lo_eff = fp64_mul(FP64_HALF, lo);
+          rng = fp64_sub(fp64_mul(FP64_HALF, hi), lo_eff);
+        }
+        if (fp64_isfinite(rng) && fp64_ge(rng, FP64_ZERO)) {
+          if (fp64_eq(rng, FP64_ZERO)) rng = FP64_ONE;
+          for (uint b = 0u; b < bins; ++b) mf_words[h_off + b] = 0u;
+          bool ok_h = true;
+          fp64 d_bins = fp64_from_int(int(bins));
+          for (uint t = 0u; t < n; ++t) {
+            fp64 pos = fp64_mul(fp64_div(fp64_sub(fp64_mul(scale, mf_fp64(w_off + t * 2u)), lo_eff), rng), d_bins);
+            if (!fp64_isfinite(pos)) { ok_h = false; break; }
+            uint b = 0u;
+            if (fp64_le(pos, FP64_ZERO)) b = 0u;
+            else if (fp64_ge(pos, d_bins)) b = bins - 1u;
+            else {
+              b = uint(int(fp64_to_float(fp64_floor(pos))));
+              if (b >= bins) b = bins - 1u;
+            }
+            mf_words[h_off + b] += 1u;
+          }
+          if (ok_h) {
+            fp64 H = FP64_ZERO;
+            fp64 eps = FP64_CONST(1.0e-15LF, 1.0e-15, 0.0);
+            for (uint b = 0u; b < bins; ++b) {
+              uint cnt = mf_words[h_off + b];
+              if (cnt > 0u) {
+                fp64 p = fp64_mul(fp64_from_int(int(cnt)), inv_n);
+                H = fp64_sub(H, fp64_mul(p, fp64_log(fp64_add(p, eps))));
+              }
+            }
+            v_ent = H;
+          }
+        }
+      }
+
+      if ((omask & (1u | 4u | 8u)) != 0u) {  // MEDIAN | MEDIAN_ABS_DEV | IQR
+        heapsort_fp64(w_off, n);
+        v_med = sorted_median(w_off, n);
+        if ((omask & 8u) != 0u) {
+          fp64 q25 = sorted_pct(w_off, n, FP64_CONST(0.25LF, 0.25, 0.0));
+          fp64 q75 = sorted_pct(w_off, n, FP64_CONST(0.75LF, 0.75, 0.0));
+          v_iqr = fp64_sub(q75, q25);
+        }
+        if ((omask & 4u) != 0u) {
+          for (uint t = 0u; t < n; ++t) {
+            mf_store_fp64(w_off + t * 2u, fp64_abs(fp64_sub(mf_fp64(w_off + t * 2u), v_med)));
+          }
+          heapsort_fp64(w_off, n);
+          v_mdad = sorted_median(w_off, n);
+        }
+      }
+    }
+
+    for (uint ei = 0u; ei < ent_cnt; ++ei) {
+      uint fc = static_words[ent_base + ei * 4u + 0u];
+      if (fc < 16u || fc > 20u) continue;
+      uint out_off = static_words[ent_base + ei * 4u + 1u];
+      uint dst = out_off + (row * n_series + e) * 2u;
+      fp64 val = nan_v;
+      if (fc == 16u) val = v_med;
+      else if (fc == 17u) val = v_mad;
+      else if (fc == 18u) val = v_mdad;
+      else if (fc == 19u) val = v_iqr;
+      else if (fc == 20u) val = v_ent;
+      out_store_fp64(dst, val);
+    }
+  }
+}

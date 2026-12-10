@@ -1,0 +1,189 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_monitor_common.glsl"
+
+// Monitor shader 11 (SweepShaderId::MonBw):
+// Balloon-Windkessel (13): `n_voi == 1`, `n_out_modes == 1` (or reduced).
+// Runs per-row (`1` thread per row in pass 1/domain check, or per-node with row poison flag).
+// Per-row state layout at `mf_state_off`:
+//   [0 .. 12*n_space*B_stride): per-(r, row) 6 fp64 values: (signal, inflow, volume, deoxy, drive_sum, bold_sum)
+//   [12*n_space*B_stride .. + B_stride): `uint poisoned[row]` (0 or 1)
+// Dispatches:
+//   pc.u0 == 0: accumulate `sample` into `drive_sum` & set `poisoned[row] |= !isfinite(sample)`;
+//   pc.u0 == 1: at closed 10 ms boundary (drive_count == bw_drive_steps):
+//               advance 2 x 5 ms RK4 in fp64 for every (r, row); on domain failure set poisoned[row]=1;
+//               if `(pc.u1 & 1u) != 0` emit mean(bold_sum / (2 * bw_bold_steps)) or NaN if poisoned!
+layout(local_size_x = 64) in;
+
+bool bw_pos_fin(fp64 x) { return fp64_isfinite(x) && fp64_gt(x, FP64_ZERO); }
+bool bw_valid_state(fp64 s, fp64 f, fp64 v, fp64 q) {
+  return fp64_isfinite(s) && bw_pos_fin(f) && bw_pos_fin(v) && bw_pos_fin(q);
+}
+
+void main() {
+  uint mi = pc.idx0;
+  uint emit_idx = pc.idx1;
+  uint op = pc.u0;
+  bool emit_ready = (pc.u1 & 1u) != 0u;
+  uint n_space = mn_desc(mi, 7u);
+  uint bw_drive_steps = mn_desc(mi, 16u);
+  uint bw_bold_steps = mn_desc(mi, 17u);
+  fp64 baseline = f64_bits_to_fp64(uvec2(mn_desc(mi, 24u), mn_desc(mi, 25u)));
+  fp64 d_scale = f64_bits_to_fp64(uvec2(mn_desc(mi, 26u), mn_desc(mi, 27u)));
+  uint bwp_off = mn_desc(mi, 30u);
+  uint mf_off = mn_desc(mi, 42u);
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint pois_off = mf_off + 12u * n_space * B_stride;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (op == 0u) {
+    // Check finiteness across all nodes of each row and accumulate drive_sum
+    uint total = n_space * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint r = tid / B_batch;
+      float s_val = mon_eval_sample_elem(mi, 0u, r, 0u, row, B_stride);
+      if (isnan(s_val) || isinf(s_val)) {
+        atomicOr(mf_words[pois_off + row], 1u);
+        continue;
+      }
+      if (mf_words[pois_off + row] != 0u) continue;
+      uint d_off = mf_off + ((4u * n_space + r) * B_stride + row) * 2u;
+      mf_store_fp64(d_off, fp64_add(mf_fp64(d_off), fp64_from_float(s_val)));
+    }
+    return;
+  }
+
+  // op == 1u: close 10 ms interval (drive_count == bw_drive_steps) & optional emit
+  // Preload BW parameters
+  fp64 p_ts  = st_fp64(bwp_off + 0u);   // signal_decay_s
+  fp64 p_tf  = st_fp64(bwp_off + 2u);   // flow_feedback_s2
+  fp64 p_to  = st_fp64(bwp_off + 4u);   // transit_time_s
+  fp64 p_alp = st_fp64(bwp_off + 6u);   // grubb_exponent
+  fp64 p_e0  = st_fp64(bwp_off + 8u);   // resting_extraction
+  fp64 p_ir  = st_fp64(bwp_off + 10u);  // intravascular_ratio
+  fp64 p_f0  = st_fp64(bwp_off + 12u);  // frequency_offset_hz
+  fp64 p_r0  = st_fp64(bwp_off + 14u);  // relaxation_rate_per_s
+  fp64 p_te  = st_fp64(bwp_off + 16u);  // echo_time_s
+  fp64 p_v0  = st_fp64(bwp_off + 18u);  // resting_blood_volume
+
+  fp64 h = FP64_CONST(0.005LF, 0.005, 0.0);
+  fp64 half_h = FP64_CONST(0.0025LF, 0.0025, 0.0);
+  fp64 inv_6 = FP64_CONST(1.0 / 6.0LF, 1.66666672e-1, -4.96705392e-9);
+  fp64 h_6 = fp64_mul(h, inv_6);
+  fp64 out_exp = fp64_div(FP64_ONE, p_alp);
+  fp64 log_unex = fp64_log1p(fp64_neg(p_e0));
+  fp64 ex_echo = fp64_mul(p_e0, p_te);
+  fp64 k1 = fp64_mul(FP64_CONST(4.3LF, 4.30000019, -1.90734863e-7), fp64_mul(p_f0, ex_echo));
+  fp64 k2 = fp64_mul(p_ir, fp64_mul(p_r0, ex_echo));
+  fp64 k3 = fp64_sub(FP64_ONE, p_ir);
+  fp64 inv_ds = fp64_div(FP64_ONE, fp64_from_int(int(bw_drive_steps)));
+  fp64 inv_2bs = fp64_div(FP64_ONE, fp64_from_int(int(2u * bw_bold_steps)));
+
+  // Use 2 sub-passes if needed: wait — if op == 1u & emit_ready, one node failing sets poisoned[row] = 1!
+  // So execute op == 1u step cleanly over all (r, row) writing bold_sum, and if (pc.u1 & 2u) != 0 commit output!
+  // Even simpler: 1 thread per `row`?Wait: n_space is ~68-1000 regions and B_batch >= 64, OR split op==1u (step) and op==2u (emit)!
+  //Wait: check: op == 1u commits states cleanly; if ANY node in `row` fails valid_state, atomicOr(pois_off + row, 1u)
+  // triggers before op == 2u emit checks `pois_off + row`! (And if not emit_ready, op==2u isn't even dispatched!)
+  if (op == 1u) {
+    uint total = n_space * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint r = tid / B_batch;
+      if (mf_words[pois_off + row] != 0u) continue;
+      uint ds_off = mf_off + ((4u * n_space + r) * B_stride + row) * 2u;
+      fp64 d_sum = mf_fp64(ds_off);
+      mf_store_fp64(ds_off, FP64_ZERO);
+      fp64 drive = fp64_mul(fp64_sub(fp64_mul(d_sum, inv_ds), baseline), d_scale);
+
+      fp64 s = mf_fp64(mf_off + ((0u * n_space + r) * B_stride + row) * 2u);
+      fp64 f = mf_fp64(mf_off + ((1u * n_space + r) * B_stride + row) * 2u);
+      fp64 v = mf_fp64(mf_off + ((2u * n_space + r) * B_stride + row) * 2u);
+      fp64 q = mf_fp64(mf_off + ((3u * n_space + r) * B_stride + row) * 2u);
+      fp64 b_sum = mf_fp64(mf_off + ((5u * n_space + r) * B_stride + row) * 2u);
+      bool fail = !fp64_isfinite(drive) || !bw_valid_state(s, f, v, q);
+
+      for (int sub = 0; sub < 2 && !fail; ++sub) {
+        // stage a
+        fp64 out_a = fp64_pow(v, out_exp);
+        fp64 ex_a = fp64_neg(fp64_expm1(fp64_div(log_unex, f)));
+        fp64 ds_a = fp64_sub(fp64_sub(drive, fp64_div(s, p_ts)), fp64_div(fp64_sub(f, FP64_ONE), p_tf));
+        fp64 df_a = s;
+        fp64 dv_a = fp64_div(fp64_sub(f, out_a), p_to);
+        fp64 dq_a = fp64_div(fp64_sub(fp64_div(fp64_mul(f, ex_a), p_e0), fp64_div(fp64_mul(out_a, q), v)), p_to);
+
+        fp64 sb = fp64_fma(half_h, ds_a, s), fb = fp64_fma(half_h, df_a, f), vb = fp64_fma(half_h, dv_a, v), qb = fp64_fma(half_h, dq_a, q);
+        if (!bw_valid_state(sb, fb, vb, qb)) { fail = true; break; }
+        fp64 out_b = fp64_pow(vb, out_exp);
+        fp64 ex_b = fp64_neg(fp64_expm1(fp64_div(log_unex, fb)));
+        fp64 ds_b = fp64_sub(fp64_sub(drive, fp64_div(sb, p_ts)), fp64_div(fp64_sub(fb, FP64_ONE), p_tf));
+        fp64 df_b = sb;
+        fp64 dv_b = fp64_div(fp64_sub(fb, out_b), p_to);
+        fp64 dq_b = fp64_div(fp64_sub(fp64_div(fp64_mul(fb, ex_b), p_e0), fp64_div(fp64_mul(out_b, qb), vb)), p_to);
+
+        fp64 sc = fp64_fma(half_h, ds_b, s), fc = fp64_fma(half_h, df_b, f), vc = fp64_fma(half_h, dv_b, v), qc = fp64_fma(half_h, dq_b, q);
+        if (!bw_valid_state(sc, fc, vc, qc)) { fail = true; break; }
+        fp64 out_c = fp64_pow(vc, out_exp);
+        fp64 ex_c = fp64_neg(fp64_expm1(fp64_div(log_unex, fc)));
+        fp64 ds_c = fp64_sub(fp64_sub(drive, fp64_div(sc, p_ts)), fp64_div(fp64_sub(fc, FP64_ONE), p_tf));
+        fp64 df_c = sc;
+        fp64 dv_c = fp64_div(fp64_sub(fc, out_c), p_to);
+        fp64 dq_c = fp64_div(fp64_sub(fp64_div(fp64_mul(fc, ex_c), p_e0), fp64_div(fp64_mul(out_c, qc), vc)), p_to);
+
+        fp64 sd = fp64_fma(h, ds_c, s), fd = fp64_fma(h, df_c, f), vd = fp64_fma(h, dv_c, v), qd = fp64_fma(h, dq_c, q);
+        if (!bw_valid_state(sd, fd, vd, qd)) { fail = true; break; }
+        fp64 out_d = fp64_pow(vd, out_exp);
+        fp64 ex_d = fp64_neg(fp64_expm1(fp64_div(log_unex, fd)));
+        fp64 ds_d = fp64_sub(fp64_sub(drive, fp64_div(sd, p_ts)), fp64_div(fp64_sub(fd, FP64_ONE), p_tf));
+        fp64 df_d = sd;
+        fp64 dv_d = fp64_div(fp64_sub(fd, out_d), p_to);
+        fp64 dq_d = fp64_div(fp64_sub(fp64_div(fp64_mul(fd, ex_d), p_e0), fp64_div(fp64_mul(out_d, qd), vd)), p_to);
+
+        s = fp64_fma(h_6, fp64_add(fp64_add(ds_a, ds_d), fp64_mul(FP64_TWO, fp64_add(ds_b, ds_c))), s);
+        f = fp64_fma(h_6, fp64_add(fp64_add(df_a, df_d), fp64_mul(FP64_TWO, fp64_add(df_b, df_c))), f);
+        v = fp64_fma(h_6, fp64_add(fp64_add(dv_a, dv_d), fp64_mul(FP64_TWO, fp64_add(dv_b, dv_c))), v);
+        q = fp64_fma(h_6, fp64_add(fp64_add(dq_a, dq_d), fp64_mul(FP64_TWO, fp64_add(dq_b, dq_c))), q);
+        if (!bw_valid_state(s, f, v, q)) { fail = true; break; }
+
+        fp64 b_step = fp64_mul(
+            p_v0,
+            fp64_add(fp64_mul(k1, fp64_sub(FP64_ONE, q)),
+                     fp64_add(fp64_mul(k2, fp64_sub(FP64_ONE, fp64_div(q, v))),
+                              fp64_mul(k3, fp64_sub(FP64_ONE, v)))));
+        b_sum = fp64_add(b_sum, b_step);
+        if (!fp64_isfinite(b_sum)) { fail = true; break; }
+      }
+
+      if (fail) {
+        atomicOr(mf_words[pois_off + row], 1u);
+      } else {
+        mf_store_fp64(mf_off + ((0u * n_space + r) * B_stride + row) * 2u, s);
+        mf_store_fp64(mf_off + ((1u * n_space + r) * B_stride + row) * 2u, f);
+        mf_store_fp64(mf_off + ((2u * n_space + r) * B_stride + row) * 2u, v);
+        mf_store_fp64(mf_off + ((3u * n_space + r) * B_stride + row) * 2u, q);
+        mf_store_fp64(mf_off + ((5u * n_space + r) * B_stride + row) * 2u, b_sum);
+      }
+    }
+    return;
+  }
+
+  // op == 2u: emit BOLD sample (after domain failures across all nodes were propagated!)
+  uint total = n_space * B_batch;
+  float qnan = uintBitsToFloat(0x7FC00000u);
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint r = tid / B_batch;
+    if (mf_words[pois_off + row] != 0u) {
+      mon_emit_elem(mi, emit_idx, r, n_space, row, B_stride, qnan);
+      continue;
+    }
+    uint b_off = mf_off + ((5u * n_space + r) * B_stride + row) * 2u;
+    fp64 b_sum = mf_fp64(b_off);
+    mf_store_fp64(b_off, FP64_ZERO);
+    mon_emit_elem(mi, emit_idx, r, n_space, row, B_stride,
+                  fp64_to_float(fp64_mul(b_sum, inv_2bs)));
+  }
+}

@@ -117,6 +117,31 @@ float dot_probe_impl(const float *a, const float *b, size_t n) {
   return acc;
 }
 
+template <int W>
+int heun_fused_dispatch_all(
+    int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
+    int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
+    const int *hist_cvars, int store_mid_xi, const float *sv_lo,
+    const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *x, float *xi_mid, const float *c0,
+    const float *c1, const float *p, const float *nz0, const float *nz1,
+    float *ring, uint8_t *lane_nonfinite) {
+#ifdef TVB_HAVE_GEN_KERNELS_HPP
+  return heun_fused_mpr_kionex<W>(
+      model_id, n_node, n_parm, n_svar, n_cvar, dt, n_sub, H_cap, ring_slot0,
+      n_hc, hist_cvars, store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx,
+      clamp_val, x, xi_mid, c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+#else
+  (void)model_id; (void)n_node; (void)n_parm; (void)n_svar; (void)n_cvar;
+  (void)dt; (void)n_sub; (void)H_cap; (void)ring_slot0; (void)n_hc;
+  (void)hist_cvars; (void)store_mid_xi; (void)sv_lo; (void)sv_hi;
+  (void)n_clamp; (void)clamp_idx; (void)clamp_val; (void)x; (void)xi_mid;
+  (void)c0; (void)c1; (void)p; (void)nz0; (void)nz1; (void)ring;
+  (void)lane_nonfinite;
+  return 0;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
@@ -159,6 +184,62 @@ int tvb_dfun_dispatch_w16_avx2(int model_id, int n_node, int n_modes,
                                float *dx) {
   return dfun_dispatch_all<16>(model_id, n_node, n_modes, n_parm, n_svar,
                                n_cvar, x, c, p, derived, lc, n_lc, dx);
+}
+
+int tvb_heun_fused_w1_avx2(
+    int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
+    int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
+    const int *hist_cvars, int store_mid_xi, const float *sv_lo,
+    const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *x, float *xi_mid, const float *c0,
+    const float *c1, const float *p, const float *nz0, const float *nz1,
+    float *ring, uint8_t *lane_nonfinite) {
+  return heun_fused_dispatch_all<1>(
+      model_id, n_node, n_parm, n_svar, n_cvar, dt, n_sub, H_cap, ring_slot0,
+      n_hc, hist_cvars, store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx,
+      clamp_val, x, xi_mid, c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+}
+
+int tvb_heun_fused_w4_avx2(
+    int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
+    int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
+    const int *hist_cvars, int store_mid_xi, const float *sv_lo,
+    const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *x, float *xi_mid, const float *c0,
+    const float *c1, const float *p, const float *nz0, const float *nz1,
+    float *ring, uint8_t *lane_nonfinite) {
+  return heun_fused_dispatch_all<4>(
+      model_id, n_node, n_parm, n_svar, n_cvar, dt, n_sub, H_cap, ring_slot0,
+      n_hc, hist_cvars, store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx,
+      clamp_val, x, xi_mid, c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+}
+
+int tvb_heun_fused_w8_avx2(
+    int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
+    int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
+    const int *hist_cvars, int store_mid_xi, const float *sv_lo,
+    const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *x, float *xi_mid, const float *c0,
+    const float *c1, const float *p, const float *nz0, const float *nz1,
+    float *ring, uint8_t *lane_nonfinite) {
+  return heun_fused_dispatch_all<8>(
+      model_id, n_node, n_parm, n_svar, n_cvar, dt, n_sub, H_cap, ring_slot0,
+      n_hc, hist_cvars, store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx,
+      clamp_val, x, xi_mid, c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+}
+
+int tvb_heun_fused_w16_avx2(
+    int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
+    int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
+    const int *hist_cvars, int store_mid_xi, const float *sv_lo,
+    const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *x, float *xi_mid, const float *c0,
+    const float *c1, const float *p, const float *nz0, const float *nz1,
+    float *ring, uint8_t *lane_nonfinite) {
+  return heun_fused_dispatch_all<16>(
+      model_id, n_node, n_parm, n_svar, n_cvar, dt, n_sub, H_cap, ring_slot0,
+      n_hc, hist_cvars, store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx,
+      clamp_val, x, xi_mid, c0, c1, p, nz0, nz1, ring, lane_nonfinite);
 }
 
 }  // extern "C"

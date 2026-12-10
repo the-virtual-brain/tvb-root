@@ -67,6 +67,12 @@ except ImportError:
         )
 
     ir = _MissingIr()
+TvbGpuAvailableWarning = (
+    getattr(ir, "TvbGpuAvailableWarning", None) if _HAS_CPP_IR else None
+)
+if TvbGpuAvailableWarning is None:
+    class TvbGpuAvailableWarning(UserWarning):
+        """Warning raised when running CPU sweeps while a hardware GPU is available."""
 from tvb.simulator.backend.mosaic_common import (
     _CFUN_PARAM_ATTRS,
     _NAMED_PARAM_ALIASES,
@@ -98,6 +104,7 @@ __all__ = [
     "lower_sweep_overrides",
     "run_ir_sweep",
     "run_ir_sweep_result",
+    "TvbGpuAvailableWarning",
 ]
 
 
@@ -7130,6 +7137,7 @@ def run_ir_sweep(
     n_sweep: Optional[int] = None,
     n_steps: Optional[int] = None,
     simulation_length: Optional[float] = None,
+    device: Optional[str] = None,
 ) -> ir.SweepResult:
     """Lower a mosaic ``NetworkSet`` / ``mosaic.Simulator`` or classic ``Simulator`` and run a SIMD IR sweep."""
     from collections.abc import Mapping as _MappingABC
@@ -7513,6 +7521,8 @@ def run_ir_sweep(
         cfg.feature_monitor_idx = int(feature_monitor_idx)
     cfg.overrides = overrides
     cfg.worker_scratch_budget_bytes = int(worker_scratch_budget_bytes)
+    if device is not None:
+        cfg.device = str(device)
 
     if initial_states is not None:
         init_list: List[np.ndarray] = []
@@ -7633,6 +7643,7 @@ def run_ir_sweep_result(
     prefer_raw_feature_monitor: bool = False,
     n_steps: Optional[int] = None,
     simulation_length: Optional[float] = None,
+    device: Optional[str] = None,
 ):
     """Run ``run_ir_sweep`` and package outputs into a unified ``mosaic_common.SweepResult``.
 
@@ -8139,6 +8150,7 @@ def run_ir_sweep_result(
         profile=prof_enum,
         coupling_schedule=coupling_schedule,
         n_sweep=n_sweep,
+        device=device,
     )
     elapsed = _time_mod.perf_counter() - t0
 
@@ -8643,6 +8655,16 @@ def run_ir_sweep_result(
             grp_fmis = [e[0] for e in entries]
             grp_welch = sorted({fn for _, _, wlist in entries for fn in wlist})
             grp_fp = _clone_feature_params_with_fs(eff_fp, float(fs_i))
+            _dev = str(getattr(ir_res, "device_used", None) or "cpu")
+            if bool(getattr(ir_res, "gpu_ds64", False)) and not _dev.endswith("ds64"):
+                if _dev.startswith("vulkan:"):
+                    _rerun_dev = f"{_dev}:ds64"
+                elif _dev == "vulkan":
+                    _rerun_dev = "vulkan-ds64"
+                else:
+                    _rerun_dev = _dev
+            else:
+                _rerun_dev = _dev
             sub_res = run_ir_sweep(
                 network_set,
                 nstep,
@@ -8663,6 +8685,7 @@ def run_ir_sweep_result(
                 worker_scratch_budget_bytes=worker_scratch_budget_bytes,
                 profile=prof_enum,
                 coupling_schedule=coupling_schedule,
+                device=_rerun_dev,
             )
             sub_mfeats = list(getattr(sub_res, "monitor_features", ()) or ())
             for (_, fkey, wlist), sub_fdict in zip(entries, sub_mfeats):
@@ -8700,13 +8723,22 @@ def run_ir_sweep_result(
 
     hnf = getattr(ir_res, "had_non_finite", None)
     stft_sh = getattr(ir_res, "stft_token_shape", None)
+    dev_used = str(getattr(ir_res, "device_used", "cpu-openmp"))
+    if dev_used.startswith("vulkan"):
+        backend_label = (
+            f"cpp-vulkan(device={ir_res.device_name},"
+            f"batch={int(ir_res.gpu_batch_size)})"
+        )
+    else:
+        backend_label = f"cpp-ir(width={int(width)},threads={eff_threads})"
+
     return UnifiedSweepResult(
         tavg=tavg,
         merged_tavg=merged,
         ctavg=ctavg,
         times=times if times is not None else np.zeros(0, dtype=np.float64),
         sweep_values=sweep_values,
-        backend=f"cpp-ir(width={int(width)},threads={eff_threads})",
+        backend=backend_label,
         elapsed=float(elapsed),
         raw=raw_out,
         raw_times=raw_times,

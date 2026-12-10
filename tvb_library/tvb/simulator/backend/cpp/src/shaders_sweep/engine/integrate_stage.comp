@@ -1,0 +1,164 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Engine shader 7 (SweepShaderId::IntegrateStage):
+// Executes time integration update / RK stage for subnet `s = pc.idx0`.
+//   pc.u0 = stage operation:
+//     0: Euler / EulerStoch (`x = x + dt * (dx + sd) + noise`, bounds & finite check)
+//     1: Identity / IdentityStoch (`x = dx + sd + noise`, bounds & finite check)
+//     2: Heun / HeunStoch predictor (`xi = x + dt * (dx + sd) + noise`, bounds)
+//     3: Heun / HeunStoch corrector (`x = x + 0.5*dt*(dx + k2) + dt*sd + noise`, bounds & finite check)
+//     4: RK4 stage 0 (`xi = x + 0.5*dt*dx`, bounds)
+//     5: RK4 stage 1 (`xi = x + 0.5*dt*k2`, bounds)
+//     6: RK4 stage 2 (`xi = x + dt*k3`, bounds)
+//     7: RK4 stage 3 (`x = x + (dt/6.0)*(dx + 2.0*(k2 + k3) + k4) + dt*sd`, bounds & finite check)
+//     8: Clamp & bounds apply only on `x_off`
+//     9: PerStage stage 2 copy (`x = xi` for all state variables + finite check)
+//    10: PerStage stage 1 Identity predictor (`xi = dx + sd + noise`, bounds)
+//    11: Zero `stim_dx_off` for subnet `s`
+//   pc.u1 = 1 if noise term active on stochastic step, 0 otherwise
+//   pc.u2 = 1 if StateDerivative stimuli wrote into `stim_dx_off`, 0 otherwise
+layout(local_size_x = 64) in;
+
+float apply_bounds(uint s, uint sv, uint nm, uint nm_node, float v,
+                   uint sv_lo_off, uint sv_hi_off, uint n_clamp,
+                   uint clamp_idx_off, uint clamp_val_off) {
+  if (sn_desc(s, 21u) == 0u && sv == 0u) {
+    v = f32_clamp_lo_nan_safe(v, 0.0);
+  }
+  if (sv_lo_off != 0xFFFFFFFFu) {
+    v = f32_clamp_lo_nan_safe(v, st_f32(sv_lo_off + sv));
+  }
+  if (sv_hi_off != 0xFFFFFFFFu) {
+    v = f32_clamp_hi_nan_safe(v, st_f32(sv_hi_off + sv));
+  }
+  for (uint ci = 0u; ci < n_clamp; ++ci) {
+    if (static_words[clamp_idx_off + ci] == sv) {
+      v = st_f32(clamp_val_off + ci * nm_node + nm);
+      break;
+    }
+  }
+  return v;
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint op = pc.u0;
+  bool use_noise = (pc.u1 != 0u);
+  bool use_sd = (pc.u2 != 0u);
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_svar = sn_desc(s, 0u);
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint all_int = sn_desc(s, 19u);
+  uint n_clamp = sn_desc(s, 20u);
+  float dt = uintBitsToFloat(sn_desc(s, 22u));
+
+  uint sv_mask_off = sn_desc(s, 33u);
+  uint sv_lo_off = sn_desc(s, 34u);
+  uint sv_hi_off = sn_desc(s, 35u);
+  uint clamp_idx_off = sn_desc(s, 36u);
+  uint clamp_val_off = sn_desc(s, 37u);
+
+  uint x_base = sn_desc(s, 45u);
+  uint xi_base = sn_desc(s, 46u);
+  uint dx_base = sn_desc(s, 47u);
+  uint k2_base = sn_desc(s, 48u);
+  uint k3_base = sn_desc(s, 49u);
+  uint k4_base = sn_desc(s, 50u);
+  uint sd_base = sn_desc(s, 51u);
+  uint noise_base = sn_desc(s, 60u);
+  uint nf_base = sim_nonfinite_off();
+
+  uint nm_node = n_nodes * n_modes;
+  uint total = n_svar * nm_node * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (op == 11u) {
+    if (sd_base == 0xFFFFFFFFu) return;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint rem = tid / B_batch;
+      sim_store_f32(sd_base + rem * B_stride + row, 0.0);
+    }
+    return;
+  }
+
+  bool is_predictor = (op == 2u || op == 4u || op == 5u || op == 6u || op == 10u);
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint rem = tid / B_batch;
+    uint nm = rem % nm_node;
+    uint sv = rem / nm_node;
+    uint elem = (sv * nm_node + nm) * B_stride + row;
+
+    if (op == 9u) {
+      float out_v = sim_f32(xi_base + elem);
+      if (isnan(out_v) || isinf(out_v)) {
+        atomicOr(out_words[nf_base + row], 1u);
+      }
+      sim_store_f32(x_base + elem, out_v);
+      continue;
+    }
+
+    bool integrated = (all_int != 0u) || (static_words[sv_mask_off + sv] != 0u);
+    float xv = sim_f32(x_base + elem);
+
+    if (!integrated && op != 8u) {
+      if (is_predictor) {
+        sim_store_f32(xi_base + elem, xv);
+      }
+      continue;
+    }
+
+    float sd = (use_sd && sd_base != 0xFFFFFFFFu) ? sim_f32(sd_base + elem) : 0.0;
+    float nz = use_noise ? sim_f32(noise_base + elem) : 0.0;
+
+    if (is_predictor) {
+      float xi_v = xv;
+      if (op == 2u) {
+        xi_v = xv + dt * (sim_f32(dx_base + elem) + sd) + nz;
+      } else if (op == 4u) {
+        xi_v = xv + 0.5 * dt * sim_f32(dx_base + elem);
+      } else if (op == 5u) {
+        xi_v = xv + 0.5 * dt * sim_f32(k2_base + elem);
+      } else if (op == 6u) {
+        xi_v = xv + dt * sim_f32(k3_base + elem);
+      } else {  // op == 10u (Identity PerStage stage 1)
+        xi_v = sim_f32(dx_base + elem) + nz + sd;
+      }
+      xi_v = apply_bounds(s, sv, nm, nm_node, xi_v,
+                          sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+      sim_store_f32(xi_base + elem, xi_v);
+      continue;
+    }
+
+    float out_v = xv;
+    if (op == 0u) {
+      out_v = xv + dt * (sim_f32(dx_base + elem) + sd) + nz;
+    } else if (op == 1u) {
+      out_v = sim_f32(dx_base + elem) + nz + sd;
+    } else if (op == 3u) {
+      float d1 = sim_f32(dx_base + elem);
+      float d2 = sim_f32(k2_base + elem);
+      out_v = xv + dt * 0.5 * (d1 + d2) + nz + dt * sd;
+    } else if (op == 7u) {
+      float k1 = sim_f32(dx_base + elem);
+      float k2 = sim_f32(k2_base + elem);
+      float k3 = sim_f32(k3_base + elem);
+      float k4 = sim_f32(k4_base + elem);
+      out_v = xv + (dt / 6.0) * (k1 + 2.0 * (k2 + k3) + k4) + dt * sd;
+    }
+
+    out_v = apply_bounds(s, sv, nm, nm_node, out_v,
+                         sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+    if (isnan(out_v) || isinf(out_v)) {
+      atomicOr(out_words[nf_base + row], 1u);
+    }
+    sim_store_f32(x_base + elem, out_v);
+  }
+}

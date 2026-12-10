@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_monitor_common.glsl"
+
+// Monitor shader 8 (SweepShaderId::MonPoint):
+// Point monitors (Raw, SubSample, AfferentCoupling, and Window monitors in Point mode).
+//   pc.idx0 = monitor index `mi`
+//   pc.idx1 = emit_idx
+layout(local_size_x = 64) in;
+
+void main() {
+  uint mi = pc.idx0;
+  uint emit_idx = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_voi = mn_desc(mi, 6u);
+  uint n_space = mn_desc(mi, 7u);
+  uint n_out_m = mn_desc(mi, 9u);
+  uint n_elem = n_voi * n_space * n_out_m;
+  uint total = n_elem * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint e = tid / B_batch;
+    uint m_out = e % n_out_m;
+    uint rem = e / n_out_m;
+    uint sp = rem % n_space;
+    uint v = rem / n_space;
+    float val = mon_eval_sample_elem(mi, v, sp, m_out, row, B_stride);
+    mon_emit_elem(mi, emit_idx, e, n_elem, row, B_stride, val);
+  }
+}

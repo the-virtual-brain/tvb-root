@@ -1,0 +1,171 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Auto-generated Vulkan GLSL kernel for model_id 119: MontbrioPazoRoxin (precision=float)
+layout(local_size_x = 64) in;
+
+void eval_dfun_point(float p_arr[7], float x_arr[2], float c_arr[2], out float dx_arr[2]) {
+  const float v_pi = TVB_PI_F;
+  float v_tau = p_arr[0];
+  float v_Delta = p_arr[1];
+  float v_eta = p_arr[2];
+  float v_J = p_arr[3];
+  float v_I = p_arr[4];
+  float v_cr = p_arr[5];
+  float v_cv = p_arr[6];
+  float v_r = x_arr[0];
+  float v_V = x_arr[1];
+  float v_Coupling_Term_r = c_arr[0];
+  float v_Coupling_Term_V = c_arr[1];
+  dx_arr[0] = ((((1.0) / (v_tau))) * (((((v_Delta) / (((v_pi) * (v_tau))))) + (((((2.0) * (v_V))) * (v_r))))));
+  dx_arr[1] = ((((1.0) / (v_tau))) * (((((((((((((((v_V) * (v_V))) - (((((((((9.869604110717773) * (v_tau))) * (v_tau))) * (v_r))) * (v_r))))) + (v_eta))) + (((((v_J) * (v_tau))) * (v_r))))) + (v_I))) + (((v_cr) * (v_Coupling_Term_r))))) + (((v_cv) * (v_Coupling_Term_V))))));
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint p_base = sn_desc(s, 55u);
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (stage >= 10u) {
+    uint n_sub = (stage == 11u) ? 2u : 1u;
+    uint ring_slot0 = pc.idx2;
+    uint c0_base = pc.u2;
+    uint c1_base = pc.idx3;
+    bool write_mid_xi = (pc.u3 & 1u) != 0u;
+    bool noise_active = (pc.u3 & 2u) != 0u;
+    float dt = uintBitsToFloat(sn_desc(s, 22u));
+    uint x_base = sn_desc(s, 45u);
+    uint xi_base = sn_desc(s, 46u);
+    uint ring_base = sn_desc(s, 59u);
+    uint H_cap = sn_desc(s, 7u);
+    uint n_hc = sn_desc(s, 8u);
+    uint st_hcv = sn_desc(s, 32u);
+    uint sv_lo_off = sn_desc(s, 34u);
+    uint sv_hi_off = sn_desc(s, 35u);
+    uint n_clamp = sn_desc(s, 20u);
+    uint clamp_idx_off = sn_desc(s, 36u);
+    uint clamp_val_off = sn_desc(s, 37u);
+    uint nf_base = sim_nonfinite_off();
+    bool coloured = false;
+    uint nsig_off = 0u;
+    uint eta_base = 0u;
+    uint pkey_base = 0u;
+    float sqrt_dt_f = 0.0;
+    if (noise_active) {
+      coloured = ((sn_desc(s, 23u) | sn_desc(s, 24u) | sn_desc(s, 27u) | sn_desc(s, 28u)) != 0u);
+      sqrt_dt_f = sqrt(dt);
+      nsig_off = sn_desc(s, 43u);
+      eta_base = sn_desc(s, 61u);
+      pkey_base = sn_desc(s, 62u);
+    }
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint nm = tid / B_batch;
+      uint row = tid - nm * B_batch;
+      uint node = nm / n_modes;
+      uint nb = nm * B_stride + row;
+      uint stride_sv = nm_total * B_stride;
+      uint pk = p_base + node * n_parm * B_stride + row;
+      float p_vals[7];
+      for (uint pi = 0u; pi < 7u; ++pi) p_vals[pi] = sim_f32(pk + pi * B_stride);
+      float x_cur[2];
+      for (uint sv = 0u; sv < 2u; ++sv) x_cur[sv] = sim_f32(x_base + sv * stride_sv + nb);
+      uvec2 pkey = uvec2(0u, 0u);
+      float g_white[2];
+      if (noise_active) {
+        pkey = uvec2(sim_words[pkey_base + 0u * B_stride + row], sim_words[pkey_base + 1u * B_stride + row]);
+        if (!coloured) {
+          for (uint sv = 0u; sv < 2u; ++sv) {
+            g_white[sv] = sqrt(2.0 * st_f32(nsig_off + (sv * nm_total + nm))) * sqrt_dt_f;
+          }
+        }
+      }
+      for (uint sub = 0u; sub < n_sub; ++sub) {
+        uint cb = (sub == 0u) ? c0_base : c1_base;
+        float c_vals[2];
+        for (uint cv = 0u; cv < 2u; ++cv) c_vals[cv] = sim_f32(cb + cv * stride_sv + nb);
+        float nz[2];
+        for (uint sv = 0u; sv < 2u; ++sv) nz[sv] = 0.0;
+        if (noise_active) {
+          uint slo = pc.u0 + sub;
+          uint shi = pc.u1 + ((slo < pc.u0) ? 1u : 0u);
+          if (!coloured) {
+            for (uint sv = 0u; sv < 2u; ++sv) {
+              uint elem_idx = sv * nm_total + nm;
+              nz[sv] = g_white[sv] * philox4x32_normal_1_f32(uvec4(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);
+            }
+          } else {
+            for (uint sv = 0u; sv < 2u; ++sv) {
+              nz[sv] = dfun_philox_coloured_additive_noise(s, sv, nm, nm_total, row, B_stride, slo, shi, pkey, eta_base, nsig_off);
+            }
+          }
+        }
+        float x_eval[2];
+        float dx1[2];
+        for (uint sv = 0u; sv < 2u; ++sv) x_eval[sv] = x_cur[sv];
+        for (uint rk = 0u; rk < 2u; ++rk) {
+          float dx_cur[2];
+          eval_dfun_point(p_vals, x_eval, c_vals, dx_cur);
+          if (rk == 0u) {
+            for (uint sv = 0u; sv < 2u; ++sv) {
+              dx1[sv] = dx_cur[sv];
+              float v = x_cur[sv] + dt * dx1[sv] + nz[sv];
+              x_eval[sv] = dfun_apply_bounds(s, 119u, sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+            }
+          } else {
+            for (uint sv = 0u; sv < 2u; ++sv) {
+              float v = x_cur[sv] + dt * 0.5 * (dx1[sv] + dx_cur[sv]) + nz[sv];
+              v = dfun_apply_bounds(s, 119u, sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+              if (isnan(v) || isinf(v)) atomicOr(out_words[nf_base + row], 1u);
+              x_cur[sv] = v;
+            }
+          }
+        }
+        if (n_hc > 0u) {
+          uint rslot = (ring_slot0 + sub) & (H_cap - 1u);
+          for (uint hc = 0u; hc < n_hc; ++hc) {
+            uint hsv = static_words[st_hcv + hc];
+            sim_store_f32(ring_base + (((hc * H_cap + rslot) * nm_total) + nm) * B_stride + row, x_cur[hsv]);
+          }
+        }
+        if (n_sub == 2u && sub == 0u && write_mid_xi) {
+          for (uint sv = 0u; sv < 2u; ++sv) sim_store_f32(xi_base + sv * stride_sv + nb, x_cur[sv]);
+        }
+      }
+      for (uint sv = 0u; sv < 2u; ++sv) sim_store_f32(x_base + sv * stride_sv + nb, x_cur[sv]);
+    }
+    return;
+  }
+
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint lc_base = sn_desc(s, 58u);
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    float p_vals[7];
+    for (uint pi = 0u; pi < 7u; ++pi) p_vals[pi] = sim_f32(pk + pi * B_stride);
+    float x_vals[2];
+    for (uint sv = 0u; sv < 2u; ++sv) x_vals[sv] = sim_f32(x_base + sv * stride_sv + nb);
+    float c_vals[2];
+    for (uint cv = 0u; cv < 2u; ++cv) c_vals[cv] = sim_f32(c_base + cv * stride_sv + nb);
+    float dx_vals[2];
+    eval_dfun_point(p_vals, x_vals, c_vals, dx_vals);
+    for (uint sv = 0u; sv < 2u; ++sv) sim_store_f32(dx_base + sv * stride_sv + nb, dx_vals[sv]);
+  }
+}

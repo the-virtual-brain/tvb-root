@@ -1,0 +1,181 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_rng.glsl"
+#include "common/tvb_equations.glsl"
+
+// Engine shader 6 (SweepShaderId::NoiseGen):
+//   pc.idx0 = subnet `s`
+//   pc.idx1 = subnet_local_step low 32 bits (use 0xFFFFFFFFu for OU init)
+//   pc.idx2 = subnet_local_step high 32 bits (use 0xFFFFFFFFu for OU init)
+//   pc.u0   = 0: generate noise_off (& update ou_eta_off if ntau > 0)
+//             1: initialize ou_eta_off when init_eta was empty
+//             2: discard `int_elems` MT19937 normals per row (MosaicLegacy off-tick)
+//   pc.u1   = 0: read x_off for multiplicative equation; 1: read xi_off
+//   pc.u2   = per-lane nsig SimArena offset (0xFFFFFFFFu => static nsig_off)
+//   pc.u3   = per-lane noise_scale SimArena offset (0xFFFFFFFFu => 1.0)
+layout(local_size_x = 64) in;
+
+void main() {
+  uint s = pc.idx0;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_svar = sn_desc(s, 0u);
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_int = sn_desc(s, 12u);
+  uint noise_kind = sn_desc(s, 17u);
+  uint rng_kind = sn_desc(s, 18u);
+  if (noise_kind == 0u || rng_kind == 0u) return;
+
+  fp64 dt_sl = f64_bits_to_fp64(uvec2(sn_desc(s, 23u), sn_desc(s, 24u)));
+  fp64 ou_E = f64_bits_to_fp64(uvec2(sn_desc(s, 25u), sn_desc(s, 26u)));
+  fp64 ou_s1e2 = f64_bits_to_fp64(uvec2(sn_desc(s, 27u), sn_desc(s, 28u)));
+  fp64 sqrt_dt = f64_bits_to_fp64(uvec2(sn_desc(s, 29u), sn_desc(s, 30u)));
+  bool coloured = fp64_gt(ou_s1e2, FP64_ZERO) || fp64_gt(dt_sl, FP64_ZERO);
+  bool is_mul = (noise_kind == 2u);
+
+  uint mul_eq_off = sn_desc(s, 31u);
+  uint sv_mask_off = sn_desc(s, 33u);
+  uint nsig_off = sn_desc(s, 43u);
+  uint x_base = (pc.u1 == 0u) ? sn_desc(s, 45u) : sn_desc(s, 46u);
+  uint noise_base = sn_desc(s, 60u);
+  uint eta_base = sn_desc(s, 61u);
+  uint pkey_base = sn_desc(s, 62u);
+  uint mt_base = sn_desc(s, 63u);
+
+  uint nm = n_nodes * n_modes;
+  uint int_elems = n_int * nm;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (pc.u0 == 2u) {
+    if (rng_kind == 1u) {
+      for (uint row = gl_GlobalInvocationID.x; row < B_batch; row += step_g) {
+        for (uint k = 0u; k < int_elems; ++k) {
+          mt_next_gauss_sim(mt_base, row, B_stride);
+        }
+      }
+    }
+    return;
+  }
+
+  if (pc.u0 == 1u) {
+    // Initialize OU eta deterministically
+    if (!coloured || int_elems == 0u) return;
+    if (rng_kind == 1u) {  // NumPyMT19937: serial draw per row
+      for (uint row = gl_GlobalInvocationID.x; row < B_batch; row += step_g) {
+        for (uint k = 0u; k < int_elems; ++k) {
+          fp64 z = mt_next_gauss_sim(mt_base, row, B_stride);
+          sim_store_fp64(eta_base + (k * B_stride + row) * 2u, z);
+        }
+      }
+    } else {  // Philox4x32: parallel with step = ~uint64_t{0}
+      uint total = int_elems * B_batch;
+      for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+        uint row = tid % B_batch;
+        uint k = tid / B_batch;
+        uvec2 key = uvec2(sim_words[pkey_base + 0u * B_stride + row],
+                          sim_words[pkey_base + 1u * B_stride + row]);
+        uvec4 ctr = uvec4(0xFFFFFFFFu, 0xFFFFFFFFu, k >> 2u, s);
+        vec4 quad = philox4x32_normals_f32(ctr, key);
+        float zf = quad[k & 3u];
+        sim_store_fp64(eta_base + (k * B_stride + row) * 2u, fp64_from_float(zf));
+      }
+    }
+    return;
+  }
+
+  // pc.u0 == 0: generate noise_buf
+  uint mul_kind = (is_mul && mul_eq_off != 0xFFFFFFFFu) ? static_words[mul_eq_off] : 0u;
+  uint mul_par_off = (is_mul && mul_eq_off != 0xFFFFFFFFu) ? (mul_eq_off + 2u) : 0u;
+
+  if (rng_kind == 1u) {  // NumPyMT19937: 1 thread per row preserves exact draw order
+    for (uint row = gl_GlobalInvocationID.x; row < B_batch; row += step_g) {
+      uint elem_idx = 0u;
+      for (uint sv = 0u; sv < n_svar; ++sv) {
+        bool integrated = (static_words[sv_mask_off + sv] != 0u);
+        uint sv_base = sv * nm;
+        if (!integrated) {
+          for (uint k = 0u; k < nm; ++k) {
+            sim_store_f32(noise_base + (sv_base + k) * B_stride + row, 0.0);
+          }
+          continue;
+        }
+        for (uint k = 0u; k < nm; ++k) {
+          uint flat_idx = sv_base + k;
+          fp64 z = mt_next_gauss_sim(mt_base, row, B_stride);
+          fp64 dw;
+          if (coloured) {
+            uint eo = eta_base + (elem_idx * B_stride + row) * 2u;
+            fp64 eta = fp64_fma(sim_fp64(eo), ou_E, fp64_mul(ou_s1e2, z));
+            sim_store_fp64(eo, eta);
+            dw = fp64_mul(dt_sl, eta);
+          } else {
+            dw = fp64_mul(sqrt_dt, z);
+          }
+          float ns_val = (pc.u2 != 0xFFFFFFFFu)
+                             ? sim_f32(pc.u2 + flat_idx * B_stride + row)
+                             : st_f32(nsig_off + flat_idx);
+          fp64 g = fp64_sqrt(fp64_mul(FP64_TWO, fp64_from_float(max(ns_val, 0.0))));
+          if (pc.u3 != 0xFFFFFFFFu) {
+            g = fp64_mul(g, fp64_from_float(sim_f32(pc.u3 + row)));
+          }
+          if (is_mul && mul_eq_off != 0xFFFFFFFFu) {
+            fp64 xv = fp64_from_float(sim_f32(x_base + flat_idx * B_stride + row));
+            g = fp64_mul(g, eval_equation_static(mul_kind, mul_par_off, xv));
+          }
+          sim_store_f32(noise_base + flat_idx * B_stride + row, fp64_to_float(fp64_mul(g, dw)));
+          elem_idx += 1u;
+        }
+      }
+    }
+    return;
+  }
+
+  // Philox4x32 (parallel over all (sv, nm, row); non-integrated zeroed too)
+  uint total = n_svar * nm * B_batch;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint flat_idx = tid / B_batch;
+    uint sv = flat_idx / nm;
+    if (static_words[sv_mask_off + sv] == 0u) {
+      sim_store_f32(noise_base + flat_idx * B_stride + row, 0.0);
+      continue;
+    }
+    // Map svar index -> integrated elem offset
+    uint int_sv = 0u;
+    for (uint u = 0u; u < sv; ++u) {
+      if (static_words[sv_mask_off + u] != 0u) int_sv += 1u;
+    }
+    uint k_local = flat_idx - sv * nm;
+    uint elem_idx = int_sv * nm + k_local;
+
+    uvec2 key = uvec2(sim_words[pkey_base + 0u * B_stride + row],
+                      sim_words[pkey_base + 1u * B_stride + row]);
+    uvec4 ctr = uvec4(pc.idx1, pc.idx2, elem_idx >> 2u, s);
+    vec4 quad = philox4x32_normals_f32(ctr, key);
+    fp64 z = fp64_from_float(quad[elem_idx & 3u]);
+    fp64 dw;
+    if (coloured) {
+      uint eo = eta_base + (elem_idx * B_stride + row) * 2u;
+      fp64 eta = fp64_fma(sim_fp64(eo), ou_E, fp64_mul(ou_s1e2, z));
+      sim_store_fp64(eo, eta);
+      dw = fp64_mul(dt_sl, eta);
+    } else {
+      dw = fp64_mul(sqrt_dt, z);
+    }
+    float ns_val = (pc.u2 != 0xFFFFFFFFu)
+                       ? sim_f32(pc.u2 + flat_idx * B_stride + row)
+                       : st_f32(nsig_off + flat_idx);
+    fp64 g = fp64_sqrt(fp64_mul(FP64_TWO, fp64_from_float(max(ns_val, 0.0))));
+    if (pc.u3 != 0xFFFFFFFFu) {
+      g = fp64_mul(g, fp64_from_float(sim_f32(pc.u3 + row)));
+    }
+    if (is_mul && mul_eq_off != 0xFFFFFFFFu) {
+      fp64 xv = fp64_from_float(sim_f32(x_base + flat_idx * B_stride + row));
+      g = fp64_mul(g, eval_equation_static(mul_kind, mul_par_off, xv));
+    }
+    sim_store_f32(noise_base + flat_idx * B_stride + row, fp64_to_float(fp64_mul(g, dw)));
+  }
+}

@@ -1,0 +1,376 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Engine shader 3 (SweepShaderId::ProjPresigDyn):
+// Handles CouplingKind::PreSigmoidalMosaicDynamic (9) and
+//         CouplingKind::PreSigmoidalClassicDynamic (10)
+//   pc.idx0 = pi (projection index)
+//   pc.idx1 = base ring slot
+//   pc.idx2 = `roi_c_off` when `csr_row_is_roi != 0 && tgt_state_is_roi == 0`
+//   pc.u0   = 1 (Mosaic pass1 mean over edges / Classic pass1 write c_1), 0 (main accumulate)
+//   pc.u1   = bit0: stage2; bit1: write_post_c
+//   pc.u2   = 1u if multirate_interp (`pc.u0 == 0`), OR 1u if write c_1 (`ckind==10 && pc.u0 == 1`)
+//   pc.u3   = `src_xi_roi_off`
+//   pc.f0   = floatBits(alpha)
+//   pc.f1   = channel index `ch`
+layout(local_size_x = 64) in;
+
+float read_ring_slot(uint src_s, uint slot, uint node, uint mode,
+                     uint hist_n_nodes, uint src_modes, uint H_cap,
+                     uint rs, uint row, uint B_stride) {
+  uint ring_base = sn_desc(src_s, 59u);
+  uint nm = hist_n_nodes * src_modes;
+  return sim_f32(ring_base + (((slot * H_cap + rs) * nm) + node * src_modes + mode) * B_stride + row);
+}
+
+float read_src_tap(uint src_s, uint slot, uint raw_sv, uint node, uint mode,
+                   uint hist_n_nodes, uint src_nodes, uint src_modes, uint H_cap,
+                   uint src_is_roi, uint base_slot, uint stage2, uint mr_interp,
+                   float mr_alpha, uint src_xi_roi_off, uint idelay,
+                   uint row, uint B_stride) {
+  if (stage2 != 0u) {
+    if (idelay == 0u) {
+      if (src_is_roi != 0u) {
+        return sim_f32(src_xi_roi_off +
+                       ((slot * hist_n_nodes + node) * src_modes + mode) * B_stride + row);
+      }
+      uint xi_base = sn_desc(src_s, 46u);
+      return sim_f32(xi_base +
+                     ((raw_sv * src_nodes + node) * src_modes + mode) * B_stride + row);
+    }
+    uint rs = (base_slot - idelay) & (H_cap - 1u);
+    return read_ring_slot(src_s, slot, node, mode, hist_n_nodes, src_modes, H_cap, rs, row, B_stride);
+  }
+  if (mr_interp != 0u) {
+    uint s0 = (base_slot - idelay - 1u) & (H_cap - 1u);
+    uint s1 = (base_slot - idelay) & (H_cap - 1u);
+    float b0 = read_ring_slot(src_s, slot, node, mode, hist_n_nodes, src_modes, H_cap, s0, row, B_stride);
+    float b1 = read_ring_slot(src_s, slot, node, mode, hist_n_nodes, src_modes, H_cap, s1, row, B_stride);
+    float a = (idelay == 0u) ? 0.0 : mr_alpha;
+    return b0 + a * (b1 - b0);
+  }
+  uint rs = (base_slot - idelay) & (H_cap - 1u);
+  return read_ring_slot(src_s, slot, node, mode, hist_n_nodes, src_modes, H_cap, rs, row, B_stride);
+}
+
+float read_edge_delay(uint src_s, uint slot, uint raw_sv, uint node, uint mode,
+                      uint hist_n_nodes, uint src_nodes, uint src_modes, uint H_cap,
+                      uint src_is_roi, uint base_slot, uint stage2, uint mr_interp,
+                      float mr_alpha, uint src_xi_roi_off, uint delay_interp,
+                      uint has_cv_ov, float cv_const, uint idelays_off, uint idelays_w_off,
+                      uint lengths_off, uint cv_w_off, uint nz,
+                      uint row, uint B_stride) {
+  float cv_val = (has_cv_ov != 0u) ? sim_f32(cv_w_off + row) : cv_const;
+  bool can_frac = (delay_interp != 0u) && (lengths_off != 0xFFFFFFFFu) && (cv_val > 0.0);
+  if (!can_frac) {
+    uint idelay = (has_cv_ov != 0u)
+                      ? sim_words[idelays_w_off + nz * B_stride + row]
+                      : static_words[idelays_off + nz];
+    return read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                        H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                        src_xi_roi_off, idelay, row, B_stride);
+  }
+  fp64 length = fp64_from_float(st_f32(lengths_off + nz));
+  fp64 cv = fp64_from_float(cv_val);
+  fp64 dt_src = fp64_from_float(uintBitsToFloat(sn_desc(src_s, 22u)));
+  fp64 d_exact = fp64_div(length, fp64_mul(cv, dt_src));
+  if (fp64_lt(d_exact, FP64_ZERO) || !fp64_isfinite(d_exact)) d_exact = FP64_ZERO;
+  fp64 flo = fp64_floor(d_exact);
+  uint d0 = uint(int(fp64_to_float(flo)));
+  fp64 frac = fp64_sub(d_exact, flo);
+  if (delay_interp == 1u) {
+    float v0 = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                            H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                            src_xi_roi_off, d0, row, B_stride);
+    float v1 = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                            H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                            src_xi_roi_off, d0 + 1u, row, B_stride);
+    return fp64_to_float(fp64_add(fp64_mul(fp64_sub(FP64_ONE, frac), fp64_from_float(v0)),
+                                  fp64_mul(frac, fp64_from_float(v1))));
+  }
+  uint dm1 = (d0 > 0u) ? (d0 - 1u) : 0u;
+  float ym1 = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                           H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                           src_xi_roi_off, dm1, row, B_stride);
+  float y0  = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                           H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                           src_xi_roi_off, d0, row, B_stride);
+  float y1  = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                           H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                           src_xi_roi_off, d0 + 1u, row, B_stride);
+  float y2  = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
+                           H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                           src_xi_roi_off, d0 + 2u, row, B_stride);
+  fp64 a = frac;
+  fp64 a2 = fp64_sq(a);
+  fp64 a3 = fp64_mul(a2, a);
+  fp64 wm1 = fp64_sub(fp64_sub(a2, fp64_mul(FP64_HALF, a)), fp64_mul(FP64_HALF, a3));
+  fp64 w0  = fp64_add(fp64_sub(FP64_ONE, fp64_mul(FP64_CONST(2.5LF, 2.5, 0.0), a2)),
+                      fp64_mul(FP64_CONST(1.5LF, 1.5, 0.0), a3));
+  fp64 w1  = fp64_sub(fp64_add(fp64_mul(FP64_HALF, a), fp64_mul(FP64_TWO, a2)),
+                      fp64_mul(FP64_CONST(1.5LF, 1.5, 0.0), a3));
+  fp64 w2  = fp64_sub(fp64_mul(FP64_HALF, a3), fp64_mul(FP64_HALF, a2));
+  fp64 res = fp64_add(fp64_add(fp64_mul(wm1, fp64_from_float(ym1)), fp64_mul(w0, fp64_from_float(y0))),
+                      fp64_add(fp64_mul(w1, fp64_from_float(y1)), fp64_mul(w2, fp64_from_float(y2))));
+  return fp64_to_float(res);
+}
+
+fp64 eval_sig_fp64(fp64 H, fp64 Q, fp64 G, fp64 P, fp64 x0, fp64 thr) {
+  fp64 arg = fp64_mul(G, fp64_sub(fp64_mul(P, x0), thr));
+  return fp64_mul(H, fp64_add(Q, fp64_tanh(arg)));
+}
+
+void main() {
+  uint pi = pc.idx0;
+  uint base_slot = pc.idx1;
+  uint stage2 = (pc.u1 & 1u);
+  bool write_post_c = (pc.u1 & 2u) != 0u;
+  uint mr_interp = (pc.u0 == 0u) ? pc.u2 : 0u;
+  float mr_alpha = uintBitsToFloat(pc.f0);
+  uint src_xi_roi_off = pc.u3;
+  uint ch = pc.f1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  uint src_s = pr_desc(pi, 0u);
+  uint tgt_s = pr_desc(pi, 1u);
+  uint n_rows = pr_desc(pi, 2u);
+  uint ckind = pr_desc(pi, 3u);
+  uint d_interp = pr_desc(pi, 4u);
+  uint csr_row_is_roi = pr_desc(pi, 7u);
+  uint src_is_roi = pr_desc(pi, 8u);
+  uint tgt_state_is_roi = pr_desc(pi, 9u);
+  uint has_cv_ov = pr_desc(pi, 11u);
+  float cv_const = uintBitsToFloat(pr_desc(pi, 12u));
+  uint nnz_total = pr_desc(pi, 14u);
+  uint csc_off = pr_desc(pi, 15u);
+  uint indptr_off = pr_desc(pi, 16u);
+  uint indices_off = pr_desc(pi, 17u);
+  uint weights_off = pr_desc(pi, 18u);
+  uint idelays_off = pr_desc(pi, 19u);
+  uint lengths_off = pr_desc(pi, 20u);
+  uint mode_map_off = pr_desc(pi, 21u);
+  uint ch_desc_off = pr_desc(pi, 22u);
+  uint cfp_off = pr_desc(pi, 23u);
+  uint scale_off = pr_desc(pi, 24u);
+  uint cv_w_off = pr_desc(pi, 25u);
+  uint idelays_w_off = pr_desc(pi, 26u);
+  uint tmp_off = pr_desc(pi, 27u);
+
+  uint src_nodes = sn_desc(src_s, 3u);
+  uint src_hist_nodes = sn_desc(src_s, 5u);
+  uint src_modes = sn_desc(src_s, 4u);
+  uint H_cap = sn_desc(src_s, 7u);
+  uint tgt_nodes = sn_desc(tgt_s, 3u);
+  uint tgt_modes = sn_desc(tgt_s, 4u);
+  uint tgt_c_base = write_post_c ? sn_desc(tgt_s, 54u) : sn_desc(tgt_s, 52u);
+  uint nm_tgt = tgt_nodes * tgt_modes;
+  bool write_to_roi_buf = (csr_row_is_roi != 0u);
+
+  uint slot0 = static_words[ch_desc_off + ch * 8u + 0u];
+  uint slot1 = static_words[ch_desc_off + ch * 8u + 1u];
+  uint tgt_cvar = static_words[ch_desc_off + ch * 8u + 2u];
+  float tgt_scale = st_f32(ch_desc_off + ch * 8u + 4u);
+  uint raw_sv0 = static_words[ch_desc_off + ch * 8u + 5u];
+  uint raw_sv1 = static_words[ch_desc_off + ch * 8u + 6u];
+
+  if (ckind == 9u) {  // PreSigmoidalMosaicDynamic
+    if (pc.u0 == 1u) {
+      uint mr_p1 = (pc.u2 & 1u);
+      uint total = src_modes * B_batch;
+      fp64 inv_nnz = (nnz_total > 0u) ? fp64_div(FP64_ONE, fp64_from_int(int(nnz_total))) : FP64_ZERO;
+      for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+        uint row = tid % B_batch;
+        uint ms = tid / B_batch;
+        fp64 acc = FP64_ZERO;
+        for (uint nz = 0u; nz < nnz_total; ++nz) {
+          uint col = static_words[indices_off + nz];
+          float v1 = read_edge_delay(src_s, slot1, raw_sv1, col, ms, src_hist_nodes, src_nodes, src_modes,
+                                     H_cap, src_is_roi, base_slot, stage2, mr_p1, mr_alpha,
+                                     src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                     idelays_w_off, lengths_off, cv_w_off, nz, row, B_stride);
+          acc = fp64_add(acc, fp64_from_float(v1));
+        }
+        sim_store_f32(tmp_off + ms * B_stride + row, fp64_to_float(fp64_mul(acc, inv_nnz)));
+      }
+      return;
+    }
+
+    uint total = n_rows * tgt_modes * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint rem = tid / B_batch;
+      uint mt = rem % tgt_modes;
+      uint i = rem / tgt_modes;
+      fp64 H = fp64_from_float(sim_f32(cfp_off + 0u * B_stride + row));
+      fp64 Q = fp64_from_float(sim_f32(cfp_off + 1u * B_stride + row));
+      fp64 G = fp64_from_float(sim_f32(cfp_off + 2u * B_stride + row));
+      fp64 P = fp64_from_float(sim_f32(cfp_off + 3u * B_stride + row));
+      bool gT = sim_f32(cfp_off + 5u * B_stride + row) > 0.5;
+      float sc = sim_f32(scale_off + row) * tgt_scale;
+      uint e_beg = static_words[indptr_off + i];
+      uint e_end = static_words[indptr_off + i + 1u];
+      fp64 acc_out = FP64_ZERO;
+
+      for (uint ms = 0u; ms < src_modes; ++ms) {
+        float mm = st_f32(mode_map_off + ms * tgt_modes + mt);
+        if (mm == 0.0) continue;
+        fp64 thr_g = gT ? fp64_from_float(sim_f32(tmp_off + ms * B_stride + row)) : FP64_ZERO;
+        fp64 gx = FP64_ZERO;
+        for (uint nz = e_beg; nz < e_end; ++nz) {
+          uint col = static_words[indices_off + nz];
+          float w = st_f32(weights_off + nz);
+          float v0 = read_edge_delay(src_s, slot0, raw_sv0, col, ms, src_hist_nodes, src_nodes, src_modes,
+                                     H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                     src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                     idelays_w_off, lengths_off, cv_w_off, nz, row, B_stride);
+          fp64 thr = thr_g;
+          if (!gT) {
+            float v1 = read_edge_delay(src_s, slot1, raw_sv1, col, ms, src_hist_nodes, src_nodes, src_modes,
+                                       H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                       src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                       idelays_w_off, lengths_off, cv_w_off, nz, row, B_stride);
+            thr = fp64_from_float(v1);
+          }
+          fp64 sig_v = eval_sig_fp64(H, Q, G, P, fp64_from_float(v0), thr);
+          gx = fp64_add(gx, fp64_mul(fp64_from_float(w), sig_v));
+        }
+        acc_out = fp64_add(acc_out, fp64_mul(fp64_from_float(mm * sc), gx));
+      }
+      float contrib = fp64_to_float(acc_out);
+      if (write_to_roi_buf) {
+        sim_store_f32(pc.idx2 + ((ch * n_rows + i) * tgt_modes + mt) * B_stride + row, contrib);
+      } else {
+        uint dst_off = tgt_c_base + (tgt_cvar * nm_tgt + i * tgt_modes + mt) * B_stride + row;
+        sim_store_f32(dst_off, sim_f32(dst_off) + contrib);
+      }
+    }
+    return;
+  }
+
+  // PreSigmoidalClassicDynamic (10)
+  uint csc_indptr = static_words[csc_off + 0u];
+  uint csc_weights = static_words[csc_off + 2u];
+  uint csc_orig_nz = static_words[csc_off + 3u];
+  uint diag_nz_off = static_words[csc_off + 4u];
+  uint col0_nz_off = static_words[csc_off + 5u];
+
+  if (pc.u0 == 1u) {
+    if (pc.u2 == 0u) return;  // tgt.n_cvar < 2 or tgt_cvar != 0
+    uint rmap_off = sn_desc(tgt_s, 38u);
+    uint total = tgt_nodes * tgt_modes * B_batch;
+    fp64 inv_n = (n_rows > 0u) ? fp64_div(FP64_ONE, fp64_from_int(int(n_rows))) : FP64_ZERO;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint rem = tid / B_batch;
+      uint mt = rem % tgt_modes;
+      uint v = rem / tgt_modes;
+      uint r = (csr_row_is_roi != 0u) ? static_words[rmap_off + v] : v;
+      bool gT = sim_f32(cfp_off + 5u * B_stride + row) > 0.5;
+      float sc = sim_f32(scale_off + row) * tgt_scale;
+      float d_val;
+      if (gT) {
+        fp64 sum_d = FP64_ZERO;
+        for (uint k = 0u; k < n_rows; ++k) {
+          sum_d = fp64_add(sum_d, fp64_from_float(sim_f32(tmp_off + k * B_stride + row)));
+        }
+        d_val = fp64_to_float(fp64_mul(sum_d, inv_n));
+      } else {
+        d_val = sim_f32(tmp_off + r * B_stride + row);
+      }
+      uint dst1 = tgt_c_base + (1u * nm_tgt + v * tgt_modes + mt) * B_stride + row;
+      sim_store_f32(dst1, sim_f32(dst1) + sc * d_val);
+    }
+    return;
+  }
+
+  // Pass 0: scatter-free CSC gather into col j for c_0, plus ms==0 diag_ps -> tmp_off
+  uint total = n_rows * tgt_modes * B_batch;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint rem = tid / B_batch;
+    uint mt = rem % tgt_modes;
+    uint j = rem / tgt_modes;
+
+    fp64 H = fp64_from_float(sim_f32(cfp_off + 0u * B_stride + row));
+    fp64 Q = fp64_from_float(sim_f32(cfp_off + 1u * B_stride + row));
+    fp64 G = fp64_from_float(sim_f32(cfp_off + 2u * B_stride + row));
+    fp64 P = fp64_from_float(sim_f32(cfp_off + 3u * B_stride + row));
+    bool gT = sim_f32(cfp_off + 5u * B_stride + row) > 0.5;
+    float sc = sim_f32(scale_off + row) * tgt_scale;
+
+    uint e_beg = static_words[csc_indptr + j];
+    uint e_end = static_words[csc_indptr + j + 1u];
+    uint nz_j0 = static_words[col0_nz_off + j];
+    uint nz_jj = static_words[diag_nz_off + j];
+
+    fp64 c0_acc = FP64_ZERO;
+    for (uint ms = 0u; ms < src_modes; ++ms) {
+      float mm = st_f32(mode_map_off + ms * tgt_modes + mt);
+      fp64 thr_col = FP64_ZERO;
+      if (gT && nz_j0 != 0xFFFFFFFFu && (mm != 0.0 || (mt == 0u && ms == 0u))) {
+        float t0 = read_edge_delay(src_s, slot1, raw_sv1, 0u, ms, src_hist_nodes, src_nodes, src_modes,
+                                   H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                   src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                   idelays_w_off, lengths_off, cv_w_off, nz_j0, row, B_stride);
+        thr_col = fp64_from_float(t0);
+      }
+
+      if (mm != 0.0) {
+        fp64 gx = FP64_ZERO;
+        for (uint e = e_beg; e < e_end; ++e) {
+          float w = st_f32(csc_weights + e);
+          uint orig_nz = static_words[csc_orig_nz + e];
+          float v0 = read_edge_delay(src_s, slot0, raw_sv0, j, ms, src_hist_nodes, src_nodes, src_modes,
+                                     H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                     src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                     idelays_w_off, lengths_off, cv_w_off, orig_nz, row, B_stride);
+          fp64 thr = thr_col;
+          if (!gT) {
+            float v1 = read_edge_delay(src_s, slot1, raw_sv1, j, ms, src_hist_nodes, src_nodes, src_modes,
+                                       H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                       src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                       idelays_w_off, lengths_off, cv_w_off, orig_nz, row, B_stride);
+            thr = fp64_from_float(v1);
+          }
+          fp64 aij = eval_sig_fp64(H, Q, G, P, fp64_from_float(v0), thr);
+          gx = fp64_add(gx, fp64_mul(fp64_from_float(w), aij));
+        }
+        c0_acc = fp64_add(c0_acc, fp64_mul(fp64_from_float(mm * sc), gx));
+      }
+
+      if (mt == 0u && ms == 0u) {
+        fp64 dval;
+        if (nz_jj != 0xFFFFFFFFu) {
+          float v0d = read_edge_delay(src_s, slot0, raw_sv0, j, 0u, src_hist_nodes, src_nodes, src_modes,
+                                      H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                      src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                      idelays_w_off, lengths_off, cv_w_off, nz_jj, row, B_stride);
+          fp64 thr_d = thr_col;
+          if (!gT) {
+            float v1d = read_edge_delay(src_s, slot1, raw_sv1, j, 0u, src_hist_nodes, src_nodes, src_modes,
+                                        H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
+                                        src_xi_roi_off, d_interp, has_cv_ov, cv_const, idelays_off,
+                                        idelays_w_off, lengths_off, cv_w_off, nz_jj, row, B_stride);
+            thr_d = fp64_from_float(v1d);
+          }
+          dval = eval_sig_fp64(H, Q, G, P, fp64_from_float(v0d), thr_d);
+        } else {
+          dval = gT ? eval_sig_fp64(H, Q, G, P, FP64_ZERO, thr_col) : fp64_mul(H, Q);
+        }
+        sim_store_f32(tmp_off + j * B_stride + row, fp64_to_float(dval));
+      }
+    }
+
+    float contrib = fp64_to_float(c0_acc);
+    if (write_to_roi_buf) {
+      sim_store_f32(pc.idx2 + ((ch * n_rows + j) * tgt_modes + mt) * B_stride + row, contrib);
+    } else {
+      uint dst0 = tgt_c_base + (tgt_cvar * nm_tgt + j * tgt_modes + mt) * B_stride + row;
+      sim_store_f32(dst0, sim_f32(dst0) + contrib);
+    }
+  }
+}

@@ -1,0 +1,325 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Handwritten Vulkan model_id 11: ZerlautAdaptationSecondOrder (fp64)
+// Evaluates exact analytical 2nd-order Taylor jet of z_TF (eliminating the
+// 1e-8 finite-difference cancellation denominator across native fp64 & ds64).
+layout(local_size_x = 64) in;
+
+struct ZJet2 {
+  fp64 v;
+  fp64 de;
+  fp64 di;
+  fp64 hee;
+  fp64 hei;
+  fp64 hii;
+};
+
+ZJet2 zj_const(fp64 c) {
+  ZJet2 r; r.v = c; r.de = FP64_ZERO; r.di = FP64_ZERO;
+  r.hee = FP64_ZERO; r.hei = FP64_ZERO; r.hii = FP64_ZERO; return r;
+}
+
+ZJet2 zj_add(ZJet2 a, ZJet2 b) {
+  ZJet2 r;
+  r.v = fp64_add(a.v, b.v); r.de = fp64_add(a.de, b.de); r.di = fp64_add(a.di, b.di);
+  r.hee = fp64_add(a.hee, b.hee); r.hei = fp64_add(a.hei, b.hei); r.hii = fp64_add(a.hii, b.hii);
+  return r;
+}
+
+ZJet2 zj_sub(ZJet2 a, ZJet2 b) {
+  ZJet2 r;
+  r.v = fp64_sub(a.v, b.v); r.de = fp64_sub(a.de, b.de); r.di = fp64_sub(a.di, b.di);
+  r.hee = fp64_sub(a.hee, b.hee); r.hei = fp64_sub(a.hei, b.hei); r.hii = fp64_sub(a.hii, b.hii);
+  return r;
+}
+
+ZJet2 zj_mul(ZJet2 a, ZJet2 b) {
+  ZJet2 r;
+  r.v = fp64_mul(a.v, b.v);
+  r.de = fp64_add(fp64_mul(a.v, b.de), fp64_mul(a.de, b.v));
+  r.di = fp64_add(fp64_mul(a.v, b.di), fp64_mul(a.di, b.v));
+  r.hee = fp64_add(fp64_add(fp64_mul(a.v, b.hee), fp64_mul(a.hee, b.v)),
+                   fp64_mul(FP64_TWO, fp64_mul(a.de, b.de)));
+  r.hei = fp64_add(fp64_add(fp64_mul(a.v, b.hei), fp64_mul(a.hei, b.v)),
+                   fp64_add(fp64_mul(a.de, b.di), fp64_mul(a.di, b.de)));
+  r.hii = fp64_add(fp64_add(fp64_mul(a.v, b.hii), fp64_mul(a.hii, b.v)),
+                   fp64_mul(FP64_TWO, fp64_mul(a.di, b.di)));
+  return r;
+}
+
+ZJet2 zj_div(ZJet2 a, ZJet2 b) {
+  fp64 inv = fp64_div(FP64_ONE, b.v);
+  fp64 inv2 = fp64_sq(inv);
+  ZJet2 r;
+  r.v = fp64_mul(a.v, inv);
+  r.de = fp64_mul(fp64_sub(fp64_mul(a.de, b.v), fp64_mul(a.v, b.de)), inv2);
+  r.di = fp64_mul(fp64_sub(fp64_mul(a.di, b.v), fp64_mul(a.v, b.di)), inv2);
+  r.hee = fp64_div(fp64_sub(a.hee, fp64_add(fp64_mul(FP64_TWO, fp64_mul(r.de, b.de)),
+                                            fp64_mul(r.v, b.hee))), b.v);
+  r.hei = fp64_div(fp64_sub(a.hei, fp64_add(fp64_add(fp64_mul(r.de, b.di), fp64_mul(r.di, b.de)),
+                                            fp64_mul(r.v, b.hei))), b.v);
+  r.hii = fp64_div(fp64_sub(a.hii, fp64_add(fp64_mul(FP64_TWO, fp64_mul(r.di, b.di)),
+                                            fp64_mul(r.v, b.hii))), b.v);
+  return r;
+}
+
+ZJet2 zj_sqrt(ZJet2 a) {
+  fp64 sv = fp64_sqrt(a.v);
+  fp64 d1 = fp64_div(FP64_HALF, sv);
+  fp64 d2 = fp64_neg(fp64_div(d1, fp64_mul(FP64_TWO, a.v)));
+  ZJet2 r;
+  r.v = sv;
+  r.de = fp64_mul(d1, a.de);
+  r.di = fp64_mul(d1, a.di);
+  r.hee = fp64_add(fp64_mul(d1, a.hee), fp64_mul(d2, fp64_sq(a.de)));
+  r.hei = fp64_add(fp64_mul(d1, a.hei), fp64_mul(d2, fp64_mul(a.de, a.di)));
+  r.hii = fp64_add(fp64_mul(d1, a.hii), fp64_mul(d2, fp64_sq(a.di)));
+  return r;
+}
+
+ZJet2 zj_erfc(ZJet2 u) {
+  fp64 val = fp64_erfc(u.v);
+  fp64 two_over_sqrt_pi = fp64_mul(FP64_TWO, FP64_INV_SQRT_PI);
+  fp64 d1 = fp64_neg(fp64_mul(two_over_sqrt_pi, fp64_exp(fp64_neg(fp64_sq(u.v)))));
+  fp64 d2 = fp64_mul(fp64_neg(fp64_mul(FP64_TWO, u.v)), d1);
+  ZJet2 r;
+  r.v = val;
+  r.de = fp64_mul(d1, u.de);
+  r.di = fp64_mul(d1, u.di);
+  r.hee = fp64_add(fp64_mul(d1, u.hee), fp64_mul(d2, fp64_sq(u.de)));
+  r.hei = fp64_add(fp64_mul(d1, u.hei), fp64_mul(d2, fp64_mul(u.de, u.di)));
+  r.hii = fp64_add(fp64_mul(d1, u.hii), fp64_mul(d2, fp64_sq(u.di)));
+  return r;
+}
+
+ZJet2 z2_TF_jet(
+    fp64 gL, fp64 Cm, fp64 Qe, fp64 te, fp64 Ee, fp64 Qi, fp64 ti, fp64 Ei,
+    fp64 Nt, fp64 pce, fp64 pci, fp64 g, fp64 Ke, fp64 Ki,
+    fp64 Fe0, fp64 Fi0, fp64 Fe_ext, fp64 Fi_ext, fp64 wad, fp64 E_L,
+    fp64 P[10], out fp64 muV0) {
+  fp64 inv_q = FP64_CONST(1.0e-3LF, 1.0e-3, 0.0);
+  ZJet2 Fe = zj_const(Fe0); Fe.de = inv_q;
+  ZJet2 Fi = zj_const(Fi0); Fi.di = inv_q;
+
+  fp64 eps = FP64_CONST(1.0e-6LF, 1.0e-6, 0.0);
+  ZJet2 fe = zj_add(zj_mul(zj_add(Fe, zj_const(eps)), zj_const(fp64_mul(fp64_sub(FP64_ONE, g), fp64_mul(pce, Nt)))),
+                    zj_const(fp64_mul(Fe_ext, Ke)));
+  ZJet2 fi = zj_add(zj_mul(zj_add(Fi, zj_const(eps)), zj_const(fp64_mul(g, fp64_mul(pci, Nt)))),
+                    zj_const(fp64_mul(Fi_ext, Ki)));
+
+  ZJet2 muGe = zj_mul(fe, zj_const(fp64_mul(Qe, te)));
+  ZJet2 muGi = zj_mul(fi, zj_const(fp64_mul(Qi, ti)));
+  ZJet2 muG = zj_add(zj_const(gL), zj_add(muGe, muGi));
+  ZJet2 Tm = zj_div(zj_const(Cm), muG);
+  ZJet2 numV = zj_sub(zj_add(zj_mul(muGe, zj_const(Ee)),
+                             zj_add(zj_mul(muGi, zj_const(Ei)), zj_const(fp64_mul(gL, E_L)))),
+                      zj_const(wad));
+  ZJet2 muV = zj_div(numV, muG);
+  muV0 = muV.v;
+
+  ZJet2 Ue = zj_mul(zj_div(zj_const(Qe), muG), zj_sub(zj_const(Ee), muV));
+  ZJet2 Ui = zj_mul(zj_div(zj_const(Qi), muG), zj_sub(zj_const(Ei), muV));
+  ZJet2 uete = zj_mul(Ue, zj_const(te));
+  ZJet2 uiti = zj_mul(Ui, zj_const(ti));
+  ZJet2 uete2 = zj_mul(uete, uete);
+  ZJet2 uiti2 = zj_mul(uiti, uiti);
+  ZJet2 den_e = zj_add(zj_const(te), Tm);
+  ZJet2 den_i = zj_add(zj_const(ti), Tm);
+  ZJet2 fe_ue2 = zj_mul(fe, uete2);
+  ZJet2 fi_ui2 = zj_mul(fi, uiti2);
+
+  ZJet2 sigV = zj_sqrt(zj_add(zj_div(fe_ue2, zj_mul(zj_const(FP64_TWO), den_e)),
+                              zj_div(fi_ui2, zj_mul(zj_const(FP64_TWO), den_i))));
+  ZJet2 tvn = zj_add(fe_ue2, fi_ui2);
+  ZJet2 tvd = zj_add(zj_div(fe_ue2, den_e), zj_div(fi_ui2, den_i));
+  ZJet2 tV = fp64_ne(tvd.v, FP64_ZERO) ? zj_div(tvn, tvd) : zj_const(FP64_ONE);
+
+  ZJet2 TvN = zj_mul(tV, zj_const(fp64_div(gL, Cm)));
+  ZJet2 V = zj_div(zj_add(muV, zj_const(FP64_CONST(60.0LF, 60.0, 0.0))),
+                   zj_const(FP64_CONST(10.0LF, 10.0, 0.0)));
+  ZJet2 S = zj_div(zj_sub(sigV, zj_const(FP64_CONST(4.0LF, 4.0, 0.0))),
+                   zj_const(FP64_CONST(6.0LF, 6.0, 0.0)));
+  ZJet2 T = zj_sub(TvN, zj_const(FP64_HALF));
+
+  ZJet2 Vth = zj_const(P[0]);
+  Vth = zj_add(Vth, zj_mul(zj_const(P[1]), V));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[2]), S));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[3]), T));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[4]), zj_mul(V, V)));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[5]), zj_mul(S, S)));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[6]), zj_mul(T, T)));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[7]), zj_mul(V, S)));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[8]), zj_mul(V, T)));
+  Vth = zj_add(Vth, zj_mul(zj_const(P[9]), zj_mul(S, T)));
+  Vth = zj_mul(Vth, zj_const(FP64_CONST(1000.0LF, 1000.0, 0.0)));
+
+  ZJet2 arg = zj_div(zj_sub(Vth, muV), zj_mul(zj_const(FP64_SQRT2), sigV));
+  return zj_div(zj_erfc(arg), zj_mul(zj_const(FP64_TWO), tV));
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+
+    fp64 gL   = fp64_from_float(sim_f32(pk + 0u * B_stride));
+    fp64 ELe  = fp64_from_float(sim_f32(pk + 1u * B_stride));
+    fp64 ELi  = fp64_from_float(sim_f32(pk + 2u * B_stride));
+    fp64 Cm   = fp64_from_float(sim_f32(pk + 3u * B_stride));
+    fp64 be   = fp64_from_float(sim_f32(pk + 4u * B_stride));
+    fp64 ae   = fp64_from_float(sim_f32(pk + 5u * B_stride));
+    fp64 bi   = fp64_from_float(sim_f32(pk + 6u * B_stride));
+    fp64 ai   = fp64_from_float(sim_f32(pk + 7u * B_stride));
+    fp64 tw_e = fp64_from_float(sim_f32(pk + 8u * B_stride));
+    fp64 tw_i = fp64_from_float(sim_f32(pk + 9u * B_stride));
+    fp64 eE   = fp64_from_float(sim_f32(pk + 10u * B_stride));
+    fp64 eI   = fp64_from_float(sim_f32(pk + 11u * B_stride));
+    fp64 Qe   = fp64_from_float(sim_f32(pk + 12u * B_stride));
+    fp64 Qi   = fp64_from_float(sim_f32(pk + 13u * B_stride));
+    fp64 te   = fp64_from_float(sim_f32(pk + 14u * B_stride));
+    fp64 ti   = fp64_from_float(sim_f32(pk + 15u * B_stride));
+    fp64 Nt   = fp64_from_float(sim_f32(pk + 16u * B_stride));
+    fp64 pce  = fp64_from_float(sim_f32(pk + 17u * B_stride));
+    fp64 pci  = fp64_from_float(sim_f32(pk + 18u * B_stride));
+    fp64 g    = fp64_from_float(sim_f32(pk + 19u * B_stride));
+    fp64 Ke   = fp64_from_float(sim_f32(pk + 20u * B_stride));
+    fp64 Ki   = fp64_from_float(sim_f32(pk + 21u * B_stride));
+    fp64 T    = fp64_from_float(sim_f32(pk + 22u * B_stride));
+    fp64 exex = fp64_from_float(sim_f32(pk + 23u * B_stride));
+    fp64 exin = fp64_from_float(sim_f32(pk + 24u * B_stride));
+    fp64 inex = fp64_from_float(sim_f32(pk + 25u * B_stride));
+    fp64 inin = fp64_from_float(sim_f32(pk + 26u * B_stride));
+    fp64 tou  = fp64_from_float(sim_f32(pk + 27u * B_stride));
+    fp64 wn   = fp64_from_float(sim_f32(pk + 28u * B_stride));
+    fp64 Si   = fp64_from_float(sim_f32(pk + 29u * B_stride));
+    fp64 Ne   = fp64_mul(Nt, fp64_sub(FP64_ONE, g));
+    fp64 Ni   = fp64_mul(Nt, g);
+
+    fp64 Pe[10], Pi[10];
+    for (uint k = 0u; k < 10u; ++k) {
+      Pe[k] = fp64_from_float(sim_f32(pk + (30u + k) * B_stride));
+      Pi[k] = fp64_from_float(sim_f32(pk + (40u + k) * B_stride));
+    }
+
+    fp64 E   = fp64_from_float(sim_f32(x_base + 0u * stride_sv + nb));
+    fp64 I   = fp64_from_float(sim_f32(x_base + 1u * stride_sv + nb));
+    fp64 Cee = fp64_from_float(sim_f32(x_base + 2u * stride_sv + nb));
+    fp64 Cei = fp64_from_float(sim_f32(x_base + 3u * stride_sv + nb));
+    fp64 Cii = fp64_from_float(sim_f32(x_base + 4u * stride_sv + nb));
+    fp64 We  = fp64_from_float(sim_f32(x_base + 5u * stride_sv + nb));
+    fp64 Wi  = fp64_from_float(sim_f32(x_base + 6u * stride_sv + nb));
+    fp64 ou  = fp64_from_float(sim_f32(x_base + 7u * stride_sv + nb));
+
+    fp64 c0_v = fp64_from_float(sim_f32(c_base + 0u * stride_sv + nb));
+    fp64 lc_E = (has_lc != 0u && n_lc >= 1u) ? fp64_from_float(sim_f32(lc_base + 0u * stride_sv + nb)) : FP64_ZERO;
+    fp64 lc_I = (has_lc != 0u && n_lc >= 2u) ? fp64_from_float(sim_f32(lc_base + 1u * stride_sv + nb)) : FP64_ZERO;
+
+    fp64 E_in_ex = fp64_add(fp64_add(c0_v, lc_E), fp64_add(exex, fp64_mul(wn, ou)));
+    if (fp64_lt(E_in_ex, FP64_ZERO)) E_in_ex = FP64_ZERO;
+    fp64 I_in_ex = fp64_add(fp64_add(fp64_mul(Si, c0_v), lc_E), fp64_add(inex, fp64_mul(wn, ou)));
+    if (fp64_lt(I_in_ex, FP64_ZERO)) I_in_ex = FP64_ZERO;
+    fp64 E_in_in = fp64_add(lc_I, exin);
+    fp64 I_in_in = fp64_add(lc_I, inin);
+
+    fp64 muV_e = FP64_ZERO;
+    fp64 muV_i = FP64_ZERO;
+    ZJet2 te_j, ti_j;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      fp64 P_cur[10];
+      for (uint k = 0u; k < 10u; ++k) {
+        P_cur[k] = (pass == 0u) ? Pe[k] : Pi[k];
+      }
+      fp64 muV_tmp = FP64_ZERO;
+      ZJet2 j_cur = z2_TF_jet(
+          gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+          E, I,
+          (pass == 0u) ? E_in_ex : I_in_ex,
+          (pass == 0u) ? E_in_in : I_in_in,
+          (pass == 0u) ? We : Wi,
+          (pass == 0u) ? ELe : ELi,
+          P_cur, muV_tmp);
+      if (pass == 0u) {
+        te_j = j_cur;
+        muV_e = muV_tmp;
+      } else {
+        ti_j = j_cur;
+        muV_i = muV_tmp;
+      }
+    }
+
+    fp64 dE = fp64_add(fp64_sub(te_j.v, E),
+                       fp64_add(fp64_mul(FP64_HALF, fp64_mul(Cee, te_j.hee)),
+                                fp64_add(fp64_mul(Cei, te_j.hei),
+                                         fp64_mul(FP64_HALF, fp64_mul(Cii, te_j.hii)))));
+    dE = fp64_div(dE, T);
+
+    fp64 dI = fp64_add(fp64_sub(ti_j.v, I),
+                       fp64_add(fp64_mul(FP64_HALF, fp64_mul(Cee, ti_j.hee)),
+                                fp64_add(fp64_mul(Cei, ti_j.hei),
+                                         fp64_mul(FP64_HALF, fp64_mul(Cii, ti_j.hii)))));
+    dI = fp64_div(dI, T);
+
+    fp64 invT = fp64_div(FP64_ONE, T);
+    fp64 dCee = fp64_add(fp64_div(fp64_mul(te_j.v, fp64_sub(invT, te_j.v)), Ne),
+                         fp64_add(fp64_sq(fp64_sub(te_j.v, E)),
+                                  fp64_sub(fp64_add(fp64_mul(FP64_TWO, fp64_mul(Cee, te_j.de)),
+                                                    fp64_mul(FP64_TWO, fp64_mul(Cei, te_j.di))),
+                                           fp64_mul(FP64_TWO, Cee))));
+    dCee = fp64_div(dCee, T);
+
+    fp64 dCei = fp64_add(fp64_mul(fp64_sub(te_j.v, E), fp64_sub(ti_j.v, I)),
+                         fp64_add(fp64_mul(Cee, ti_j.de),
+                                  fp64_add(fp64_mul(Cei, te_j.de),
+                                           fp64_add(fp64_mul(Cei, ti_j.di),
+                                                    fp64_sub(fp64_mul(Cii, te_j.di),
+                                                             fp64_mul(FP64_TWO, Cei))))));
+    dCei = fp64_div(dCei, T);
+
+    fp64 dCii = fp64_add(fp64_div(fp64_mul(ti_j.v, fp64_sub(invT, ti_j.v)), Ni),
+                         fp64_add(fp64_sq(fp64_sub(ti_j.v, I)),
+                                  fp64_sub(fp64_add(fp64_mul(FP64_TWO, fp64_mul(Cii, ti_j.di)),
+                                                    fp64_mul(FP64_TWO, fp64_mul(Cei, ti_j.de))),
+                                           fp64_mul(FP64_TWO, Cii))));
+    dCii = fp64_div(dCii, T);
+
+    fp64 dWe = fp64_add(fp64_div(fp64_neg(We), tw_e),
+                        fp64_add(fp64_mul(be, E), fp64_div(fp64_mul(ae, fp64_sub(muV_e, ELe)), tw_e)));
+    fp64 dWi = fp64_add(fp64_div(fp64_neg(Wi), tw_i),
+                        fp64_add(fp64_mul(bi, I), fp64_div(fp64_mul(ai, fp64_sub(muV_i, ELi)), tw_i)));
+
+    sim_store_f32(dx_base + 0u * stride_sv + nb, fp64_to_float(dE));
+    sim_store_f32(dx_base + 1u * stride_sv + nb, fp64_to_float(dI));
+    sim_store_f32(dx_base + 2u * stride_sv + nb, fp64_to_float(dCee));
+    sim_store_f32(dx_base + 3u * stride_sv + nb, fp64_to_float(dCei));
+    sim_store_f32(dx_base + 4u * stride_sv + nb, fp64_to_float(dCii));
+    sim_store_f32(dx_base + 5u * stride_sv + nb, fp64_to_float(dWe));
+    sim_store_f32(dx_base + 6u * stride_sv + nb, fp64_to_float(dWi));
+    sim_store_f32(dx_base + 7u * stride_sv + nb, fp64_to_float(fp64_div(fp64_neg(ou), tou)));
+  }
+}

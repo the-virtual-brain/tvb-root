@@ -1598,7 +1598,7 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
              uint64_t noise_seed, bool shared_noise, bool discard_invalid,
              double state_abs_bound, nb::object initial_states,
              size_t worker_scratch_budget_bytes, bool replace_nan_features,
-             float nan_fill_value) {
+             float nan_fill_value, nb::object device) {
             MonteCarloConfig cfg;
             cfg.n_sims = n_sims;
             cfg.chunk_size = chunk_size;
@@ -1620,6 +1620,10 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
             cfg.worker_scratch_budget_bytes = worker_scratch_budget_bytes;
             cfg.replace_nan_features = replace_nan_features;
             cfg.nan_fill_value = nan_fill_value;
+            if (!device.is_none()) {
+              cfg.device = nb::cast<std::string>(device);
+              cfg.device_explicit = true;
+            }
             new (self) MonteCarloConfig(std::move(cfg));
           },
           nb::arg("n_sims") = int64_t{1024}, nb::arg("chunk_size") = int64_t{0},
@@ -1632,7 +1636,8 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
           nb::arg("worker_scratch_budget_bytes") =
               size_t{64ull * 1024ull * 1024ull},
           nb::arg("replace_nan_features") = false,
-          nb::arg("nan_fill_value") = 0.0f)
+          nb::arg("nan_fill_value") = 0.0f,
+          nb::arg("device") = nb::none())
       .def_rw("n_sims", &MonteCarloConfig::n_sims)
       .def_rw("chunk_size", &MonteCarloConfig::chunk_size)
       .def_rw("width", &MonteCarloConfig::width)
@@ -1647,7 +1652,23 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def_rw("worker_scratch_budget_bytes",
               &MonteCarloConfig::worker_scratch_budget_bytes)
       .def_rw("replace_nan_features", &MonteCarloConfig::replace_nan_features)
-      .def_rw("nan_fill_value", &MonteCarloConfig::nan_fill_value);
+      .def_rw("nan_fill_value", &MonteCarloConfig::nan_fill_value)
+      .def_prop_rw(
+          "device",
+          [](const MonteCarloConfig &c) -> std::optional<std::string> {
+            if (c.device.empty()) return std::nullopt;
+            return c.device;
+          },
+          [](MonteCarloConfig &c, std::optional<std::string> v) {
+            if (!v.has_value()) {
+              c.device.clear();
+              c.device_explicit = false;
+            } else {
+              c.device = std::move(*v);
+              c.device_explicit = true;
+            }
+          })
+      .def_rw("device_explicit", &MonteCarloConfig::device_explicit);
 
   nb::class_<MonteCarloResult>(inf_m, "MonteCarloResult")
       .def_prop_ro("theta",
@@ -1690,15 +1711,29 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
       .def_ro("n_attempted", &MonteCarloResult::n_attempted)
       .def_ro("param_dim", &MonteCarloResult::param_dim)
       .def_ro("feature_dim", &MonteCarloResult::feature_dim)
-      .def_ro("n_chunks", &MonteCarloResult::n_chunks);
+      .def_ro("n_chunks", &MonteCarloResult::n_chunks)
+      .def_ro("device_used", &MonteCarloResult::device_used)
+      .def_ro("device_name", &MonteCarloResult::device_name)
+      .def_ro("gpu_batch_size", &MonteCarloResult::gpu_batch_size)
+      .def_ro("warn_gpu_available", &MonteCarloResult::warn_gpu_available)
+      .def_ro("available_gpu_name", &MonteCarloResult::available_gpu_name);
 
-  auto run_mc_impl = [](const std::shared_ptr<const tvb::ir::CompiledNetwork> &net,
-                        const std::shared_ptr<const tvb::ir::MonitorPlan> &plan,
-                        const ProductPrior &prior,
-                        const std::vector<McOverrideTarget> &targets,
-                        const std::vector<McFeatureSpec> &features,
-                        const MonteCarloConfig &cfg, nb::object progress_cb,
-                        nb::object chunk_cb) -> MonteCarloResult {
+  nb::object gpu_warn_cls;
+  if (nb::hasattr(m, "ir")) {
+    nb::object ir_mod = m.attr("ir");
+    if (nb::hasattr(ir_mod, "TvbGpuAvailableWarning")) {
+      gpu_warn_cls = ir_mod.attr("TvbGpuAvailableWarning");
+    }
+  }
+
+  auto run_mc_impl = [gpu_warn_cls](
+                         const std::shared_ptr<const tvb::ir::CompiledNetwork> &net,
+                         const std::shared_ptr<const tvb::ir::MonitorPlan> &plan,
+                         const ProductPrior &prior,
+                         const std::vector<McOverrideTarget> &targets,
+                         const std::vector<McFeatureSpec> &features,
+                         const MonteCarloConfig &cfg, nb::object progress_cb,
+                         nb::object chunk_cb) -> MonteCarloResult {
     if (!progress_cb.is_none() && !nb::isinstance<nb::callable>(progress_cb)) {
       throw std::invalid_argument(
           "run_monte_carlo: progress_cb must be callable or None");
@@ -1740,9 +1775,43 @@ void bind_cde_and_infer_modules(nb::module_ &m) {
           }
         };
 
-    nb::gil_scoped_release nogil;
-    return MonteCarloSweepRunner::run_with_dim(net, plan, prior, targets,
-                                               features, cfg, cb);
+    // Emit TvbGpuAvailableWarning BEFORE running potentially long Monte Carlo
+    // chunks, matching SweepRunner.__init__ semantics.
+    if (net != nullptr) {
+      const std::string norm_dev =
+          tvb::ir::gpu_detail::trim_lower_ascii(cfg.device);
+      if (!(norm_dev == "cpu" || norm_dev == "cpu-openmp" ||
+            (norm_dev.empty() && cfg.device_explicit))) {
+        std::string vk_reason;
+        const bool vk_ok = tvb::ir::vulkan_supports_network(*net, &vk_reason);
+        const auto &probe = tvb::ir::gpu_detail::cached_vulkan_probe();
+        const auto pre_dev = tvb::ir::resolve_sweep_device_from_list(
+            tvb::ir::available_sweep_devices(), cfg.device, cfg.device_explicit,
+            vk_ok, vk_reason, probe.diagnostic);
+        if (pre_dev.should_warn_gpu_available) {
+          PyObject *warn_cls = gpu_warn_cls.is_valid()
+                                   ? gpu_warn_cls.ptr()
+                                   : PyExc_UserWarning;
+          const std::string msg =
+              "Monte Carlo SBI sweep running on CPU ('cpu-openmp') by default, "
+              "but hardware GPU '" +
+              pre_dev.available_gpu_name +
+              "' is available. Pass device='auto' or device='vulkan' to "
+              "accelerate on GPU, or device='cpu' to silence this warning.";
+          if (PyErr_WarnEx(warn_cls, msg.c_str(), 1) < 0) {
+            throw nb::python_error();
+          }
+        }
+      }
+    }
+
+    MonteCarloResult res;
+    {
+      nb::gil_scoped_release nogil;
+      res = MonteCarloSweepRunner::run_with_dim(net, plan, prior, targets,
+                                                features, cfg, cb);
+    }
+    return res;
   };
 
   inf_m.def(

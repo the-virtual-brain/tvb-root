@@ -1,0 +1,66 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Auto-generated Vulkan GLSL kernel for model_id 106: EpileptorCodim3 (precision=complex)
+layout(local_size_x = 64) in;
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    const fp64 v_pi = FP64_PI;
+    fp64_complex v_b = c_real_only(fp64_from_float(sim_f32(pk + 0u * B_stride)));
+    fp64_complex v_R = c_real_only(fp64_from_float(sim_f32(pk + 1u * B_stride)));
+    fp64_complex v_c = c_real_only(fp64_from_float(sim_f32(pk + 2u * B_stride)));
+    fp64_complex v_dstar = c_real_only(fp64_from_float(sim_f32(pk + 3u * B_stride)));
+    fp64_complex v_Ks = c_real_only(fp64_from_float(sim_f32(pk + 4u * B_stride)));
+    fp64_complex v_N = c_real_only(fp64_from_float(sim_f32(pk + 5u * B_stride)));
+    fp64_complex v_modification = c_real_only(fp64_from_float(sim_f32(pk + 6u * B_stride)));
+    fp64_complex v_E0 = c_real_only(fp64_from_float(sim_f32(pk + 7u * B_stride)));
+    fp64_complex v_E1 = c_real_only(fp64_from_float(sim_f32(pk + 8u * B_stride)));
+    fp64_complex v_E2 = c_real_only(fp64_from_float(sim_f32(pk + 9u * B_stride)));
+    fp64_complex v_F0 = c_real_only(fp64_from_float(sim_f32(pk + 10u * B_stride)));
+    fp64_complex v_F1 = c_real_only(fp64_from_float(sim_f32(pk + 11u * B_stride)));
+    fp64_complex v_F2 = c_real_only(fp64_from_float(sim_f32(pk + 12u * B_stride)));
+    fp64_complex v_x = c_real_only(fp64_from_float(sim_f32(x_base + 0u * stride_sv + nb)));
+    fp64_complex v_y = c_real_only(fp64_from_float(sim_f32(x_base + 1u * stride_sv + nb)));
+    fp64_complex v_z = c_real_only(fp64_from_float(sim_f32(x_base + 2u * stride_sv + nb)));
+    fp64_complex v_Coupling_Term = c_real_only(fp64_from_float(sim_f32(c_base + 0u * stride_sv + nb)));
+    fp64_complex v_cos_z = c_cos(v_z);
+    fp64_complex v_sin_z = c_sin(v_z);
+    fp64_complex v_mu2 = c_mul(v_R, c_add(c_mul(v_E0, v_cos_z), c_mul(v_F0, v_sin_z)));
+    fp64_complex v_mu1 = c_mul(c_neg(v_R), c_add(c_mul(v_E1, v_cos_z), c_mul(v_F1, v_sin_z)));
+    fp64_complex v_nu = c_mul(v_R, c_add(c_mul(v_E2, v_cos_z), c_mul(v_F2, v_sin_z)));
+    fp64_complex v_disc = c_sub(c_div(tvb_sq_c(v_mu1), c_real_only(FP64_CONST(4.0LF, 4.0, 0.0))), c_div(tvb_cb_c(v_mu2), c_real_only(FP64_CONST(27.0LF, 27.0, 0.0))));
+    fp64_complex v_sqrt_disc = c_sqrt(c_add(v_disc, c_make(FP64_CONST(0.0LF, 0.0, 0.0), FP64_CONST(0.0LF, 0.0, 0.0))));
+    fp64_complex v_q1 = c_pow_real(c_add(c_div(v_mu1, c_real_only(FP64_CONST(2.0LF, 2.0, 0.0))), v_sqrt_disc), fp64_div(FP64_CONST(1.0LF, 1.0, 0.0), FP64_CONST(3.0LF, 3.0, 0.0)));
+    fp64_complex v_q2 = c_pow_real(c_sub(c_div(v_mu1, c_real_only(FP64_CONST(2.0LF, 2.0, 0.0))), v_sqrt_disc), fp64_div(FP64_CONST(1.0LF, 1.0, 0.0), FP64_CONST(3.0LF, 3.0, 0.0)));
+    fp64_complex v_xs = c_real_only(((fp64_eq(c_real_val(v_N), FP64_CONST(1.0LF, 1.0, 0.0))) ? (c_real_val(c_add(v_q1, v_q2))) : (((fp64_eq(c_real_val(v_N), FP64_CONST(2.0LF, 2.0, 0.0))) ? (fp64_sub(fp64_mul(fp64_neg(FP64_CONST(0.5LF, 0.5, 0.0)), fp64_add(c_real_val(v_q1), c_real_val(v_q2))), fp64_mul(FP64_CONST(0.8660254037844386LF, 0.866025388, 1.55436244e-08), fp64_sub(c_imag_val(v_q1), c_imag_val(v_q2))))) : (fp64_add(fp64_mul(fp64_neg(FP64_CONST(0.5LF, 0.5, 0.0)), fp64_add(c_real_val(v_q1), c_real_val(v_q2))), fp64_mul(FP64_CONST(0.8660254037844386LF, 0.866025388, 1.55436244e-08), fp64_sub(c_imag_val(v_q1), c_imag_val(v_q2)))))))));
+    fp64_complex v_dist = c_sqrt(c_add(tvb_sq_c(c_sub(v_x, v_xs)), tvb_sq_c(v_y)));
+    sim_store_f32(dx_base + 0u * stride_sv + nb, fp64_to_float(c_real_val(c_neg(v_y))));
+    sim_store_f32(dx_base + 1u * stride_sv + nb, fp64_to_float(c_real_val(c_sub(c_sub(c_sub(tvb_cb_c(v_x), c_mul(v_mu2, v_x)), v_mu1), c_mul(v_y, c_add(c_add(v_nu, c_mul(v_b, v_x)), tvb_sq_c(v_x)))))));
+    sim_store_f32(dx_base + 2u * stride_sv + nb, fp64_to_float(c_real_val(c_mul(c_neg(v_c), c_add(c_add(c_sub(v_dist, v_dstar), c_mul(c_mul(v_modification, c_real_only(FP64_CONST(0.10000000000000001LF, 0.100000001, -1.49011611e-09))), tvb_p7_c(c_sub(v_z, c_real_only(FP64_CONST(0.5LF, 0.5, 0.0)))))), c_mul(v_Ks, v_Coupling_Term))))));
+  }
+}

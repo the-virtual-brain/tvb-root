@@ -218,6 +218,9 @@ exclude = [
     "tvb/simulator/backend/cpp/M6_CHARACTERIZATION.md",
     "tvb/simulator/backend/cpp/parity_audit.md",
     "tvb/simulator/backend/cpp/AUTODIFF_FIT_SPEC.md",
+    "tvb/simulator/backend/cpp/src/shaders_sweep",
+    "tvb/simulator/backend/cpp/src/shaders_sweep/**",
+    "tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp",
     "tvb/tests/library/simulator/mosaic/classic_cpp_trajectories_notes.md",
 ]
 # Keep py-api = "cp312" (do NOT lower to "cp311"): nanobind linked-mode
