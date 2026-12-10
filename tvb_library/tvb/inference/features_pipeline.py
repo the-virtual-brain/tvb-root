@@ -504,6 +504,19 @@ class FeaturePipeline:
             and not self.windows_ms
         )
 
+    def _has_high_order_moments(self) -> bool:
+        """Return True if any entry requests ``moments`` with ``order > 4`` (Python-only)."""
+        for ent in self._entries:
+            ent_fp = ent.get("feature_params")
+            ent_order = (
+                int(ent_fp["order"])
+                if isinstance(ent_fp, Mapping) and ent_fp.get("order") is not None
+                else int(self.order)
+            )
+            if ent_order > 4 and any(f == "moments" for f in ent["features"]):
+                return True
+        return False
+
     def _normalize_single_trace(
         self,
         trace: np.ndarray,
@@ -870,6 +883,14 @@ class FeaturePipeline:
         n_sims, norm_single, norm_traces, tuple_times = self._normalize_transform_inputs(
             traces, batch_first, preserve_f32=True
         )
+        if n_sims == 0:
+            return self._finalize_transform_output(
+                np.empty((0, 0), dtype=np.float32),
+                0,
+                [],
+                None,
+                flatten,
+            )
 
         entry_segments = [
             self._segment_entry_features(ent["features"]) for ent in self._entries
@@ -935,15 +956,6 @@ class FeaturePipeline:
             nan_fill_value=(0.0 if eff_fill is None else float(eff_fill)),
             n_threads=n_threads,
         )
-
-        if n_sims == 0:
-            return self._finalize_transform_output(
-                np.empty((0, 0), dtype=np.float32),
-                0,
-                [],
-                None,
-                flatten,
-            )
 
         widths_all = res["entry_feature_widths"]
         if not any_callables:
@@ -1068,6 +1080,8 @@ class FeaturePipeline:
         callables if present. Otherwise falls back to
         ``tvb.simulator.backend.cpp.features.compute_features``.
         """
+        if isinstance(n_threads, (bool, np.bool_)):
+            raise TypeError(f"n_threads must be a non-negative integer, got {n_threads!r}.")
         n_threads = int(n_threads)
         if n_threads < 0:
             raise ValueError(f"n_threads must be >= 0, got {n_threads}.")
@@ -1088,8 +1102,8 @@ class FeaturePipeline:
         )
         if backend == "cpp":
             if not has_batch_cpp:
-                raise ImportError(
-                    "C++ extension '_cpp.ir.extract_pipeline_batch' is unavailable."
+                raise RuntimeError(
+                    "Requested backend='cpp', but C++ extension '_cpp.ir.extract_pipeline_batch' is unavailable."
                 )
             use_cpp_eff = True
             run_cpp_batch = True
@@ -1098,7 +1112,7 @@ class FeaturePipeline:
             run_cpp_batch = False
         else:
             use_cpp_eff = True
-            run_cpp_batch = has_batch_cpp
+            run_cpp_batch = has_batch_cpp and not self._has_high_order_moments()
 
         if run_cpp_batch:
             return self._transform_cpp_batch(

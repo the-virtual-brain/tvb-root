@@ -2414,3 +2414,298 @@ def test_tier2_fused_fit_problem_all_targets_and_aliases():
     np.testing.assert_allclose(sc_fused["losses"], sc_ref["losses"], rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(sc_fused["ranking"], sc_ref["ranking"])
     assert sc_fused["best_index"] == sc_ref["best_index"]
+
+
+def test_tier2_fit_mutation_budget_compute_grad_false_sweep_edge_cases_and_validation():
+    """Regression tests for live target mutation, compute_grad=False, tiny memory budget,
+    score_sweep had_non_finite / n_completed==0, broadcast weights, and bool/freq_mask validation.
+    """
+    from tvb.simulator.backend.cpp.ir_adapters import run_ir_sweep
+    from tvb.simulator.fit import TrajectoryTarget
+    from tvb.simulator.fit.targets import BaseTarget
+
+    class _NonFusedRefTarget(BaseTarget):
+        def __init__(self, inner):
+            self._inner = inner
+            self.monitor_idx = int(inner.monitor_idx)
+            self.weight = float(inner.weight)
+
+        def loss_and_cotangent(self, times, data, *, compute_grad=True):
+            return self._inner.loss_and_cotangent(times, data, compute_grad=compute_grad)
+
+    # 1. Post-construction mutation of FeatureTarget & TrajectoryTarget propagates live
+    #    into fused FitProblem.evaluate() and score_sweep()
+    net = _build_rww_network(n_nodes=3, coupling_a=0.35, cv=5.0)
+    for sn in net.subnets:
+        sn.scheme = integrators.HeunStochastic(
+            dt=float(sn.scheme.dt), noise=noise.Additive(nsig=np.array([0.002]))
+        )
+
+    probe_prob = FitProblem(
+        net,
+        targets=[FeatureTarget("mean", np.zeros(3))],
+        params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        n_steps=80,
+        burn_in_steps=16,
+        seeds=[7],
+    )
+    obs_t, obs_d = probe_prob.predict()[0]
+    assert obs_d.shape[0] == 32
+
+    ft_fc = FeatureTarget(
+        "fc_fisher_z",
+        np.zeros(3),
+        weight=0.4,
+        options={"shrinkage": 0.05},
+    )
+    obs_fc_0 = ft_fc.extract(obs_d, obs_t)
+    ft_fc.target_value = obs_fc_0 * 0.9
+
+    ft_sc = FeatureTarget(
+        "spectral_centroid",
+        np.zeros(3),
+        weight=0.35,
+        options={"nperseg": 16, "noverlap": -1, "band": (5.0, 400.0)},
+    )
+    obs_sc_0 = ft_sc.extract(obs_d, obs_t)
+    ft_sc.target_value = obs_sc_0 * 0.92
+
+    traj_tgt = TrajectoryTarget(obs_d * 0.96, loss="mse", weight=0.5)
+
+    targets_live = [traj_tgt, ft_fc, ft_sc]
+    targets_ref = [_NonFusedRefTarget(t) for t in targets_live]
+
+    prob_live = FitProblem(
+        net,
+        targets=targets_live,
+        params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+        priors=[Normal(0.6, 0.2, name="ctx.w")],
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        n_steps=80,
+        burn_in_steps=16,
+        seeds=[11],
+    )
+    prob_live_ref = FitProblem(
+        net,
+        targets=targets_ref,
+        params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+        priors=[Normal(0.6, 0.2, name="ctx.w")],
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        n_steps=80,
+        burn_in_steps=16,
+        seeds=[11],
+    )
+    sw_live = run_ir_sweep(
+        net,
+        nstep=80,
+        param_grid={"ctx.w": [0.45, 0.65, 0.85]},
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        retain_traces=True,
+    )
+
+    z_eval = np.array([0.12], dtype=np.float64)
+    ev_before = prob_live.evaluate(z_eval, compute_grad=True)
+    sc_before = prob_live.score_sweep(sw_live, param_grid={"ctx.w": [0.45, 0.65, 0.85]})
+
+    # Mutate all target fields & aliased options in-place (shrinkage, nperseg, band)
+    ft_fc.options["shrinkage"] = 0.25
+    assert not np.allclose(ft_fc.extract(obs_d, obs_t), obs_fc_0)
+    ft_fc.weight = 1.3
+    ft_fc.target_value = ft_fc.target_value * 0.8 + 0.05
+
+    ft_sc.options["nperseg"] = 8
+    assert not np.allclose(ft_sc.extract(obs_d, obs_t), obs_sc_0)
+    ft_sc.options["band"] = (20.0, 300.0)
+    ft_sc.weight = 0.9
+    ft_sc.target_value = ft_sc.target_value * 0.85 + 0.5
+
+    traj_tgt.weight = 1.6
+    traj_tgt.target_data = obs_d * 0.85 + 0.02
+
+    ev_after = prob_live.evaluate(z_eval, compute_grad=True)
+    ev_after_ref = prob_live_ref.evaluate(z_eval, compute_grad=True)
+    assert ev_after.loss != pytest.approx(ev_before.loss)
+    assert not np.allclose(ev_after.target_losses, ev_before.target_losses)
+    assert ev_after.loss == pytest.approx(ev_after_ref.loss, rel=1e-12, abs=1e-12)
+    np.testing.assert_allclose(ev_after.target_losses, ev_after_ref.target_losses, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ev_after.grad_z, ev_after_ref.grad_z, rtol=1e-12, atol=1e-12)
+
+    sc_after = prob_live.score_sweep(sw_live, param_grid={"ctx.w": [0.45, 0.65, 0.85]})
+    sc_after_ref = prob_live_ref.score_sweep(sw_live, param_grid={"ctx.w": [0.45, 0.65, 0.85]})
+    assert not np.allclose(sc_after["data_losses"], sc_before["data_losses"])
+    np.testing.assert_allclose(
+        sc_after["data_losses"], sc_after_ref["data_losses"], rtol=1e-12, atol=1e-12
+    )
+
+    # 2. FitProblem.evaluate(..., compute_grad=False) fused vs non-fused parity
+    # 3. Tiny pool_memory_budget_bytes=4096 (1-seed and multi-seed) succeeds on fused and non-fused
+    for seed_list in ([11], [11, 23]):
+        prob_tiny_f = FitProblem(
+            net,
+            targets=targets_live,
+            params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+            priors=[Normal(0.6, 0.2, name="ctx.w")],
+            monitors=[monitors.TemporalAverage(period=1.0)],
+            n_steps=80,
+            burn_in_steps=16,
+            seeds=seed_list,
+            pool_memory_budget_bytes=4096,
+        )
+        prob_tiny_r = FitProblem(
+            net,
+            targets=targets_ref,
+            params=[FitParameter("ctx.w", initial=0.62, bijector=SigmoidBox(0.1, 1.5))],
+            priors=[Normal(0.6, 0.2, name="ctx.w")],
+            monitors=[monitors.TemporalAverage(period=1.0)],
+            n_steps=80,
+            burn_in_steps=16,
+            seeds=seed_list,
+            pool_memory_budget_bytes=4096,
+        )
+        for cg in (False, True):
+            ev_tf = prob_tiny_f.evaluate(z_eval, compute_grad=cg)
+            ev_tr = prob_tiny_r.evaluate(z_eval, compute_grad=cg)
+            assert ev_tf.loss == pytest.approx(ev_tr.loss, rel=1e-12, abs=1e-12)
+            assert ev_tf.data_loss == pytest.approx(ev_tr.data_loss, rel=1e-12, abs=1e-12)
+            assert ev_tf.prior_loss == pytest.approx(ev_tr.prior_loss, rel=1e-12, abs=1e-12)
+            np.testing.assert_allclose(ev_tf.target_losses, ev_tr.target_losses, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(ev_tf.outputs[0][0], ev_tr.outputs[0][0], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(ev_tf.outputs[0][1], ev_tr.outputs[0][1], rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(ev_tf.final_states[0], ev_tr.final_states[0], rtol=1e-6, atol=1e-6)
+            if cg:
+                np.testing.assert_allclose(ev_tf.grad_z, ev_tr.grad_z, rtol=1e-12, atol=1e-12)
+            else:
+                assert ev_tf.grad_z.size == 0 and ev_tr.grad_z.size == 0
+                assert ev_tf.adjoint_result is None and ev_tr.adjoint_result is None
+
+    # 4. score_sweep with had_non_finite rows (+inf parity on C++ and Python fallback)
+    #    and n_completed == 0 raising ValueError on both paths
+    net_g2d = _build_two_subnet_multi_proj_network(dt=0.5, cv=4.0)
+    tgt_g2d = FeatureTarget("mean", np.zeros(4), weight=1.0)
+    prob_g2d_cpp = FitProblem(
+        net_g2d,
+        targets=[tgt_g2d],
+        params=[FitParameter("sub_a.I", initial=0.5)],
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        n_steps=20,
+    )
+    prob_g2d_py = FitProblem(
+        net_g2d,
+        targets=[_NonFusedRefTarget(tgt_g2d)],
+        params=[FitParameter("sub_a.I", initial=0.5)],
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        n_steps=20,
+    )
+    sw_nf = run_ir_sweep(
+        net_g2d,
+        nstep=20,
+        param_grid={"sub_a.I": [0.5, 1e20, 0.2]},
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        retain_traces=True,
+    )
+    assert bool(sw_nf.had_non_finite[1]) is True
+    assert bool(sw_nf.had_non_finite[0]) is False
+    assert bool(sw_nf.had_non_finite[2]) is False
+
+    sc_nf_cpp = prob_g2d_cpp.score_sweep(sw_nf, param_grid={"sub_a.I": [0.5, 1e20, 0.2]})
+    sc_nf_py = prob_g2d_py.score_sweep(sw_nf, param_grid={"sub_a.I": [0.5, 1e20, 0.2]})
+    assert np.isinf(sc_nf_cpp["data_losses"][1]) and sc_nf_cpp["data_losses"][1] > 0
+    assert np.isinf(sc_nf_py["data_losses"][1]) and sc_nf_py["data_losses"][1] > 0
+    assert sc_nf_cpp["data_losses"][0] == pytest.approx(sc_nf_py["data_losses"][0], rel=1e-12, abs=1e-12)
+    assert sc_nf_cpp["data_losses"][2] == pytest.approx(sc_nf_py["data_losses"][2], rel=1e-12, abs=1e-12)
+    assert int(sc_nf_cpp["ranking"][-1]) == 1
+    assert int(sc_nf_py["ranking"][-1]) == 1
+
+    # Unrun SweepRunner produces _cpp.ir.SweepResult with n_sweep=3, n_completed=0
+    empty_runner = _cpp.ir.SweepRunner(
+        prob_g2d_cpp.compiled_net,
+        prob_g2d_cpp.monitor_plan,
+        _cpp.ir.SweepConfig(n_sweep=3, width=4, n_threads=1, n_steps=20, retain_traces=True),
+    )
+    sw_zero_comp = empty_runner.result()
+    assert sw_zero_comp.n_sweep == 3 and sw_zero_comp.n_completed == 0
+    with pytest.raises(ValueError, match="empty sweep"):
+        prob_g2d_cpp.score_sweep(sw_zero_comp)
+    with pytest.raises(ValueError, match="empty sweep"):
+        prob_g2d_py.score_sweep(sw_zero_comp)
+
+    # 5. FeatureTarget scalar & broadcastable loss_weights + TrajectoryTarget 4D singleton weights under voi/mode
+    t_w, ts_w = _make_oscillatory_4d(T=48, N=3, fs=250.0, seed=61)
+    ref_tm = FeatureTarget("temporal_moments", np.zeros((5, 3))).extract((t_w, ts_w))
+    tgt_tm_val = ref_tm * 0.85 + 0.1
+
+    ft_unw = FeatureTarget("temporal_moments", tgt_tm_val)
+    l_unw, g_unw = ft_unw.loss_and_cotangent(t_w, ts_w, compute_grad=True)
+    ft_scal = FeatureTarget("temporal_moments", tgt_tm_val, options={"loss_weights": 2.5})
+    l_scal, g_scal = ft_scal.loss_and_cotangent(t_w, ts_w, compute_grad=True)
+    assert l_scal == pytest.approx(2.5 * l_unw, rel=1e-12, abs=1e-12)
+    np.testing.assert_allclose(g_scal, 2.5 * g_unw, rtol=1e-6, atol=1e-6)
+
+    for b_weights in (
+        np.array([1.0, 2.0, 0.5], dtype=np.float64),
+        np.array([[1.0], [2.0], [0.5], [1.5], [0.75]], dtype=np.float64),
+    ):
+        ft_bw = FeatureTarget("temporal_moments", tgt_tm_val, options={"loss_weights": b_weights})
+        l_bw, g_bw = ft_bw.loss_and_cotangent(t_w, ts_w, compute_grad=True)
+        assert np.isfinite(l_bw) and g_bw is not None
+        g_bw_fd = _fd_grad(
+            lambda a: ft_bw.loss_and_cotangent(t_w, a, compute_grad=False)[0],
+            ts_w,
+            eps=1e-5,
+        )
+        np.testing.assert_allclose(np.asarray(g_bw, dtype=np.float64), g_bw_fd, rtol=1e-3, atol=1e-4)
+
+    rng_tr = np.random.default_rng(77)
+    y_4d = rng_tr.normal(size=(20, 2, 3, 2))
+    t_4d = np.arange(20, dtype=np.float64) * 2.0
+    y_tgt_slice = y_4d[:, 1:2, :, 0:1] * 0.8 + 0.1
+    for w_4d in (
+        np.array([1.0, 2.5, 0.5], dtype=np.float64).reshape(1, 1, 3, 1),
+        np.linspace(0.5, 1.5, 20, dtype=np.float64).reshape(20, 1, 1, 1),
+        np.array([[0.3, 0.6, 0.9], [1.2, 2.0, 0.4]], dtype=np.float64).reshape(1, 2, 3, 1),
+    ):
+        tt = TrajectoryTarget(
+            target_data=y_tgt_slice,
+            loss="mse",
+            weight=1.2,
+            weights=w_4d,
+            voi=1,
+            mode=0,
+        )
+        l_tt, g_tt = tt.loss_and_cotangent(t_4d, y_4d, compute_grad=True)
+        diff = y_4d[:, 1:2, :, 0:1] - y_tgt_slice
+        w_eff = w_4d[:, 1:2, :, :] if w_4d.shape[1] == 2 else w_4d
+        exp_l = 1.2 * float(np.mean(w_eff * diff * diff))
+        assert l_tt == pytest.approx(exp_l, rel=1e-12, abs=1e-12)
+        assert np.all(g_tt[:, 0, :, :] == 0.0)
+        assert np.all(g_tt[:, :, :, 1] == 0.0)
+        g_tt_fd = _fd_grad(
+            lambda a: tt.loss_and_cotangent(t_4d, a, compute_grad=False)[0],
+            y_4d,
+            eps=1e-5,
+        )
+        np.testing.assert_allclose(np.asarray(g_tt, dtype=np.float64), g_tt_fd, rtol=1e-4, atol=1e-5)
+
+    # 6. Reject bools in voi=[True] / roi_indices=[False] and conflicting / 2D freq_mask options
+    for bad_voi in ([True], [0, np.bool_(False)]):
+        with pytest.raises(ValueError, match="bool"):
+            FeatureTarget("mean", np.zeros(3), voi=bad_voi).to_cpp_spec()
+
+    for bad_roi in ([False], [0, np.bool_(True)]):
+        with pytest.raises(ValueError, match="bool"):
+            FeatureTarget(
+                "mean",
+                np.zeros(2),
+                options={"spatial_reduction": "roi_subset", "roi_indices": bad_roi},
+            ).to_cpp_spec()
+
+    for bad_fm_opts in (
+        {"nperseg": 16, "freq_mask": [1, 2], "freq_mask_bool": [True, False]},
+        {"nperseg": 16, "freq_mask": [1, 2], "freq_mask_indices": [1, 2]},
+        {"nperseg": 16, "freq_mask_bool": [True, False], "freq_mask_indices": [0]},
+        {"nperseg": 16, "freq_mask_bool": np.ones((2, 3), dtype=bool)},
+        {"nperseg": 16, "freq_mask_indices": np.array([[0, 1], [2, 3]], dtype=np.int64)},
+    ):
+        with pytest.raises(ValueError):
+            FeatureTarget("welch_psd", np.zeros(1), options=bad_fm_opts).to_cpp_spec()

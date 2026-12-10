@@ -623,17 +623,22 @@ class FitProblem:
         if self._all_cpp_targets():
             cpp_targets = self._build_cpp_target_specs()
             tasks: List[Any] = []
+            per_w = 1
             for si, sd in enumerate(seed_list):
                 net_s, plan_s = self._seed_compiled_net(sd)
                 cfg_s = self._build_config(unpacked, compute_grad=compute_grad)
+                est_s = _ir.AdjointRunner.estimate_memory_bytes(net_s, plan_s, cfg_s)
+                per_w = max(per_w, int(est_s.total_bytes))
                 keep_last = si == (n_seeds - 1)
                 cfg_s.collect_outputs = keep_last
                 cfg_s.collect_final_states = keep_last
                 tasks.append(
                     _fit.FusedAdjointSeedTask(net=net_s, plan=plan_s, config=cfg_s)
                 )
+            max_w = max(1, min(n_seeds, int(self.pool_memory_budget_bytes // per_w)))
             batch_cfg = _fit.AdjointBatchConfig(
-                pool_memory_budget_bytes=self.pool_memory_budget_bytes
+                pool_memory_budget_bytes=max(self.pool_memory_budget_bytes, per_w),
+                max_workers=max_w,
             )
             fused = _fit.run_fused_adjoint_targets(
                 self.compiled_net,
@@ -814,9 +819,10 @@ class FitProblem:
         def _monitor_period_ticks(mi_idx: int) -> int:
             cm = self.monitor_plan.monitors[mi_idx]
             if cm.kind == _ir.MonitorKind.BalloonWindkessel:
+                cad_k = max(1, int(getattr(cm, "cadence_K", 1) or 1))
                 bw_d = max(1, int(getattr(cm, "bw_drive_steps", 0) or 1))
                 bw_b = max(1, int(getattr(cm, "bw_bold_steps", 0) or 1))
-                return bw_d * bw_b
+                return cad_k * bw_d * bw_b
             return max(1, int(getattr(cm, "cadence_K", 1) or 1)) * max(
                 1, int(getattr(cm, "istep", 1) or 1)
             )
@@ -856,7 +862,11 @@ class FitProblem:
         traces: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         if hasattr(sweep_result, "monitor_outputs"):
             mon_outs = list(sweep_result.monitor_outputs)
-            n_sw = int(getattr(sweep_result, "n_completed", getattr(sweep_result, "n_sweep", 0)))
+            n_sw_raw = int(getattr(sweep_result, "n_sweep", 0))
+            n_comp = int(getattr(sweep_result, "n_completed", n_sw_raw))
+            n_sw = min(n_sw_raw, n_comp) if hasattr(sweep_result, "n_sweep") else n_comp
+            if n_sw <= 0:
+                return 0, traces
             for mi in needed_mons:
                 if mi >= len(mon_outs):
                     raise ValueError(
@@ -972,9 +982,9 @@ class FitProblem:
         """Evaluate ``FitProblem`` targets (and optional priors) across every row of a sweep."""
         tbl_info = self._sweep_param_table(sweep_result, param_grid)
         if isinstance(sweep_result, _ir.SweepResult) and self._all_cpp_targets():
-            n_comp = int(getattr(sweep_result, "n_completed", 0))
             n_sw_raw = int(getattr(sweep_result, "n_sweep", 0))
-            n_sw = min(n_sw_raw, n_comp) if n_comp > 0 else n_sw_raw
+            n_comp = int(getattr(sweep_result, "n_completed", n_sw_raw))
+            n_sw = min(n_sw_raw, n_comp)
             if n_sw <= 0:
                 raise ValueError("score_sweep received an empty sweep (n_sweep=0)")
             if include_priors and self.priors and tbl_info is None:
@@ -999,10 +1009,15 @@ class FitProblem:
                 raise ValueError(
                     "score_sweep(..., include_priors=True) with priors requires param_keys on SweepResult or explicit param_grid=..."
                 )
+            had_nf_raw = getattr(sweep_result, "had_non_finite", None)
+            had_nf = np.asarray(had_nf_raw).ravel() if had_nf_raw is not None else None
             empty_t = np.zeros((0,), dtype=np.float64)
             empty_d = np.zeros((0, 1, 1, 1), dtype=np.float32)
             data_losses = np.empty(n_sw, dtype=np.float64)
             for ri in range(n_sw):
+                if had_nf is not None and ri < had_nf.size and bool(had_nf[ri]):
+                    data_losses[ri] = np.inf
+                    continue
                 outputs_row: List[Tuple[np.ndarray, np.ndarray]] = []
                 for mi in range(len(self.mon_specs)):
                     if mi in traces:
