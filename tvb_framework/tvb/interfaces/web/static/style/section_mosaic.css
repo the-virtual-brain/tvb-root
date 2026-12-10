@@ -32,6 +32,42 @@
     padding: 0 10px;
 }
 
+/* Keep Col 2 and Col 3 headers pinned while scrolling form/board contents (mirrors section_burst.css). */
+#div-mosaic-simulator-parameters,
+#mosaic-context-column,
+#mosaic-results-view {
+    position: absolute;
+    top: 50px;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    overflow-y: auto;
+}
+
+/* Clear base.css floated <dt>/<dd> rows so multi-subnetwork cards and headings never collide. */
+#mosaic-simulator-forms fieldset dl::after {
+    content: "";
+    display: table;
+    clear: both;
+}
+
+.mosaic-subnet-card {
+    display: flow-root;
+    clear: both;
+    margin: 10px 0;
+    padding: 8px 10px;
+    border: 1px solid rgba(0, 0, 0, 0.16);
+    border-radius: 3px;
+    background: rgba(250, 247, 228, 0.08);
+}
+
+.mosaic-subnet-card-title {
+    clear: both;
+    margin: 0 0 6px 0;
+    font-size: 12px;
+    font-weight: bold;
+}
+
 /**
  * Deliberately keeps the padding and margin base.css gives every `fieldset` (0 10px, and 10px below).
  * That inset is what puts the space in front of a parameter label and stops its separator short of

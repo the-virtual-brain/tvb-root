@@ -59,6 +59,26 @@
         return payload;
     }
 
+    function _syncEstimatorControls(root) {
+        const scope = root || document;
+        const estSelect = scope.querySelector ? scope.querySelector("#sbi_s2_est") : document.getElementById("sbi_s2_est");
+        const attnSelect = scope.querySelector ? scope.querySelector("#sbi_s2_attn") : document.getElementById("sbi_s2_attn");
+        if (!estSelect || !attnSelect) {
+            return;
+        }
+        const isAttn = estSelect.value === "AttnMAF";
+        attnSelect.disabled = !isAttn;
+        attnSelect.title = isAttn
+            ? "Select attention mechanism for AttnMAF"
+            : "Only applies when CDE Estimator is AttnMAF";
+        if (!estSelect.dataset.sbiAttnBound) {
+            estSelect.dataset.sbiAttnBound = "1";
+            estSelect.addEventListener("change", function () {
+                _syncEstimatorControls(document);
+            });
+        }
+    }
+
     function _injectHtml(containerId, htmlText) {
         const host = document.getElementById(containerId);
         if (!host) {
@@ -69,6 +89,9 @@
         host.appendChild(frag);
         if (containerId === "sbi-viz-host" && global.TVB_SBI_VIZ) {
             global.TVB_SBI_VIZ.mountAll(host);
+        }
+        if (containerId === "inference-wizard-container") {
+            _syncEstimatorControls(host);
         }
     }
 
@@ -384,8 +407,13 @@
         });
     }
 
-    function compareWithResult(compareGid) {
-        switchVizTab("pairplot", {compare_result_gid: compareGid}, function () {
+    function compareWithResult(compareGid, clearIfActive) {
+        const nextGid = clearIfActive ? "" : (compareGid || "");
+        const cmpSelect = document.getElementById("sbi_s4_compare");
+        if (cmpSelect) {
+            cmpSelect.value = nextGid;
+        }
+        switchVizTab("pairplot", {compare_result_gid: nextGid}, function () {
             refreshHistory();
         });
     }
@@ -441,6 +469,15 @@
         prepareReuse: prepareReuse,
         reuseFromForm: reuseFromForm,
         pollOperation: pollOperation,
-        checkLastOperation: checkLastOperation
+        checkLastOperation: checkLastOperation,
+        syncEstimatorControls: _syncEstimatorControls
     };
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () {
+            _syncEstimatorControls(document);
+        });
+    } else {
+        _syncEstimatorControls(document);
+    }
 })(window);

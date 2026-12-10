@@ -1,7 +1,9 @@
-<div class="sbi-section-block">
+<div>
     <h4>History</h4>
     <a href="#" title="Reset inference wizard state" class="column-control action action-big-new"
        onclick="TVB_INFERENCE.resetConfiguration(); return false;">New</a>
+</div>
+<div class="sbi-section-block">
 
     <h5 class="sbi-history-heading">Amortized Posteriors ({{ posteriors | length }})</h5>
     {% if posteriors %}
@@ -67,10 +69,17 @@
                     <div class="sbi-history-actions">
                         <button type="button" class="sbi-mini-btn"
                                 onclick="TVB_INFERENCE.selectResult('{{ res.gid }}')">View</button>
-                        <button type="button" class="sbi-mini-btn"
-                                onclick="TVB_INFERENCE.compareWithResult('{{ res.gid }}')">
-                            {{ 'Comparing' if state.compare_result_gid == res.gid else 'Compare' }}
-                        </button>
+                        {% if state.selected_result_gid == res.gid %}
+                            <button type="button" class="sbi-mini-btn" disabled="disabled"
+                                    title="Currently viewed result">Active</button>
+                        {% elif state.compare_result_gid == res.gid %}
+                            <button type="button" class="sbi-mini-btn is-accent"
+                                    title="Click to clear comparison overlay"
+                                    onclick="TVB_INFERENCE.compareWithResult('{{ res.gid }}', true)">Comparing</button>
+                        {% else %}
+                            <button type="button" class="sbi-mini-btn"
+                                    onclick="TVB_INFERENCE.compareWithResult('{{ res.gid }}')">Compare</button>
+                        {% endif %}
                     </div>
                 </li>
             {% endfor %}
