@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.19...3.26)
 
 # LANGUAGES NONE: no compiler is needed to decide whether this interpreter
-# gets the extension at all (the cp312 stable-ABI guard below may skip it),
+# gets the extension at all (the Python < 3.11 guard below may skip it),
 # and source installs on older interpreters must not fail for lack of a
 # C++ toolchain.  CXX is enabled after the guard, right before nanobind.
 project(tvb_library LANGUAGES NONE)
@@ -97,7 +97,7 @@ endif()
 
 if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   # WebAssembly/Emscripten (e.g. emscripten-forge): do not run the host-Python
-  # < 3.12 guard here; nanobind needs Python::Interpreter and Python::Module,
+  # < 3.11 guard here; nanobind needs Python::Interpreter and Python::Module,
   # while target Python in emscripten-forge is 3.13 (whose wasm binary cannot be
   # executed directly by CMake's FindPython Interpreter probe on the build host).
   enable_language(CXX)
@@ -160,15 +160,19 @@ else()
   # needs development headers or a compiler
   find_package(Python 3.8 REQUIRED COMPONENTS Interpreter)
 
-  # The extension targets the cp312 stable ABI (pyproject py-api = cp312);
-  # nanobind cannot build it against an older interpreter's headers.  On
-  # Python < 3.12 install the pure-Python package without the extension: the
-  # backend test surface is collection-ignored there (backend conftest.py),
-  # and the cp312-abi3 wheels serve the compiled surface (support matrix in
+  # The extension builds on Python >= 3.11:
+  #   - CPython 3.11: version-specific cp311 non-SABI build (scikit-build-core
+  #     ignores py-api = "cp312" on 3.11 and nanobind disables STABLE_ABI when
+  #     Python_VERSION < 3.12).
+  #   - CPython >= 3.12: cp312-abi3 stable-ABI build (Py_LIMITED_API=0x030C0000).
+  # On Python < 3.11 install the pure-Python package without the extension:
+  # the backend test surface is collection-ignored there (backend conftest.py),
+  # and the cp311 / cp312-abi3 wheels serve the compiled surface (see
   # tvb/simulator/backend/cpp/README.md).
-  if(Python_VERSION VERSION_LESS 3.12)
-    message(STATUS "Python ${Python_VERSION} < 3.12: skipping the C++ "
-        "extension (cp312 stable ABI); building the pure-Python package only")
+  if(Python_VERSION VERSION_LESS 3.11)
+    message(STATUS "Python ${Python_VERSION} < 3.11: skipping the C++ "
+        "extension (requires Python >= 3.11: cp311 non-SABI or cp312+ stable ABI); "
+        "building the pure-Python package only")
     set(_tvb_skip_extension ON)
   else()
     # From here on the extension is built: compiler and development headers

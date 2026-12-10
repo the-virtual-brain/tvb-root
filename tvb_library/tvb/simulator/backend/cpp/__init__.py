@@ -32,7 +32,7 @@ generated model kernels.  Internal neural state evolves in float32 with float64
 precision islands (HRF/Balloon-Windkessel/projection accumulators, RNG/OU);
 classic `Simulator(backend='auto'|'cpp')` returns float64 outputs under
 ``classic_compat``.  The extension is built with **nanobind + scikit-build-core**
-targeting CPython >= 3.12 via the ``cp312`` stable ABI.
+targeting CPython 3.11 (``cp311``) and >= 3.12 (``cp312`` stable ABI).
 
 Notebook-facing helpers
 -----------------------
