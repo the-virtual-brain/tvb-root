@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Optional C++ extension bridge for pure-Python / Python < 3.12 import safety."""
+"""Optional C++ extension bridge for pure-Python / Python < 3.11 import safety."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class _MissingCppSubmodule:
             f"tvb.simulator.fit requires the compiled C++ backend "
             f"(tvb.simulator.backend.cpp._cpp; accessed '{self._subpath}.{name}'), "
             f"which is not available in this Python environment "
-            f"(requires Python >= 3.12 with the C++ extension built)."
+            f"(requires Python >= 3.11 with the C++ extension built)."
         )
 
 
@@ -38,7 +38,7 @@ class _MissingCppModule:
             f"tvb.simulator.fit requires the compiled C++ backend "
             f"(tvb.simulator.backend.cpp._cpp; accessed '_cpp.{name}'), "
             f"which is not available in this Python environment "
-            f"(requires Python >= 3.12 with the C++ extension built)."
+            f"(requires Python >= 3.11 with the C++ extension built)."
         )
 
 
