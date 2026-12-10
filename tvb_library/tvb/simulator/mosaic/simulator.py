@@ -130,7 +130,7 @@ class Simulator(t.HasTraits):
                 if self.backend == "cpp":
                     raise ImportError(
                         "backend='cpp' requires the compiled '_cpp' extension "
-                        "(Python >= 3.12 or WASM build with '_cpp')."
+                        "(Python >= 3.11 or WASM build with '_cpp')."
                     ) from exc
         requested_auto = self.backend == "auto"
         if requested_auto and self.rng_mode == "philox" and not cpp_available:
