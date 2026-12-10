@@ -962,7 +962,7 @@ def _lower_obsnoise(
 
 @dataclasses.dataclass(frozen=True)
 class _CustomModelInfo:
-    """Model metadata adapter for runtime ``dfungen``-compiled custom models."""
+    """Model metadata adapter for runtime ``dfungen``-compiled custom models or NeuralODE."""
 
     name: str
     id: int
@@ -973,13 +973,39 @@ class _CustomModelInfo:
     derived_size: int = 0
     n_lc_channels: int = 0
     custom_kernel: object = None
+    neural_ode_spec: object = None
+
+
+def _is_neural_ode_model(model) -> bool:
+    """Return True if *model* is a built-in ``tvb.simulator.models.NeuralODE`` instance."""
+    from tvb.simulator.models.neural_ode import NeuralODE
+
+    return isinstance(model, NeuralODE)
+
+
+def _neural_ode_model_info(model) -> _CustomModelInfo:
+    spec = model.to_neural_ode_spec()
+    return _CustomModelInfo(
+        name="NeuralODE",
+        id=13,
+        n_svar=int(model.nvar),
+        n_cvar=int(model.n_cvar),
+        n_parm=int(model.n_parm),
+        parm_names=tuple(str(p) for p in model.param_names),
+        derived_size=0,
+        n_lc_channels=int(model.n_lc_channels),
+        custom_kernel=None,
+        neural_ode_spec=spec,
+    )
 
 
 _CUSTOM_DFUN_CACHE: Dict[Tuple[str, int], object] = {}
 
 
 def _lookup_model_info(model, *, allow_custom: bool = False):
-    """Resolve a TVB model instance against ``ir.ModelRegistry`` (or runtime ``dfungen``)."""
+    """Resolve a TVB model instance against ``ir.ModelRegistry`` (or NeuralODE / runtime ``dfungen``)."""
+    if _is_neural_ode_model(model):
+        return _neural_ode_model_info(model)
     model_name = type(model).__name__
     info = ir.find_model_by_name(model_name)
     if info is not None:
@@ -1041,6 +1067,8 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
     CerebellarMF ``P_grc:k`` / etc.), broadcasts scalar/length-1 attributes across
     *n_nodes*, and preserves per-node spatial parameter vectors.
     """
+    if _is_neural_ode_model(model):
+        return model.pack_conditioning_params(int(n_nodes))
     if model_info is None:
         model_info = _lookup_model_info(model, allow_custom=True)
     names = [str(p) for p in model_info.parm_names]
@@ -2275,6 +2303,8 @@ def lower_classic_simulator(
     sn.name = "classic"
     sn.model_name = model_info.name
     sn.model_id = int(model_info.id)
+    if getattr(model_info, "neural_ode_spec", None) is not None:
+        sn.neural_ode = model_info.neural_ode_spec
     sn.n_nodes = n_nodes
     sn.n_modes = n_modes
     sn.dt = dt
@@ -3778,7 +3808,11 @@ def check_classic_cpp_support(
                     ):
                         overridden.append("update_derived_parameters")
 
-                info_lookup = _ir.find_model_by_name(cls_name)
+                info_lookup = (
+                    _neural_ode_model_info(model)
+                    if _is_neural_ode_model(model)
+                    else _ir.find_model_by_name(cls_name)
+                )
                 stock_cls_with_name = getattr(tvb_models, cls_name, None)
                 shadows_stock = (
                     isinstance(stock_cls_with_name, type)
@@ -5452,6 +5486,8 @@ def lower_mosaic_network(
         sn_spec.model_id = int(model_info.id)
         if getattr(model_info, "custom_kernel", None) is not None:
             sn_spec.custom_kernel = model_info.custom_kernel
+        if getattr(model_info, "neural_ode_spec", None) is not None:
+            sn_spec.neural_ode = model_info.neural_ode_spec
         sn_spec.n_nodes = n_nodes
         sn_spec.n_modes = n_modes
         sn_spec.dt = float(sn.scheme.dt)
@@ -8644,6 +8680,16 @@ def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
         else:
             chans = [local_coupling * sv_f64[0]]
         lc_f32 = np.ascontiguousarray(np.stack(chans, axis=0), dtype=np.float32)
+
+    if getattr(model_info, "neural_ode_spec", None) is not None:
+        out_f32 = ir.eval_neural_ode_dfun(
+            model_info.neural_ode_spec,
+            x_f32,
+            c=c_f32 if expected_cvar > 0 else None,
+            params=params_f32 if int(model_info.n_parm) > 0 else None,
+            lc=lc_f32,
+        )
+        return np.asarray(out_f32, dtype=np.float64)
 
     out_f32 = ir.eval_model_dfun(
         int(model_info.id),
