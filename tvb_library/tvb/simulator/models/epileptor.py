@@ -28,80 +28,87 @@
 Hindmarsh-Rose-Jirsa Epileptor model.
 """
 
+import functools
 import numpy
-from .base import ModelNumbaDfun
-from numba import guvectorize, float64
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
-@guvectorize([(float64[:],) * 20], "(n),(m)" + ",()" * 17 + "->(n)", nopython=True)
-def _numba_dfun(
-    y,
-    c_pop,
-    x0,
-    Iext,
-    Iext2,
-    a,
-    b,
-    slope,
-    tt,
-    Kvf,
-    c,
-    d,
-    r,
-    Ks,
-    Kf,
-    aa,
-    bb,
-    tau,
-    modification,
-    ydot,
-):
-    "Gufunc for Hindmarsh-Rose-Jirsa Epileptor model equations."
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_epileptor():
+    """Return the lazily JIT-compiled Numba gufunc for ``Epileptor``."""
+    from numba import guvectorize, float64
 
-    c_pop1 = c_pop[0]
-    c_pop2 = c_pop[1]
+    @guvectorize([(float64[:],) * 20], "(n),(m)" + ",()" * 17 + "->(n)", nopython=True)
+    def _numba_dfun(
+        y,
+        c_pop,
+        x0,
+        Iext,
+        Iext2,
+        a,
+        b,
+        slope,
+        tt,
+        Kvf,
+        c,
+        d,
+        r,
+        Ks,
+        Kf,
+        aa,
+        bb,
+        tau,
+        modification,
+        ydot,
+    ):
+        "Gufunc for Hindmarsh-Rose-Jirsa Epileptor model equations."
 
-    # population 1
-    if y[0] < 0.0:
-        ydot[0] = -a[0] * y[0] ** 2 + b[0] * y[0]
-    else:
-        ydot[0] = slope[0] - y[3] + 0.6 * (y[2] - 4.0) ** 2
-    ydot[0] = tt[0] * (y[1] - y[2] + Iext[0] + Kvf[0] * c_pop1 + ydot[0] * y[0])
-    ydot[1] = tt[0] * (c[0] - d[0] * y[0] ** 2 - y[1])
+        c_pop1 = c_pop[0]
+        c_pop2 = c_pop[1]
 
-    # energy
-    if y[2] < 0.0:
-        ydot[2] = -0.1 * y[2] ** 7
-    else:
-        ydot[2] = 0.0
-    if modification[0]:
-        h = x0[0] + 3 / (1 + numpy.exp(-(y[0] + 0.5) / 0.1))
-    else:
-        h = 4 * (y[0] - x0[0]) + ydot[2]
-    ydot[2] = tt[0] * (r[0] * (h - y[2] + Ks[0] * c_pop1))
+        # population 1
+        if y[0] < 0.0:
+            ydot[0] = -a[0] * y[0] ** 2 + b[0] * y[0]
+        else:
+            ydot[0] = slope[0] - y[3] + 0.6 * (y[2] - 4.0) ** 2
+        ydot[0] = tt[0] * (y[1] - y[2] + Iext[0] + Kvf[0] * c_pop1 + ydot[0] * y[0])
+        ydot[1] = tt[0] * (c[0] - d[0] * y[0] ** 2 - y[1])
 
-    # population 2
-    ydot[3] = tt[0] * (
-        -y[4]
-        + y[3]
-        - y[3] ** 3
-        + Iext2[0]
-        + bb[0] * y[5]
-        - 0.3 * (y[2] - 3.5)
-        + Kf[0] * c_pop2
-    )
-    if y[3] < -0.25:
-        ydot[4] = 0.0
-    else:
-        ydot[4] = aa[0] * (y[3] + 0.25)
-    ydot[4] = tt[0] * ((-y[4] + ydot[4]) / tau[0])
+        # energy
+        if y[2] < 0.0:
+            ydot[2] = -0.1 * y[2] ** 7
+        else:
+            ydot[2] = 0.0
+        if modification[0]:
+            h = x0[0] + 3 / (1 + numpy.exp(-(y[0] + 0.5) / 0.1))
+        else:
+            h = 4 * (y[0] - x0[0]) + ydot[2]
+        ydot[2] = tt[0] * (r[0] * (h - y[2] + Ks[0] * c_pop1))
 
-    # filter
-    ydot[5] = tt[0] * (-0.01 * (y[5] - 0.1 * y[0]))
+        # population 2
+        ydot[3] = tt[0] * (
+            -y[4]
+            + y[3]
+            - y[3] ** 3
+            + Iext2[0]
+            + bb[0] * y[5]
+            - 0.3 * (y[2] - 3.5)
+            + Kf[0] * c_pop2
+        )
+        if y[3] < -0.25:
+            ydot[4] = 0.0
+        else:
+            ydot[4] = aa[0] * (y[3] + 0.25)
+        ydot[4] = tt[0] * ((-y[4] + ydot[4]) / tau[0])
+
+        # filter
+        ydot[5] = tt[0] * (-0.01 * (y[5] - 0.1 * y[0]))
+
+    return _numba_dfun
 
 
-class Epileptor(ModelNumbaDfun):
+class Epileptor(Model):
     r"""
     The Epileptor is a composite neural mass model of six dimensions which
     has been crafted to model the phenomenology of epileptic seizures.
@@ -323,7 +330,7 @@ class Epileptor(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default="a b c d r x0 Iext slope Iext2 tau aa bb Kvf Kf Ks tt".split(),
+        default="a b c d r x0 Iext slope Iext2 tau aa bb Kvf Kf Ks tt modification".split(),
     )
 
     dfun_intermediates = Final(
@@ -337,7 +344,11 @@ class Epileptor(ModelNumbaDfun):
                 "zterm",
                 "(nb.float32(-0.1) * z**7) if z < nb.float32(0.0) else nb.float32(0.0)",
             ),
-            ("h", "nb.float32(4.0) * (x1 - x0) + zterm"),
+            (
+                "h",
+                "(x0 + nb.float32(3.0) / (nb.float32(1.0) + exp(-(x1 + nb.float32(0.5)) / nb.float32(0.1)))) "
+                "if modification > nb.float32(0.5) else (nb.float32(4.0) * (x1 - x0) + zterm)",
+            ),
             (
                 "f2",
                 "nb.float32(0.0) if x2 < nb.float32(-0.25) else aa * (x2 + nb.float32(0.25))",
@@ -459,34 +470,37 @@ class Epileptor(ModelNumbaDfun):
                 a_{2}(x_{2} + 0.25) & \text{if } x_{2} \geq -0.25
                 \end{cases}
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptor)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T
-        Iext = self.Iext + local_coupling * x[0, :, 0]
-        deriv = _numba_dfun(
+        Iext = _numba_param_1d(self.Iext) + numpy.asarray(local_coupling * x[0, :, 0]).reshape(-1)
+        deriv = nb_dfun(
             x_,
             c_,
-            self.x0,
+            _numba_param_1d(self.x0),
             Iext,
-            self.Iext2,
-            self.a,
-            self.b,
-            self.slope,
-            self.tt,
-            self.Kvf,
-            self.c,
-            self.d,
-            self.r,
-            self.Ks,
-            self.Kf,
-            self.aa,
-            self.bb,
-            self.tau,
-            self.modification,
+            _numba_param_1d(self.Iext2),
+            _numba_param_1d(self.a),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.slope),
+            _numba_param_1d(self.tt),
+            _numba_param_1d(self.Kvf),
+            _numba_param_1d(self.c),
+            _numba_param_1d(self.d),
+            _numba_param_1d(self.r),
+            _numba_param_1d(self.Ks),
+            _numba_param_1d(self.Kf),
+            _numba_param_1d(self.aa),
+            _numba_param_1d(self.bb),
+            _numba_param_1d(self.tau),
+            _numba_param_1d(self.modification),
         )
         return deriv.T[..., numpy.newaxis]
 
 
-class Epileptor2D(ModelNumbaDfun):
+class Epileptor2D(Model):
     r"""
         Two-dimensional reduction of the Epileptor.
 
@@ -609,7 +623,7 @@ class Epileptor2D(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default="a b c d r x0 Iext slope Kvf Ks tt".split(),
+        default="a b c d r x0 Iext slope Kvf Ks tt modification".split(),
     )
 
     dfun_intermediates = Final(
@@ -623,9 +637,11 @@ class Epileptor2D(ModelNumbaDfun):
                 "zterm",
                 "(nb.float32(-0.1) * z**7) if z < nb.float32(0.0) else nb.float32(0.0)",
             ),
-            # NOTE: h encodes only the non-modification case; modification=True is
-            # not supported by the hybrid codegen path (see nb_hybrid.py guard).
-            ("h", "nb.float32(4.0) * (x1 - x0) + zterm"),
+            (
+                "h",
+                "(x0 + nb.float32(3.0) / (nb.float32(1.0) + exp(-(x1 + nb.float32(0.5)) / nb.float32(0.1)))) "
+                "if modification > nb.float32(0.5) else (nb.float32(4.0) * (x1 - x0) + zterm)",
+            ),
         ],
     )
 
@@ -716,52 +732,62 @@ class Epileptor2D(ModelNumbaDfun):
             \end{cases}
         """
 
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptor2d)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T
-        Iext = self.Iext + local_coupling * x[0, :, 0]
-        deriv = _numba_dfun_epi2d(
+        Iext = _numba_param_1d(self.Iext) + numpy.asarray(local_coupling * x[0, :, 0]).reshape(-1)
+        deriv = nb_dfun(
             x_,
             c_,
-            self.x0,
+            _numba_param_1d(self.x0),
             Iext,
-            self.a,
-            self.b,
-            self.slope,
-            self.c,
-            self.d,
-            self.r,
-            self.Kvf,
-            self.Ks,
-            self.tt,
-            self.modification,
+            _numba_param_1d(self.a),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.slope),
+            _numba_param_1d(self.c),
+            _numba_param_1d(self.d),
+            _numba_param_1d(self.r),
+            _numba_param_1d(self.Kvf),
+            _numba_param_1d(self.Ks),
+            _numba_param_1d(self.tt),
+            _numba_param_1d(self.modification),
         )
         return deriv.T[..., numpy.newaxis]
 
 
-@guvectorize([(float64[:],) * 15], "(n),(m)" + ",()" * 12 + "->(n)", nopython=True)
-def _numba_dfun_epi2d(
-    y, c_pop, x0, Iext, a, b, slope, c, d, r, Kvf, Ks, tt, modification, ydot
-):
-    "Gufunction for Epileptor 2D model equations."
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_epileptor2d():
+    """Return the lazily JIT-compiled Numba gufunc for ``Epileptor2D``."""
+    from numba import guvectorize, float64
 
-    c_pop = c_pop[0]
+    @guvectorize([(float64[:],) * 15], "(n),(m)" + ",()" * 12 + "->(n)", nopython=True)
+    def _numba_dfun_epi2d(
+        y, c_pop, x0, Iext, a, b, slope, c, d, r, Kvf, Ks, tt, modification, ydot
+    ):
+        "Gufunction for Epileptor 2D model equations."
 
-    # population 1
-    if y[0] < 0.0:
-        ydot[0] = a[0] * y[0] ** 2 + (d[0] - b[0]) * y[0]
-    else:
-        ydot[0] = -slope[0] - 0.6 * (y[1] - 4.0) ** 2 + d[0] * y[0]
-    ydot[0] = tt[0] * (c[0] - y[1] + Iext[0] + Kvf[0] * c_pop - ydot[0] * y[0])
+        c_pop = c_pop[0]
 
-    # energy
-    if y[1] < 0.0:
-        ydot[1] = -0.1 * y[1] ** 7
-    else:
-        ydot[1] = 0.0
+        # population 1
+        if y[0] < 0.0:
+            ydot[0] = a[0] * y[0] ** 2 + (d[0] - b[0]) * y[0]
+        else:
+            ydot[0] = -slope[0] - 0.6 * (y[1] - 4.0) ** 2 + d[0] * y[0]
+        ydot[0] = tt[0] * (c[0] - y[1] + Iext[0] + Kvf[0] * c_pop - ydot[0] * y[0])
 
-    if modification[0]:
-        h = x0[0] + 3.0 / (1.0 + numpy.exp(-(y[0] + 0.5) / 0.1))
-    else:
-        h = 4 * (y[0] - x0[0]) + ydot[1]
+        # energy
+        if y[1] < 0.0:
+            ydot[1] = -0.1 * y[1] ** 7
+        else:
+            ydot[1] = 0.0
 
-    ydot[1] = tt[0] * (r[0] * (h - y[1] + Ks[0] * c_pop))
+        if modification[0]:
+            h = x0[0] + 3.0 / (1.0 + numpy.exp(-(y[0] + 0.5) / 0.1))
+        else:
+            h = 4 * (y[0] - x0[0]) + ydot[1]
+
+        ydot[1] = tt[0] * (r[0] * (h - y[1] + Ks[0] * c_pop))
+
+    return _numba_dfun_epi2d

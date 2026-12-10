@@ -156,7 +156,8 @@ class TestFlowController(BaseControllersTest):
         assert found_form.test1_val2.value == expected_interface.test1_val2.value
 
     def test_stop_burst_operation(self, simulation_launch):
-        operation = simulation_launch(self.test_user, self.test_project, 1000)
+        # 500000 ms stays running past sleep(5) under the C++ backend (~36 MB est. disk vs 5242 MB MAX_DISK_SPACE, 0.01 MB RAM) and is canceled in both Python and C++.
+        operation = simulation_launch(self.test_user, self.test_project, 500000)
         assert not operation.has_finished
         sleep(5)
         self.flow_c.cancel_or_remove_operation(operation.id, 0, False)
@@ -164,7 +165,7 @@ class TestFlowController(BaseControllersTest):
         assert operation.status == STATUS_CANCELED
 
     def test_stop_burst_operation_group(self, simulation_launch):
-        first_op = simulation_launch(self.test_user, self.test_project, 1000, True)
+        first_op = simulation_launch(self.test_user, self.test_project, 500000, True)
         operations_group_id = first_op.fk_operation_group
         assert not first_op.has_finished
         sleep(5)

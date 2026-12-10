@@ -451,7 +451,7 @@ class PreSigmoidal(Coupling):
         A_j = self.H * (self.Q + numpy.tanh(self.G * _))
         if self.dynamic:
             c_0 = (g_ij[:,0] * A_j[:,0]).sum(axis=0)
-            c_1 = numpy.diag(A_j[:,0,:,0])[:, na]
+            c_1 = numpy.diag(A_j[:,0,:,0])[:, na].copy()
             if self.globalT:
                 c_1[:] = c_1.mean()
             return numpy.array([c_0, c_1])

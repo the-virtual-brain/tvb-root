@@ -35,6 +35,8 @@ import pytest
 import numpy
 import numpy.testing
 
+pytest.importorskip("numba")
+
 try:
     import numba
     from numba import cuda

@@ -1,0 +1,451 @@
+# -*- coding: utf-8 -*-
+"""Gradient-based optimizers (``CppAdamW`` and ``SciPy`` L-BFGS-B / least_squares)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable, List, Optional, Tuple
+
+import numpy as np
+from scipy import optimize as sp_optimize
+
+from ._ext import _cpp
+
+from .result import FitResult
+
+_cpp_fit = _cpp.fit
+
+
+class AdamWOptimizer:
+    """First-class non-JAX optimizer wrapping GIL-free C++ ``CppAdamW``."""
+
+    def __init__(
+        self,
+        lr: float = 1e-2,
+        *,
+        beta1: float = 0.9,
+        beta2: float = 0.999,
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        max_grad_norm: float = 10.0,
+        warmup_steps: int = 0,
+        total_steps: Optional[int] = None,
+        restore_best: bool = True,
+        tol: float = 1e-9,
+    ):
+        self.lr = float(lr)
+        self.beta1 = float(beta1)
+        self.beta2 = float(beta2)
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.max_grad_norm = float(max_grad_norm)
+        self.warmup_steps = int(warmup_steps)
+        self.total_steps = total_steps
+        self.restore_best = bool(restore_best)
+        self.tol = float(tol)
+
+    def run(
+        self,
+        problem: Any,
+        z0: Optional[np.ndarray] = None,
+        *,
+        n_steps: int = 100,
+        callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
+    ) -> FitResult:
+        t0 = time.perf_counter()
+        init_z = (
+            problem.initial_z()
+            if z0 is None
+            else np.ascontiguousarray(z0, dtype=np.float64).copy()
+        )
+        total_sched = int(self.total_steps) if self.total_steps is not None else int(n_steps)
+        opt = _cpp_fit.CppAdamW(
+            init_z,
+            lr=self.lr,
+            beta1=self.beta1,
+            beta2=self.beta2,
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+            max_grad_norm=self.max_grad_norm,
+            warmup_steps=int(self.warmup_steps),
+            total_steps=total_sched,
+        )
+        frozen = getattr(problem, "frozen_indices", [])
+        if frozen:
+            opt.freeze(frozen)
+
+        best_loss = float("inf")
+        best_z = init_z.copy()
+        history_loss: List[float] = []
+        history_gnorm: List[float] = []
+        last_ev = None
+
+        took_step = False
+        best_ev = None
+        for step_i in range(int(n_steps)):
+            z_cur = np.asarray(opt.params, dtype=np.float64).copy()
+            ev = problem.evaluate(z_cur, compute_grad=True)
+            last_ev = ev
+            history_loss.append(float(ev.loss))
+            if ev.loss < best_loss:
+                best_loss = float(ev.loss)
+                best_z = z_cur.copy()
+                best_ev = ev
+            if callback is not None:
+                callback(step_i, float(ev.loss), z_cur)
+
+            if (
+                len(history_loss) >= 2
+                and abs(history_loss[-1] - history_loss[-2])
+                <= self.tol * max(1.0, abs(history_loss[-1]))
+            ):
+                gnorm_pre = float(np.linalg.norm(ev.grad_z))
+                if gnorm_pre < 1e-6:
+                    history_gnorm.append(gnorm_pre)
+                    break
+
+            cur_frozen = getattr(problem, "frozen_indices", [])
+            mask_cur = np.asarray(opt.frozen_mask, dtype=np.uint8)
+            all_idx = set(range(opt.dim))
+            unfrz = [i for i in all_idx if mask_cur[i] != 0 and i not in cur_frozen]
+            frz = [i for i in cur_frozen if mask_cur[i] == 0]
+            if unfrz:
+                opt.unfreeze(unfrz)
+            if frz:
+                opt.freeze(frz)
+
+            gnorm, _ = opt.step(ev.grad_z)
+            took_step = True
+            history_gnorm.append(float(gnorm))
+
+        z_post = np.asarray(opt.params, dtype=np.float64).copy()
+        if took_step or last_ev is None:
+            post_ev = problem.evaluate(z_post, compute_grad=False)
+            if post_ev.loss < best_loss:
+                best_loss = float(post_ev.loss)
+                best_z = z_post.copy()
+                best_ev = post_ev
+        else:
+            post_ev = last_ev
+
+        if self.restore_best and best_ev is not None:
+            z_final = best_z
+            final_ev = best_ev
+        else:
+            z_final = z_post
+            final_ev = post_ev
+        elapsed = time.perf_counter() - t0
+        return FitResult(
+            params=problem.params_dict(z_final),
+            theta=final_ev.theta,
+            z=z_final,
+            loss=final_ev.loss,
+            data_loss=final_ev.data_loss,
+            prior_loss=final_ev.prior_loss,
+            success=bool(np.isfinite(final_ev.loss)),
+            n_iter=len(history_loss),
+            message="CppAdamW completed",
+            history_loss=history_loss,
+            history_grad_norm=history_gnorm,
+            outputs=final_ev.outputs,
+            elapsed_seconds=elapsed,
+        )
+
+
+class ScipyOptimizer:
+    """First-class non-JAX SciPy optimizer (``L-BFGS-B`` and ``least_squares``)."""
+
+    def __init__(
+        self,
+        method: str = "L-BFGS-B",
+        *,
+        maxiter: int = 80,
+        ftol: float = 1e-12,
+        gtol: float = 1e-10,
+        diff_step: Optional[float] = None,
+    ):
+        self.method = str(method)
+        self.maxiter = int(maxiter)
+        self.ftol = float(ftol)
+        self.gtol = float(gtol)
+        self.diff_step = float(diff_step) if diff_step is not None else None
+
+    def run(
+        self,
+        problem: Any,
+        z0: Optional[np.ndarray] = None,
+        *,
+        residual_fn: Optional[Callable[[np.ndarray], Any]] = None,
+        n_steps: Optional[int] = None,
+        callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
+    ) -> FitResult:
+        t0 = time.perf_counter()
+        init_z = (
+            problem.initial_z()
+            if z0 is None
+            else np.ascontiguousarray(z0, dtype=np.float64).copy()
+        )
+        maxit = int(n_steps) if n_steps is not None else self.maxiter
+        history_loss: List[float] = []
+        history_gnorm: List[float] = []
+        cb_iter = 0
+
+        if self.method == "least_squares":
+            frozen = set(getattr(problem, "frozen_indices", ()))
+            active = np.array([i for i in range(init_z.size) if i not in frozen], dtype=np.intp)
+            if active.size == 0:
+                raise ValueError("All parameters are frozen; nothing to optimize")
+
+            if residual_fn is None and getattr(problem, "priors", ()):
+                raise ValueError(
+                    "ScipyOptimizer('least_squares') does not include priors without explicit "
+                    "residual_fn=; use method='L-BFGS-B' or AdamWOptimizer."
+                )
+
+            def _expand(z_sub: np.ndarray) -> np.ndarray:
+                if active.size == init_z.size:
+                    return np.ascontiguousarray(z_sub, dtype=np.float64)
+                full = init_z.copy()
+                full[active] = z_sub
+                return full
+
+            if residual_fn is not None:
+                probe_out = residual_fn(init_z)
+                has_jac = isinstance(probe_out, tuple) and len(probe_out) == 2
+
+                def _custom_res(z_sub):
+                    nonlocal cb_iter
+                    z_full = _expand(z_sub)
+                    out = residual_fn(z_full)
+                    r = np.asarray(out[0] if has_jac else out, dtype=np.float64).ravel()
+                    loss_val = float(np.sum(r * r))
+                    history_loss.append(loss_val)
+                    if callback is not None:
+                        callback(cb_iter, loss_val, z_full)
+                        cb_iter += 1
+                    return r
+
+                if has_jac:
+                    def _custom_jac(z_sub):
+                        z_full = _expand(z_sub)
+                        _, j = residual_fn(z_full)
+                        j_arr = np.asarray(j, dtype=np.float64)
+                        return j_arr[:, active] if active.size < init_z.size else j_arr
+
+                    jac_arg: Any = _custom_jac
+                else:
+                    jac_arg = "2-point"
+
+                res = sp_optimize.least_squares(
+                    _custom_res,
+                    init_z[active],
+                    jac=jac_arg,
+                    diff_step=None if has_jac else self.diff_step,
+                    max_nfev=maxit * (active.size + 1),
+                )
+            elif hasattr(problem, "continuity_weight") and hasattr(problem, "n_windows"):
+                if getattr(problem, "loss_kind", "mse") != "mse":
+                    raise ValueError(
+                        f"ScipyOptimizer('least_squares') requires ShootingProblem loss='mse', "
+                        f"got {getattr(problem, 'loss_kind', None)!r}"
+                    )
+                tgt_arr = np.asarray(problem.target_data, dtype=np.float64)
+                sqrt_w = float(np.sqrt(1.0 / max(1, tgt_arr.size)))
+                sqrt_c = float(np.sqrt(max(0.0, float(problem.continuity_weight))))
+                sqrt_a = float(np.sqrt(max(0.0, float(getattr(problem, "anchor_x0_weight", 0.0)))))
+
+                def _shoot_res(z_sub):
+                    nonlocal cb_iter
+                    z_full = _expand(z_sub)
+                    ev = problem.evaluate(z_full, compute_grad=False)
+                    parts = [
+                        (
+                            np.asarray(ev.outputs[w][problem.monitor_idx][1], dtype=np.float64)
+                            - tgt_arr[
+                                w * problem.emit_per_window : (w + 1) * problem.emit_per_window
+                            ].reshape(ev.outputs[w][problem.monitor_idx][1].shape)
+                        ).ravel()
+                        * sqrt_w
+                        for w in range(problem.n_windows)
+                    ]
+                    if sqrt_c > 0.0 or sqrt_a > 0.0:
+                        _, win_x0 = problem._split_z(z_full)
+                        if sqrt_c > 0.0:
+                            win_finals = (
+                                ev.adjoint_result.get("win_final_states")
+                                if isinstance(ev.adjoint_result, dict)
+                                else None
+                            )
+                            if win_finals is not None:
+                                for w in range(problem.n_windows - 1):
+                                    for s, x_end in enumerate(win_finals[w]):
+                                        diff = np.asarray(x_end, dtype=np.float64) - win_x0[w + 1][s].astype(np.float64)
+                                        parts.append((sqrt_c * diff).ravel())
+                        if sqrt_a > 0.0 and getattr(problem, "_x0_anchor", None):
+                            for s, x_ref in enumerate(problem._x0_anchor):
+                                diff0 = win_x0[0][s].astype(np.float64) - x_ref
+                                parts.append((sqrt_a * diff0).ravel())
+                    r = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float64)
+                    loss_val = float(ev.loss)
+                    history_loss.append(loss_val)
+                    if callback is not None:
+                        callback(cb_iter, loss_val, z_full)
+                        cb_iter += 1
+                    return r
+
+                fd_step = self.diff_step if self.diff_step is not None else 1e-4
+                res = sp_optimize.least_squares(
+                    _shoot_res,
+                    init_z[active],
+                    diff_step=fd_step,
+                    max_nfev=maxit * (active.size + 1),
+                )
+            else:
+                from .targets import TrajectoryTarget, _align_target_shape, _broadcast_weights
+
+                if len(problem.targets) != 1 or not isinstance(
+                    problem.targets[0], TrajectoryTarget
+                ):
+                    raise ValueError(
+                        "ScipyOptimizer('least_squares') requires explicit residual_fn or a single TrajectoryTarget"
+                    )
+                tgt = problem.targets[0]
+                if tgt.loss != "mse":
+                    raise ValueError(
+                        f"ScipyOptimizer('least_squares') requires TrajectoryTarget with loss='mse', got {tgt.loss!r}"
+                    )
+
+                def _res(z_sub):
+                    nonlocal cb_iter
+                    z_full = _expand(z_sub)
+                    outs = problem.predict(z_full)
+                    full_y = np.asarray(outs[tgt.monitor_idx][1], dtype=np.float64)
+                    w_eff = tgt.weights
+                    if (tgt.voi is not None or tgt.mode is not None) and full_y.ndim == 4:
+                        v_sl = slice(None) if tgt.voi is None else int(tgt.voi)
+                        m_sl = slice(None) if tgt.mode is None else int(tgt.mode)
+                        sim_y = np.ascontiguousarray(full_y[:, v_sl, :, m_sl], dtype=np.float64)
+                        tgt_arr = _align_target_shape(tgt.target_data, sim_y, "TrajectoryTarget")
+                        if w_eff is not None:
+                            w_arr = np.asarray(w_eff, dtype=np.float64)
+                            if w_arr.ndim == 4 and w_arr.shape[1] == full_y.shape[1] and w_arr.shape[3] == full_y.shape[3]:
+                                w_eff = w_arr[:, v_sl, :, m_sl]
+                    else:
+                        sim_y = full_y
+                        tgt_arr = _align_target_shape(tgt.target_data, sim_y, "TrajectoryTarget")
+                    diff = sim_y - tgt_arr
+                    if w_eff is not None:
+                        w_b = _broadcast_weights(w_eff, tgt_arr, "TrajectoryTarget weights")
+                        diff = diff * np.sqrt(np.maximum(w_b, 0.0))
+                    scale = float(np.sqrt(float(tgt.weight) / max(1, diff.size)))
+                    r = (scale * diff).ravel()
+                    loss_val = float(np.sum(r * r))
+                    history_loss.append(loss_val)
+                    if callback is not None:
+                        callback(cb_iter, loss_val, z_full)
+                        cb_iter += 1
+                    return r
+
+                fd_step = self.diff_step if self.diff_step is not None else 1e-4
+                res = sp_optimize.least_squares(
+                    _res,
+                    init_z[active],
+                    diff_step=fd_step,
+                    max_nfev=maxit * (active.size + 1),
+                )
+
+            z_opt = _expand(np.asarray(res.x, dtype=np.float64))
+            ev = problem.evaluate(z_opt, compute_grad=False)
+            return FitResult(
+                params=problem.params_dict(z_opt),
+                theta=ev.theta,
+                z=z_opt,
+                loss=ev.loss,
+                data_loss=ev.data_loss,
+                prior_loss=ev.prior_loss,
+                success=bool(res.success),
+                n_iter=int(res.nfev),
+                message=str(res.message),
+                history_loss=history_loss,
+                history_grad_norm=history_gnorm,
+                outputs=ev.outputs,
+                elapsed_seconds=time.perf_counter() - t0,
+            )
+
+        frozen = set(getattr(problem, "frozen_indices", ()))
+        active = np.array([i for i in range(init_z.size) if i not in frozen], dtype=np.intp)
+        if active.size == 0:
+            ev0 = problem.evaluate(init_z, compute_grad=False)
+            history_loss.append(float(ev0.loss))
+            return FitResult(
+                params=problem.params_dict(init_z),
+                theta=ev0.theta,
+                z=init_z.copy(),
+                loss=ev0.loss,
+                data_loss=ev0.data_loss,
+                prior_loss=ev0.prior_loss,
+                success=True,
+                n_iter=0,
+                message="All parameters frozen",
+                history_loss=history_loss,
+                history_grad_norm=[0.0],
+                outputs=ev0.outputs,
+                elapsed_seconds=time.perf_counter() - t0,
+            )
+
+        def _expand_min(z_sub: np.ndarray) -> np.ndarray:
+            if active.size == init_z.size:
+                return np.ascontiguousarray(z_sub, dtype=np.float64)
+            full = init_z.copy()
+            full[active] = z_sub
+            return full
+
+        last_cb_loss = float("nan")
+
+        def _obj_and_grad(z_sub):
+            nonlocal last_cb_loss
+            z_vec = _expand_min(z_sub)
+            loss, grad = problem.loss_and_grad(z_vec)
+            last_cb_loss = float(loss)
+            history_loss.append(last_cb_loss)
+            grad_sub = np.ascontiguousarray(grad[active], dtype=np.float64)
+            history_gnorm.append(float(np.linalg.norm(grad_sub)))
+            return last_cb_loss, grad_sub
+
+        def _scipy_cb(xk):
+            nonlocal cb_iter
+            if callback is not None:
+                callback(cb_iter, last_cb_loss, _expand_min(xk))
+                cb_iter += 1
+
+        opts: Dict[str, Any] = {"maxiter": maxit}
+        if self.method in ("L-BFGS-B", "SLSQP", "TNC"):
+            opts["ftol"] = self.ftol
+        if self.method in ("L-BFGS-B", "BFGS", "CG", "Newton-CG", "TNC", "trust-ncg", "dogleg"):
+            opts["gtol"] = self.gtol
+
+        res = sp_optimize.minimize(
+            _obj_and_grad,
+            init_z[active],
+            method=self.method,
+            jac=True,
+            callback=_scipy_cb if callback is not None else None,
+            options=opts,
+        )
+        z_opt = _expand_min(np.asarray(res.x, dtype=np.float64))
+        ev = problem.evaluate(z_opt, compute_grad=False)
+        return FitResult(
+            params=problem.params_dict(z_opt),
+            theta=ev.theta,
+            z=z_opt,
+            loss=ev.loss,
+            data_loss=ev.data_loss,
+            prior_loss=ev.prior_loss,
+            success=bool(res.success),
+            n_iter=int(getattr(res, "nit", len(history_loss))),
+            message=str(res.message),
+            history_loss=history_loss,
+            history_grad_norm=history_gnorm,
+            outputs=ev.outputs,
+            elapsed_seconds=time.perf_counter() - t0,
+        )

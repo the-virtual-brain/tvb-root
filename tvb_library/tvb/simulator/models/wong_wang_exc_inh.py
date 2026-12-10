@@ -38,34 +38,41 @@ Second adds regional heterogeneity (excitation-inhibition balance) as described 
 .. moduleauthor:: Jan Fousek <jan.fousek@univ-amu.fr>
 """
 
+import functools
 import numpy
-from numba import guvectorize, float64
 from tvb.basic.neotraits.api import NArray, Final, List, Range
-from tvb.simulator.models.base import ModelNumbaDfun
+from tvb.simulator.models.base import Model, _numba_param_1d, _resolve_optional_numba
 
 
-@guvectorize([(float64[:],) * 22], "(n),(m)" + ",()" * 19 + "->(n)", nopython=True)
-def _numba_dfun(
-    S, c, ae, be, de, ge, te, wp, we, jn, ai, bi, di, gi, ti, wi, ji, g, l, io, ie, dx
-):
-    "Gufunc for reduced Wong-Wang model equations."
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_wong_wang_exc_inh():
+    """Return the lazily JIT-compiled Numba gufunc for ``ReducedWongWangExcInh``."""
+    from numba import guvectorize, float64
 
-    cc = g[0] * jn[0] * c[0]
+    @guvectorize([(float64[:],) * 22], "(n),(m)" + ",()" * 19 + "->(n)", nopython=True)
+    def _numba_dfun(
+        S, c, ae, be, de, ge, te, wp, we, jn, ai, bi, di, gi, ti, wi, ji, g, l, io, ie, dx
+    ):
+        "Gufunc for reduced Wong-Wang model equations."
 
-    jnSe = jn[0] * S[0]
+        cc = g[0] * jn[0] * c[0]
 
-    x = wp[0] * jnSe - ji[0] * S[1] + we[0] * io[0] + cc + ie[0]
-    x = ae[0] * x - be[0]
-    h = x / (1 - numpy.exp(-de[0] * x))
-    dx[0] = -(S[0] / te[0]) + (1.0 - S[0]) * h * ge[0]
+        jnSe = jn[0] * S[0]
 
-    x = jnSe - S[1] + wi[0] * io[0] + l[0] * cc
-    x = ai[0] * x - bi[0]
-    h = x / (1 - numpy.exp(-di[0] * x))
-    dx[1] = -(S[1] / ti[0]) + h * gi[0]
+        x = wp[0] * jnSe - ji[0] * S[1] + we[0] * io[0] + cc + ie[0]
+        x = ae[0] * x - be[0]
+        h = x / (1 - numpy.exp(-de[0] * x))
+        dx[0] = -(S[0] / te[0]) + (1.0 - S[0]) * h * ge[0]
+
+        x = jnSe - S[1] + wi[0] * io[0] + l[0] * cc
+        x = ai[0] * x - bi[0]
+        h = x / (1 - numpy.exp(-di[0] * x))
+        dx[1] = -(S[1] / ti[0]) + h * gi[0]
+
+    return _numba_dfun
 
 
-class ReducedWongWangExcInh(ModelNumbaDfun):
+class ReducedWongWangExcInh(Model):
     r"""
     .. [WW_2006] Kong-Fatt Wong and Xiao-Jing Wang,  *A Recurrent Network
                 Mechanism of Time Integration in Perceptual Decisions*.
@@ -410,76 +417,86 @@ class ReducedWongWangExcInh(ModelNumbaDfun):
                  \dot{S}_{ik} &= -\dfrac{S_{ik}}{\tau_i} + \gamma_iH(x_{ik}) \\
 
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_wong_wang_exc_inh)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T + local_coupling * x[0]
-        deriv = _numba_dfun(
+        deriv = nb_dfun(
             x_,
             c_,
-            self.a_e,
-            self.b_e,
-            self.d_e,
-            self.gamma_e,
-            self.tau_e,
-            self.w_p,
-            self.W_e,
-            self.J_N,
-            self.a_i,
-            self.b_i,
-            self.d_i,
-            self.gamma_i,
-            self.tau_i,
-            self.W_i,
-            self.J_i,
-            self.G,
-            self.lamda,
-            self.I_o,
-            self.I_ext,
+            _numba_param_1d(self.a_e),
+            _numba_param_1d(self.b_e),
+            _numba_param_1d(self.d_e),
+            _numba_param_1d(self.gamma_e),
+            _numba_param_1d(self.tau_e),
+            _numba_param_1d(self.w_p),
+            _numba_param_1d(self.W_e),
+            _numba_param_1d(self.J_N),
+            _numba_param_1d(self.a_i),
+            _numba_param_1d(self.b_i),
+            _numba_param_1d(self.d_i),
+            _numba_param_1d(self.gamma_i),
+            _numba_param_1d(self.tau_i),
+            _numba_param_1d(self.W_i),
+            _numba_param_1d(self.J_i),
+            _numba_param_1d(self.G),
+            _numba_param_1d(self.lamda),
+            _numba_param_1d(self.I_o),
+            _numba_param_1d(self.I_ext),
         )
         return deriv.T[..., numpy.newaxis]
 
 
-@guvectorize([(float64[:],) * 23], "(n),(m)" + ",()" * 20 + "->(n)", nopython=True)
-def _numba_dfun_bei(
-    S,
-    c,
-    mi,
-    ae,
-    be,
-    de,
-    ge,
-    te,
-    wp,
-    we,
-    jn,
-    ai,
-    bi,
-    di,
-    gi,
-    ti,
-    wi,
-    ji,
-    g,
-    l,
-    io,
-    ie,
-    dx,
-):
-    """Gufunc for transcriptional model presented in Deco et Al 2020, Dynamical consequences of regional heterogeneity in the
-    brain’s transcriptional landscape"""
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_deco_bei():
+    """Return the lazily JIT-compiled Numba gufunc for ``DecoBalancedExcInh``."""
+    from numba import guvectorize, float64
 
-    cc = g[0] * jn[0] * c[0]
+    @guvectorize([(float64[:],) * 23], "(n),(m)" + ",()" * 20 + "->(n)", nopython=True)
+    def _numba_dfun_bei(
+        S,
+        c,
+        mi,
+        ae,
+        be,
+        de,
+        ge,
+        te,
+        wp,
+        we,
+        jn,
+        ai,
+        bi,
+        di,
+        gi,
+        ti,
+        wi,
+        ji,
+        g,
+        l,
+        io,
+        ie,
+        dx,
+    ):
+        """Gufunc for transcriptional model presented in Deco et Al 2020, Dynamical consequences of regional heterogeneity in the
+        brain’s transcriptional landscape"""
 
-    jnSe = jn[0] * S[0]
+        cc = g[0] * jn[0] * c[0]
 
-    x = wp[0] * jnSe - ji[0] * S[1] + we[0] * io[0] + cc + ie[0]
-    x = (ae[0] * x - be[0]) * mi[0]
-    h = x / (1 - numpy.exp(-de[0] * x))
-    dx[0] = -(S[0] / te[0]) + (1.0 - S[0]) * h * ge[0]
+        jnSe = jn[0] * S[0]
 
-    x = jnSe - S[1] + wi[0] * io[0] + l[0] * cc
-    x = (ai[0] * x - bi[0]) * mi[0]
-    h = x / (1 - numpy.exp(-di[0] * x))
-    dx[1] = -(S[1] / ti[0]) + h * gi[0]
+        x = wp[0] * jnSe - ji[0] * S[1] + we[0] * io[0] + cc + ie[0]
+        x = (ae[0] * x - be[0]) * mi[0]
+        h = x / (1 - numpy.exp(-de[0] * x))
+        dx[0] = -(S[0] / te[0]) + (1.0 - S[0]) * h * ge[0]
+
+        x = jnSe - S[1] + wi[0] * io[0] + l[0] * cc
+        x = (ai[0] * x - bi[0]) * mi[0]
+        h = x / (1 - numpy.exp(-di[0] * x))
+        dx[1] = -(S[1] / ti[0]) + h * gi[0]
+
+    return _numba_dfun_bei
 
 
 class DecoBalancedExcInh(ReducedWongWangExcInh):
@@ -594,31 +611,34 @@ class DecoBalancedExcInh(ReducedWongWangExcInh):
         Dynamical consequences of regional heterogeneity in the brain’s
         transcriptional landscape
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_deco_bei)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T + local_coupling * x[0]
-        deriv = _numba_dfun_bei(
+        deriv = nb_dfun(
             x_,
             c_,
-            self.M_i,
-            self.a_e,
-            self.b_e,
-            self.d_e,
-            self.gamma_e,
-            self.tau_e,
-            self.w_p,
-            self.W_e,
-            self.J_N,
-            self.a_i,
-            self.b_i,
-            self.d_i,
-            self.gamma_i,
-            self.tau_i,
-            self.W_i,
-            self.J_i,
-            self.G,
-            self.lamda,
-            self.I_o,
-            self.I_ext,
+            _numba_param_1d(self.M_i),
+            _numba_param_1d(self.a_e),
+            _numba_param_1d(self.b_e),
+            _numba_param_1d(self.d_e),
+            _numba_param_1d(self.gamma_e),
+            _numba_param_1d(self.tau_e),
+            _numba_param_1d(self.w_p),
+            _numba_param_1d(self.W_e),
+            _numba_param_1d(self.J_N),
+            _numba_param_1d(self.a_i),
+            _numba_param_1d(self.b_i),
+            _numba_param_1d(self.d_i),
+            _numba_param_1d(self.gamma_i),
+            _numba_param_1d(self.tau_i),
+            _numba_param_1d(self.W_i),
+            _numba_param_1d(self.J_i),
+            _numba_param_1d(self.G),
+            _numba_param_1d(self.lamda),
+            _numba_param_1d(self.I_o),
+            _numba_param_1d(self.I_ext),
         )
         return deriv.T[..., numpy.newaxis]
         # Numpy version, for debugging purposes

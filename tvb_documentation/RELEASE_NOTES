@@ -1,5 +1,35 @@
 ======================================================================================================================================
  The Virtual Brain (TVB)
+ Version: unreleased (next)
+======================================================================================================================================
+
+    * Add C++17 / nanobind simulation backend (tvb.simulator.backend.cpp,
+      shipped in cp312-abi3 wheels with runtime SIMD dispatch) supporting all
+      30 neural mass models, regional and cortical-surface connectivity, native
+      C++ monitors and Balloon-Windkessel BOLD, multithreaded SIMD parameter
+      sweeps (notebook.sweep), SimulationHistoryH5 checkpoint continuation, and
+      direct single-call derivative evaluation (eval_model_dfun). Classic
+      Simulator now defaults to backend="auto" (using C++ when supported and
+      falling back to Python otherwise, with explicit backend="cpp" and
+      backend="python" options; float32 internal state, float64 classic_compat
+      monitor outputs; configurable via scientific_profile, coupling_schedule,
+      and rng_mode).
+    * Make numba/llvmlite an optional dependency (tvb-library[numba]): remove
+      ModelNumbaDfun and load Numba kernels lazily on demand with pure-NumPy
+      fallbacks when numba is not installed.
+    * Rename the multi-subnetwork simulator package, demo notebooks, and
+      tvb-framework web interface/services from hybrid to mosaic
+      (tvb.simulator.mosaic), add multi-rate (multi-dt) subnetwork stepping
+      support, and remove the experimental nb_hybrid prototype.
+    * Fix ZerlautAdaptationSecondOrder covariance derivative (dC_ei): the four
+      population-derivative terms in derivative[3] were swapped; now matches
+      Carlu et al. 2020 Eq. (17) / Zerlaut master_equation.py A3 (upstream PR
+      the-virtual-brain/tvb-root#800). Note: results computed with the
+      second-order model are not bit-reproducible across this fix.
+
+
+======================================================================================================================================
+ The Virtual Brain (TVB)
  Version: 2.9.0 - build 18160
  Release Date: 15 Apr 2024
  Description: Maintenance release.

@@ -27,7 +27,7 @@ Models based on Wong-Wang's work.
 
 from numba import guvectorize, float64
 from tvb.simulator.models.reduced_wong_wang_exc_io import ReducedWongWangExcIO
-from tvb.simulator.models.base import numpy, ModelNumbaDfun
+from tvb.simulator.models.base import numpy
 from tvb.basic.neotraits.api import NArray, Final, List, Range
 
 

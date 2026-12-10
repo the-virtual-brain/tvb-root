@@ -63,9 +63,9 @@ jobs:
           path: dist/
           retention-days: 10
 
-      - name: Release tvb-library
+      - name: Release tvb-library (sdist only; repaired platform wheels ship via wheels.yml)
         if: github.event.inputs.tvb_library == 'true'
-        run: python3 -m twine upload dist/tvb_library-*
+        run: python3 -m twine upload dist/tvb_library-*.tar.gz
         env:
           TWINE_USERNAME: ${{ secrets.PYPI_USER }}
           TWINE_PASSWORD: ${{ secrets.PYPI_PASS }}

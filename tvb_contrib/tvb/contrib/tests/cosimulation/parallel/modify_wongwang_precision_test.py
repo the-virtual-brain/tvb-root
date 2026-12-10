@@ -65,7 +65,8 @@ class TestModifyWongWang(BaseTestCase):
                         integrator=integrator,
                         monitors=(monitors,),
                         initial_conditions=init,
-                        simulation_length=simulation_length
+                        simulation_length=simulation_length,
+                        backend="python",
                         )
         sim.configure()
         result_all = sim.run()

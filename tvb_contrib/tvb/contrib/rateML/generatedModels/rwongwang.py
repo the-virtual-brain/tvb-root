@@ -1,10 +1,14 @@
-from tvb.simulator.models.base import Model, ModelNumbaDfun
+from tvb.simulator.models.base import Model
 import numpy
 from numpy import *
 from numba import guvectorize, float64
 from tvb.basic.neotraits.api import NArray, Final, List, Range
 
-class RwongwangT(ModelNumbaDfun):
+class RwongwangT(Model):
+
+    @property
+    def spatial_param_reshape(self):
+        return -1,
         
     a_E = NArray(
         label=":math:`a_E`",

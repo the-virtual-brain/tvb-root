@@ -30,13 +30,13 @@ EpileptorRestingState model: modeling resting-state in epilepsy.
 .. moduleauthor:: courtiol.julie@gmail.com
 """
 
+import functools
 import numpy
-from .base import ModelNumbaDfun
-from numba import guvectorize, float64
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
-class EpileptorRestingState(ModelNumbaDfun):
+class EpileptorRestingState(Model):
     r"""
         EpileptorRestingState is an extension of the phenomenological neural mass model of partial seizures 
         Epileptor [Jirsaetal_2014], tuned to express regionally specific physiological oscillations in addition
@@ -305,7 +305,7 @@ class EpileptorRestingState(ModelNumbaDfun):
         label=":math:`modification`",
         default=numpy.array([False]),
         doc="When modification is True, then use nonlinear influence on z. "
-             "The default value is False. Not supported by the hybrid codegen path.",
+             "The default value is False. Not supported by the C++ codegen path.",
     )
 
     coupling_terms = Final(
@@ -324,7 +324,7 @@ class EpileptorRestingState(ModelNumbaDfun):
         default={
             # NOTE: local_coupling terms present in the numpy/numba dfuns (Iext += local_coupling * y[0],
             # lc_1 = local_coupling * y[6]) are omitted from x1 and x_rs here. This is intentional:
-            # local_coupling is deprecated for the hybrid codegen path. The hybrid backend handles
+            # local_coupling is deprecated for the C++ codegen path. The mosaic/C++ backend handles
             # local coupling separately via projection weights.
             "x1": "tt * (y1 - z + Iext + Kvf * Coupling_Term_x1 + ((-a * x1**2 + b * x1) if x1 < 0.0 else (slope - x2 + 0.6 * (z - 4.0)**2)) * x1)",
             "y1": "tt * (c - d * x1**2 - y1)",
@@ -463,132 +463,142 @@ class EpileptorRestingState(ModelNumbaDfun):
         with respect to time.
         """
 
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptor_rs)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T
-        Iext = self.Iext + local_coupling * x[0, :, 0]
-        lc_1 = local_coupling * x[6, :, 0]
-        deriv = _numba_dfun(
+        Iext = _numba_param_1d(self.Iext) + numpy.asarray(local_coupling * x[0, :, 0]).reshape(-1)
+        lc_1 = numpy.asarray(local_coupling * x[6, :, 0]).reshape(-1)
+        deriv = nb_dfun(
             x_,
             c_,
-            self.x0,
+            _numba_param_1d(self.x0),
             Iext,
-            self.Iext2,
-            self.a,
-            self.b,
-            self.slope,
-            self.tt,
-            self.Kvf,
-            self.c,
-            self.d,
-            self.r,
-            self.Ks,
-            self.Kf,
-            self.aa,
-            self.bb,
-            self.tau,
-            self.tau_rs,
-            self.I_rs,
-            self.a_rs,
-            self.b_rs,
-            self.d_rs,
-            self.e_rs,
-            self.f_rs,
-            self.beta_rs,
-            self.alpha_rs,
-            self.gamma_rs,
-            self.K_rs,
+            _numba_param_1d(self.Iext2),
+            _numba_param_1d(self.a),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.slope),
+            _numba_param_1d(self.tt),
+            _numba_param_1d(self.Kvf),
+            _numba_param_1d(self.c),
+            _numba_param_1d(self.d),
+            _numba_param_1d(self.r),
+            _numba_param_1d(self.Ks),
+            _numba_param_1d(self.Kf),
+            _numba_param_1d(self.aa),
+            _numba_param_1d(self.bb),
+            _numba_param_1d(self.tau),
+            _numba_param_1d(self.tau_rs),
+            _numba_param_1d(self.I_rs),
+            _numba_param_1d(self.a_rs),
+            _numba_param_1d(self.b_rs),
+            _numba_param_1d(self.d_rs),
+            _numba_param_1d(self.e_rs),
+            _numba_param_1d(self.f_rs),
+            _numba_param_1d(self.beta_rs),
+            _numba_param_1d(self.alpha_rs),
+            _numba_param_1d(self.gamma_rs),
+            _numba_param_1d(self.K_rs),
             lc_1,
         )
         return deriv.T[..., numpy.newaxis]
 
 
-@guvectorize([(float64[:],) * 31], "(n),(m)" + ",()" * 28 + "->(n)", nopython=True)
-def _numba_dfun(
-    y,
-    c_pop,
-    x0,
-    Iext,
-    Iext2,
-    a,
-    b,
-    slope,
-    tt,
-    Kvf,
-    c,
-    d,
-    r,
-    Ks,
-    Kf,
-    aa,
-    bb,
-    tau,
-    tau_rs,
-    I_rs,
-    a_rs,
-    b_rs,
-    d_rs,
-    e_rs,
-    f_rs,
-    beta_rs,
-    alpha_rs,
-    gamma_rs,
-    K_rs,
-    lc_1,
-    ydot,
-):
-    "Gufunc for EpileptorRestingState model equations."
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_epileptor_rs():
+    """Return the lazily JIT-compiled Numba gufunc for ``EpileptorRestingState``."""
+    from numba import guvectorize, float64
 
-    # long-range coupling
-    c_pop1 = c_pop[0]
-    c_pop2 = c_pop[1]
-    c_pop3 = c_pop[2]
+    @guvectorize([(float64[:],) * 31], "(n),(m)" + ",()" * 28 + "->(n)", nopython=True)
+    def _numba_dfun(
+        y,
+        c_pop,
+        x0,
+        Iext,
+        Iext2,
+        a,
+        b,
+        slope,
+        tt,
+        Kvf,
+        c,
+        d,
+        r,
+        Ks,
+        Kf,
+        aa,
+        bb,
+        tau,
+        tau_rs,
+        I_rs,
+        a_rs,
+        b_rs,
+        d_rs,
+        e_rs,
+        f_rs,
+        beta_rs,
+        alpha_rs,
+        gamma_rs,
+        K_rs,
+        lc_1,
+        ydot,
+    ):
+        "Gufunc for EpileptorRestingState model equations."
 
-    # Epileptor equations
-    # population 1
-    if y[0] < 0.0:
-        ydot[0] = -a[0] * y[0] ** 2 + b[0] * y[0]
-    else:
-        ydot[0] = slope[0] - y[3] + 0.6 * (y[2] - 4.0) ** 2
-    ydot[0] = tt[0] * (y[1] - y[2] + Iext[0] + Kvf[0] * c_pop1 + ydot[0] * y[0])
-    ydot[1] = tt[0] * (c[0] - d[0] * y[0] ** 2 - y[1])
+        # long-range coupling
+        c_pop1 = c_pop[0]
+        c_pop2 = c_pop[1]
+        c_pop3 = c_pop[2]
 
-    # energy
-    if y[2] < 0.0:
-        ydot[2] = -0.1 * y[2] ** 7
-    else:
-        ydot[2] = 0.0
-    ydot[2] = tt[0] * (r[0] * (4 * (y[0] - x0[0]) + ydot[2] - y[2] + Ks[0] * c_pop1))
+        # Epileptor equations
+        # population 1
+        if y[0] < 0.0:
+            ydot[0] = -a[0] * y[0] ** 2 + b[0] * y[0]
+        else:
+            ydot[0] = slope[0] - y[3] + 0.6 * (y[2] - 4.0) ** 2
+        ydot[0] = tt[0] * (y[1] - y[2] + Iext[0] + Kvf[0] * c_pop1 + ydot[0] * y[0])
+        ydot[1] = tt[0] * (c[0] - d[0] * y[0] ** 2 - y[1])
 
-    # population 2
-    ydot[3] = tt[0] * (
-        -y[4]
-        + y[3]
-        - y[3] ** 3
-        + Iext2[0]
-        + bb[0] * y[5]
-        - 0.3 * (y[2] - 3.5)
-        + Kf[0] * c_pop2
-    )
-    if y[3] < -0.25:
-        ydot[4] = 0.0
-    else:
-        ydot[4] = aa[0] * (y[3] + 0.25)
-    ydot[4] = tt[0] * ((-y[4] + ydot[4]) / tau[0])
+        # energy
+        if y[2] < 0.0:
+            ydot[2] = -0.1 * y[2] ** 7
+        else:
+            ydot[2] = 0.0
+        ydot[2] = tt[0] * (r[0] * (4 * (y[0] - x0[0]) + ydot[2] - y[2] + Ks[0] * c_pop1))
 
-    # filter
-    ydot[5] = tt[0] * (-0.01 * (y[5] - 0.1 * y[0]))
-
-    # Generic 2D equations
-    ydot[6] = (
-        d_rs[0]
-        * tau_rs[0]
-        * (
-            alpha_rs[0] * y[7]
-            - f_rs[0] * y[6] ** 3
-            + e_rs[0] * y[6] ** 2
-            + gamma_rs[0] * I_rs[0]
-            + gamma_rs[0] * K_rs[0] * c_pop3
-            + lc_1[0]
+        # population 2
+        ydot[3] = tt[0] * (
+            -y[4]
+            + y[3]
+            - y[3] ** 3
+            + Iext2[0]
+            + bb[0] * y[5]
+            - 0.3 * (y[2] - 3.5)
+            + Kf[0] * c_pop2
         )
-    )
-    ydot[7] = d_rs[0] * (a_rs[0] + b_rs[0] * y[6] - beta_rs[0] * y[7]) / tau_rs[0]
+        if y[3] < -0.25:
+            ydot[4] = 0.0
+        else:
+            ydot[4] = aa[0] * (y[3] + 0.25)
+        ydot[4] = tt[0] * ((-y[4] + ydot[4]) / tau[0])
+
+        # filter
+        ydot[5] = tt[0] * (-0.01 * (y[5] - 0.1 * y[0]))
+
+        # Generic 2D equations
+        ydot[6] = (
+            d_rs[0]
+            * tau_rs[0]
+            * (
+                alpha_rs[0] * y[7]
+                - f_rs[0] * y[6] ** 3
+                + e_rs[0] * y[6] ** 2
+                + gamma_rs[0] * I_rs[0]
+                + gamma_rs[0] * K_rs[0] * c_pop3
+                + lc_1[0]
+            )
+        )
+        ydot[7] = d_rs[0] * (a_rs[0] + b_rs[0] * y[6] - beta_rs[0] * y[7]) / tau_rs[0]
+
+    return _numba_dfun

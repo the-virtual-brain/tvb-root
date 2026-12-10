@@ -23,9 +23,12 @@
 # https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 #
 #
+import pytest
 import numpy
 import numpy as np
 import scipy.sparse as ss
+
+pytest.importorskip("numba")
 
 from .backendtestbase import BaseTestSim
 from tvb.simulator.backend.nb_mpr import NbMPRBackend
@@ -62,6 +65,7 @@ class TestNbSim(BaseTestSim):
         G = 0.
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(),
             coupling=coupling.Linear(a=np.array([G])),
             connectivity=self._random_network(),
@@ -89,6 +93,7 @@ class TestNbSim(BaseTestSim):
         N=300
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(
                 eta=np.random.uniform(
                     models.MontbrioPazoRoxin.eta.domain.lo,
@@ -123,6 +128,7 @@ class TestNbSim(BaseTestSim):
         G = 0.
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(),
             coupling=coupling.Linear(a=np.array([G])),
             connectivity=self._random_network(),
@@ -140,6 +146,7 @@ class TestNbSim(BaseTestSim):
         ).configure()
 
         sim_det = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(),
             coupling=coupling.Linear(a=np.array([G])),
             connectivity=self._random_network(),
@@ -186,6 +193,7 @@ class TestNbSim(BaseTestSim):
         G = 0.8
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(),
             coupling=coupling.Linear(a=np.array([G])),
             connectivity=self._random_network(),
@@ -218,6 +226,7 @@ class TestNbSim(BaseTestSim):
         speed=2.
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(),
             coupling=coupling.Linear(a=np.array([G])),
             connectivity=self._random_network(speed=speed),
@@ -249,6 +258,7 @@ class TestNbSim(BaseTestSim):
         speed=2.
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(),
             coupling=coupling.Linear(a=np.array([G])),
             connectivity=self._random_network(speed=speed),
@@ -332,6 +342,7 @@ class TestNbSim(BaseTestSim):
         ic[:,1,:,:] = -2.
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(
                 eta   = np.r_[-5.0],
                 J     = np.r_[15.],
@@ -409,6 +420,7 @@ class TestNbSim(BaseTestSim):
         ic[:,1,:,:] = -2.
 
         sim = simulator.Simulator(
+            backend="python",
             model=models.MontbrioPazoRoxin(
                 eta   = np.r_[-5.0],
                 J     = np.r_[15.],

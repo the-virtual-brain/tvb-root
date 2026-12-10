@@ -13,7 +13,9 @@ pip install -e . --no-deps
 cd ..
 
 cd tvb_library
-pip install -e . --no-deps
+rem non-editable: the compiled nanobind extension ships in the install
+pip install . --no-deps
+if errorlevel 1 exit /b %errorlevel%
 cd ..
 
 cd tvb_contrib

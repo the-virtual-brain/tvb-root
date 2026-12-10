@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Cerebellar Mean-Field (CRBL MF) model for the TVB hybrid simulator.
+Cerebellar Mean-Field (CRBL MF) model for the TVB mosaic simulator.
 
 This model implements the cerebellar microcircuit mean-field dynamics from
 Lorenzi et al. (2023), with four neural populations:
@@ -45,10 +45,10 @@ noise : Ornstein-Uhlenbeck noise process
 import numpy
 from scipy.special import erfc as _erfc
 from tvb.basic.neotraits.api import NArray, Final, List, Range
-from tvb.simulator.models.base import ModelNumbaDfun
+from tvb.simulator.models.base import Model
 
 
-class CerebellarMF(ModelNumbaDfun):
+class CerebellarMF(Model):
     r"""
     Cerebellar microcircuit mean-field model.
 
@@ -537,16 +537,6 @@ class CerebellarMF(ModelNumbaDfun):
     coupling_terms = Final(
         label="Coupling terms",
         default=["mossy", "parallel"])
-
-    # nb-hybrid: use custom CerebellarMF Mako template — do NOT add state_variable_dfuns
-    _nb_hybrid_custom_template = "nb-cerebellar-dfun.py.mako"
-
-    @property
-    def _nb_hybrid_runtime_parameter_names(self):
-        """Parameters that the custom Numba dfun indexes per node."""
-        static = {"P_grc", "P_goc", "P_mli", "P_pc",
-                  "use_legacy_goc_e_e", "add_noise_mli_pc"}
-        return [name for name in self.parameter_names if name not in static]
 
     parameter_names = List(
         of=str,

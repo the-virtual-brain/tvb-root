@@ -5,7 +5,7 @@ Tests for UX improvement features (TDD — written before implementation).
 Three feature areas tested here:
 1.  constant_stim / pulse_stim / sinusoid_stim convenience factories
 2.  StimuliRegion.from_weights() class method
-3.  Simulator(backend="numba") parameter
+3.  Simulator(backend="cpp") parameter
 
 Each test class starts with a comment identifying the proposal it covers
 and will FAIL until the corresponding production code is implemented.
@@ -17,12 +17,19 @@ import numpy as np
 
 from tvb.datatypes import equations as eqs
 from tvb.datatypes.patterns import StimuliRegion
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
-from tvb.simulator.hybrid import NetworkSet, Subnetwork, Stim
-from tvb.simulator.hybrid.simulator import Simulator
+from tvb.simulator.mosaic import NetworkSet, Subnetwork, Stim
+from tvb.simulator.mosaic.simulator import Simulator
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.simulator.models.infinite_theta import MontbrioPazoRoxin
 from tvb.simulator.monitors import TemporalAverage
+
+
+def _has_cpp_backend():
+    try:
+        from tvb.simulator.backend.cpp import CppBackend  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 DT = 0.1
 
@@ -45,7 +52,7 @@ class TestConstantStimFactory(unittest.TestCase):
     """Tests for stimulus_utils.constant_stim()."""
 
     def _import(self):
-        from tvb.simulator.hybrid.stimulus_utils import constant_stim
+        from tvb.simulator.mosaic.stimulus_utils import constant_stim
         return constant_stim
 
     def test_returns_stim_object(self):
@@ -119,7 +126,7 @@ class TestPulseStimFactory(unittest.TestCase):
     """Tests for stimulus_utils.pulse_stim()."""
 
     def _import(self):
-        from tvb.simulator.hybrid.stimulus_utils import pulse_stim
+        from tvb.simulator.mosaic.stimulus_utils import pulse_stim
         return pulse_stim
 
     def test_returns_stim_object(self):
@@ -159,7 +166,7 @@ class TestSinusoidStimFactory(unittest.TestCase):
     """Tests for stimulus_utils.sinusoid_stim()."""
 
     def _import(self):
-        from tvb.simulator.hybrid.stimulus_utils import sinusoid_stim
+        from tvb.simulator.mosaic.stimulus_utils import sinusoid_stim
         return sinusoid_stim
 
     def test_returns_stim_object(self):
@@ -196,7 +203,7 @@ class TestSinusoidStimFactory(unittest.TestCase):
 
 
 # ======================================================================
-# Proposal 2: Simulator(backend="numba")
+# Proposal 2: Simulator(backend="cpp")
 # ======================================================================
 
 
@@ -209,17 +216,19 @@ class TestSimulatorBackend(unittest.TestCase):
         sim = Simulator(nets=ns, simulation_length=1.0)
         self.assertEqual(sim.backend, "python")
 
-    def test_backend_numba_accepted(self):
+    @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
+    def test_backend_cpp_accepted(self):
         sn = _make_subnet(n=4)
         ns = NetworkSet(subnets=[sn], projections=[])
-        sim = Simulator(nets=ns, simulation_length=1.0, backend="numba")
-        self.assertEqual(sim.backend, "numba")
+        sim = Simulator(nets=ns, simulation_length=1.0, backend="cpp")
+        self.assertEqual(sim.backend, "cpp")
 
     def test_backend_invalid_raises(self):
         sn = _make_subnet(n=4)
         ns = NetworkSet(subnets=[sn], projections=[])
-        with self.assertRaises((ValueError, AssertionError)):
-            Simulator(nets=ns, simulation_length=1.0, backend="julia")
+        for bad in ("julia", "numba"):
+            with self.assertRaises((ValueError, AssertionError)):
+                Simulator(nets=ns, simulation_length=1.0, backend=bad)
 
     def test_python_backend_runs_python_loop(self):
         """backend='python' should use NetworkSet.step internally."""
@@ -231,13 +240,14 @@ class TestSimulatorBackend(unittest.TestCase):
         # With no monitors, returns empty list
         self.assertEqual(result, [])
 
-    def test_numba_backend_produces_output(self):
-        """backend='numba' should delegate to NbHybridBackend."""
+    @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
+    def test_cpp_backend_produces_output(self):
+        """backend='cpp' should delegate to CppBackend."""
         sn = _make_subnet(n=4)
         ns = NetworkSet(subnets=[sn], projections=[])
         tavg = TemporalAverage(period=1.0)
         sim = Simulator(nets=ns, simulation_length=10.0, monitors=[tavg],
-                        backend="numba")
+                        backend="cpp")
         sim.configure()
         result = sim.run(random_state=42)
         # Should return list of (times, data) tuples
@@ -246,29 +256,30 @@ class TestSimulatorBackend(unittest.TestCase):
         self.assertEqual(len(t), 10)  # 10 steps / period=1.0
         self.assertEqual(y.shape[0], 10)
 
-    def test_numba_and_python_agree(self):
-        """Python and Numba backends produce numerically similar results."""
-        sn = _make_subnet(n=4)
+    @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
+    def test_cpp_and_python_agree(self):
+        """Python and C++ backends produce numerically similar results."""
         ns_py = NetworkSet(subnets=[_make_subnet(n=4)], projections=[])
-        ns_nb = NetworkSet(subnets=[_make_subnet(n=4)], projections=[])
+        ns_cpp = NetworkSet(subnets=[_make_subnet(n=4)], projections=[])
 
         tavg_py = TemporalAverage(period=1.0)
-        tavg_nb = TemporalAverage(period=1.0)
+        tavg_cpp = TemporalAverage(period=1.0)
 
         sim_py = Simulator(nets=ns_py, simulation_length=5.0,
                            monitors=[tavg_py], backend="python")
-        sim_nb = Simulator(nets=ns_nb, simulation_length=5.0,
-                           monitors=[tavg_nb], backend="numba")
+        sim_cpp = Simulator(nets=ns_cpp, simulation_length=5.0,
+                            monitors=[tavg_cpp], backend="cpp")
         sim_py.configure()
-        sim_nb.configure()
+        sim_cpp.configure()
 
         (_, y_py), = sim_py.run(random_state=42)
-        (_, y_nb), = sim_nb.run(random_state=42)
+        (_, y_cpp), = sim_cpp.run(random_state=42)
 
-        np.testing.assert_allclose(y_nb, y_py, rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(y_cpp, y_py, rtol=1e-3, atol=1e-4)
 
-    def test_numba_with_stimulus(self):
-        """backend='numba' should work with stimuli attached."""
+    @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
+    def test_cpp_with_stimulus(self):
+        """backend='cpp' should work with stimuli attached."""
         from tvb.datatypes.connectivity import Connectivity
         sn = _make_subnet(n=4)
         # Build a minimal stimulus
@@ -293,7 +304,7 @@ class TestSimulatorBackend(unittest.TestCase):
         ns = NetworkSet(subnets=[sn], projections=[])
         tavg = TemporalAverage(period=1.0)
         sim = Simulator(nets=ns, simulation_length=10.0,
-                        monitors=[tavg], backend="numba")
+                        monitors=[tavg], backend="cpp")
         sim.configure()
         result = sim.run(random_state=42)
         self.assertEqual(len(result), 1)

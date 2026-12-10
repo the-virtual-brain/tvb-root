@@ -92,7 +92,8 @@ def tvb_init(parameters, time_synchronize, initial_condition):
             coupling=coupling,
             integrator=integrator,
             monitors=monitors,
-            initial_conditions=initial_condition
+            initial_conditions=initial_condition,
+            backend="python",
         )
     else:
         # Initialise a Simulator -- Model, Connectivity, Integrator, and Monitors.

@@ -32,14 +32,14 @@ Saggio codimension 3 Epileptor model
 
 """
 
+import functools
 import numpy
 
-from .base import ModelNumbaDfun
-from numba import guvectorize, float64, int64
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
-class EpileptorCodim3(ModelNumbaDfun):
+class EpileptorCodim3(Model):
     r"""
     .. [Saggioetal_2017] Saggio ML, Spiegler A, Bernard C, Jirsa VK.
     *Fast–Slow Bursters in the Unfolding of a High Codimension Singularity
@@ -161,7 +161,7 @@ class EpileptorCodim3(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default=["b", "R", "c", "dstar", "Ks", "modification",
+        default=["b", "R", "c", "dstar", "Ks", "N", "modification",
                  "E0", "E1", "E2", "F0", "F1", "F2"],
     )
 
@@ -177,7 +177,13 @@ class EpileptorCodim3(ModelNumbaDfun):
             ("sqrt_disc", "(disc + 0j) ** 0.5"),
             ("q1", "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"),
             ("q2", "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"),
-            ("xs", "(q1 + q2).real"),
+            (
+                "xs",
+                "(q1 + q2).real if N == 1 else ("
+                "(-0.5 * (q1.real + q2.real) - 0.8660254037844386 * (q1.imag - q2.imag)) "
+                "if N == 2 else "
+                "(-0.5 * (q1.real + q2.real) + 0.8660254037844386 * (q1.imag - q2.imag)))",
+            ),
             ("dist", "math.sqrt((x - xs)**2 + y**2)"),
         ],
     )
@@ -338,113 +344,123 @@ class EpileptorCodim3(ModelNumbaDfun):
         And taking the branch which corresponds to the resting state.
         If :math:`x_s` is complex, we take the real part.
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptorcodim3)
+        if nb_dfun is None:
+            return self._numpy_dfun(state_variables, coupling, local_coupling)
         state_variables_ = state_variables.reshape(state_variables.shape[:-1]).T
         coupling_ = coupling.reshape(coupling.shape[:-1]).T
-        derivative = _numba_dfun(
+        derivative = nb_dfun(
             state_variables_,
             coupling_,
-            self.E[0],
-            self.E[1],
-            self.E[2],
-            self.F[0],
-            self.F[1],
-            self.F[2],
-            self.b,
-            self.R,
-            self.c,
-            self.dstar,
-            self.Ks,
-            self.modification,
-            self.N,
+            _numba_param_1d(self.E[0]),
+            _numba_param_1d(self.E[1]),
+            _numba_param_1d(self.E[2]),
+            _numba_param_1d(self.F[0]),
+            _numba_param_1d(self.F[1]),
+            _numba_param_1d(self.F[2]),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.R),
+            _numba_param_1d(self.c),
+            _numba_param_1d(self.dstar),
+            _numba_param_1d(self.Ks),
+            _numba_param_1d(self.modification),
+            _numba_param_1d(self.N),
         )
         return derivative.T[..., numpy.newaxis]
 
 
-@guvectorize(
-    [
-        (
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            int64[:],
-            int64[:],
-            float64[:],
-        )
-    ],
-    "(n),(m)" + ",()" * 13 + "->(n)",
-    nopython=True,
-)
-def _numba_dfun(
-    state_variables,
-    coupling,
-    E0,
-    E1,
-    E2,
-    F0,
-    F1,
-    F2,
-    b,
-    R,
-    c,
-    dstar,
-    Ks,
-    modification,
-    N,
-    derivative,
-):
-    """Gufunction for the Epileptor Codim 3 model"""
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_epileptorcodim3():
+    """Return the lazily JIT-compiled Numba gufunc for ``EpileptorCodim3``."""
+    from numba import guvectorize, float64, int64
 
-    x = state_variables[0]
-    y = state_variables[1]
-    z = state_variables[2]
-
-    # Computes the values of mu2,mu1 and nu given the great arc (E,F,R) and the value of the slow variable z
-    mu2 = R[0] * (E0[0] * numpy.cos(z) + F0[0] * numpy.sin(z))
-    mu1 = -R[0] * (E1[0] * numpy.cos(z) + F1[0] * numpy.sin(z))
-    nu = R[0] * (E2[0] * numpy.cos(z) + F2[0] * numpy.sin(z))
-
-    # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
-    if N[0] == 1:
-        xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-            1.0 / 3.0
-        ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-            1.0 / 3.0
-        )
-    elif N[0] == 2:
-        xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0)
-    elif N[0] == 3:
-        xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0)
-    xs = xs.real
-
-    derivative[0] = -y
-    derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b[0] * x + x**2)
-    derivative[2] = -c[0] * (
-        numpy.sqrt((x - xs) ** 2 + y**2)
-        - dstar[0]
-        + modification[0] * 0.1 * (z - 0.5) ** 7
-        + Ks[0] * coupling[0]
+    @guvectorize(
+        [
+            (
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                int64[:],
+                int64[:],
+                float64[:],
+            )
+        ],
+        "(n),(m)" + ",()" * 13 + "->(n)",
+        nopython=True,
     )
+    def _numba_dfun(
+        state_variables,
+        coupling,
+        E0,
+        E1,
+        E2,
+        F0,
+        F1,
+        F2,
+        b,
+        R,
+        c,
+        dstar,
+        Ks,
+        modification,
+        N,
+        derivative,
+    ):
+        """Gufunction for the Epileptor Codim 3 model"""
+
+        x = state_variables[0]
+        y = state_variables[1]
+        z = state_variables[2]
+
+        # Computes the values of mu2,mu1 and nu given the great arc (E,F,R) and the value of the slow variable z
+        mu2 = R[0] * (E0[0] * numpy.cos(z) + F0[0] * numpy.sin(z))
+        mu1 = -R[0] * (E1[0] * numpy.cos(z) + F1[0] * numpy.sin(z))
+        nu = R[0] * (E2[0] * numpy.cos(z) + F2[0] * numpy.sin(z))
+
+        # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
+        if N[0] == 1:
+            xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
+                1.0 / 3.0
+            ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
+                1.0 / 3.0
+            )
+        elif N[0] == 2:
+            xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0)
+        elif N[0] == 3:
+            xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0)
+        xs = xs.real
+
+        derivative[0] = -y
+        derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b[0] * x + x**2)
+        derivative[2] = -c[0] * (
+            numpy.sqrt((x - xs) ** 2 + y**2)
+            - dstar[0]
+            + modification[0] * 0.1 * (z - 0.5) ** 7
+            + Ks[0] * coupling[0]
+        )
+
+    return _numba_dfun
 
 
-class EpileptorCodim3SlowMod(ModelNumbaDfun):
+class EpileptorCodim3SlowMod(Model):
     r"""
     .. [Saggioetal_2017] Saggio ML, Spiegler A, Bernard C, Jirsa VK.
     *Fast–Slow Bursters in the Unfolding of a High Codimension Singularity
@@ -618,7 +634,7 @@ class EpileptorCodim3SlowMod(ModelNumbaDfun):
     parameter_names = List(
         of=str,
         label="List of parameters for this model",
-        default=["b", "R", "c", "cA", "cB", "dstar", "Ks", "modification",
+        default=["b", "R", "c", "cA", "cB", "dstar", "Ks", "N", "modification",
                  "G0", "G1", "G2", "H0", "H1", "H2",
                  "L0", "L1", "L2", "M0", "M1", "M2"],
     )
@@ -659,7 +675,13 @@ class EpileptorCodim3SlowMod(ModelNumbaDfun):
             ("sqrt_disc", "(disc + 0j) ** 0.5"),
             ("q1", "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"),
             ("q2", "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"),
-            ("xs", "(q1 + q2).real"),
+            (
+                "xs",
+                "(q1 + q2).real if N == 1 else ("
+                "(-0.5 * (q1.real + q2.real) - 0.8660254037844386 * (q1.imag - q2.imag)) "
+                "if N == 2 else "
+                "(-0.5 * (q1.real + q2.real) + 0.8660254037844386 * (q1.imag - q2.imag)))",
+            ),
             ("dist", "math.sqrt((x - xs)**2 + y**2)"),
         ],
     )
@@ -879,162 +901,172 @@ class EpileptorCodim3SlowMod(ModelNumbaDfun):
         If :math:`x_s` is complex, we take the real part.
 
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptorcodim3_slowmod)
+        if nb_dfun is None:
+            return self._numpy_dfun(state_variables, coupling, local_coupling)
         state_variables_ = state_variables.reshape(state_variables.shape[:-1]).T
         coupling_ = coupling.reshape(coupling.shape[:-1]).T
-        derivative = _numba_dfun_slowmod(
+        derivative = nb_dfun(
             state_variables_,
             coupling_,
-            self.G[0],
-            self.G[1],
-            self.G[2],
-            self.H[0],
-            self.H[1],
-            self.H[2],
-            self.L[0],
-            self.L[1],
-            self.L[2],
-            self.M[0],
-            self.M[1],
-            self.M[2],
-            self.b,
-            self.R,
-            self.c,
-            self.cA,
-            self.cB,
-            self.dstar,
-            self.Ks,
-            self.modification,
-            self.N,
+            _numba_param_1d(self.G[0]),
+            _numba_param_1d(self.G[1]),
+            _numba_param_1d(self.G[2]),
+            _numba_param_1d(self.H[0]),
+            _numba_param_1d(self.H[1]),
+            _numba_param_1d(self.H[2]),
+            _numba_param_1d(self.L[0]),
+            _numba_param_1d(self.L[1]),
+            _numba_param_1d(self.L[2]),
+            _numba_param_1d(self.M[0]),
+            _numba_param_1d(self.M[1]),
+            _numba_param_1d(self.M[2]),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.R),
+            _numba_param_1d(self.c),
+            _numba_param_1d(self.cA),
+            _numba_param_1d(self.cB),
+            _numba_param_1d(self.dstar),
+            _numba_param_1d(self.Ks),
+            _numba_param_1d(self.modification),
+            _numba_param_1d(self.N),
         )
         return derivative.T[..., numpy.newaxis]
 
 
-@guvectorize(
-    [
-        (
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            float64[:],
-            int64[:],
-            int64[:],
-            float64[:],
-        )
-    ],
-    "(n),(m)" + ",()" * 21 + "->(n)",
-    nopython=True,
-)
-def _numba_dfun_slowmod(
-    state_variables,
-    coupling,
-    G0,
-    G1,
-    G2,
-    H0,
-    H1,
-    H2,
-    L0,
-    L1,
-    L2,
-    M0,
-    M1,
-    M2,
-    b,
-    R,
-    c,
-    cA,
-    cB,
-    dstar,
-    Ks,
-    modification,
-    N,
-    derivative,
-):
-    """Gufunction for the Epileptor Codim 3 model with ultra-slow modulation of classes"""
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_epileptorcodim3_slowmod():
+    """Return the lazily JIT-compiled Numba gufunc for ``EpileptorCodim3SlowMod``."""
+    from numba import guvectorize, float64, int64
 
-    x = state_variables[0]
-    y = state_variables[1]
-    z = state_variables[2]
-    uA = state_variables[3]
-    uB = state_variables[4]
-
-    A = R[0] * (
-        numpy.array([G0[0], G1[0], G2[0]]) * numpy.cos(uA)
-        + numpy.array([H0[0], H1[0], H2[0]]) * numpy.sin(uA)
-    )
-    B = R[0] * (
-        numpy.array([L0[0], L1[0], L2[0]]) * numpy.cos(uB)
-        + numpy.array([M0[0], M1[0], M2[0]]) * numpy.sin(uB)
-    )
-
-    E = A / (numpy.linalg.norm(A))
-    # Numba does not support numpy.cross so we compute the cross-product using the standard formula.
-    C = numpy.array(
+    @guvectorize(
         [
-            A[1] * B[2] - A[2] * B[1],
-            A[2] * B[0] - A[0] * B[2],
-            A[0] * B[1] - A[1] * B[0],
-        ]
+            (
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                float64[:],
+                int64[:],
+                int64[:],
+                float64[:],
+            )
+        ],
+        "(n),(m)" + ",()" * 21 + "->(n)",
+        nopython=True,
     )
-    F = numpy.array(
-        [
-            C[1] * A[2] - C[2] * A[1],
-            C[2] * A[0] - C[0] * A[2],
-            C[0] * A[1] - C[1] * A[0],
-        ]
-    )
-    F = F / (numpy.linalg.norm(F))
+    def _numba_dfun_slowmod(
+        state_variables,
+        coupling,
+        G0,
+        G1,
+        G2,
+        H0,
+        H1,
+        H2,
+        L0,
+        L1,
+        L2,
+        M0,
+        M1,
+        M2,
+        b,
+        R,
+        c,
+        cA,
+        cB,
+        dstar,
+        Ks,
+        modification,
+        N,
+        derivative,
+    ):
+        """Gufunction for the Epileptor Codim 3 model with ultra-slow modulation of classes"""
 
-    # Computes the values of mu2,mu1 and nu given the great arc (E,F,R) and the value of the slow variable z
-    mu2 = R[0] * (E[0] * numpy.cos(z) + F[0] * numpy.sin(z))
-    mu1 = -R[0] * (E[1] * numpy.cos(z) + F[1] * numpy.sin(z))
-    nu = R[0] * (E[2] * numpy.cos(z) + F[2] * numpy.sin(z))
+        x = state_variables[0]
+        y = state_variables[1]
+        z = state_variables[2]
+        uA = state_variables[3]
+        uB = state_variables[4]
 
-    # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
-    if N[0] == 1:
-        xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-            1.0 / 3.0
-        ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-            1.0 / 3.0
+        A = R[0] * (
+            numpy.array([G0[0], G1[0], G2[0]]) * numpy.cos(uA)
+            + numpy.array([H0[0], H1[0], H2[0]]) * numpy.sin(uA)
         )
-    elif N[0] == 2:
-        xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0)
-    elif N[0] == 3:
-        xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-            mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-        ) ** (1.0 / 3.0)
-    xs = xs.real
+        B = R[0] * (
+            numpy.array([L0[0], L1[0], L2[0]]) * numpy.cos(uB)
+            + numpy.array([M0[0], M1[0], M2[0]]) * numpy.sin(uB)
+        )
 
-    derivative[0] = -y
-    derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b[0] * x + x**2)
-    derivative[2] = -c[0] * (
-        numpy.sqrt((x - xs) ** 2 + y**2)
-        - dstar[0]
-        + modification[0] * 0.1 * (z - 0.5) ** 7
-        + Ks[0] * coupling[0]
-    )
-    derivative[3] = cA[0]
-    derivative[4] = cB[0]
+        E = A / (numpy.linalg.norm(A))
+        # Numba does not support numpy.cross so we compute the cross-product using the standard formula.
+        C = numpy.array(
+            [
+                A[1] * B[2] - A[2] * B[1],
+                A[2] * B[0] - A[0] * B[2],
+                A[0] * B[1] - A[1] * B[0],
+            ]
+        )
+        F = numpy.array(
+            [
+                C[1] * A[2] - C[2] * A[1],
+                C[2] * A[0] - C[0] * A[2],
+                C[0] * A[1] - C[1] * A[0],
+            ]
+        )
+        F = F / (numpy.linalg.norm(F))
+
+        # Computes the values of mu2,mu1 and nu given the great arc (E,F,R) and the value of the slow variable z
+        mu2 = R[0] * (E[0] * numpy.cos(z) + F[0] * numpy.sin(z))
+        mu1 = -R[0] * (E[1] * numpy.cos(z) + F[1] * numpy.sin(z))
+        nu = R[0] * (E[2] * numpy.cos(z) + F[2] * numpy.sin(z))
+
+        # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
+        if N[0] == 1:
+            xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
+                1.0 / 3.0
+            ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
+                1.0 / 3.0
+            )
+        elif N[0] == 2:
+            xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0)
+        elif N[0] == 3:
+            xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
+                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
+            ) ** (1.0 / 3.0)
+        xs = xs.real
+
+        derivative[0] = -y
+        derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b[0] * x + x**2)
+        derivative[2] = -c[0] * (
+            numpy.sqrt((x - xs) ** 2 + y**2)
+            - dstar[0]
+            + modification[0] * 0.1 * (z - 0.5) ** 7
+            + Ks[0] * coupling[0]
+        )
+        derivative[3] = cA[0]
+        derivative[4] = cB[0]
+
+    return _numba_dfun_slowmod

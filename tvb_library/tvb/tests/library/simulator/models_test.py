@@ -464,7 +464,7 @@ class TestModels(BaseTestCase):
         )
         # ... and the generated V-drift string must mention the term.
         assert "J*r*(E-V)" in m1.state_variable_dfuns["V"], (
-            "state_variable_dfuns['V'] (numba/hybrid codegen source) is "
+            "state_variable_dfuns['V'] (numba/mosaic codegen source) is "
             "missing the local self-excitation term J*r*(E-V)"
         )
 

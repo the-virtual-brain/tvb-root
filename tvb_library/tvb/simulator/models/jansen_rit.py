@@ -29,14 +29,14 @@ Jansen-Rit and derivative models.
 
 """
 
+import functools
 import math
 import numpy
-from .base import ModelNumbaDfun, Model
-from numba import guvectorize, float64
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
-class JansenRit(ModelNumbaDfun):
+class JansenRit(Model):
     r"""
     The Jansen and Rit is a biologically inspired mathematical framework
     originally conceived to simulate the spontaneous electrical activity of
@@ -334,51 +334,61 @@ class JansenRit(ModelNumbaDfun):
             w = 0.005 [s]
 
         """
-        src = local_coupling * (y[1] - y[2])[:, 0]
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_jansen_rit)
+        if nb_dfun is None:
+            return self._numpy_dfun(y, c, local_coupling)
+        src = numpy.asarray(local_coupling * (y[1] - y[2])[:, 0]).reshape(-1)
         y_ = y.reshape(y.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T
-        deriv = _numba_dfun_jr(
+        deriv = nb_dfun(
             y_,
             c_,
             src,
-            self.nu_max,
-            self.r,
-            self.v0,
-            self.a,
-            self.a_1,
-            self.a_2,
-            self.a_3,
-            self.a_4,
-            self.A,
-            self.b,
-            self.B,
-            self.J,
-            self.mu,
+            _numba_param_1d(self.nu_max),
+            _numba_param_1d(self.r),
+            _numba_param_1d(self.v0),
+            _numba_param_1d(self.a),
+            _numba_param_1d(self.a_1),
+            _numba_param_1d(self.a_2),
+            _numba_param_1d(self.a_3),
+            _numba_param_1d(self.a_4),
+            _numba_param_1d(self.A),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.B),
+            _numba_param_1d(self.J),
+            _numba_param_1d(self.mu),
         )
         return deriv.T[..., numpy.newaxis]
 
 
-@guvectorize([(float64[:],) * 17], "(n),(m)" + ",()" * 14 + "->(n)", nopython=True)
-def _numba_dfun_jr(y, c, src, nu_max, r, v0, a, a_1, a_2, a_3, a_4, A, b, B, J, mu, dx):
-    sigm_y1_y2 = 2.0 * nu_max[0] / (1.0 + math.exp(r[0] * (v0[0] - (y[1] - y[2]))))
-    sigm_y0_1 = (
-        2.0 * nu_max[0] / (1.0 + math.exp(r[0] * (v0[0] - (a_1[0] * J[0] * y[0]))))
-    )
-    sigm_y0_3 = (
-        2.0 * nu_max[0] / (1.0 + math.exp(r[0] * (v0[0] - (a_3[0] * J[0] * y[0]))))
-    )
-    dx[0] = y[3]
-    dx[1] = y[4]
-    dx[2] = y[5]
-    dx[3] = A[0] * a[0] * sigm_y1_y2 - 2.0 * a[0] * y[3] - a[0] ** 2 * y[0]
-    dx[4] = (
-        A[0] * a[0] * (mu[0] + a_2[0] * J[0] * sigm_y0_1 + c[0] + src[0])
-        - 2.0 * a[0] * y[4]
-        - a[0] ** 2 * y[1]
-    )
-    dx[5] = (
-        B[0] * b[0] * (a_4[0] * J[0] * sigm_y0_3) - 2.0 * b[0] * y[5] - b[0] ** 2 * y[2]
-    )
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_jansen_rit():
+    """Return the lazily JIT-compiled Numba gufunc for ``JansenRit``."""
+    from numba import guvectorize, float64
+
+    @guvectorize([(float64[:],) * 17], "(n),(m)" + ",()" * 14 + "->(n)", nopython=True)
+    def _numba_dfun_jr(y, c, src, nu_max, r, v0, a, a_1, a_2, a_3, a_4, A, b, B, J, mu, dx):
+        sigm_y1_y2 = 2.0 * nu_max[0] / (1.0 + math.exp(r[0] * (v0[0] - (y[1] - y[2]))))
+        sigm_y0_1 = (
+            2.0 * nu_max[0] / (1.0 + math.exp(r[0] * (v0[0] - (a_1[0] * J[0] * y[0]))))
+        )
+        sigm_y0_3 = (
+            2.0 * nu_max[0] / (1.0 + math.exp(r[0] * (v0[0] - (a_3[0] * J[0] * y[0]))))
+        )
+        dx[0] = y[3]
+        dx[1] = y[4]
+        dx[2] = y[5]
+        dx[3] = A[0] * a[0] * sigm_y1_y2 - 2.0 * a[0] * y[3] - a[0] ** 2 * y[0]
+        dx[4] = (
+            A[0] * a[0] * (mu[0] + a_2[0] * J[0] * sigm_y0_1 + c[0] + src[0])
+            - 2.0 * a[0] * y[4]
+            - a[0] ** 2 * y[1]
+        )
+        dx[5] = (
+            B[0] * b[0] * (a_4[0] * J[0] * sigm_y0_3) - 2.0 * b[0] * y[5] - b[0] ** 2 * y[2]
+        )
+
+    return _numba_dfun_jr
 
 
 class ZetterbergJansen(Model):

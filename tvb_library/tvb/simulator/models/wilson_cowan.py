@@ -27,30 +27,37 @@
 """
 Wilson-Cowan equations based model definition.
 """
+import functools
 import numpy
-from .base import ModelNumbaDfun
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, Final, List, Range
-from numba import guvectorize, float64
 
 
-@guvectorize([(float64[:],) * 27], '(n),(m),(o)' + ',()'*23 + '->(n)', nopython=True)
-def _numba_dfun(y, c, lc, c_ee, c_ei, c_ie, c_ii, tau_e, tau_i, a_e, b_e, c_e, theta_e, a_i, b_i, theta_i, c_i,
-                r_e, r_i, k_e, k_i, P, Q, alpha_e, alpha_i, shift_sigmoid, ydot):
-    x_e = alpha_e[0] * (c_ee[0] * y[0] - c_ei[0] * y[1] + P[0]  - theta_e[0] +  c[0] + lc[0] + lc[1])
-    x_i = alpha_i[0] * (c_ie[0] * y[0] - c_ii[0] * y[1] + Q[0]  - theta_i[0] + lc[0] + lc[1])
-    if shift_sigmoid:
-        s_e = c_e[0] * (1.0 / (1.0 + numpy.exp(-a_e[0] * (x_e - b_e[0]))) - 1.0
-                        / (1.0 + numpy.exp(-a_e[0] * -b_e[0])))
-        s_i = c_i[0] * (1.0 / (1.0 + numpy.exp(-a_i[0] * (x_i - b_i[0]))) - 1.0
-                        / (1.0 + numpy.exp(-a_i[0] * -b_i[0])))
-    else:
-        s_e = c_e[0] / (1.0 + numpy.exp(-a_e[0] * (x_e - b_e[0])))
-        s_i = c_i[0] / (1.0 + numpy.exp(-a_i[0] * (x_i - b_i[0])))
-    ydot[0] = (-y[0] + (k_e[0] - r_e[0] * y[0]) * s_e) / tau_e[0]
-    ydot[1] = (-y[1] + (k_i[0] - r_i[0] * y[1]) * s_i) / tau_i[0]
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_wilson_cowan():
+    """Return the lazily JIT-compiled Numba gufunc for ``WilsonCowan``."""
+    from numba import guvectorize, float64
+
+    @guvectorize([(float64[:],) * 27], '(n),(m),(o)' + ',()'*23 + '->(n)', nopython=True)
+    def _numba_dfun(y, c, lc, c_ee, c_ei, c_ie, c_ii, tau_e, tau_i, a_e, b_e, c_e, theta_e, a_i, b_i, theta_i, c_i,
+                    r_e, r_i, k_e, k_i, P, Q, alpha_e, alpha_i, shift_sigmoid, ydot):
+        x_e = alpha_e[0] * (c_ee[0] * y[0] - c_ei[0] * y[1] + P[0]  - theta_e[0] +  c[0] + lc[0] + lc[1])
+        x_i = alpha_i[0] * (c_ie[0] * y[0] - c_ii[0] * y[1] + Q[0]  - theta_i[0] + lc[0] + lc[1])
+        if shift_sigmoid:
+            s_e = c_e[0] * (1.0 / (1.0 + numpy.exp(-a_e[0] * (x_e - b_e[0]))) - 1.0
+                            / (1.0 + numpy.exp(-a_e[0] * -b_e[0])))
+            s_i = c_i[0] * (1.0 / (1.0 + numpy.exp(-a_i[0] * (x_i - b_i[0]))) - 1.0
+                            / (1.0 + numpy.exp(-a_i[0] * -b_i[0])))
+        else:
+            s_e = c_e[0] / (1.0 + numpy.exp(-a_e[0] * (x_e - b_e[0])))
+            s_i = c_i[0] / (1.0 + numpy.exp(-a_i[0] * (x_i - b_i[0])))
+        ydot[0] = (-y[0] + (k_e[0] - r_e[0] * y[0]) * s_e) / tau_e[0]
+        ydot[1] = (-y[1] + (k_i[0] - r_i[0] * y[1]) * s_i) / tau_i[0]
+
+    return _numba_dfun
 
 
-class WilsonCowan(ModelNumbaDfun):
+class WilsonCowan(Model):
     r"""
     **References**:
 
@@ -367,11 +374,18 @@ class WilsonCowan(ModelNumbaDfun):
         default=[
             ('x_e', 'alpha_e * (c_ee * E - c_ei * I + P - theta_e + Coupling_Term_E)'),
             ('x_i', 'alpha_i * (c_ie * E - c_ii * I + Q - theta_i)'),
-            # NOTE: s_e and s_i encode only the shift_sigmoid=True branch.
-            # The shift_sigmoid=False case is not supported by the hybrid codegen path
-            # (see nb_hybrid.py guard on WilsonCowan.shift_sigmoid).
-            ('s_e', 'c_e * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_e*(x_e - b_e))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_e * b_e)))'),
-            ('s_i', 'c_i * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_i*(x_i - b_i))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_i * b_i)))'),
+            (
+                's_e',
+                'c_e * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_e*(x_e - b_e))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_e * b_e))) '
+                'if shift_sigmoid > nb.float32(0.5) else '
+                'c_e / (nb.float32(1.0)+exp(-a_e*(x_e - b_e)))',
+            ),
+            (
+                's_i',
+                'c_i * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_i*(x_i - b_i))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_i * b_i))) '
+                'if shift_sigmoid > nb.float32(0.5) else '
+                'c_i / (nb.float32(1.0)+exp(-a_i*(x_i - b_i)))',
+            ),
         ]
     )
 
@@ -453,12 +467,39 @@ class WilsonCowan(ModelNumbaDfun):
             \phi(x) &= \frac{c}{1-exp(-a (x-b))}
 
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_wilson_cowan)
+        if nb_dfun is None:
+            return self._numpy_dfun(state_variables, coupling, local_coupling)
         x_ = state_variables.reshape(state_variables.shape[:-1]).T
         c_ = coupling.reshape(coupling.shape[:-1]).T
         local_coupling = numpy.array([local_coupling * state_variables[0, :], local_coupling * state_variables[1, :]])
         local_coupling_ = local_coupling.reshape(local_coupling.shape[:-1]).T
-        deriv = _numba_dfun(x_, c_, local_coupling_,
-                            self.c_ee, self.c_ei, self.c_ie, self.c_ii, self.tau_e, self.tau_i, self.a_e, self.b_e,
-                            self.c_e, self.theta_e, self.a_i, self.b_i, self.theta_i, self.c_i, self.r_e, self.r_i,
-                            self.k_e, self.k_i, self.P, self.Q, self.alpha_e, self.alpha_i, self.shift_sigmoid)
+        deriv = nb_dfun(
+            x_,
+            c_,
+            local_coupling_,
+            _numba_param_1d(self.c_ee),
+            _numba_param_1d(self.c_ei),
+            _numba_param_1d(self.c_ie),
+            _numba_param_1d(self.c_ii),
+            _numba_param_1d(self.tau_e),
+            _numba_param_1d(self.tau_i),
+            _numba_param_1d(self.a_e),
+            _numba_param_1d(self.b_e),
+            _numba_param_1d(self.c_e),
+            _numba_param_1d(self.theta_e),
+            _numba_param_1d(self.a_i),
+            _numba_param_1d(self.b_i),
+            _numba_param_1d(self.theta_i),
+            _numba_param_1d(self.c_i),
+            _numba_param_1d(self.r_e),
+            _numba_param_1d(self.r_i),
+            _numba_param_1d(self.k_e),
+            _numba_param_1d(self.k_i),
+            _numba_param_1d(self.P),
+            _numba_param_1d(self.Q),
+            _numba_param_1d(self.alpha_e),
+            _numba_param_1d(self.alpha_i),
+            _numba_param_1d(self.shift_sigmoid),
+        )
         return deriv.T[..., numpy.newaxis]

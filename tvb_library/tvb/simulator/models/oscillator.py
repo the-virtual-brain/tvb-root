@@ -29,14 +29,14 @@ Oscillator models.
 
 """
 
-from .base import Model, ModelNumbaDfun
+import functools
+from .base import Model, _numba_param_1d, _resolve_optional_numba
 import numpy
-from numba import guvectorize, float64
 from tvb.basic.neotraits.api import NArray, Final, List, Range
 from tvb.simulator.backend.ref import RefBase
 
 
-class Generic2dOscillator(ModelNumbaDfun):
+class Generic2dOscillator(Model):
     r"""
     The Generic2dOscillator model is a generic dynamic system with two state
     variables. The dynamic equations of this model are composed of two ordinary
@@ -408,49 +408,59 @@ class Generic2dOscillator(ModelNumbaDfun):
         long-range connectivity and stimulation.
 
         """
-        lc_0 = local_coupling * vw[0, :, 0]
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_g2d)
+        if nb_dfun is None:
+            return self._numpy_dfun(vw, c, local_coupling)
+        lc_0 = numpy.asarray(local_coupling * vw[0, :, 0]).reshape(-1)
         vw_ = vw.reshape(vw.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T
-        deriv = _numba_dfun_g2d(
+        deriv = nb_dfun(
             vw_,
             c_,
-            self.tau,
-            self.I,
-            self.a,
-            self.b,
-            self.c,
-            self.d,
-            self.e,
-            self.f,
-            self.g,
-            self.beta,
-            self.alpha,
-            self.gamma,
+            _numba_param_1d(self.tau),
+            _numba_param_1d(self.I),
+            _numba_param_1d(self.a),
+            _numba_param_1d(self.b),
+            _numba_param_1d(self.c),
+            _numba_param_1d(self.d),
+            _numba_param_1d(self.e),
+            _numba_param_1d(self.f),
+            _numba_param_1d(self.g),
+            _numba_param_1d(self.beta),
+            _numba_param_1d(self.alpha),
+            _numba_param_1d(self.gamma),
             lc_0,
         )
         return deriv.T[..., numpy.newaxis]
 
 
-@guvectorize([(float64[:],) * 16], "(n),(m)" + ",()" * 13 + "->(n)", nopython=True)
-def _numba_dfun_g2d(vw, c_0, tau, I, a, b, c, d, e, f, g, beta, alpha, gamma, lc_0, dx):
-    "Gufunc for Generic2dOscillator model equations."
-    V = vw[0]
-    V2 = V * V
-    W = vw[1]
-    dx[0] = (
-        d[0]
-        * tau[0]
-        * (
-            alpha[0] * W
-            - f[0] * V2 * V
-            + e[0] * V2
-            + g[0] * V
-            + gamma[0] * I[0]
-            + gamma[0] * c_0[0]
-            + lc_0[0]
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_g2d():
+    """Return the lazily JIT-compiled Numba gufunc for ``Generic2dOscillator``."""
+    from numba import guvectorize, float64
+
+    @guvectorize([(float64[:],) * 16], "(n),(m)" + ",()" * 13 + "->(n)", nopython=True)
+    def _numba_dfun_g2d(vw, c_0, tau, I, a, b, c, d, e, f, g, beta, alpha, gamma, lc_0, dx):
+        "Gufunc for Generic2dOscillator model equations."
+        V = vw[0]
+        V2 = V * V
+        W = vw[1]
+        dx[0] = (
+            d[0]
+            * tau[0]
+            * (
+                alpha[0] * W
+                - f[0] * V2 * V
+                + e[0] * V2
+                + g[0] * V
+                + gamma[0] * I[0]
+                + gamma[0] * c_0[0]
+                + lc_0[0]
+            )
         )
-    )
-    dx[1] = d[0] * (a[0] + b[0] * V + c[0] * V2 - beta[0] * W) / tau[0]
+        dx[1] = d[0] * (a[0] + b[0] * V + c[0] * V2 - beta[0] * W) / tau[0]
+
+    return _numba_dfun_g2d
 
 
 class Kuramoto(Model):
@@ -502,7 +512,7 @@ class Kuramoto(Model):
     state_variable_dfuns = Final(
         label="Drift functions for numba codegen",
         default={
-            # local_coupling is deprecated for hybrid; the linear substitute is intentional for the codegen path.
+            # local_coupling is deprecated for C++ codegen; the linear substitute is intentional for the codegen path.
             "theta": "omega + Coupling_Term",
         },
     )
@@ -565,17 +575,16 @@ class Kuramoto(Model):
 
         I = coupling[0, :] + local_range_coupling
 
-        if not hasattr(self, "derivative"):
-            self.derivative = numpy.empty((1,) + theta.shape)
+        derivative = numpy.empty((1,) + theta.shape)
 
         # phase update
-        self.derivative[0] = self.omega + I
+        derivative[0] = self.omega + I
 
         # all this pi makeh me have great hungary, can has sum NaN?
-        return self.derivative
+        return derivative
 
 
-class SupHopf(ModelNumbaDfun):
+class SupHopf(Model):
     r"""
     The supHopf model describes the normal form of a supercritical Hopf bifurcation in Cartesian coordinates.
     This normal form has a supercritical bifurcation at a=0 with a the bifurcation parameter in the model. So 
@@ -702,22 +711,32 @@ class SupHopf(ModelNumbaDfun):
 
         where a is the local bifurcation parameter and omega the angular frequency.
         """
+        nb_dfun = _resolve_optional_numba(get_numba_dfun_suphopf)
+        if nb_dfun is None:
+            return self._numpy_dfun(x, c, local_coupling)
         x_ = x.reshape(x.shape[:-1]).T
         c_ = c.reshape(c.shape[:-1]).T
-        lc_0 = local_coupling * x[0, :, 0]
-        deriv = _numba_dfun_supHopf(x_, c_, self.a, self.omega, lc_0)
+        lc_0 = numpy.asarray(local_coupling * x[0, :, 0]).reshape(-1)
+        deriv = nb_dfun(x_, c_, _numba_param_1d(self.a), _numba_param_1d(self.omega), lc_0)
 
         return deriv.T[..., numpy.newaxis]
 
 
-@guvectorize([(float64[:],) * 6], "(n),(m)" + ",()" * 3 + "->(n)", nopython=True)
-def _numba_dfun_supHopf(y, c, a, omega, lc_0, ydot):
-    "Gufunc for supHopf model equations."
+@functools.lru_cache(maxsize=1)
+def get_numba_dfun_suphopf():
+    """Return the lazily JIT-compiled Numba gufunc for ``SupHopf``."""
+    from numba import guvectorize, float64
 
-    # long-range coupling
-    c_0 = c[0]
-    c_1 = c[1]
+    @guvectorize([(float64[:],) * 6], "(n),(m)" + ",()" * 3 + "->(n)", nopython=True)
+    def _numba_dfun_supHopf(y, c, a, omega, lc_0, ydot):
+        "Gufunc for supHopf model equations."
 
-    # supHopf equations
-    ydot[0] = (a[0] - y[0] ** 2 - y[1] ** 2) * y[0] - omega[0] * y[1] + c_0 + lc_0[0]
-    ydot[1] = (a[0] - y[0] ** 2 - y[1] ** 2) * y[1] + omega[0] * y[0] + c_1
+        # long-range coupling
+        c_0 = c[0]
+        c_1 = c[1]
+
+        # supHopf equations
+        ydot[0] = (a[0] - y[0] ** 2 - y[1] ** 2) * y[0] - omega[0] * y[1] + c_0 + lc_0[0]
+        ydot[1] = (a[0] - y[0] ** 2 - y[1] ** 2) * y[1] + omega[0] * y[0] + c_1
+
+    return _numba_dfun_supHopf

@@ -1,0 +1,59 @@
+<!-- ====================================================== -->
+<!-- Display Mosaic Simulator page with 3 areas             -->
+<!-- ====================================================== -->
+<div id="main" class="columnized colscheme-3-1st-narrow">
+
+    <link rel="stylesheet" type="text/css"
+          href="{{ deploy_context | safe }}/static/style/section_mosaic.css?{{ currentVersionJS }}"/>
+
+    <script type="text/javascript" src="{{ deploy_context | safe }}/static/js/mosaic_simulator.js?{{ currentVersionJS }}"></script>
+    <script type="text/javascript" src="{{ deploy_context | safe }}/static/js/mosaic_subnetworks.js?{{ currentVersionJS }}"></script>
+    <!--! We need projectTree.js for the Results TAB. -->
+    <script type="text/javascript" src="{{ deploy_context | safe }}/static/js/projectTree.js?{{ currentVersionJS }}"></script>
+    <script type="text/javascript" src="{{ deploy_context | safe }}/static/js/filters.js?{{ currentVersionJS }}"></script>
+
+    <!--! Select from Mosaic Simulator History -->
+    <section id="section-view-history" class="view-history view-column col-1">
+        {% include 'burst/mosaic_burst_history.html' %}
+    </section>
+
+    <!--! Configure Mosaic Simulation -->
+    <section id="section-simulator-main" class="edit-simulator view-column col-2 is-created">
+        <h4><span id="title-simulation"><mark>Configure</mark> Mosaic simulation</span></h4>
+
+        <div id="div-mosaic-simulator-parameters">
+            <div class="adaptersDiv" id="mosaic-simulator-forms">
+                {% include 'mosaic_simulator_fragment.html' %}
+            </div>
+        </div>
+    </section>
+
+    <!--! Configure the current Mosaic Simulator step, or visualize results when it configures nothing -->
+    <section id="section" class="view-column col-3">
+        <h4>
+            <mark id="mosaic-context-action">Visualize</mark>
+            <span id="title-visualizers">Mosaic simulation</span></h4>
+        <input id="hiddenProjectId" type="hidden" value="{{ selectedProject.id }}"/>
+
+        <!--! Filled by mosaic_simulator.js with the configuration declared by the current wizard step -->
+        <div id="mosaic-context-column" class="mosaic-context-column" style="display: none;"></div>
+
+        <div id="mosaic-results-view">
+            <ul id="section-ul" class="view-switcher tabswitcher">
+                <li class="active">
+                    <a href="#" id="tab-burst-tree" onclick="displayMosaicResultsTree();">Results</a>
+                </li>
+            </ul>
+
+            <div class="specialviewer visible-2-2" id="div-burst-tree" style="display: none;">
+                <div id="treeOverlay"></div>
+            </div>
+        </div>
+    </section>
+</div>
+
+<script type="text/javascript">
+    $(document).ready(function () {
+        restoreMosaicWizard('{{ last_form_url }}');
+    });
+</script>
