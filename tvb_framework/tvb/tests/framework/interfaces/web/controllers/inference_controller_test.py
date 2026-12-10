@@ -331,6 +331,28 @@ class TestInferenceController(BaseTransactionalControllerTest):
             assert dao.count_datatypes(self.test_project.id, PosteriorCalibrationReportIndex) == 2
             assert dao.count_datatypes(self.test_project.id, PosteriorResultIndex) == 2
 
+            # Cache-buster query param & compare-toggle sync regressions
+            hist_cached = self.controller.get_history_fragment(_="1700000000")
+            assert len(hist_cached["results"]) >= 2
+
+            # Self-compare suppression when selecting the compared result
+            assert json.loads(self.controller.select_result(res2_gid, compare_result_gid=res1_gid))["status"] == "ok"
+            assert self.controller.context.compare_result_gid == res1_gid
+            assert json.loads(self.controller.select_result(res1_gid))["status"] == "ok"
+            assert self.controller.context.compare_result_gid is None
+            assert self.controller.context.get_step_config(4)["compare_result"] == ""
+
+            # Explicit clearing via render_pairplot(compare_result_gid="") syncs both context & Step 4
+            assert json.loads(self.controller.select_result(res2_gid, compare_result_gid=res1_gid))["status"] == "ok"
+            cleared_ctx = self.controller.render_pairplot(result_gid=res2_gid, compare_result_gid="")
+            assert json.loads(cleared_ctx["payload_json"])["has_compare"] is False
+            assert self.controller.context.compare_result_gid is None
+            assert self.controller.context.get_step_config(4)["compare_result"] == ""
+
+            # Reset accepts cache-buster _ param
+            reset_ctx = self.controller.reset_configuration(_="1700000001")
+            assert reset_ctx["current_step"] == 1
+
     def test_project_switch_cleans_inference_context(self):
         other_project = TestFactory.create_project(self.test_user, "InferenceController_Other_Project")
 

@@ -83,7 +83,13 @@ class MosaicSimulatorService(object):
                                             "Please select another one.")
         try:
             with h5.h5_file_for_index(connectivity_index) as conn_h5:
-                return [str(label) for label in conn_h5.get_region_labels()]
+                labels = []
+                for label in conn_h5.get_region_labels():
+                    if isinstance(label, (bytes, bytearray)):
+                        labels.append(label.rstrip(b'\x00').decode('utf-8', errors='replace'))
+                    else:
+                        labels.append(str(label))
+                return labels
         except FileStorageException as excep:
             self.logger.exception(excep)
             raise MosaicSubnetworkException("The data of the selected Connectivity could not be read. "

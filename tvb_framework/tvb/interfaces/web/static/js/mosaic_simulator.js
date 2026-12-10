@@ -213,6 +213,7 @@ function _renderMosaicStack(stepUrls) {
 
 let _mosaicHistoryPollTimer = null;
 let _mosaicHistoryPollRemaining = 0;
+let _mosaicPendingBurstId = null;
 
 function _escapeHtml(text) {
     const div = document.createElement("div");
@@ -225,8 +226,14 @@ function _scheduleMosaicHistoryPoll() {
         clearTimeout(_mosaicHistoryPollTimer);
         _mosaicHistoryPollTimer = null;
     }
+    const pendingElem = _mosaicPendingBurstId
+        ? document.getElementById("mosaic_burst_id_" + _mosaicPendingBurstId)
+        : null;
+    if (pendingElem !== null && !pendingElem.classList.contains("burst-started")) {
+        _mosaicPendingBurstId = null;
+    }
     const runningItems = document.querySelectorAll("#mosaic-burst-history li.burst-started");
-    if (runningItems.length === 0) {
+    if (runningItems.length === 0 && _mosaicPendingBurstId === null) {
         _mosaicHistoryPollRemaining = 0;
         return;
     }
@@ -235,13 +242,17 @@ function _scheduleMosaicHistoryPoll() {
     }
     _mosaicHistoryPollRemaining -= 1;
     if (_mosaicHistoryPollRemaining <= 0) {
+        _mosaicPendingBurstId = null;
         return;
     }
+    const delayMs = (_mosaicPendingBurstId !== null && pendingElem === null) ? 750 : 2000;
     _mosaicHistoryPollTimer = setTimeout(function () {
         _mosaicHistoryPollTimer = null;
         loadMosaicBurstHistory();
-        displayMosaicResultsTree();
-    }, 2000);
+        if (pendingElem !== null || _mosaicPendingBurstId === null) {
+            displayMosaicResultsTree();
+        }
+    }, delayMs);
 }
 
 /**
@@ -301,6 +312,9 @@ function launchMosaicSimulation(currentForm, launchUrl) {
                 displayMessage(_escapeHtml(result.error), "errorMessage");
                 return;
             }
+            _mosaicPendingBurstId = (result && result.id !== undefined && result.id !== null)
+                ? String(result.id)
+                : null;
             _mosaicHistoryPollRemaining = 60;
             loadMosaicBurstHistory();
             displayMosaicResultsTree();

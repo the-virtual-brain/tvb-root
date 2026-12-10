@@ -167,7 +167,7 @@ class InferenceController(BurstBaseController):
 
     @expose_fragment("burst/inference_history")
     @context_selected
-    def get_history_fragment(self):
+    def get_history_fragment(self, **_data):
         return self._build_history_context()
 
     @expose_fragment("burst/inference_step_fragment")
@@ -221,7 +221,7 @@ class InferenceController(BurstBaseController):
 
     @expose_fragment("burst/inference_step_fragment")
     @context_selected
-    def reset_configuration(self):
+    def reset_configuration(self, **_data):
         self.context.reset()
         return self._build_step_context(step_index=1)
 
