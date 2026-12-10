@@ -376,3 +376,110 @@ def test_multirate_pipeline_fs_persistence_tuple_traces_and_nan_fill():
         assert np.all(bank_fill.valid_mask)
         # mean_ibi columns are filled with -12.5
         np.testing.assert_allclose(bank_fill.features[:, 2:], -12.5, rtol=1e-4, atol=1e-4)
+
+
+def test_tier2_batched_cpp_pipeline_transform_parity():
+    """Verify Tier 2c batched C++ FeaturePipeline.transform across shapes, tuples, callables, and threads."""
+    if not _has_cpp_infer():
+        pytest.skip("C++ extension unavailable")
+
+    rng = np.random.default_rng(808)
+
+    # 1. Shape parity across 1D/2D/3D(bf=True/False)/4D/5D and float32 vs float64
+    fp_basic = FeaturePipeline(["mean", "std", "fc_tril", "welch_psd"], fs=250.0, welch_nperseg=16, welch_noverlap=8)
+    for arr, bf in [
+        (rng.normal(size=(64,)), None),
+        (rng.normal(size=(64, 3)), None),
+        (rng.normal(size=(3, 64, 4)), True),
+        (rng.normal(size=(64, 2, 3)), False),
+        (rng.normal(size=(64, 2, 3, 1)), None),
+        (rng.normal(size=(4, 64, 2, 3, 1)).astype(np.float32), None),
+    ]:
+        out_py = fp_basic.transform(arr, backend="numpy", batch_first=bf)
+        out_c1 = fp_basic.transform(arr, backend="cpp", n_threads=1, batch_first=bf)
+        out_c4 = fp_basic.transform(arr, backend="cpp", n_threads=4, batch_first=bf)
+        assert out_c1.dtype == np.float32
+        np.testing.assert_allclose(out_c1, out_py, rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(out_c1, out_c4)
+
+    # 2. 3D (t_ms, data) tuple (default batch_first=False) and per-row list of tuples
+    t_3d = np.arange(64, dtype=np.float64) * 4.0
+    d_3d = rng.normal(size=(64, 2, 3))
+    out_t_py = fp_basic.transform((t_3d, d_3d), backend="numpy")
+    out_t_c = fp_basic.transform((t_3d, d_3d), backend="cpp", n_threads=2)
+    np.testing.assert_allclose(out_t_c, out_t_py, rtol=1e-5, atol=1e-5)
+
+    pair_list = [(t_3d + 10.0 * k, rng.normal(size=(64, 1, 3, 1))) for k in range(3)]
+    fp_win = FeaturePipeline(
+        ["mean", "auc_trapz", "temporal_moments", "band_coherence"],
+        fs=250.0,
+        burn_in_ms=20.0,
+        windows_ms=[(20.0, 140.0), (140.0, 250.0)],
+        feature_params={"lo": 5.0, "hi": 80.0, "has_band": True},
+        welch_nperseg=16,
+        welch_noverlap=8,
+        spatial_reduction="roi_subset",
+        roi_indices=[0, 2],
+    )
+    np.testing.assert_allclose(
+        fp_win.transform(pair_list, backend="cpp", n_threads=2),
+        fp_win.transform(pair_list, backend="numpy"),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # 3. Multi-monitor Mapping + interleaved custom Python callables + callable-only monitor + nan_fill_value
+    def _custom_ptp(ts):
+        return np.ptp(ts, axis=-1)
+
+    fp_mixed = FeaturePipeline(
+        {
+            "Raw": ["mean", _custom_ptp, "mean_ibi"],
+            "Aux": [_custom_ptp],
+            "Bold": ["psd_raw", "fc_sc_corr"],
+        },
+        voi_indices={"Raw": [0], "Bold": [0]},
+        fs={"Raw": 200.0, "Aux": 200.0, "Bold": 50.0},
+        peak_threshold=100.0,
+        welch_nperseg=16,
+        welch_noverlap=8,
+        sc_tril=np.array([0.2, 0.5, 0.8]),
+        nan_fill_value=-99.0,
+    )
+    n_b = 4
+    raw_b = np.zeros((n_b, 48, 2, 3, 1), dtype=np.float32)
+    raw_b[:] = rng.normal(scale=0.5, size=raw_b.shape).astype(np.float32)
+    aux_b = rng.normal(scale=0.5, size=(n_b, 48, 1, 2, 1)).astype(np.float64)
+    bold_b = rng.normal(scale=0.5, size=(n_b, 48, 1, 3, 1)).astype(np.float32)
+    # Row 1: NaN in unselected VOI 1 of Raw should still be finite overall; Row 2: NaN in callable-only Aux blocks fill
+    raw_b[1, 3, 1, 0, 0] = np.nan
+    aux_b[2, 5, 0, 1, 0] = np.nan
+
+    res_py = fp_mixed.transform({"Raw": raw_b, "Aux": aux_b, "Bold": bold_b}, backend="numpy")
+    names_py = list(fp_mixed.last_feature_names)
+    res_c = fp_mixed.transform({"Raw": raw_b, "Aux": aux_b, "Bold": bold_b}, backend="cpp", n_threads=3)
+    names_c = list(fp_mixed.last_feature_names)
+    assert names_c == names_py
+    np.testing.assert_allclose(res_c[0], res_py[0], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(res_c[1], res_py[1], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(res_c[3], res_py[3], rtol=1e-4, atol=1e-4)
+    # Row 2 had NaN in Aux (callable-only entry), so Raw mean_ibi must remain NaN (not filled with -99)
+    assert not np.all(np.isfinite(res_c[2]))
+
+    # 4. STFT 3D reshaping parity + empty batch + argument validation errors
+    fp_stft = FeaturePipeline(["stft_tokens"], fs=250.0, stft_win_samples=16, stft_hop_samples=8, stft_f_max_hz=60.0)
+    x_st = rng.normal(size=(3, 40, 1, 2, 1)).astype(np.float32)
+    st_py = fp_stft.transform(x_st, backend="numpy")
+    tok_py = fp_stft.last_token_shape
+    st_c = fp_stft.transform(x_st, backend="cpp", n_threads=2)
+    assert st_c.ndim == 3 and st_c.shape == st_py.shape
+    assert fp_stft.last_token_shape == tok_py
+    np.testing.assert_allclose(st_c, st_py, rtol=1e-5, atol=1e-5)
+
+    assert fp_basic.transform(np.empty((0, 64, 1, 3, 1)), backend="cpp").shape == (0, 0)
+    with pytest.raises(ValueError, match="Conflicting"):
+        fp_basic.transform(x_st, backend="cpp", use_cpp=False)
+    with pytest.raises(ValueError, match="Unsupported backend"):
+        fp_basic.transform(x_st, backend="invalid")
+    with pytest.raises(ValueError, match="n_threads"):
+        fp_basic.transform(x_st, backend="cpp", n_threads=-1)

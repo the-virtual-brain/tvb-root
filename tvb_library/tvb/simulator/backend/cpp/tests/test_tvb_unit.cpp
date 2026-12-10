@@ -1472,6 +1472,448 @@ TEST(resolve_feature_layout_and_registry_invariants) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 9. Batched FeaturePipeline extraction kernel (`extract_pipeline_batch`)
+// ---------------------------------------------------------------------------
+TEST(extract_pipeline_batch_parallel_and_nan_fill) {
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const double inf_d = std::numeric_limits<double>::infinity();
+
+  // Helper to manually transpose row `sim_i` from (n_sims, n_time, n_voi, n_space, n_modes)
+  // with VOI selection into (V_eff, n_space, n_modes, n_time) double for reference check.
+  auto manual_slice_row = [](const auto *buf, int64_t sim_i, int n_time,
+                             int n_voi, int n_space, int n_modes,
+                             const std::vector<int32_t> &vois) {
+    const int V_eff = vois.empty() ? n_voi : static_cast<int>(vois.size());
+    const size_t sm = static_cast<size_t>(n_space) * static_cast<size_t>(n_modes);
+    const size_t vsm = static_cast<size_t>(n_voi) * sm;
+    const size_t row_stride = static_cast<size_t>(n_time) * vsm;
+    std::vector<double> out(static_cast<size_t>(V_eff) * sm *
+                                static_cast<size_t>(n_time),
+                            0.0);
+    for (int vi = 0; vi < V_eff; ++vi) {
+      const int src_v = vois.empty() ? vi : vois[static_cast<size_t>(vi)];
+      for (size_t s = 0; s < sm; ++s) {
+        for (int t = 0; t < n_time; ++t) {
+          const size_t src_idx = static_cast<size_t>(sim_i) * row_stride +
+                                 static_cast<size_t>(t) * vsm +
+                                 static_cast<size_t>(src_v) * sm + s;
+          const size_t dst_idx =
+              (static_cast<size_t>(vi) * sm + s) * static_cast<size_t>(n_time) +
+              static_cast<size_t>(t);
+          out[dst_idx] = static_cast<double>(buf[src_idx]);
+        }
+      }
+    }
+    return out;
+  };
+
+  // 1) Multi-entry heterogeneous monitors (double + float), explicit VOI
+  //    subset/reorder/duplicate, windows_ms + burn_in_ms, RoiSubset, multi-
+  //    component, pair, Welch PSD, psd_raw, and unwindowed stft_tokens,
+  //    checking bit-for-bit n_threads=1 vs n_threads=4 and reference parity.
+  {
+    const int64_t n_sims = 6;
+    const int t0 = 160, v0 = 3, s0 = 4, m0 = 2;
+    std::vector<double> buf0(
+        static_cast<size_t>(n_sims) * t0 * v0 * s0 * m0, 0.0);
+    for (int64_t i = 0; i < n_sims; ++i) {
+      for (int t = 0; t < t0; ++t) {
+        for (int v = 0; v < v0; ++v) {
+          for (int s = 0; s < s0; ++s) {
+            for (int m = 0; m < m0; ++m) {
+              const size_t idx =
+                  (((static_cast<size_t>(i) * t0 + t) * v0 + v) * s0 + s) *
+                      m0 +
+                  m;
+              const double phase = 0.09 * static_cast<double>(t) +
+                                   0.4 * static_cast<double>(i + 1) +
+                                   0.3 * static_cast<double>(s) +
+                                   0.2 * static_cast<double>(v) +
+                                   0.15 * static_cast<double>(m);
+              buf0[idx] = std::sin(phase) + 0.35 * std::cos(2.3 * phase);
+            }
+          }
+        }
+      }
+    }
+    // Contaminate unselected VOI 1 on row 2 with NaN; must NOT taint row 2!
+    {
+      const size_t idx_unsel =
+          (((static_cast<size_t>(2) * t0 + 17) * v0 + 1) * s0 + 2) * m0 + 1;
+      buf0[idx_unsel] = nan_d;
+    }
+
+    const int t1 = 128, v1 = 2, s1 = 2, m1 = 1;
+    std::vector<float> buf1(
+        static_cast<size_t>(n_sims) * t1 * v1 * s1 * m1, 0.0f);
+    for (size_t idx = 0; idx < buf1.size(); ++idx) {
+      buf1[idx] = static_cast<float>(
+          std::sin(0.11 * static_cast<double>(idx)) +
+          0.25 * std::cos(0.05 * static_cast<double>(idx)));
+    }
+
+    tvb::PipelineBatchEntry e0;
+    e0.data_f64 = buf0.data();
+    e0.n_sims = n_sims;
+    e0.n_time = t0;
+    e0.n_voi = v0;
+    e0.n_space = s0;
+    e0.n_modes = m0;
+    e0.voi_indices = {2, 0};
+    e0.feature_names = {"mean",          "temporal_moments", "fc_tril",
+                        "band_coherence", "welch_psd",        "psd_raw"};
+    e0.params.fs = 200.0;
+    e0.params.burn_in_ms = 50.0;
+    e0.params.windows_ms = {{50.0, 450.0}, {400.0, 800.0}};
+    e0.params.spatial_reduction = tvb::SpatialReduction::RoiSubset;
+    e0.params.roi_indices = {3, 1, 0};
+    e0.params.welch_nperseg = 32;
+    e0.params.welch_noverlap = 16;
+    e0.params.has_band = true;
+    e0.params.lo = 5.0;
+    e0.params.hi = 40.0;
+
+    tvb::PipelineBatchEntry e1;
+    e1.data_f32 = buf1.data();
+    e1.n_sims = n_sims;
+    e1.n_time = t1;
+    e1.n_voi = v1;
+    e1.n_space = s1;
+    e1.n_modes = m1;
+    e1.voi_indices = {1, 0, 1};  // duplicate + reorder -> V_eff = 3
+    e1.feature_names = {"stft_tokens"};
+    e1.params.fs = 250.0;
+    e1.params.stft_win_samples = 32;
+    e1.params.stft_hop_samples = 16;
+    e1.params.stft_f_max_hz = 60.0;
+
+    const std::vector<tvb::PipelineBatchEntry> entries = {e0, e1};
+    const auto res1 = tvb::extract_pipeline_batch(entries, n_sims, false, 0.0f, 1);
+    const auto res4 = tvb::extract_pipeline_batch(entries, n_sims, false, 0.0f, 4);
+
+    CHECK(res1.n_sims == n_sims);
+    CHECK(res1.feature_dim > 0);
+    CHECK(res1.entry_offsets.size() == 2u);
+    CHECK(res1.entry_dims.size() == 2u);
+    CHECK(res1.entry_feature_widths.size() == 2u);
+    CHECK(res1.entry_offsets[0] == 0);
+    CHECK(res1.entry_offsets[1] == res1.entry_dims[0]);
+    CHECK(res1.entry_dims[0] + res1.entry_dims[1] == res1.feature_dim);
+    CHECK(res1.feature_names.size() == static_cast<size_t>(res1.feature_dim));
+    CHECK(res1.sim_finite == std::vector<uint8_t>(static_cast<size_t>(n_sims), 1u));
+    CHECK(res1.has_stft_token_shape);
+    CHECK(res1.stft_token_shape.first == 7);  // (128 - 32)/16 + 1
+    CHECK(res1.stft_token_shape.second > 0);
+    CHECK(static_cast<int64_t>(res1.stft_token_shape.first) *
+              static_cast<int64_t>(res1.stft_token_shape.second) ==
+          res1.entry_dims[1]);
+
+    // Bit-for-bit equality between n_threads = 1 and n_threads = 4.
+    CHECK(res4.n_sims == res1.n_sims);
+    CHECK(res4.feature_dim == res1.feature_dim);
+    CHECK(res4.sim_finite == res1.sim_finite);
+    CHECK(res4.entry_offsets == res1.entry_offsets);
+    CHECK(res4.entry_dims == res1.entry_dims);
+    CHECK(res4.entry_feature_widths == res1.entry_feature_widths);
+    CHECK(res4.feature_names == res1.feature_names);
+    CHECK(res4.stft_token_shape == res1.stft_token_shape);
+    CHECK(res4.has_stft_token_shape == res1.has_stft_token_shape);
+    CHECK(res4.features.size() == res1.features.size());
+    for (size_t k = 0; k < res1.features.size(); ++k) {
+      CHECK(float_bit_equal(res1.features[k], res4.features[k]));
+    }
+
+    // Direct row-by-row parity vs compute_batch_features_nd<double>.
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const auto ref0_in =
+          manual_slice_row(buf0.data(), i, t0, v0, s0, m0, e0.voi_indices);
+      const auto ref0 = tvb::compute_batch_features_nd<double>(
+          ref0_in.data(), 2, s0, m0, t0, e0.feature_names, e0.params, nullptr);
+      int64_t col = res1.entry_offsets[0];
+      for (size_t fi = 0; fi < ref0.size(); ++fi) {
+        CHECK(static_cast<int64_t>(ref0[fi].data.size()) ==
+              res1.entry_feature_widths[0][fi]);
+        for (size_t k = 0; k < ref0[fi].data.size(); ++k) {
+          const float got =
+              res1.features[static_cast<size_t>(i) *
+                                static_cast<size_t>(res1.feature_dim) +
+                            static_cast<size_t>(col++)];
+          const float want = static_cast<float>(ref0[fi].data[k]);
+          CHECK(float_bit_equal(got, want));
+        }
+      }
+      CHECK(col == res1.entry_offsets[0] + res1.entry_dims[0]);
+
+      const auto ref1_in =
+          manual_slice_row(buf1.data(), i, t1, v1, s1, m1, e1.voi_indices);
+      const auto ref1 = tvb::compute_batch_features_nd<double>(
+          ref1_in.data(), 3, s1, m1, t1, e1.feature_names, e1.params, nullptr);
+      CHECK(ref1.size() == 1u);
+      CHECK(static_cast<int64_t>(ref1[0].data.size()) == res1.entry_dims[1]);
+      for (size_t k = 0; k < ref1[0].data.size(); ++k) {
+        const float got =
+            res1.features[static_cast<size_t>(i) *
+                              static_cast<size_t>(res1.feature_dim) +
+                          static_cast<size_t>(res1.entry_offsets[1] + k)];
+        const float want = static_cast<float>(ref1[0].data[k]);
+        CHECK(float_bit_equal(got, want));
+      }
+    }
+
+    // Windowed stft_tokens must NOT report unwindowed stft_token_shape.
+    auto e1_win = e1;
+    e1_win.params.windows_ms = {{0.0, 256.0}, {128.0, 512.0}};
+    const auto res_win = tvb::extract_pipeline_batch({e1_win}, n_sims, false, 0.0f, 2);
+    CHECK(!res_win.has_stft_token_shape);
+    CHECK((res_win.stft_token_shape == std::pair<int, int>{0, 0}));
+  }
+
+  // 2) check_only_finiteness + nan_fill_value semantics:
+  //    NaN in entry B forces sim_finite[i] = 0, preventing nan_fill_value on
+  //    entry A's NaN features (e.g., mean_ibi) for row i while finite rows fill.
+  {
+    const int64_t n_sims = 4;
+    const int tA = 32, vA = 1, sA = 2, mA = 1;
+    std::vector<double> bufA(
+        static_cast<size_t>(n_sims) * tA * vA * sA * mA, 0.0);
+    // Row 0: flat 0.0 -> mean=0, mean_ibi=NaN (no peaks)
+    // Row 1: flat 1.0 -> mean=1, mean_ibi=NaN (entry B will poison row 1)
+    for (int t = 0; t < tA; ++t) {
+      for (int s = 0; s < sA; ++s) {
+        bufA[(static_cast<size_t>(1) * tA + t) * sA + s] = 1.0;
+      }
+    }
+    // Row 2: +Inf at sample 3 -> entry A itself non-finite
+    bufA[(static_cast<size_t>(2) * tA + 3) * sA + 0] = inf_d;
+    // Row 3: flat 2.0 -> mean=2, mean_ibi=NaN (entry B has NaN only in unselected VOI 1)
+    for (int t = 0; t < tA; ++t) {
+      for (int s = 0; s < sA; ++s) {
+        bufA[(static_cast<size_t>(3) * tA + t) * sA + s] = 2.0;
+      }
+    }
+
+    const int tB = 16, vB = 2, sB = 2, mB = 1;
+    std::vector<float> bufB(
+        static_cast<size_t>(n_sims) * tB * vB * sB * mB, 0.5f);
+    // Row 1: NaN in selected VOI 0
+    bufB[((static_cast<size_t>(1) * tB + 4) * vB + 0) * sB + 1] = nan_f;
+    // Row 3: NaN only in unselected VOI 1 -> row 3 remains sim_finite=1
+    bufB[((static_cast<size_t>(3) * tB + 4) * vB + 1) * sB + 0] = nan_f;
+
+    tvb::PipelineBatchEntry eA;
+    eA.data_f64 = bufA.data();
+    eA.n_sims = n_sims;
+    eA.n_time = tA;
+    eA.n_voi = vA;
+    eA.n_space = sA;
+    eA.n_modes = mA;
+    eA.feature_names = {"mean", "mean_ibi"};
+    eA.params.fs = 1000.0;
+    eA.params.peak_threshold = 50.0;
+
+    tvb::PipelineBatchEntry eB;
+    eB.data_f32 = bufB.data();
+    eB.n_sims = n_sims;
+    eB.n_time = tB;
+    eB.n_voi = vB;
+    eB.n_space = sB;
+    eB.n_modes = mB;
+    eB.voi_indices = {0};
+    eB.check_only_finiteness = true;
+
+    const auto res_fill =
+        tvb::extract_pipeline_batch({eA, eB}, n_sims, true, -77.5f, 2);
+    CHECK(res_fill.feature_dim == 4);
+    CHECK((res_fill.entry_offsets == std::vector<int64_t>{0, 4}));
+    CHECK((res_fill.entry_dims == std::vector<int64_t>{4, 0}));
+    CHECK(res_fill.entry_feature_widths[0] == (std::vector<int64_t>{2, 2}));
+    CHECK(res_fill.entry_feature_widths[1].empty());
+    CHECK((res_fill.sim_finite == std::vector<uint8_t>{1u, 0u, 0u, 1u}));
+
+    // Row 0 (sim_finite=1): mean=[0,0], mean_ibi filled to [-77.5, -77.5]
+    CHECK(res_fill.features[0 * 4 + 0] == 0.0f);
+    CHECK(res_fill.features[0 * 4 + 1] == 0.0f);
+    CHECK(res_fill.features[0 * 4 + 2] == -77.5f);
+    CHECK(res_fill.features[0 * 4 + 3] == -77.5f);
+    // Row 1 (sim_finite=0 from check_only_finiteness entry B): mean=[1,1], mean_ibi stays NaN
+    CHECK(res_fill.features[1 * 4 + 0] == 1.0f);
+    CHECK(res_fill.features[1 * 4 + 1] == 1.0f);
+    CHECK(std::isnan(res_fill.features[1 * 4 + 2]));
+    CHECK(std::isnan(res_fill.features[1 * 4 + 3]));
+    // Row 2 (sim_finite=0 from entry A): non-finite values stay NaN
+    CHECK(std::isnan(res_fill.features[2 * 4 + 0]));
+    CHECK(res_fill.features[2 * 4 + 1] == 0.0f);
+    CHECK(std::isnan(res_fill.features[2 * 4 + 2]));
+    CHECK(std::isnan(res_fill.features[2 * 4 + 3]));
+    // Row 3 (sim_finite=1, unselected VOI NaN ignored): mean=[2,2], mean_ibi filled
+    CHECK(res_fill.features[3 * 4 + 0] == 2.0f);
+    CHECK(res_fill.features[3 * 4 + 1] == 2.0f);
+    CHECK(res_fill.features[3 * 4 + 2] == -77.5f);
+    CHECK(res_fill.features[3 * 4 + 3] == -77.5f);
+
+    // Without nan_fill: rows 0 & 3 still sim_finite=1, but mean_ibi remains NaN.
+    const auto res_nofill =
+        tvb::extract_pipeline_batch({eA, eB}, n_sims, false, -77.5f, 2);
+    CHECK((res_nofill.sim_finite == std::vector<uint8_t>{1u, 0u, 0u, 1u}));
+    CHECK(std::isnan(res_nofill.features[0 * 4 + 2]));
+    CHECK(std::isnan(res_nofill.features[3 * 4 + 2]));
+  }
+
+  // 3) times_shared = false per-row times_ms vs times_shared = true
+  {
+    const int64_t n_sims = 4;
+    const int n_t = 30;
+    std::vector<double> buf(static_cast<size_t>(n_sims) * n_t, 0.0);
+    std::vector<double> times(static_cast<size_t>(n_sims) * n_t, 0.0);
+    for (int64_t i = 0; i < n_sims; ++i) {
+      // Peaks at sample 5 and sample 20
+      buf[static_cast<size_t>(i) * n_t + 5] = 3.0;
+      buf[static_cast<size_t>(i) * n_t + 20] = 4.0;
+      const double t0_ms = 10.0 * static_cast<double>(i);
+      const double dt_ms = 1.0 + 0.5 * static_cast<double>(i);
+      for (int t = 0; t < n_t; ++t) {
+        times[static_cast<size_t>(i) * n_t + t] =
+            t0_ms + static_cast<double>(t) * dt_ms;
+      }
+    }
+
+    tvb::PipelineBatchEntry e;
+    e.data_f64 = buf.data();
+    e.n_sims = n_sims;
+    e.n_time = n_t;
+    e.n_voi = 1;
+    e.n_space = 1;
+    e.n_modes = 1;
+    e.feature_names = {"first_peak_time", "mean_ibi", "mean"};
+    e.params.fs = 1000.0;
+    e.params.peak_threshold = 1.0;
+    e.params.peak_min_distance_ms = 5.0;
+    e.params.burn_in_ms = 12.0;  // drops peak@5 for row 0 (5ms), keeps for rows >= 1 (17.5ms+)
+    e.times_ms = times.data();
+    e.times_shared = false;
+
+    const auto res_t1 = tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 1);
+    const auto res_t4 = tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 4);
+    CHECK(res_t1.feature_dim == 3);
+    for (size_t k = 0; k < res_t1.features.size(); ++k) {
+      CHECK(float_bit_equal(res_t1.features[k], res_t4.features[k]));
+    }
+
+    for (int64_t i = 0; i < n_sims; ++i) {
+      auto e_single = e;
+      e_single.n_sims = 1;
+      e_single.data_f64 = buf.data() + static_cast<size_t>(i) * n_t;
+      e_single.times_ms = times.data() + static_cast<size_t>(i) * n_t;
+      e_single.times_shared = true;
+      const auto r_single =
+          tvb::extract_pipeline_batch({e_single}, 1, false, 0.0f, 1);
+      CHECK(r_single.feature_dim == 3);
+      for (int c = 0; c < 3; ++c) {
+        CHECK(float_bit_equal(
+            res_t1.features[static_cast<size_t>(i) * 3u + static_cast<size_t>(c)],
+            r_single.features[static_cast<size_t>(c)]));
+      }
+    }
+    // Row 0 had peak@5ms cut off by burn_in_ms=12 => first_peak=20ms, mean_ibi=NaN
+    CHECK_NEAR(res_t1.features[0], 20.0f, 1e-5);
+    CHECK(std::isnan(res_t1.features[1]));
+    // Row 2: t0=20ms, dt=2.0ms => peaks at 30ms & 60ms => ibi=30ms
+    CHECK_NEAR(res_t1.features[2 * 3 + 0], 30.0f, 1e-5);
+    CHECK_NEAR(res_t1.features[2 * 3 + 1], 30.0f, 1e-5);
+  }
+
+  // 4) n_sims == 0 & upfront validation / cross-row consistency guards
+  {
+    tvb::PipelineBatchEntry e;
+    e.n_sims = 0;
+    e.n_time = 16;
+    e.n_voi = 2;
+    e.n_space = 2;
+    e.n_modes = 1;
+    e.feature_names = {"mean", "stft_tokens"};
+    e.params.fs = 100.0;
+    const auto r0 = tvb::extract_pipeline_batch({e}, 0);
+    CHECK(r0.n_sims == 0);
+    CHECK(r0.feature_dim == 0);
+    CHECK(r0.features.empty());
+    CHECK(r0.sim_finite.empty());
+    CHECK((r0.entry_offsets == std::vector<int64_t>{0}));
+    CHECK((r0.entry_dims == std::vector<int64_t>{0}));
+    CHECK(!r0.has_stft_token_shape);
+
+    CHECK_THROWS(tvb::extract_pipeline_batch({e}, -1), std::invalid_argument);
+    CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0, false, 0.0f, -1),
+                 std::invalid_argument);
+
+    auto e_bad_sims = e;
+    e_bad_sims.n_sims = 1;
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_bad_sims}, 0),
+                 std::invalid_argument);
+
+    auto e_bad_feat = e;
+    e_bad_feat.feature_names = {"unknown_feat"};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_bad_feat}, 0),
+                 std::invalid_argument);
+
+    auto e_empty_feat = e;
+    e_empty_feat.feature_names.clear();
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_empty_feat}, 0),
+                 std::invalid_argument);
+
+    auto e_bad_voi = e;
+    e_bad_voi.voi_indices = {0, 2};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_bad_voi}, 0),
+                 std::out_of_range);
+
+    double dummy_d[4] = {};
+    float dummy_f[4] = {};
+    tvb::PipelineBatchEntry e_both;
+    e_both.data_f64 = dummy_d;
+    e_both.data_f32 = dummy_f;
+    e_both.n_sims = 1;
+    e_both.n_time = 2;
+    e_both.n_voi = 1;
+    e_both.n_space = 2;
+    e_both.feature_names = {"mean"};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_both}, 1),
+                 std::invalid_argument);
+
+    tvb::PipelineBatchEntry e_none;
+    e_none.n_sims = 1;
+    e_none.n_time = 2;
+    e_none.n_voi = 1;
+    e_none.n_space = 2;
+    e_none.feature_names = {"mean"};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_none}, 1),
+                 std::invalid_argument);
+
+    // Variable window sample counts with welch_psd across rows throws
+    const int n_t_var = 16;
+    std::vector<double> b_var(2 * n_t_var, 1.0);
+    std::vector<double> t_var(2 * n_t_var, 0.0);
+    for (int t = 0; t < n_t_var; ++t) {
+      t_var[0 * n_t_var + t] = static_cast<double>(t) * 1.0;   // 16 samples in [0, 20)
+      t_var[1 * n_t_var + t] = static_cast<double>(t) * 3.0;   // 7 samples in [0, 20)
+    }
+    tvb::PipelineBatchEntry e_var;
+    e_var.data_f64 = b_var.data();
+    e_var.n_sims = 2;
+    e_var.n_time = n_t_var;
+    e_var.n_voi = 1;
+    e_var.n_space = 1;
+    e_var.feature_names = {"welch_psd"};
+    e_var.params.fs = 1000.0;
+    e_var.params.windows_ms = {{0.0, 20.0}};
+    e_var.params.welch_nperseg = 16;
+    e_var.times_ms = t_var.data();
+    e_var.times_shared = false;
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_var}, 2, false, 0.0f, 1),
+                 std::invalid_argument);
+  }
+}
+
 }  // namespace
 
 int main() {

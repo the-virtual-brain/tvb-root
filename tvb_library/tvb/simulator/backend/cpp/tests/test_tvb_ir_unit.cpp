@@ -1,11 +1,14 @@
 // Standalone pure-C++17 unit tests for TVB C++ v2 IR headers.
 // Zero Python / nanobind / external test-framework dependencies.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,6 +26,7 @@
 #include "../src/tvb_sweep.hpp"
 #include "../src/tvb_adjoint.hpp"
 #include "../src/tvb_features_ad.hpp"
+#include "../src/tvb_fit_targets.hpp"
 #include "../src/tvb_optim.hpp"
 
 // ---------------------------------------------------------------------------
@@ -6372,6 +6376,903 @@ TEST(step1_mc_sampler_hardening_vois_multimon_and_noise) {
   CHECK(r_sc.n_valid == 4);
   for (int i = 0; i < 4; ++i) {
     CHECK(r_sc.features[static_cast<size_t>(i)] > 1e-4f);
+  }
+}
+
+// ===========================================================================
+// Tier 2a & Tier 2b Differentiable Fitting Targets & Fused Adjoint Tests
+// ===========================================================================
+
+TEST(tier2_fit_all_39_feature_vjps_match_fd) {
+  using namespace tvb::fit::feat;
+
+  // Non-power-of-2 T=29, C=4 smooth non-harmonic signal with linear drift so
+  // quantiles (iqr, median_abs_dev) and FCD order statistics have zero ties.
+  const size_t T = 29u;
+  const size_t C = 4u;
+  std::vector<double> y(T * C);
+  for (size_t t = 0u; t < T; ++t) {
+    const double td = static_cast<double>(t);
+    y[t * C + 0u] = 0.25 + 0.031 * td + 0.72 * std::sin(0.37 * td + 0.1) +
+                    0.29 * std::cos(0.71 * td - 0.2);
+    y[t * C + 1u] = -0.18 + 0.019 * td + 0.64 * std::sin(0.43 * td + 0.8) +
+                    0.33 * std::cos(0.61 * td + 0.5);
+    y[t * C + 2u] = 0.11 - 0.023 * td + 0.58 * std::cos(0.29 * td + 0.4) +
+                    0.41 * std::sin(0.83 * td - 0.3);
+    y[t * C + 3u] = -0.07 + 0.027 * td + 0.69 * std::sin(0.51 * td - 0.6) +
+                    0.26 * std::cos(0.91 * td + 0.7);
+  }
+
+  const std::vector<double> sc6 = {0.8, 0.2, -0.4, 0.5, -0.1, 0.65};
+  FeatureOptions base_opt;
+  base_opt.fs = 100.0;
+  base_opt.nperseg = 11;
+  base_opt.noverlap = 4;
+  base_opt.lo = 5.0;
+  base_opt.hi = 42.0;
+  base_opt.sc_tril = sc6;
+  base_opt.fcd_win_samples = 9;
+  base_opt.fcd_step_samples = 3;
+
+  auto make_grad_vec = [](size_t n, double offset) {
+    std::vector<double> g(n);
+    for (size_t i = 0u; i < n; ++i) {
+      g[i] = offset + 0.17 * static_cast<double>((i % 7u) + 1u) *
+                          (((i % 2u) == 0u) ? 1.0 : -0.8);
+    }
+    return g;
+  };
+
+  const double fd_eps = 1e-6;
+  const std::vector<size_t> probe_indices = {0u, 7u, 23u, 55u, 89u, T * C - 1u};
+
+  auto check_feature_fd = [&](const std::string &fname, size_t T_in,
+                              size_t C_in, const std::vector<double> &x_in,
+                              const FeatureOptions &opt_in,
+                              double tol = 1e-5) {
+    const auto fwd =
+        compute_feature_vjp_2d(fname, x_in.data(), T_in, C_in, nullptr, 0u, opt_in);
+    CHECK(!fwd.features.empty());
+    size_t prod_sh = 1u;
+    for (size_t d : fwd.feat_shape) prod_sh *= d;
+    CHECK(prod_sh == fwd.features.size());
+
+    const auto gf = make_grad_vec(fwd.features.size(), 0.35);
+    const auto an = compute_feature_vjp_2d(
+        fname, x_in.data(), T_in, C_in, gf.data(), gf.size(), opt_in);
+    CHECK(an.grad_input.size() == T_in * C_in);
+
+    auto eval_proj = [&](const std::vector<double> &xv) {
+      const auto f =
+          compute_feature_vjp_2d(fname, xv.data(), T_in, C_in, nullptr, 0u, opt_in);
+      double s = 0.0;
+      for (size_t i = 0u; i < f.features.size(); ++i) s += f.features[i] * gf[i];
+      return s;
+    };
+
+    for (size_t k : probe_indices) {
+      if (k >= T_in * C_in) continue;
+      auto xp = x_in, xm = x_in;
+      xp[k] += fd_eps;
+      xm[k] -= fd_eps;
+      const double fd = (eval_proj(xp) - eval_proj(xm)) / (2.0 * fd_eps);
+      const double eff_tol = tol * std::max(1.0, std::fabs(fd));
+      CHECK_NEAR(an.grad_input[k], fd, eff_tol);
+    }
+  };
+
+  // Exhaustively verify EVERY differentiable feature in FeatureRegistry (39 entries)
+  std::set<std::string> tested_names;
+  const auto all_specs = FeatureRegistry::instance().list_features();
+  int diff_count = 0;
+  for (const auto &sp : all_specs) {
+    if (!sp.is_differentiable) {
+      // Non-differentiable features must throw std::invalid_argument
+      CHECK_THROWS(
+          compute_feature_vjp_2d(sp.canonical_name, y.data(), T, C, nullptr,
+                                 0u, base_opt),
+          std::invalid_argument);
+      continue;
+    }
+    if (!sp.supports_fit_target) continue;
+    ++diff_count;
+    check_feature_fd(sp.canonical_name, T, C, y, base_opt);
+    tested_names.insert(sp.canonical_name);
+  }
+  CHECK(diff_count == 39);
+  CHECK(tested_names.size() == 39u);
+
+  // Additional fit aliases: "skew", "fcd", "mean_abs_dev"
+  for (const char *alias : {"skew", "fcd", "mean_abs_dev"}) {
+    check_feature_fd(alias, T, C, y, base_opt);
+  }
+
+  // Non-differentiable VBI hint aliases not in FeatureRegistry
+  for (const char *bad_alias :
+       {"calc_min", "calc_max", "calc_median", "interq_range", "calc_entropy"}) {
+    CHECK_THROWS(compute_feature_vjp_2d(bad_alias, y.data(), T, C),
+                 std::invalid_argument);
+  }
+  CHECK_THROWS(compute_feature_vjp_2d("nonexistent_feat", y.data(), T, C),
+               std::invalid_argument);
+
+  // Specific feature variants & edge cases:
+  // 1) kurtosis fisher=true vs fisher=false
+  {
+    FeatureOptions opt_f = base_opt;
+    opt_f.fisher = true;
+    const auto kf = compute_feature_vjp_2d("kurtosis", y.data(), T, C, nullptr, 0u, opt_f);
+    opt_f.fisher = false;
+    const auto kp = compute_feature_vjp_2d("kurtosis", y.data(), T, C, nullptr, 0u, opt_f);
+    for (size_t c = 0u; c < C; ++c) {
+      CHECK_NEAR(kp.features[c], kf.features[c] + 3.0, 1e-12);
+    }
+    check_feature_fd("kurtosis", T, C, y, opt_f);
+  }
+
+  // 2) moments orders 0..4 and invalid order throw
+  for (int ord = 0; ord <= 4; ++ord) {
+    FeatureOptions opt_m = base_opt;
+    opt_m.order = ord;
+    const auto r_m = compute_feature_vjp_2d("moments", y.data(), T, C, nullptr, 0u, opt_m);
+    CHECK(r_m.feat_shape == (std::vector<size_t>{static_cast<size_t>(ord + 1), C}));
+    for (size_t c = 0u; c < C; ++c) {
+      CHECK_NEAR(r_m.features[c], 1.0, 1e-12);
+      if (ord >= 1) CHECK_NEAR(r_m.features[C + c], 0.0, 1e-12);
+    }
+    check_feature_fd("moments", T, C, y, opt_m);
+  }
+  {
+    FeatureOptions opt_bad = base_opt;
+    opt_bad.order = 5;
+    CHECK_THROWS(compute_feature_vjp_2d("moments", y.data(), T, C, nullptr, 0u, opt_bad),
+                 std::invalid_argument);
+    opt_bad.order = -1;
+    CHECK_THROWS(compute_feature_vjp_2d("moments", y.data(), T, C, nullptr, 0u, opt_bad),
+                 std::invalid_argument);
+  }
+
+  // 3) fc 2D matrix mode (symmetric, diag=1.0) & fc_fisher_z default vs explicit shrinkage
+  {
+    FeatureOptions opt_fc = base_opt;
+    opt_fc.fc_matrix = true;
+    const auto r_fc = compute_feature_vjp_2d("fc", y.data(), T, C, nullptr, 0u, opt_fc);
+    CHECK(r_fc.feat_shape == (std::vector<size_t>{C, C}));
+    for (size_t i = 0u; i < C; ++i) {
+      CHECK_NEAR(r_fc.features[i * C + i], 1.0, 1e-12);
+      for (size_t j = 0u; j < i; ++j) {
+        CHECK_NEAR(r_fc.features[i * C + j], r_fc.features[j * C + i], 1e-12);
+      }
+    }
+    check_feature_fd("fc", T, C, y, opt_fc);
+
+    // fc_fisher_z default shrinkage (0.05) differs from explicit 0.0
+    const auto r_fz_def = compute_feature_vjp_2d("fc_fisher_z", y.data(), T, C);
+    FeatureOptions opt_fz0;
+    opt_fz0.fc_shrinkage = 0.0;
+    const auto r_fz_0 = compute_feature_vjp_2d("fc_fisher_z", y.data(), T, C, nullptr, 0u, opt_fz0);
+    CHECK(std::fabs(r_fz_def.features[0] - r_fz_0.features[0]) > 1e-4);
+    check_feature_fd("fc_fisher_z", T, C, y, opt_fz0);
+  }
+
+  // 4) fc_summary C=2 (M=1 < 2 zeros skew/kurt + pullback) & C=3 constant pairs (m2_fc <= 1e-30)
+  {
+    std::vector<double> y2(T * 2u);
+    for (size_t t = 0u; t < T; ++t) {
+      y2[t * 2u + 0u] = y[t * C + 0u];
+      y2[t * 2u + 1u] = y[t * C + 1u];
+    }
+    const auto r_c2 = compute_feature_vjp_2d("fc_summary", y2.data(), T, 2u);
+    CHECK(r_c2.feat_shape == (std::vector<size_t>{5u}));
+    CHECK_NEAR(r_c2.features[2], 0.0, 1e-12);
+    CHECK_NEAR(r_c2.features[3], 0.0, 1e-12);
+    check_feature_fd("fc_summary", T, 2u, y2, FeatureOptions{});
+
+    std::vector<double> y3_const(T * 3u);
+    for (size_t t = 0u; t < T; ++t) {
+      y3_const[t * 3u + 0u] = y[t * C + 0u];
+      y3_const[t * 3u + 1u] = y[t * C + 0u];
+      y3_const[t * 3u + 2u] = y[t * C + 0u];
+    }
+    const auto r_deg = compute_feature_vjp_2d("fc_summary", y3_const.data(), T, 3u);
+    CHECK_NEAR(r_deg.features[2], 0.0, 1e-12);
+    CHECK_NEAR(r_deg.features[3], 0.0, 1e-12);
+  }
+
+  // 5) welch_psd: band + log_psd + bool freq_mask + duplicate int freq_mask + empty/OOB reject
+  {
+    FeatureOptions opt_w = base_opt;
+    opt_w.log_psd = true;
+    check_feature_fd("welch_psd", T, C, y, opt_w);
+
+    FeatureOptions opt_bm = base_opt;
+    opt_bm.freq_mask_bool = std::vector<uint8_t>{0u, 1u, 1u, 0u, 1u, 0u};
+    const auto r_bm = compute_feature_vjp_2d("welch_psd", y.data(), T, C, nullptr, 0u, opt_bm);
+    CHECK(r_bm.feat_shape[0] == 3u);
+    check_feature_fd("welch_psd", T, C, y, opt_bm);
+
+    FeatureOptions opt_dup = base_opt;
+    opt_dup.freq_mask_indices = std::vector<int64_t>{1, 2, 1, 4, 2};
+    const auto r_dup = compute_feature_vjp_2d("welch_psd", y.data(), T, C, nullptr, 0u, opt_dup);
+    CHECK(r_dup.feat_shape[0] == 5u);
+    check_feature_fd("welch_psd", T, C, y, opt_dup);
+
+    // nperseg == 1 edge case
+    FeatureOptions opt_np1;
+    opt_np1.fs = 50.0;
+    opt_np1.nperseg = 1;
+    opt_np1.noverlap = 0;
+    check_feature_fd("welch_psd", T, C, y, opt_np1);
+
+    // Empty / OOB bin selection throws
+    FeatureOptions opt_bad_sel = base_opt;
+    opt_bad_sel.freq_mask_indices = std::vector<int64_t>{};
+    CHECK_THROWS(compute_feature_vjp_2d("welch_psd", y.data(), T, C, nullptr, 0u, opt_bad_sel),
+                 std::invalid_argument);
+    opt_bad_sel.freq_mask_indices = std::vector<int64_t>{99};
+    CHECK_THROWS(compute_feature_vjp_2d("welch_psd", y.data(), T, C, nullptr, 0u, opt_bad_sel),
+                 std::invalid_argument);
+    opt_bad_sel.freq_mask_indices.reset();
+    opt_bad_sel.lo = 5000.0;
+    opt_bad_sel.hi = 6000.0;
+    CHECK_THROWS(compute_feature_vjp_2d("welch_psd", y.data(), T, C, nullptr, 0u, opt_bad_sel),
+                 std::invalid_argument);
+  }
+
+  // 6) psd_raw ignores band & log_psd
+  {
+    FeatureOptions opt_raw = base_opt;
+    opt_raw.log_psd = true;
+    const auto r_raw = compute_feature_vjp_2d("psd_raw", y.data(), T, C, nullptr, 0u, opt_raw);
+    CHECK(r_raw.feat_shape == (std::vector<size_t>{6u, C}));
+    for (double v : r_raw.features) CHECK(v >= 0.0);
+  }
+
+  // 7) periodogram_psd & psd: rect/hann, detrend_mean true/false, normalize, log_psd, bad taper
+  {
+    for (bool detrend : {true, false}) {
+      for (bool norm : {false, true}) {
+        for (bool lpsd : {false, true}) {
+          FeatureOptions op = base_opt;
+          op.detrend_mean = detrend;
+          op.normalize = norm;
+          op.log_psd = lpsd;
+          check_feature_fd("psd", T, C, y, op);
+          check_feature_fd("periodogram_psd", T, C, y, op);
+        }
+      }
+    }
+    FeatureOptions op_bad_taper = base_opt;
+    op_bad_taper.taper = "blackman";
+    CHECK_THROWS(compute_feature_vjp_2d("psd", y.data(), T, C, nullptr, 0u, op_bad_taper),
+                 std::invalid_argument);
+  }
+
+  // 8) soft_peak_freq banded & duplicate freq_mask + band_coherence duplicate freq_mask
+  {
+    FeatureOptions opt_sp = base_opt;
+    opt_sp.soft_peak_temp = 0.4;
+    opt_sp.freq_mask_indices = std::vector<int64_t>{1, 2, 1, 3};
+    check_feature_fd("soft_peak_freq", T, C, y, opt_sp);
+    check_feature_fd("band_coherence", T, C, y, opt_sp);
+    opt_sp.soft_peak_temp = 0.0;
+    CHECK_THROWS(compute_feature_vjp_2d("soft_peak_freq", y.data(), T, C, nullptr, 0u, opt_sp),
+                 std::invalid_argument);
+  }
+
+  // 9) fcd_wasserstein_extract & fcd_wasserstein_loss_vjp (p=1 & p=2)
+  {
+    const auto fcd_ext = fcd_wasserstein_extract(y.data(), T, C, 9u, 3u, 1e-6);
+    const auto fcd_feat = compute_feature_vjp_2d("fcd_wasserstein", y.data(), T, C, nullptr, 0u, base_opt);
+    CHECK(fcd_ext.size() == fcd_feat.features.size());
+    for (size_t i = 0u; i < fcd_ext.size(); ++i) {
+      CHECK_NEAR(fcd_ext[i], fcd_feat.features[i], 1e-12);
+      if (i + 1u < fcd_ext.size()) CHECK(fcd_ext[i] <= fcd_ext[i + 1u]);
+    }
+    const std::vector<double> tgt_mismatch = {0.1, 0.3, 0.6, 0.85};
+    for (int p_ord : {1, 2}) {
+      const auto r_w = fcd_wasserstein_loss_vjp(
+          y.data(), T, C, 9u, 3u, tgt_mismatch.data(), tgt_mismatch.size(), p_ord);
+      for (size_t k : probe_indices) {
+        auto yp = y, ym = y;
+        yp[k] += fd_eps;
+        ym[k] -= fd_eps;
+        const double lp = fcd_wasserstein_loss_vjp(
+            yp.data(), T, C, 9u, 3u, tgt_mismatch.data(), tgt_mismatch.size(), p_ord).loss;
+        const double lm = fcd_wasserstein_loss_vjp(
+            ym.data(), T, C, 9u, 3u, tgt_mismatch.data(), tgt_mismatch.size(), p_ord).loss;
+        CHECK_NEAR(r_w.grad[k], (lp - lm) / (2.0 * fd_eps), 1e-5);
+      }
+    }
+  }
+
+  // 10) auc_trapz short trace T=1 returns zeros
+  {
+    std::vector<double> y1(C, 2.5);
+    std::vector<double> gf1(C, 1.0);
+    const auto r1 = compute_feature_vjp_2d("auc_trapz", y1.data(), 1u, C, gf1.data(), C, base_opt);
+    for (double v : r1.features) CHECK_NEAR(v, 0.0, 1e-12);
+    for (double g : r1.grad_input) CHECK_NEAR(g, 0.0, 1e-12);
+  }
+}
+
+TEST(tier2_fit_targets_slicing_losses_and_validation) {
+  using namespace tvb::fit::feat;
+
+  // 4D trace: (T_raw=20, V_raw=2, S_raw=4, M_raw=2)
+  const size_t T_raw = 20u, V_raw = 2u, S_raw = 4u, M_raw = 2u;
+  const std::vector<size_t> shape_4d = {T_raw, V_raw, S_raw, M_raw};
+  std::vector<double> times(T_raw);
+  std::vector<double> data_f64(T_raw * V_raw * S_raw * M_raw);
+  std::vector<float> data_f32(T_raw * V_raw * S_raw * M_raw);
+  for (size_t t = 0u; t < T_raw; ++t) {
+    times[t] = static_cast<double>(t) * 2.0;  // 2 ms -> auto fs = 500 Hz
+    for (size_t v = 0u; v < V_raw; ++v) {
+      for (size_t s = 0u; s < S_raw; ++s) {
+        for (size_t m = 0u; m < M_raw; ++m) {
+          const double val =
+              0.3 + 0.02 * static_cast<double>(t) +
+              0.5 * std::sin(0.35 * static_cast<double>(t) + 0.4 * v + 0.7 * s + 0.3 * m) +
+              0.2 * std::cos(0.61 * static_cast<double>(t) - 0.5 * s + 0.9 * m);
+          const size_t idx = ((t * V_raw + v) * S_raw + s) * M_raw + m;
+          data_f64[idx] = val;
+          data_f32[idx] = static_cast<float>(val);
+        }
+      }
+    }
+  }
+
+  auto check_feature_target_fd = [&](const FeatureTargetSpec &spec, double tol = 2e-5) {
+    std::vector<float> cot(data_f64.size(), 0.0f);
+    const double l0 = eval_feature_target(
+        spec, times.data(), times.size(), data_f64.data(), shape_4d, cot.data());
+    CHECK(std::isfinite(l0));
+    const double l_nograd = eval_feature_target(
+        spec, times.data(), times.size(), data_f64.data(), shape_4d, nullptr);
+    CHECK_NEAR(l0, l_nograd, 1e-12);
+    // Also verify float* overload matches double* closely
+    std::vector<float> cot_f32(data_f32.size(), 0.0f);
+    const double l_f32 = eval_feature_target(
+        spec, times.data(), times.size(), data_f32.data(), shape_4d, cot_f32.data());
+    CHECK_NEAR(l_f32, l0, 1e-4 * std::max(1.0, std::fabs(l0)));
+
+    const double fd_eps = 1e-6;
+    for (size_t k : {size_t{0}, size_t{37}, size_t{95}, size_t{143}, size_t{261}, data_f64.size() - 1u}) {
+      auto dp = data_f64, dm = data_f64;
+      dp[k] += fd_eps;
+      dm[k] -= fd_eps;
+      const double lp = eval_feature_target(spec, times.data(), times.size(), dp.data(), shape_4d, nullptr);
+      const double lm = eval_feature_target(spec, times.data(), times.size(), dm.data(), shape_4d, nullptr);
+      const double fd = (lp - lm) / (2.0 * fd_eps);
+      CHECK_NEAR(static_cast<double>(cot[k]), fd, tol * std::max(1.0, std::fabs(fd)));
+    }
+  };
+
+  // 1) Duplicate voi_indices {1, 0, 1}, mode=1, t_start/t_stop, SpatialReduction::RoiSubset w/ duplicate {2, 0, 2}
+  {
+    FeatureTargetSpec sp;
+    sp.feature = "mean";
+    sp.voi_indices = {1, 0, 1};
+    sp.mode = 1;
+    sp.weight = 2.5;
+    sp.options.t_start = 4.0;   // t >= 2
+    sp.options.t_stop = 36.0;   // t < 18
+    sp.options.spatial_reduction = SpatialReduction::RoiSubset;
+    sp.options.roi_indices = {2, 0, 2};
+    sp.target_value.assign(3u * 3u, 0.25);
+    sp.target_shape = {9u};
+    const auto ext = extract_feature_target(
+        sp, times.data(), times.size(), data_f64.data(), shape_4d);
+    CHECK(ext.shape == (std::vector<size_t>{9u}));
+    check_feature_target_fd(sp);
+
+    // Samples outside [t_start, t_stop) MUST have strictly 0 cotangent!
+    std::vector<float> cot(data_f64.size(), 0.0f);
+    (void)eval_feature_target(sp, times.data(), times.size(), data_f64.data(), shape_4d, cot.data());
+    for (size_t s = 0u; s < S_raw; ++s) {
+      CHECK(cot[((0u * V_raw + 1u) * S_raw + s) * M_raw + 1u] == 0.0f);
+      CHECK(cot[((19u * V_raw + 1u) * S_raw + s) * M_raw + 1u] == 0.0f);
+      // mode=0 must also be 0
+      CHECK(cot[((5u * V_raw + 1u) * S_raw + s) * M_raw + 0u] == 0.0f);
+    }
+  }
+
+  // 2) SpatialReduction::Mean & SpatialReduction::MeanStd + auto-fs without times
+  {
+    FeatureTargetSpec sp_mean;
+    sp_mean.feature = "std";
+    sp_mean.voi_indices = {0};
+    sp_mean.mode = 0;
+    sp_mean.options.spatial_reduction = SpatialReduction::Mean;
+    sp_mean.target_value = {0.2};
+    sp_mean.target_shape = {1u};
+    check_feature_target_fd(sp_mean);
+
+    FeatureTargetSpec sp_ms;
+    sp_ms.feature = "welch_psd";
+    sp_ms.voi_indices = {1};
+    sp_ms.mode = 0;
+    sp_ms.options.spatial_reduction = SpatialReduction::MeanStd;
+    sp_ms.options.nperseg = 8;
+    sp_ms.options.noverlap = 4;
+    sp_ms.options.lo = 20.0;
+    sp_ms.options.hi = 150.0;
+    sp_ms.options.log_psd = true;
+    const auto ext = extract_feature_target(
+        sp_ms, times.data(), times.size(), data_f64.data(), shape_4d);
+    CHECK(ext.shape.size() == 2u && ext.shape[1] == 2u);
+    sp_ms.target_value.assign(ext.features.size(), -1.5);
+    sp_ms.target_shape = ext.shape;
+    check_feature_target_fd(sp_ms);
+  }
+
+  // 3) _SPATIAL_FEATURES reject V_eff > 1 || M_eff > 1; auto matrix mode for "fc"
+  {
+    FeatureTargetSpec sp_bad;
+    sp_bad.feature = "fc_summary";
+    sp_bad.target_value.assign(5u, 0.1);
+    sp_bad.target_shape = {5u};
+    CHECK_THROWS(eval_feature_target(sp_bad, times.data(), times.size(),
+                                     data_f64.data(), shape_4d),
+                 std::invalid_argument);
+
+    FeatureTargetSpec sp_fc;
+    sp_fc.feature = "fc";
+    sp_fc.voi_indices = {0};
+    sp_fc.mode = 1;
+    sp_fc.target_value.assign(S_raw * S_raw, 0.1);
+    sp_fc.target_shape = {S_raw, S_raw};  // auto triggers fc_matrix=true
+    const auto ext_fc = extract_feature_target(
+        sp_fc, times.data(), times.size(), data_f64.data(), shape_4d);
+    CHECK(ext_fc.shape == (std::vector<size_t>{S_raw, S_raw}));
+    check_feature_target_fd(sp_fc);
+  }
+
+  // 4) All LossKind variants on FeatureTargetSpec (1D vs 2D Pearson & ZscoreMse, Mse w/ weights, L1, Huber, Cosine)
+  {
+    // 1D (K,) -> (K, 1) on fc_summary
+    for (LossKind lk : {LossKind::Mse, LossKind::L1, LossKind::Huber,
+                        LossKind::ZscoreMse, LossKind::Pearson, LossKind::Cosine}) {
+      FeatureTargetSpec sp;
+      sp.feature = "fc_summary";
+      sp.voi_indices = {0};
+      sp.mode = 0;
+      sp.loss = lk;
+      sp.target_value = {0.2, 0.3, -0.1, -0.8, 0.45};
+      sp.target_shape = {5u};
+      if (lk == LossKind::Mse) {
+        sp.options.loss_weights = {1.0, 2.0, 0.5, 1.5, 3.0};
+        sp.options.loss_weights_shape = {5u, 1u};  // singleton alignment test
+      }
+      check_feature_target_fd(sp);
+    }
+
+    // 2D (F, C) on welch_psd
+    for (LossKind lk : {LossKind::ZscoreMse, LossKind::Pearson}) {
+      FeatureTargetSpec sp;
+      sp.feature = "welch_psd";
+      sp.voi_indices = {0};
+      sp.mode = 0;
+      sp.loss = lk;
+      sp.options.nperseg = 8;
+      sp.options.noverlap = 4;
+      const auto ext = extract_feature_target(
+          sp, times.data(), times.size(), data_f64.data(), shape_4d);
+      sp.target_shape = ext.shape;
+      sp.target_value.resize(ext.features.size());
+      for (size_t i = 0u; i < ext.features.size(); ++i) {
+        sp.target_value[i] = 0.1 + 0.05 * static_cast<double>(i);
+      }
+      check_feature_target_fd(sp);
+    }
+
+    // EnvelopePhase rejected on FeatureTargetSpec
+    FeatureTargetSpec sp_ep;
+    sp_ep.feature = "mean";
+    sp_ep.voi_indices = {0};
+    sp_ep.mode = 0;
+    sp_ep.loss = LossKind::EnvelopePhase;
+    sp_ep.target_value.assign(S_raw, 0.0);
+    sp_ep.target_shape = {S_raw};
+    CHECK_THROWS(eval_feature_target(sp_ep, times.data(), times.size(),
+                                     data_f64.data(), shape_4d),
+                 std::invalid_argument);
+  }
+
+  // 5) Non-singleton transpose & non-finite rejections & zero post-burn rejection
+  {
+    FeatureTargetSpec sp_t;
+    sp_t.feature = "welch_psd";
+    sp_t.voi_indices = {0};
+    sp_t.mode = 0;
+    sp_t.options.nperseg = 8;  // -> shape (5, 4)
+    sp_t.options.noverlap = 4;
+    sp_t.target_value.assign(20u, 0.1);
+    sp_t.target_shape = {4u, 5u};  // non-singleton transpose of (5, 4)
+    CHECK_THROWS(eval_feature_target(sp_t, times.data(), times.size(),
+                                     data_f64.data(), shape_4d),
+                 std::invalid_argument);
+
+    sp_t.target_shape = {5u, 4u};
+    sp_t.target_value[3] = std::numeric_limits<double>::quiet_NaN();
+    CHECK_THROWS(eval_feature_target(sp_t, times.data(), times.size(),
+                                     data_f64.data(), shape_4d),
+                 std::invalid_argument);
+
+    // 0 post-burn samples guard
+    const std::vector<size_t> empty_sh = {0u, V_raw, S_raw, M_raw};
+    sp_t.target_value[3] = 0.1;
+    CHECK_THROWS(eval_feature_target(sp_t, nullptr, 0u, data_f64.data(), empty_sh),
+                 std::invalid_argument);
+  }
+
+  // 6) TrajectoryTargetSpec across all 7 LossKinds, voi/mode slicing, 4D broadcast weights
+  {
+    for (LossKind lk :
+         {LossKind::Mse, LossKind::L1, LossKind::Huber, LossKind::ZscoreMse,
+          LossKind::Pearson, LossKind::Cosine, LossKind::EnvelopePhase}) {
+      TrajectoryTargetSpec tr;
+      tr.loss = lk;
+      tr.weight = 1.75;
+      tr.voi = 1;
+      tr.mode = 0;
+      tr.target_shape = {T_raw, S_raw};
+      tr.target_data.resize(T_raw * S_raw);
+      for (size_t i = 0u; i < tr.target_data.size(); ++i) {
+        tr.target_data[i] = 0.2 * std::sin(0.25 * static_cast<double>(i));
+      }
+      if (lk == LossKind::Mse) {
+        // 4D weights matching full V_raw, M_raw with broadcastable T=1
+        tr.weights = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                      1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5};
+        tr.weights_shape = {1u, V_raw, S_raw, M_raw};
+      }
+      std::vector<float> cot(data_f64.size(), 0.0f);
+      (void)eval_trajectory_target(tr, data_f64.data(), shape_4d, cot.data());
+      const double fd_eps = 1e-6;
+      for (size_t k : {size_t{0}, size_t{8}, size_t{40}, size_t{95}, size_t{200}}) {
+        auto dp = data_f64, dm = data_f64;
+        dp[k] += fd_eps;
+        dm[k] -= fd_eps;
+        const double lp = eval_trajectory_target(tr, dp.data(), shape_4d, nullptr);
+        const double lm = eval_trajectory_target(tr, dm.data(), shape_4d, nullptr);
+        const double fd = (lp - lm) / (2.0 * fd_eps);
+        CHECK_NEAR(static_cast<double>(cot[k]), fd, 2e-5 * std::max(1.0, std::fabs(fd)));
+      }
+    }
+  }
+
+  // 7) 2D (T, C) slicing & auto-dt fs without times
+  {
+    const size_t T2 = 16u, C2 = 3u;
+    std::vector<double> y2(T2 * C2);
+    for (size_t t = 0u; t < T2; ++t) {
+      for (size_t c = 0u; c < C2; ++c) {
+        y2[t * C2 + c] = 0.2 + std::sin(0.4 * static_cast<double>(t) + 0.5 * c);
+      }
+    }
+    FeatureTargetSpec sp2;
+    sp2.feature = "welch_psd";
+    sp2.options.dt = 2.0;  // auto fs = 500 Hz
+    sp2.options.t_start = 4.0;
+    sp2.options.t_stop = 28.0;
+    sp2.options.nperseg = 6;
+    sp2.options.noverlap = 3;
+    sp2.options.spatial_reduction = SpatialReduction::RoiSubset;
+    sp2.options.roi_indices = {2, 0, 2};
+    const std::vector<size_t> sh2 = {T2, C2};
+    const auto ext2 = extract_feature_target(sp2, nullptr, 0u, y2.data(), sh2);
+    sp2.target_value.assign(ext2.features.size(), 0.05);
+    sp2.target_shape = ext2.shape;
+    std::vector<float> cot2(y2.size(), 0.0f);
+    (void)eval_feature_target(sp2, nullptr, 0u, y2.data(), sh2, cot2.data());
+    const double fd_eps = 1e-6;
+    for (size_t k : {size_t{6}, size_t{14}, size_t{25}}) {
+      auto yp = y2, ym = y2;
+      yp[k] += fd_eps;
+      ym[k] -= fd_eps;
+      const double lp = eval_feature_target(sp2, nullptr, 0u, yp.data(), sh2, nullptr);
+      const double lm = eval_feature_target(sp2, nullptr, 0u, ym.data(), sh2, nullptr);
+      CHECK_NEAR(static_cast<double>(cot2[k]), (lp - lm) / (2.0 * fd_eps), 2e-5);
+    }
+    // Outside [4.0, 28.0) ms at dt=2ms (indices 0,1 and 14,15) must have zero cotangent
+    for (size_t c = 0u; c < C2; ++c) {
+      CHECK(cot2[0u * C2 + c] == 0.0f);
+      CHECK(cot2[1u * C2 + c] == 0.0f);
+      CHECK(cot2[14u * C2 + c] == 0.0f);
+      CHECK(cot2[15u * C2 + c] == 0.0f);
+    }
+  }
+}
+
+TEST(tier2_fused_adjoint_targets_and_sweep_scoring) {
+  using namespace tvb::fit::feat;
+  using namespace tvb::fit::optim;
+
+  // Build 3-node ReducedWongWang network with projection + 2 monitors (Raw + TemporalAverage)
+  NetworkSpec ns;
+  ns.profile = ScientificProfile::UnifiedV2;
+  ns.coupling_schedule = CouplingStageMode::OncePerStep;
+
+  SubnetSpec sn;
+  sn.name = "rww";
+  sn.model_name = "ReducedWongWang";
+  sn.n_nodes = 3;
+  sn.n_modes = 1;
+  sn.dt = 0.5;
+  sn.integrator = IntegratorKind::Heun;
+  sn.params = {270.0f, 108.0f, 0.154f, 0.000641f, 100.0f, 0.6f, 0.2609f, 0.33f};
+  sn.voi_specs = {VoiTerm{VoiOp::Select, 0, 0}};
+  ns.subnets.push_back(sn);
+
+  ProjectionSpec proj;
+  proj.name = "intra";
+  proj.src_subnet = 0;
+  proj.tgt_subnet = 0;
+  proj.weights = {0.35f, 0.20f, 0.25f, 0.30f, 0.15f, 0.40f};
+  proj.indices = {1, 2, 0, 2, 0, 1};
+  proj.indptr = {0, 2, 4, 6};
+  proj.idelays = {1, 2, 1, 2, 2, 1};
+  proj.lengths = {1.0f, 2.0f, 1.0f, 2.0f, 2.0f, 1.0f};
+  proj.cv = 2.0f;
+  proj.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+  proj.coupling_kind = CouplingKind::Linear;
+  proj.coupling_params = {0.4f, 0.02f};
+  ns.projections.push_back(proj);
+
+  MonitorSpec m_raw;
+  m_raw.kind = MonitorKind::Raw;
+  m_raw.scope = MonitorScope::Global;
+  m_raw.period = 0.5;
+  m_raw.voi_indices = {0};
+
+  MonitorSpec m_tavg;
+  m_tavg.kind = MonitorKind::TemporalAverage;
+  m_tavg.scope = MonitorScope::Global;
+  m_tavg.period = 1.0;
+  m_tavg.voi_indices = {0};
+
+  auto net = compile_network(ns);
+  auto plan = plan_monitors(net, {m_raw, m_tavg});
+
+  const std::vector<float> x0_a = {0.18f, 0.34f, 0.25f};
+  const std::vector<float> x0_b = {0.22f, 0.29f, 0.41f};
+  const int n_steps = 36;
+  const int burn_in_steps = 4;
+
+  // Generate reference observations from shifted I_o=0.38
+  AdjointConfig ref_cfg;
+  ref_cfg.n_steps = n_steps;
+  ref_cfg.burn_in_steps = burn_in_steps;
+  ref_cfg.initial_states = {x0_a};
+  ref_cfg.overrides = {
+      SweepOverrideSpec{OverrideTarget::SubnetParam, 0, 7, -1, 0, {0.38f}},
+  };
+  const auto fwd_obs = AdjointRunner(net, plan, ref_cfg).forward();
+  const auto &obs0 = fwd_obs.outputs[0];
+  const auto &obs1 = fwd_obs.outputs[1];
+  const std::vector<size_t> obs0_sh = {
+      static_cast<size_t>(obs0.n_emit), static_cast<size_t>(obs0.n_voi),
+      static_cast<size_t>(obs0.n_space), static_cast<size_t>(obs0.n_modes)};
+  const std::vector<size_t> obs1_sh = {
+      static_cast<size_t>(obs1.n_emit), static_cast<size_t>(obs1.n_voi),
+      static_cast<size_t>(obs1.n_space), static_cast<size_t>(obs1.n_modes)};
+
+  // Compose heterogeneous targets (two on monitor 0, two on monitor 1)
+  TrajectoryTargetSpec t_traj;
+  t_traj.monitor_idx = 1;
+  t_traj.loss = LossKind::EnvelopePhase;
+  t_traj.weight = 1.2;
+  t_traj.target_data.assign(obs1.data.begin(), obs1.data.end());
+  t_traj.target_shape = obs1_sh;
+
+  FeatureTargetSpec t_fc;
+  t_fc.feature = "fc_summary";
+  t_fc.monitor_idx = 0;
+  t_fc.weight = 0.8;
+  t_fc.voi_indices = {0};
+  t_fc.mode = 0;
+  {
+    const auto ext = extract_feature_target(
+        t_fc, obs0.times.data(), obs0.times.size(), obs0.data.data(), obs0_sh);
+    t_fc.target_value = ext.features;
+    t_fc.target_shape = ext.shape;
+  }
+
+  FeatureTargetSpec t_psd;
+  t_psd.feature = "welch_psd";
+  t_psd.monitor_idx = 0;
+  t_psd.weight = 0.5;
+  t_psd.options.nperseg = 12;
+  t_psd.options.noverlap = 6;
+  t_psd.options.lo = 50.0;
+  t_psd.options.hi = 600.0;
+  t_psd.options.log_psd = true;
+  {
+    const auto ext = extract_feature_target(
+        t_psd, obs0.times.data(), obs0.times.size(), obs0.data.data(), obs0_sh);
+    t_psd.target_value = ext.features;
+    t_psd.target_shape = ext.shape;
+  }
+
+  FeatureTargetSpec t_fcd;
+  t_fcd.feature = "fcd_wasserstein";
+  t_fcd.monitor_idx = 1;
+  t_fcd.weight = 0.4;
+  t_fcd.voi_indices = {0};
+  t_fcd.mode = 0;
+  t_fcd.options.fcd_win_samples = 6;
+  t_fcd.options.fcd_step_samples = 2;
+  t_fcd.options.fcd_p_order = 2;
+  {
+    const auto ext = extract_feature_target(
+        t_fcd, obs1.times.data(), obs1.times.size(), obs1.data.data(), obs1_sh);
+    t_fcd.target_value = ext.features;
+    t_fcd.target_shape = ext.shape;
+  }
+
+  const std::vector<FitTargetVariant> targets = {t_traj, t_fc, t_psd, t_fcd};
+
+  // 1) Single-seed exact parity against manual AdjointRunner::forward() + backward_from_forward()
+  AdjointConfig task_cfg;
+  task_cfg.n_steps = n_steps;
+  task_cfg.burn_in_steps = burn_in_steps;
+  task_cfg.segment_length = 6;
+  task_cfg.max_checkpoints = 3;
+  task_cfg.initial_states = {x0_a};
+
+  FusedAdjointSeedTask task0;
+  task0.config = task_cfg;
+  const auto fused_1 = run_fused_adjoint_targets(
+      net, plan, {task0}, targets, /*compute_grad=*/true);
+
+  AdjointRunner manual_runner(net, plan, task_cfg);
+  const auto &manual_fwd = manual_runner.forward();
+  std::vector<std::vector<float>> manual_cots(2);
+  manual_cots[0].assign(manual_fwd.outputs[0].data.size(), 0.0f);
+  manual_cots[1].assign(manual_fwd.outputs[1].data.size(), 0.0f);
+  double manual_loss = 0.0;
+  for (size_t ti = 0u; ti < targets.size(); ++ti) {
+    const int mi = optim_detail::target_monitor_idx(targets[ti]);
+    const auto &mo = manual_fwd.outputs[static_cast<size_t>(mi)];
+    const std::vector<size_t> msh = {
+        static_cast<size_t>(mo.n_emit), static_cast<size_t>(mo.n_voi),
+        static_cast<size_t>(mo.n_space), static_cast<size_t>(mo.n_modes)};
+    const double tl = optim_detail::eval_fit_target(
+        targets[ti], mo.times.data(), mo.times.size(), mo.data.data(), msh,
+        manual_cots[static_cast<size_t>(mi)].data());
+    CHECK_NEAR(fused_1.target_losses[ti], tl, 1e-12);
+    manual_loss += tl;
+  }
+  const auto manual_adj = manual_runner.backward_from_forward({}, manual_cots);
+  CHECK_NEAR(fused_1.data_loss, manual_loss, 1e-12);
+  CHECK_NEAR(fused_1.seed_results[0].loss, manual_loss, 1e-12);
+  for (size_t k = 0u; k < 3u; ++k) {
+    CHECK_NEAR(fused_1.seed_results[0].grad_initial_states[0][k],
+               manual_adj.grad_initial_states[0][k], 1e-12);
+  }
+  for (size_t k = 0u; k < fused_1.seed_results[0].grad_subnet_params[0].size(); ++k) {
+    CHECK_NEAR(fused_1.seed_results[0].grad_subnet_params[0][k],
+               manual_adj.grad_subnet_params[0][k], 1e-12);
+  }
+  for (size_t k = 0u; k < fused_1.seed_results[0].grad_proj_weights[0].size(); ++k) {
+    CHECK_NEAR(fused_1.seed_results[0].grad_proj_weights[0][k],
+               manual_adj.grad_proj_weights[0][k], 1e-12);
+  }
+
+  // End-to-end FD check of run_fused_adjoint_targets wrt I_o (param idx 7)
+  {
+    const float io0 = 0.33f;
+    const float d_io = 2e-4f;
+    const float io_p = io0 + d_io;
+    const float io_m = io0 - d_io;
+    const double two_h = static_cast<double>(io_p) - static_cast<double>(io_m);
+    auto eval_io = [&](float io_val) {
+      FusedAdjointSeedTask tk = task0;
+      tk.config.overrides = {
+          SweepOverrideSpec{OverrideTarget::SubnetParam, 0, 7, -1, 0, {io_val}},
+      };
+      return run_fused_adjoint_targets(net, plan, {tk}, targets, false).data_loss;
+    };
+    const double fd_io = (eval_io(io_p) - eval_io(io_m)) / two_h;
+    double sum_g_io = 0.0;
+    for (int j = 0; j < 3; ++j) {
+      sum_g_io += fused_1.seed_results[0]
+                      .grad_subnet_params[0][static_cast<size_t>(j) * 8u + 7u];
+    }
+    CHECK_NEAR(sum_g_io, fd_io, 2e-2 * std::max(1.0, std::fabs(fd_io)));
+  }
+
+  // 2) Multi-seed parity (max_workers=2 & collect_outputs=false vs max_workers=1 & collect_outputs=true)
+  {
+    FusedAdjointSeedTask t_s0 = task0;
+    t_s0.config.collect_outputs = false;
+    FusedAdjointSeedTask t_s1 = task0;
+    t_s1.config.initial_states = {x0_b};
+    t_s1.config.collect_outputs = false;
+
+    FusedAdjointSeedTask t_s0_keep = task0;
+    FusedAdjointSeedTask t_s1_keep = task0;
+    t_s1_keep.config.initial_states = {x0_b};
+
+    AdjointBatchConfig bcfg_mt;
+    bcfg_mt.max_workers = 2;
+    const auto res_mt = run_fused_adjoint_targets(
+        net, plan, {t_s0, t_s1}, targets, /*compute_grad=*/true, bcfg_mt);
+    AdjointBatchConfig bcfg_st;
+    bcfg_st.max_workers = 1;
+    const auto res_st = run_fused_adjoint_targets(
+        net, plan, {t_s0_keep, t_s1_keep}, targets, /*compute_grad=*/true, bcfg_st);
+
+    CHECK(res_mt.seed_results[0].outputs.empty());
+    CHECK(res_mt.seed_results[1].outputs.empty());
+    CHECK(!res_st.seed_results[0].outputs.empty());
+    CHECK_NEAR(res_mt.data_loss, res_st.data_loss, 1e-12);
+    CHECK_NEAR(res_mt.data_loss,
+               0.5 * (res_mt.per_seed_losses[0] + res_mt.per_seed_losses[1]),
+               1e-12);
+    for (size_t ti = 0u; ti < targets.size(); ++ti) {
+      CHECK_NEAR(res_mt.target_losses[ti], res_st.target_losses[ti], 1e-12);
+    }
+    for (size_t s_i = 0u; s_i < 2u; ++s_i) {
+      for (size_t k = 0u; k < res_mt.seed_results[s_i].grad_initial_states[0].size(); ++k) {
+        CHECK_NEAR(res_mt.seed_results[s_i].grad_initial_states[0][k],
+                   res_st.seed_results[s_i].grad_initial_states[0][k], 1e-12);
+      }
+    }
+
+    // compute_grad=false skips gradients and matches loss
+    const auto res_nograd = run_fused_adjoint_targets(
+        net, plan, {t_s0, t_s1}, targets, /*compute_grad=*/false, bcfg_mt);
+    CHECK_NEAR(res_nograd.data_loss, res_mt.data_loss, 1e-12);
+    CHECK(res_nograd.seed_results[0].grad_initial_states.empty());
+  }
+
+  // 3) score_targets_on_sweep parity vs per-row AdjointRunner forward evaluation
+  {
+    SweepConfig scfg;
+    scfg.n_sweep = 4;
+    scfg.width = 4;
+    scfg.n_threads = 2;
+    scfg.n_steps = n_steps;
+    scfg.retain_traces = true;
+    scfg.initial_states = {x0_a};
+    scfg.overrides = {
+        SweepOverrideSpec{OverrideTarget::SubnetParam, 0, 7, -1, 0,
+                          {0.20f, 0.38f, 0.50f, 0.30f}},
+    };
+    const auto sw_res = SweepRunner(net, plan, scfg).run();
+    const auto scored = score_targets_on_sweep(
+        sw_res, targets, plan.get(), burn_in_steps, n_steps, /*max_workers=*/2);
+    CHECK(scored.n_sweep == 4);
+    CHECK(scored.n_targets == static_cast<int>(targets.size()));
+    CHECK(scored.best_index == 1u);  // row 1 has true I_o=0.38f -> minimum loss!
+    CHECK_NEAR(scored.best_loss, scored.data_losses[1], 1e-12);
+    for (size_t i = 0u; i + 1u < scored.ranking.size(); ++i) {
+      CHECK(scored.data_losses[scored.ranking[i]] <=
+            scored.data_losses[scored.ranking[i + 1u]]);
+    }
+
+    for (size_t r = 0u; r < 4u; ++r) {
+      FusedAdjointSeedTask tk;
+      tk.config.n_steps = n_steps;
+      tk.config.burn_in_steps = burn_in_steps;
+      tk.config.initial_states = {x0_a};
+      tk.config.overrides = {
+          SweepOverrideSpec{OverrideTarget::SubnetParam, 0, 7, -1, 0,
+                            {scfg.overrides[0].values[r]}},
+      };
+      const auto ev_r = run_fused_adjoint_targets(net, plan, {tk}, targets, false);
+      CHECK_NEAR(scored.data_losses[r], ev_r.data_loss, 1e-4 * std::max(1.0, std::fabs(ev_r.data_loss)));
+    }
+
+    // had_non_finite row sorts to end with +inf
+    auto sw_nf = sw_res;
+    sw_nf.had_non_finite[1] = 1u;
+    const auto scored_nf = score_targets_on_sweep(
+        sw_nf, targets, plan.get(), burn_in_steps, n_steps, /*max_workers=*/1);
+    CHECK(std::isinf(scored_nf.data_losses[1]) && scored_nf.data_losses[1] > 0.0);
+    CHECK(scored_nf.ranking.back() == 1u);
   }
 }
 

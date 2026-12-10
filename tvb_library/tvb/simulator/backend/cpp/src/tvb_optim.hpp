@@ -12,9 +12,11 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include "tvb_adjoint.hpp"
+#include "tvb_fit_targets.hpp"
 
 namespace tvb::fit::optim {
 
@@ -593,5 +595,496 @@ class CppAdamW {
   uint64_t total_steps_;
   uint64_t step_idx_ = 0u;
 };
+
+// ---------------------------------------------------------------------------
+// 5. Fused Multi-Seed Adjoint Target Evaluation & Sweep Scoring
+// ---------------------------------------------------------------------------
+
+using FitTargetVariant =
+    std::variant<tvb::fit::feat::TrajectoryTargetSpec,
+                 tvb::fit::feat::FeatureTargetSpec>;
+
+struct FusedAdjointSeedTask {
+  std::shared_ptr<const tvb::ir::CompiledNetwork> net;   // optional per-seed override
+  std::shared_ptr<const tvb::ir::MonitorPlan> plan;      // optional per-seed override
+  tvb::ir::AdjointConfig config;
+  std::vector<std::vector<float>> final_state_cotangents;
+};
+
+struct FusedAdjointEvalResult {
+  double data_loss = 0.0;
+  std::vector<double> target_losses;    // mean across seeds, length targets.size()
+  std::vector<double> per_seed_losses;  // length tasks.size()
+  std::vector<tvb::ir::AdjointResult> seed_results;
+};
+
+struct SweepTargetScoreResult {
+  int n_sweep = 0;
+  int n_targets = 0;
+  std::vector<double> data_losses;     // length n_sweep
+  std::vector<double> target_losses;   // row-major (n_sweep, n_targets)
+  std::vector<size_t> ranking;         // length n_sweep (ascending, non-finite last)
+  size_t best_index = 0u;
+  double best_loss = 0.0;
+};
+
+namespace optim_detail {
+
+inline int target_monitor_idx(const FitTargetVariant &tgt) {
+  return std::visit([](const auto &t) { return t.monitor_idx; }, tgt);
+}
+
+inline void validate_fit_target_spec(const FitTargetVariant &tgt,
+                                     size_t n_monitors) {
+  std::visit(
+      [&](const auto &t) {
+        if (t.monitor_idx < 0 ||
+            static_cast<size_t>(t.monitor_idx) >= n_monitors) {
+          throw std::invalid_argument(
+              "FitTargetVariant: monitor_idx out of range");
+        }
+        if (!std::isfinite(t.weight)) {
+          throw std::invalid_argument("FitTargetVariant: weight must be finite");
+        }
+        using SpecT = std::decay_t<decltype(t)>;
+        if constexpr (std::is_same_v<SpecT, tvb::fit::feat::TrajectoryTargetSpec>) {
+          (void)tvb::fit::feat::detail::resolve_explicit_shape(
+              t.target_data, t.target_shape, "TrajectoryTarget.target_data");
+          tvb::fit::feat::detail::check_all_finite(
+              t.target_data,
+              "TrajectoryTarget.target_data contains non-finite values");
+        } else {
+          tvb::fit::feat::detail::reject_if_non_differentiable_feature(t.feature);
+          (void)tvb::fit::feat::detail::resolve_explicit_shape(
+              t.target_value, t.target_shape, "FeatureTarget.target_value");
+          tvb::fit::feat::detail::check_all_finite(
+              t.target_value,
+              "FeatureTarget.target_value contains non-finite values");
+        }
+      },
+      tgt);
+}
+
+inline double eval_fit_target(const FitTargetVariant &tgt, const double *times,
+                              size_t n_times, const float *data,
+                              const std::vector<size_t> &data_shape,
+                              float *cot_out) {
+  return std::visit(
+      [&](const auto &t) -> double {
+        using SpecT = std::decay_t<decltype(t)>;
+        if constexpr (std::is_same_v<SpecT, tvb::fit::feat::TrajectoryTargetSpec>) {
+          return tvb::fit::feat::eval_trajectory_target(t, data, data_shape,
+                                                        cot_out);
+        } else {
+          return tvb::fit::feat::eval_feature_target(t, times, n_times, data,
+                                                     data_shape, cot_out);
+        }
+      },
+      tgt);
+}
+
+}  // namespace optim_detail
+
+inline FusedAdjointEvalResult run_fused_adjoint_targets(
+    std::shared_ptr<const tvb::ir::CompiledNetwork> net,
+    std::shared_ptr<const tvb::ir::MonitorPlan> plan,
+    const std::vector<FusedAdjointSeedTask> &tasks,
+    const std::vector<FitTargetVariant> &targets, bool compute_grad = true,
+    const AdjointBatchConfig &batch_cfg = AdjointBatchConfig{},
+    const std::atomic<bool> *cancel_flag = nullptr) {
+  FusedAdjointEvalResult out_res;
+  out_res.target_losses.assign(targets.size(), 0.0);
+  if (tasks.empty()) return out_res;
+  if (batch_cfg.max_workers < 0) {
+    throw std::invalid_argument(
+        "run_fused_adjoint_targets: max_workers must be >= 0");
+  }
+
+  std::vector<std::shared_ptr<const tvb::ir::CompiledNetwork>> eff_nets(
+      tasks.size());
+  std::vector<std::shared_ptr<const tvb::ir::MonitorPlan>> eff_plans(
+      tasks.size());
+  std::shared_ptr<const tvb::ir::MonitorPlan> fallback_base_plan;
+
+  size_t max_worker_bytes = 1u;
+  for (size_t i = 0u; i < tasks.size(); ++i) {
+    eff_nets[i] = tasks[i].net ? tasks[i].net : net;
+    if (!eff_nets[i]) {
+      throw std::invalid_argument(
+          "run_fused_adjoint_targets: network must not be null");
+    }
+    if (tasks[i].plan) {
+      eff_plans[i] = tasks[i].plan;
+    } else if (!tasks[i].net && plan) {
+      eff_plans[i] = plan;
+    } else if (!tasks[i].net) {
+      if (!fallback_base_plan) {
+        fallback_base_plan = tvb::ir::plan_monitors(eff_nets[i], {});
+      }
+      eff_plans[i] = fallback_base_plan;
+    } else {
+      eff_plans[i] = tvb::ir::plan_monitors(eff_nets[i], {});
+    }
+
+    const size_t n_mon = eff_plans[i]->monitors.size();
+    for (const auto &tgt : targets) {
+      optim_detail::validate_fit_target_spec(tgt, n_mon);
+    }
+
+    tvb::ir::AdjointConfig probe_cfg = tasks[i].config;
+    if (!targets.empty()) probe_cfg.collect_outputs = true;
+    const auto est = tvb::ir::AdjointRunner::estimate_memory_bytes(
+        eff_nets[i], eff_plans[i], probe_cfg);
+    max_worker_bytes = std::max<size_t>(max_worker_bytes, est.total_bytes);
+  }
+
+  if (max_worker_bytes > batch_cfg.pool_memory_budget_bytes) {
+    throw std::runtime_error(
+        "run_fused_adjoint_targets: single worker scratch (" +
+        std::to_string(max_worker_bytes) +
+        " B) exceeds pool_memory_budget_bytes (" +
+        std::to_string(batch_cfg.pool_memory_budget_bytes) + " B)");
+  }
+
+#ifndef __EMSCRIPTEN__
+  const size_t hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
+  const size_t mem_cap =
+      std::max<size_t>(1u, batch_cfg.pool_memory_budget_bytes / max_worker_bytes);
+  const size_t req = (batch_cfg.max_workers > 0)
+                         ? static_cast<size_t>(batch_cfg.max_workers)
+                         : hw;
+  const size_t n_workers =
+      std::max<size_t>(1u, std::min({req, hw, mem_cap, tasks.size()}));
+#endif
+
+  auto check_cancel = [cancel_flag]() {
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_relaxed)) {
+      throw std::runtime_error("run_fused_adjoint_targets: cancelled");
+    }
+  };
+
+  out_res.per_seed_losses.assign(tasks.size(), 0.0);
+  out_res.seed_results.resize(tasks.size());
+  std::vector<std::vector<double>> per_seed_tlosses(
+      tasks.size(), std::vector<double>(targets.size(), 0.0));
+
+  auto run_one = [&](size_t idx) {
+    check_cancel();
+    tvb::ir::AdjointConfig eff_cfg = tasks[idx].config;
+    if (!targets.empty()) eff_cfg.collect_outputs = true;
+    tvb::ir::AdjointRunner runner(eff_nets[idx], eff_plans[idx], eff_cfg);
+    const auto &fwd = runner.forward(check_cancel);
+
+    double seed_loss = 0.0;
+    std::vector<std::vector<float>> mon_cotans;
+    if (compute_grad) {
+      mon_cotans.resize(eff_plans[idx]->monitors.size());
+    }
+    auto &seed_tl = per_seed_tlosses[idx];
+    for (size_t ti = 0u; ti < targets.size(); ++ti) {
+      const int mi = optim_detail::target_monitor_idx(targets[ti]);
+      const auto &out = fwd.outputs[static_cast<size_t>(mi)];
+      const std::vector<size_t> dshape = {
+          static_cast<size_t>(out.n_emit),
+          static_cast<size_t>(out.n_voi),
+          static_cast<size_t>(out.n_space),
+          static_cast<size_t>(out.n_modes),
+      };
+      float *cot_ptr = nullptr;
+      if (compute_grad) {
+        auto &mc = mon_cotans[static_cast<size_t>(mi)];
+        if (mc.empty() && !out.data.empty()) {
+          mc.assign(out.data.size(), 0.0f);
+        }
+        cot_ptr = mc.empty() ? nullptr : mc.data();
+      }
+      const double tl = optim_detail::eval_fit_target(
+          targets[ti], out.times.data(), out.times.size(), out.data.data(),
+          dshape, cot_ptr);
+      seed_tl[ti] = tl;
+      seed_loss += tl;
+    }
+
+    tvb::ir::AdjointResult adj_res;
+    if (compute_grad) {
+      adj_res = runner.backward_from_forward(
+          tasks[idx].final_state_cotangents, mon_cotans, check_cancel);
+    } else {
+      adj_res = fwd;
+    }
+    adj_res.loss = seed_loss;
+    if (!tasks[idx].config.collect_outputs) {
+      adj_res.outputs.clear();
+      adj_res.outputs.shrink_to_fit();
+    }
+    out_res.per_seed_losses[idx] = seed_loss;
+    out_res.seed_results[idx] = std::move(adj_res);
+  };
+
+#ifndef __EMSCRIPTEN__
+  if (n_workers > 1u) {
+    std::atomic<size_t> next_idx{0u};
+    std::exception_ptr first_exc = nullptr;
+    std::atomic<bool> has_exc{false};
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    try {
+      for (size_t w = 0u; w < n_workers; ++w) {
+        threads.emplace_back([&]() {
+          try {
+            while (!has_exc.load(std::memory_order_relaxed)) {
+              check_cancel();
+              const size_t idx =
+                  next_idx.fetch_add(1u, std::memory_order_relaxed);
+              if (idx >= tasks.size()) break;
+              run_one(idx);
+            }
+          } catch (...) {
+            bool expected = false;
+            if (has_exc.compare_exchange_strong(expected, true)) {
+              first_exc = std::current_exception();
+            }
+          }
+        });
+      }
+    } catch (...) {
+      has_exc.store(true, std::memory_order_relaxed);
+      for (auto &t : threads) {
+        if (t.joinable()) t.join();
+      }
+      throw;
+    }
+    for (auto &t : threads) t.join();
+    if (first_exc) std::rethrow_exception(first_exc);
+  } else
+#endif
+  {
+    for (size_t idx = 0u; idx < tasks.size(); ++idx) {
+      run_one(idx);
+    }
+  }
+
+  const double inv_n = 1.0 / static_cast<double>(tasks.size());
+  double sum_loss = 0.0;
+  for (size_t idx = 0u; idx < tasks.size(); ++idx) {
+    sum_loss += out_res.per_seed_losses[idx];
+    for (size_t ti = 0u; ti < targets.size(); ++ti) {
+      out_res.target_losses[ti] += per_seed_tlosses[idx][ti];
+    }
+  }
+  out_res.data_loss = sum_loss * inv_n;
+  for (size_t ti = 0u; ti < targets.size(); ++ti) {
+    out_res.target_losses[ti] *= inv_n;
+  }
+  return out_res;
+}
+
+inline SweepTargetScoreResult score_targets_on_sweep(
+    const tvb::ir::SweepResult &sweep_result,
+    const std::vector<FitTargetVariant> &targets,
+    const tvb::ir::MonitorPlan *plan = nullptr, int burn_in_steps = 0,
+    int n_steps = 0, int max_workers = 0) {
+  if (max_workers < 0) {
+    throw std::invalid_argument(
+        "score_targets_on_sweep: max_workers must be >= 0");
+  }
+  if (burn_in_steps < 0) {
+    throw std::invalid_argument(
+        "score_targets_on_sweep: burn_in_steps must be >= 0");
+  }
+  const int n_sw = (sweep_result.n_completed > 0)
+                       ? std::min(sweep_result.n_sweep,
+                                  sweep_result.n_completed)
+                       : sweep_result.n_sweep;
+  if (n_sw <= 0) {
+    throw std::invalid_argument(
+        "score_targets_on_sweep: received empty sweep (n_sweep <= 0)");
+  }
+
+  SweepTargetScoreResult res;
+  res.n_sweep = n_sw;
+  res.n_targets = static_cast<int>(targets.size());
+  res.data_losses.assign(static_cast<size_t>(n_sw), 0.0);
+  res.target_losses.assign(static_cast<size_t>(n_sw) * targets.size(), 0.0);
+  res.ranking.resize(static_cast<size_t>(n_sw));
+  std::iota(res.ranking.begin(), res.ranking.end(), size_t{0});
+
+  if (targets.empty()) {
+    return res;
+  }
+
+  const size_t n_mon = sweep_result.monitor_outputs.size();
+  struct MonSliceInfo {
+    bool used = false;
+    size_t e_start = 0u;
+    size_t n_emit_post = 0u;
+    size_t sample_elems = 0u;
+    size_t row_elems = 0u;
+    const double *times_ptr = nullptr;
+    size_t n_times = 0u;
+    std::vector<size_t> dshape;
+  };
+  std::vector<MonSliceInfo> mon_info(n_mon);
+
+  for (const auto &tgt : targets) {
+    optim_detail::validate_fit_target_spec(tgt, n_mon);
+    const size_t mi = static_cast<size_t>(optim_detail::target_monitor_idx(tgt));
+    if (mon_info[mi].used) continue;
+    const auto &mo = sweep_result.monitor_outputs[mi];
+    if (!mo.retained || (mo.n_emit > 0 && mo.data.empty())) {
+      throw std::invalid_argument(
+          "score_targets_on_sweep: monitor trace not retained for monitor " +
+          std::to_string(mi));
+    }
+    if (mo.n_sweep < n_sw || mo.n_emit < 0 || mo.n_voi <= 0 ||
+        mo.n_space <= 0 || mo.n_modes <= 0) {
+      throw std::invalid_argument(
+          "score_targets_on_sweep: invalid SweepMonitorOutput shape");
+    }
+    const size_t sample_elems =
+        static_cast<size_t>(mo.n_voi) * static_cast<size_t>(mo.n_space) *
+        static_cast<size_t>(mo.n_modes);
+    const size_t row_elems = static_cast<size_t>(mo.n_emit) * sample_elems;
+    if (mo.data.size() < static_cast<size_t>(n_sw) * row_elems) {
+      throw std::invalid_argument(
+          "score_targets_on_sweep: SweepMonitorOutput data buffer truncated");
+    }
+
+    size_t e_start = 0u;
+    if (burn_in_steps > 0 && mo.n_emit > 0) {
+      if (plan == nullptr || mi >= plan->monitors.size()) {
+        throw std::invalid_argument(
+            "score_targets_on_sweep: burn_in_steps > 0 requires valid MonitorPlan");
+      }
+      const auto &cm = plan->monitors[mi];
+      const uint64_t pticks =
+          (cm.kind == tvb::ir::MonitorKind::BalloonWindkessel)
+              ? (static_cast<uint64_t>(std::max<uint32_t>(1u, cm.cadence_K)) *
+                 static_cast<uint64_t>(std::max(1, cm.bw_drive_steps)) *
+                 static_cast<uint64_t>(std::max(1, cm.bw_bold_steps)))
+              : (static_cast<uint64_t>(std::max<uint32_t>(1u, cm.cadence_K)) *
+                 static_cast<uint64_t>(std::max(1, cm.istep)));
+      e_start = static_cast<size_t>(mo.n_emit);
+      for (int e = 0; e < mo.n_emit; ++e) {
+        uint64_t cs = static_cast<uint64_t>(e + 1) * pticks;
+        if (cm.flush_partial_tail && n_steps > 0) {
+          cs = std::min<uint64_t>(cs, static_cast<uint64_t>(n_steps));
+        }
+        if (cs > static_cast<uint64_t>(burn_in_steps)) {
+          e_start = static_cast<size_t>(e);
+          break;
+        }
+      }
+    }
+    const size_t n_emit_post =
+        static_cast<size_t>(mo.n_emit) - e_start;
+    const bool has_t =
+        (!mo.times.empty() && mo.times.size() == static_cast<size_t>(mo.n_emit));
+
+    mon_info[mi].used = true;
+    mon_info[mi].e_start = e_start;
+    mon_info[mi].n_emit_post = n_emit_post;
+    mon_info[mi].sample_elems = sample_elems;
+    mon_info[mi].row_elems = row_elems;
+    mon_info[mi].times_ptr = has_t ? (mo.times.data() + e_start) : nullptr;
+    mon_info[mi].n_times = has_t ? n_emit_post : 0u;
+    mon_info[mi].dshape = {
+        n_emit_post,
+        static_cast<size_t>(mo.n_voi),
+        static_cast<size_t>(mo.n_space),
+        static_cast<size_t>(mo.n_modes),
+    };
+  }
+
+  auto score_row = [&](size_t ri) {
+    if (ri < sweep_result.had_non_finite.size() &&
+        sweep_result.had_non_finite[ri] != 0u) {
+      res.data_losses[ri] = std::numeric_limits<double>::infinity();
+      for (size_t ti = 0u; ti < targets.size(); ++ti) {
+        res.target_losses[ri * targets.size() + ti] =
+            std::numeric_limits<double>::infinity();
+      }
+      return;
+    }
+    double row_sum = 0.0;
+    for (size_t ti = 0u; ti < targets.size(); ++ti) {
+      const size_t mi =
+          static_cast<size_t>(optim_detail::target_monitor_idx(targets[ti]));
+      const auto &mo = sweep_result.monitor_outputs[mi];
+      const auto &info = mon_info[mi];
+      const float *row_ptr =
+          mo.data.data() + ri * info.row_elems + info.e_start * info.sample_elems;
+      const double tl = optim_detail::eval_fit_target(
+          targets[ti], info.times_ptr, info.n_times, row_ptr, info.dshape,
+          nullptr);
+      res.target_losses[ri * targets.size() + ti] = tl;
+      row_sum += tl;
+    }
+    res.data_losses[ri] = row_sum;
+  };
+
+#ifndef __EMSCRIPTEN__
+  const size_t hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
+  const size_t req =
+      (max_workers > 0) ? static_cast<size_t>(max_workers) : hw;
+  const size_t n_workers =
+      std::max<size_t>(1u, std::min({req, hw, static_cast<size_t>(n_sw)}));
+
+  if (n_workers > 1u) {
+    std::atomic<size_t> next_ri{0u};
+    std::exception_ptr first_exc = nullptr;
+    std::atomic<bool> has_exc{false};
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    try {
+      for (size_t w = 0u; w < n_workers; ++w) {
+        threads.emplace_back([&]() {
+          try {
+            while (!has_exc.load(std::memory_order_relaxed)) {
+              const size_t ri =
+                  next_ri.fetch_add(1u, std::memory_order_relaxed);
+              if (ri >= static_cast<size_t>(n_sw)) break;
+              score_row(ri);
+            }
+          } catch (...) {
+            bool expected = false;
+            if (has_exc.compare_exchange_strong(expected, true)) {
+              first_exc = std::current_exception();
+            }
+          }
+        });
+      }
+    } catch (...) {
+      has_exc.store(true, std::memory_order_relaxed);
+      for (auto &t : threads) {
+        if (t.joinable()) t.join();
+      }
+      throw;
+    }
+    for (auto &t : threads) t.join();
+    if (first_exc) std::rethrow_exception(first_exc);
+  } else
+#endif
+  {
+    for (size_t ri = 0u; ri < static_cast<size_t>(n_sw); ++ri) {
+      score_row(ri);
+    }
+  }
+
+  std::stable_sort(res.ranking.begin(), res.ranking.end(),
+                   [&](size_t a, size_t b) {
+                     const double la = std::isfinite(res.data_losses[a])
+                                           ? res.data_losses[a]
+                                           : std::numeric_limits<double>::infinity();
+                     const double lb = std::isfinite(res.data_losses[b])
+                                           ? res.data_losses[b]
+                                           : std::numeric_limits<double>::infinity();
+                     return la < lb;
+                   });
+  res.best_index = res.ranking[0];
+  res.best_loss = res.data_losses[res.best_index];
+  return res;
+}
 
 }  // namespace tvb::fit::optim

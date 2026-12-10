@@ -1189,15 +1189,117 @@ inline FeatureVjpResult fc_eigenspectrum_vjp(
 // 6. Dynamic FC (FCD) & Exact 1D Sorted Wasserstein-p Loss + VJP
 // ---------------------------------------------------------------------------
 
+namespace detail {
+
+struct FcdForwardCache {
+  size_t W = 0u;
+  size_t M = 0u;
+  size_t N_fcd = 0u;
+  std::vector<double> w_tril;
+  std::vector<double> w_mean;
+  std::vector<double> w_inv_sn;
+  std::vector<double> F_tr;
+  std::vector<double> fcd_vals;
+  std::vector<double> fcd_mean;
+  std::vector<double> fcd_inv_sn;
+};
+
+inline FcdForwardCache fcd_compute_forward(const double *y, size_t T, size_t C,
+                                           size_t window_len,
+                                           size_t window_step, double eps,
+                                           const char *ctx) {
+  if (y == nullptr || C < 3u || window_len < 2u || window_step == 0u ||
+      window_len > T || !(eps > 0.0 && std::isfinite(eps))) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": invalid arguments (requires C >= 3 and 2 <= window_len <= T)");
+  }
+  const size_t W = (T - window_len) / window_step + 1u;
+  if (W < 2u) {
+    throw std::invalid_argument(std::string(ctx) + ": need >= 2 windows");
+  }
+  const size_t M = C * (C - 1u) / 2u;
+  const size_t N_fcd = W * (W - 1u) / 2u;
+
+  FcdForwardCache cache;
+  cache.W = W;
+  cache.M = M;
+  cache.N_fcd = N_fcd;
+  cache.w_tril.resize(W * M);
+  cache.w_mean.resize(W * C);
+  cache.w_inv_sn.resize(W * C);
+
+  std::vector<double> m_tmp, i_tmp, r_tmp;
+  for (size_t w = 0u; w < W; ++w) {
+    const double *yw = y + (w * window_step) * C;
+    pearson_tril(yw, window_len, C, eps, r_tmp, m_tmp, i_tmp);
+    std::copy(r_tmp.begin(), r_tmp.end(),
+              cache.w_tril.begin() + static_cast<ptrdiff_t>(w * M));
+    std::copy(m_tmp.begin(), m_tmp.end(),
+              cache.w_mean.begin() + static_cast<ptrdiff_t>(w * C));
+    std::copy(i_tmp.begin(), i_tmp.end(),
+              cache.w_inv_sn.begin() + static_cast<ptrdiff_t>(w * C));
+  }
+
+  // Build transpose view F[m * W + w] so pearson_tril(F, M, W) computes FCD directly.
+  cache.F_tr.resize(M * W);
+  for (size_t w = 0u; w < W; ++w) {
+    for (size_t m = 0u; m < M; ++m) {
+      cache.F_tr[m * W + w] = cache.w_tril[w * M + m];
+    }
+  }
+  pearson_tril(cache.F_tr.data(), M, W, eps, cache.fcd_vals, cache.fcd_mean,
+               cache.fcd_inv_sn);
+  return cache;
+}
+
+inline void fcd_compute_backward(const double *y, size_t C, size_t window_len,
+                                 size_t window_step, double eps,
+                                 const FcdForwardCache &cache,
+                                 const double *grad_fcd, double *grad_y) {
+  const size_t W = cache.W;
+  const size_t M = cache.M;
+  std::vector<double> grad_F_tr(M * W, 0.0);
+  pearson_tril_vjp(cache.F_tr.data(), M, W, eps, cache.fcd_mean,
+                   cache.fcd_inv_sn, cache.fcd_vals, grad_fcd,
+                   grad_F_tr.data());
+
+  std::vector<double> r_tmp(M), m_tmp(C), i_tmp(C), gw(M);
+  for (size_t w = 0u; w < W; ++w) {
+    std::copy_n(cache.w_tril.begin() + static_cast<ptrdiff_t>(w * M), M,
+                r_tmp.begin());
+    std::copy_n(cache.w_mean.begin() + static_cast<ptrdiff_t>(w * C), C,
+                m_tmp.begin());
+    std::copy_n(cache.w_inv_sn.begin() + static_cast<ptrdiff_t>(w * C), C,
+                i_tmp.begin());
+    for (size_t m = 0u; m < M; ++m) gw[m] = grad_F_tr[m * W + w];
+    const double *yw = y + (w * window_step) * C;
+    double *gyw = grad_y + (w * window_step) * C;
+    pearson_tril_vjp(yw, window_len, C, eps, m_tmp, i_tmp, r_tmp, gw.data(),
+                     gyw);
+  }
+}
+
+}  // namespace detail
+
+inline std::vector<double> fcd_wasserstein_extract(const double *y, size_t T,
+                                                   size_t C, size_t window_len,
+                                                   size_t window_step,
+                                                   double eps = 1e-6) {
+  detail::FcdForwardCache cache = detail::fcd_compute_forward(
+      y, T, C, window_len, window_step, eps, "fcd_wasserstein_extract");
+  std::vector<double> sorted_fcd = std::move(cache.fcd_vals);
+  std::stable_sort(sorted_fcd.begin(), sorted_fcd.end(), detail::nan_safe_less);
+  return sorted_fcd;
+}
+
 inline LossVjpResult fcd_wasserstein_loss_vjp(
     const double *y, size_t T, size_t C, size_t window_len, size_t window_step,
     const double *target_fcd, size_t target_len, int p_order = 2,
     double eps = 1e-6) {
-  if (C < 3u || window_len < 2u || window_step == 0u || window_len > T ||
-      target_len == 0u || target_fcd == nullptr ||
-      (p_order != 1 && p_order != 2) ||
-      !(eps > 0.0 && std::isfinite(eps))) {
-    throw std::invalid_argument("fcd_wasserstein_loss_vjp: invalid arguments (requires C >= 3)");
+  if (target_len == 0u || target_fcd == nullptr ||
+      (p_order != 1 && p_order != 2)) {
+    throw std::invalid_argument(
+        "fcd_wasserstein_loss_vjp: invalid target_fcd or p_order");
   }
   for (size_t i = 0u; i < target_len; ++i) {
     if (!std::isfinite(target_fcd[i])) {
@@ -1205,37 +1307,15 @@ inline LossVjpResult fcd_wasserstein_loss_vjp(
           "fcd_wasserstein_loss_vjp: target_fcd contains non-finite value");
     }
   }
-  const size_t W = (T - window_len) / window_step + 1u;
-  if (W < 2u) {
-    throw std::invalid_argument("fcd_wasserstein_loss_vjp: need >= 2 windows");
-  }
-  const size_t M = C * (C - 1u) / 2u;
-  const size_t N_fcd = W * (W - 1u) / 2u;
-
-  std::vector<double> w_tril(W * M);
-  std::vector<double> w_mean(W * C), w_inv_sn(W * C);
-  std::vector<double> m_tmp, i_tmp, r_tmp;
-  for (size_t w = 0u; w < W; ++w) {
-    const double *yw = y + (w * window_step) * C;
-    detail::pearson_tril(yw, window_len, C, eps, r_tmp, m_tmp, i_tmp);
-    std::copy(r_tmp.begin(), r_tmp.end(), w_tril.begin() + static_cast<ptrdiff_t>(w * M));
-    std::copy(m_tmp.begin(), m_tmp.end(), w_mean.begin() + static_cast<ptrdiff_t>(w * C));
-    std::copy(i_tmp.begin(), i_tmp.end(), w_inv_sn.begin() + static_cast<ptrdiff_t>(w * C));
-  }
-
-  // Build transpose view F[m * W + w] so pearson_tril(F, M, W) computes FCD directly!
-  std::vector<double> F_tr(M * W);
-  for (size_t w = 0u; w < W; ++w) {
-    for (size_t m = 0u; m < M; ++m) F_tr[m * W + w] = w_tril[w * M + m];
-  }
-  std::vector<double> fcd_vals, fcd_mean, fcd_inv_sn;
-  detail::pearson_tril(F_tr.data(), M, W, eps, fcd_vals, fcd_mean, fcd_inv_sn);
+  const detail::FcdForwardCache cache = detail::fcd_compute_forward(
+      y, T, C, window_len, window_step, eps, "fcd_wasserstein_loss_vjp");
+  const size_t N_fcd = cache.N_fcd;
 
   // Sort predicted FCD values and sorted target distribution (quantile-resampled if needed)
   std::vector<size_t> order_pred(N_fcd);
   std::iota(order_pred.begin(), order_pred.end(), size_t{0});
   std::sort(order_pred.begin(), order_pred.end(), [&](size_t a, size_t b) {
-    return detail::nan_safe_less(fcd_vals[a], fcd_vals[b]);
+    return detail::nan_safe_less(cache.fcd_vals[a], cache.fcd_vals[b]);
   });
   std::vector<double> tgt_sorted(target_fcd, target_fcd + target_len);
   std::sort(tgt_sorted.begin(), tgt_sorted.end(), detail::nan_safe_less);
@@ -1267,7 +1347,7 @@ inline LossVjpResult fcd_wasserstein_loss_vjp(
   double acc = 0.0;
   for (size_t k = 0u; k < N_fcd; ++k) {
     const size_t p_idx = order_pred[k];
-    const double d = fcd_vals[p_idx] - tgt_q[k];
+    const double d = cache.fcd_vals[p_idx] - tgt_q[k];
     if (p_order == 2) {
       acc += d * d;
       grad_fcd[p_idx] = 2.0 * inv_N * d;
@@ -1279,24 +1359,8 @@ inline LossVjpResult fcd_wasserstein_loss_vjp(
   }
   res.loss = acc * inv_N;
 
-  std::vector<double> grad_F_tr(M * W, 0.0);
-  detail::pearson_tril_vjp(F_tr.data(), M, W, eps, fcd_mean, fcd_inv_sn,
-                           fcd_vals, grad_fcd.data(), grad_F_tr.data());
-
-  for (size_t w = 0u; w < W; ++w) {
-    r_tmp.assign(w_tril.begin() + static_cast<ptrdiff_t>(w * M),
-                 w_tril.begin() + static_cast<ptrdiff_t>((w + 1u) * M));
-    m_tmp.assign(w_mean.begin() + static_cast<ptrdiff_t>(w * C),
-                 w_mean.begin() + static_cast<ptrdiff_t>((w + 1u) * C));
-    i_tmp.assign(w_inv_sn.begin() + static_cast<ptrdiff_t>(w * C),
-                 w_inv_sn.begin() + static_cast<ptrdiff_t>((w + 1u) * C));
-    std::vector<double> gw(M);
-    for (size_t m = 0u; m < M; ++m) gw[m] = grad_F_tr[m * W + w];
-    const double *yw = y + (w * window_step) * C;
-    double *gyw = res.grad.data() + (w * window_step) * C;
-    detail::pearson_tril_vjp(yw, window_len, C, eps, m_tmp, i_tmp, r_tmp,
-                             gw.data(), gyw);
-  }
+  detail::fcd_compute_backward(y, C, window_len, window_step, eps, cache,
+                               grad_fcd.data(), res.grad.data());
   return res;
 }
 
