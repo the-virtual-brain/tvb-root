@@ -161,6 +161,8 @@ examples.
 .. _SBI Evoked Montbrio Ridge Breaking: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_montbrio_evoked.ipynb
 .. _SBI Jansen-Rit CDE Comparison: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_jansen_rit_cde_comparison.ipynb
 .. _SBI Mosaic Whole-Brain BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_mosaic_whole_brain_bold.ipynb
+.. _Phase-Plane Analysis of Classic Neural Mass Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/phase_plane_classic_models.ipynb
+.. _Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_montbrio_pazo_roxin.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -583,6 +585,25 @@ Simulation-Based Inference
       :target: `SBI Mosaic Whole-Brain BOLD`_
 
       `SBI Mosaic Whole-Brain BOLD`_
+
+
+Phase-Plane and Bifurcation Analysis
+------------------------------------
+
+.. figure:: figures/phase_plane_classic_models.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Phase-Plane Analysis of Classic Neural Mass Models`_
+
+      `Phase-Plane Analysis of Classic Neural Mass Models`_
+
+
+.. figure:: figures/bifurcation_montbrio_pazo_roxin.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model`_
+
+      `Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model`_
 
 
 

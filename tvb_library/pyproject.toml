@@ -108,6 +108,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+interactive = [
+    "anywidget>=0.9.0",
+]
 numba = [
     "numba",
 ]
@@ -166,6 +169,8 @@ exclude = [
     ".ninja*",
     "editable_rebuild.lock",
     "libnanobind*",
+    "libtvb_auto2000*",
+    "tvb_auto2000*",
     ".cmake",
     ".cmake/**",
     ".skbuild-info.json",
@@ -208,6 +213,8 @@ exclude = [
     ".ninja*",
     "editable_rebuild.lock",
     "libnanobind*",
+    "libtvb_auto2000*",
+    "tvb_auto2000*",
     ".cmake",
     ".cmake/**",
     ".skbuild-info.json",
@@ -221,7 +228,13 @@ exclude = [
     "tvb/simulator/backend/cpp/src/shaders_sweep",
     "tvb/simulator/backend/cpp/src/shaders_sweep/**",
     "tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp",
+    "tvb/simulator/backend/cpp/third_party/auto2000",
+    "tvb/simulator/backend/cpp/third_party/auto2000/**",
     "tvb/tests/library/simulator/mosaic/classic_cpp_trajectories_notes.md",
+    "tvb/simulator/plot/phase_plane/frontend",
+    "tvb/simulator/plot/phase_plane/frontend/**",
+    "tvb/simulator/plot/phase_plane/tests",
+    "tvb/simulator/plot/phase_plane/tests/**",
 ]
 # Keep py-api = "cp312" (do NOT lower to "cp311"): nanobind linked-mode
 # (NB_STATIC) STABLE_ABI strictly requires Python >= 3.12

@@ -56,6 +56,7 @@ struct ModelInfo {
   int derived_size = 0;
   int n_lc_channels = 0;
   bool is_handwritten = false;
+  std::vector<std::string> svar_names;
   std::vector<std::string> parm_names;
   std::string signature;
   std::string kernel_def_fingerprint;
@@ -93,6 +94,7 @@ class ModelRegistry {
   ModelRegistry() {
     auto add_handwritten = [&](int id, const char *name, int n_svar, int n_cvar,
                                int n_lc_channels,
+                               std::vector<std::string> svar_names,
                                std::vector<std::string> parm_names) {
       ModelInfo info;
       info.id = id;
@@ -104,6 +106,7 @@ class ModelRegistry {
       info.derived_size = 0;
       info.n_lc_channels = n_lc_channels;
       info.is_handwritten = true;
+      info.svar_names = std::move(svar_names);
       info.parm_names = std::move(parm_names);
       info.signature = "handwritten:" + info.name;
       info.kernel_def_fingerprint = info.signature;
@@ -132,13 +135,16 @@ class ModelRegistry {
     {
       std::vector<std::string> p1 = zerlaut_base;
       p1.insert(p1.end(), zerlaut_poly.begin(), zerlaut_poly.end());
-      add_handwritten(10, "ZerlautAdaptationFirstOrder", 5, 1, 2, std::move(p1));
+      add_handwritten(10, "ZerlautAdaptationFirstOrder", 5, 1, 2,
+                      {"E", "I", "W_e", "W_i", "ou_drift"}, std::move(p1));
     }
     {
       std::vector<std::string> p2 = zerlaut_base;
       p2.push_back("S_i");
       p2.insert(p2.end(), zerlaut_poly.begin(), zerlaut_poly.end());
-      add_handwritten(11, "ZerlautAdaptationSecondOrder", 8, 1, 2, std::move(p2));
+      add_handwritten(11, "ZerlautAdaptationSecondOrder", 8, 1, 2,
+                      {"E", "I", "C_ee", "C_ei", "C_ii", "W_e", "W_i", "ou_drift"},
+                      std::move(p2));
     }
     {
       std::vector<std::string> crbl = {
@@ -167,7 +173,8 @@ class ModelRegistry {
       for (int k = 0; k < 5; ++k) crbl.push_back("P_pc:" + std::to_string(k));
       crbl.push_back("use_legacy_goc_e_e");
       crbl.push_back("add_noise_mli_pc");
-      add_handwritten(12, "CerebellarMF", 5, 2, 0, std::move(crbl));
+      add_handwritten(12, "CerebellarMF", 5, 2, 0,
+                      {"GrC", "GoC", "MLI", "PC", "noise"}, std::move(crbl));
     }
 
 #ifdef TVB_HAVE_BUILTIN_GEN
@@ -185,6 +192,12 @@ class ModelRegistry {
       info.derived_size = e->derived_size;
       info.n_lc_channels = e->n_lc_channels;
       info.is_handwritten = false;
+      info.svar_names.reserve(static_cast<size_t>(e->n_svar > 0 ? e->n_svar : 0));
+      if (e->svar_names != nullptr) {
+        for (int k = 0; k < e->n_svar; ++k) {
+          info.svar_names.emplace_back(e->svar_names[k] ? e->svar_names[k] : "");
+        }
+      }
       info.parm_names.reserve(static_cast<size_t>(e->n_parm > 0 ? e->n_parm : 0));
       if (e->parm_names != nullptr) {
         for (int k = 0; k < e->n_parm; ++k) {
