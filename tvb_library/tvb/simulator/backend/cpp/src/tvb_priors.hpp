@@ -1234,11 +1234,97 @@ struct ProductPrior {
           "ProductPrior::log_prob_batch: null pointer");
     }
     const size_t D = dims.size();
+    struct DimLogProbPrecomp {
+      bool valid = false;
+      double c0 = 0.0;        // BoxUniform: -log(high-low); Gamma: a*log(b)-lgamma(a)
+      double neg_log_b = 0.0; // Normal/LogNormal/TruncatedNormal: -log(param_b)
+      double alpha = 0.0;     // TruncatedNormal: (low - param_a) / param_b
+      double beta = 0.0;      // TruncatedNormal: (high - param_a) / param_b
+      double log_z = 0.0;     // TruncatedNormal: log_norm_cdf_diff(alpha, beta)
+    };
+    std::vector<DimLogProbPrecomp> precomp(D);
+    for (size_t j = 0; j < D; ++j) {
+      const PriorSpec1D &d = dims[j];
+      DimLogProbPrecomp &pc = precomp[j];
+      switch (d.kind) {
+        case PriorKind::BoxUniform:
+          if (std::isfinite(d.low) && std::isfinite(d.high) && d.low < d.high) {
+            pc.c0 = -std::log(d.high - d.low);
+            pc.valid = true;
+          }
+          break;
+        case PriorKind::Gamma:
+          if (std::isfinite(d.param_a) && std::isfinite(d.param_b) &&
+              d.param_a > 0.0 && d.param_b > 0.0) {
+            pc.c0 = d.param_a * std::log(d.param_b) - std::lgamma(d.param_a);
+            pc.valid = true;
+          }
+          break;
+        case PriorKind::LogNormal:
+        case PriorKind::Normal:
+          if (std::isfinite(d.param_b) && d.param_b > 0.0) {
+            pc.neg_log_b = -std::log(d.param_b);
+            pc.valid = true;
+          }
+          break;
+        case PriorKind::TruncatedNormal:
+          if (std::isfinite(d.param_a) && std::isfinite(d.param_b) &&
+              d.param_b > 0.0 && std::isfinite(d.low) &&
+              std::isfinite(d.high) && d.low < d.high) {
+            pc.alpha = (d.low - d.param_a) / d.param_b;
+            pc.beta = (d.high - d.param_a) / d.param_b;
+            pc.log_z = prior_detail::log_norm_cdf_diff(pc.alpha, pc.beta);
+            pc.neg_log_b = -std::log(d.param_b);
+            pc.valid = true;
+          }
+          break;
+      }
+    }
+
     for (int64_t i = 0; i < n_sims; ++i) {
       double lp = 0.0;
       const T *row = theta + static_cast<size_t>(i) * D;
       for (size_t j = 0; j < D; ++j) {
-        lp += dims[j].log_prob(static_cast<double>(row[j]));
+        const PriorSpec1D &d = dims[j];
+        const DimLogProbPrecomp &pc = precomp[j];
+        const double th = static_cast<double>(row[j]);
+        if (!pc.valid) {
+          lp += d.log_prob(th);
+          continue;
+        }
+        if (!d.in_support(th, false)) {
+          lp += -std::numeric_limits<double>::infinity();
+          continue;
+        }
+        switch (d.kind) {
+          case PriorKind::BoxUniform:
+            lp += pc.c0;
+            break;
+          case PriorKind::Gamma:
+            lp += (pc.c0 + (d.param_a - 1.0) * std::log(th)) - d.param_b * th;
+            break;
+          case PriorKind::LogNormal: {
+            const double log_th = std::log(th);
+            const double z = (log_th - d.param_a) / d.param_b;
+            lp += (-log_th + pc.neg_log_b) + prior_detail::log_norm_pdf(z);
+            break;
+          }
+          case PriorKind::Normal: {
+            const double z = (th - d.param_a) / d.param_b;
+            lp += pc.neg_log_b + prior_detail::log_norm_pdf(z);
+            break;
+          }
+          case PriorKind::TruncatedNormal: {
+            const double z = (th - d.param_a) / d.param_b;
+            const double log_pdf = prior_detail::log_norm_pdf(z);
+            if (std::isfinite(log_pdf) && std::isfinite(pc.log_z)) {
+              lp += (pc.neg_log_b + log_pdf) - pc.log_z;
+            } else {
+              lp += d.log_prob(th);
+            }
+            break;
+          }
+        }
       }
       out_lp[i] = lp;
     }

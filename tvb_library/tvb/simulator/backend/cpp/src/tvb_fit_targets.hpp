@@ -440,13 +440,20 @@ inline LossVjpResult combine_feature_loss(
     }
   }
 
+  if (weights.empty() && !weights_shape.empty()) {
+    (void)resolve_explicit_shape(weights, weights_shape,
+                                 "FeatureTarget weights");
+    throw std::invalid_argument(
+        "FeatureTarget weights: empty weights with non-empty shape");
+  }
+
   switch (loss) {
     case LossKind::Mse: {
       std::vector<double> w_aligned;
       const double *w_ptr = nullptr;
-      if (!weights.empty()) {
-        w_aligned = align_target_shape(weights, weights_shape, feat_shape,
-                                       "FeatureTarget weights");
+      if (!weights.empty() || !weights_shape.empty()) {
+        w_aligned = broadcast_weights(weights, weights_shape, feat_shape,
+                                      "FeatureTarget weights");
         w_ptr = w_aligned.data();
       }
       return loss_mse_vjp(feat.data(), t.data(), T_loss, C_loss, w_ptr);
@@ -477,16 +484,12 @@ struct LinearQuantileSubgrad {
   double w_hi = 0.0;
 };
 
-inline LinearQuantileSubgrad linear_quantile_and_weights(const double *col,
-                                                         size_t n, double q) {
+inline LinearQuantileSubgrad linear_quantile_from_sorted_order(
+    const double *col, const std::vector<size_t> &order, double q) {
+  const size_t n = order.size();
   if (col == nullptr || n == 0u || !(q >= 0.0 && q <= 1.0)) {
     throw std::invalid_argument("linear_quantile_and_weights: invalid input");
   }
-  std::vector<size_t> order(n);
-  std::iota(order.begin(), order.end(), size_t{0});
-  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return nan_safe_less(col[a], col[b]);
-  });
   const double pos = q * static_cast<double>(n - 1u);
   const size_t lo = static_cast<size_t>(std::floor(pos));
   const size_t hi = std::min(n - 1u, lo + 1u);
@@ -500,12 +503,36 @@ inline LinearQuantileSubgrad linear_quantile_and_weights(const double *col,
   return {val, i_lo, 1.0 - frac, i_hi, frac};
 }
 
+inline LinearQuantileSubgrad linear_quantile_and_weights(const double *col,
+                                                         size_t n, double q) {
+  if (col == nullptr || n == 0u || !(q >= 0.0 && q <= 1.0)) {
+    throw std::invalid_argument("linear_quantile_and_weights: invalid input");
+  }
+  std::vector<size_t> order(n);
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return nan_safe_less(col[a], col[b]);
+  });
+  return linear_quantile_from_sorted_order(col, order, q);
+}
+
 inline std::vector<size_t> select_spectral_bins(
     const std::vector<double> &freqs, const FeatureOptions &opt,
     bool welch_rules) {
   const size_t n_freqs = freqs.size();
   if (n_freqs == 0u) {
     throw std::invalid_argument("Spectral frequency grid is empty");
+  }
+  if (opt.lo.has_value() && !std::isfinite(*opt.lo)) {
+    throw std::invalid_argument(
+        "Spectral frequency bound 'lo' must be finite");
+  }
+  if (opt.hi.has_value() && !std::isfinite(*opt.hi)) {
+    throw std::invalid_argument(
+        "Spectral frequency bound 'hi' must be finite");
+  }
+  if (opt.lo.has_value() && opt.hi.has_value() && *opt.lo > *opt.hi) {
+    throw std::invalid_argument("Spectral frequency bounds require lo <= hi");
   }
 
   if (opt.freq_mask_indices.has_value()) {
@@ -533,12 +560,13 @@ inline std::vector<size_t> select_spectral_bins(
           "Spectral bool freq_mask length does not match frequency bins");
     }
     const bool apply_welch_band =
-        welch_rules && opt.lo.has_value() && opt.hi.has_value();
+        welch_rules && (opt.lo.has_value() || opt.hi.has_value());
     std::vector<size_t> sel;
     for (size_t k = 0u; k < n_freqs; ++k) {
       if (mask[k] == 0u) continue;
       if (apply_welch_band) {
-        if (freqs[k] < *opt.lo - 1e-12 || freqs[k] > *opt.hi + 1e-12) continue;
+        if (opt.lo.has_value() && freqs[k] < *opt.lo - 1e-12) continue;
+        if (opt.hi.has_value() && freqs[k] > *opt.hi + 1e-12) continue;
       }
       sel.push_back(k);
     }
@@ -549,32 +577,18 @@ inline std::vector<size_t> select_spectral_bins(
     return sel;
   }
 
-  if (welch_rules) {
-    if (opt.lo.has_value() && opt.hi.has_value()) {
-      std::vector<size_t> sel;
-      for (size_t k = 0u; k < n_freqs; ++k) {
-        if (freqs[k] >= *opt.lo - 1e-12 && freqs[k] <= *opt.hi + 1e-12) {
-          sel.push_back(k);
-        }
-      }
-      if (sel.empty()) {
-        throw std::invalid_argument("Frequency band matched 0 bins.");
-      }
-      return sel;
+  if (opt.lo.has_value() || opt.hi.has_value()) {
+    const double tol = welch_rules ? 1e-12 : 0.0;
+    std::vector<size_t> sel;
+    for (size_t k = 0u; k < n_freqs; ++k) {
+      if (opt.lo.has_value() && freqs[k] < *opt.lo - tol) continue;
+      if (opt.hi.has_value() && freqs[k] > *opt.hi + tol) continue;
+      sel.push_back(k);
     }
-  } else {
-    if (opt.lo.has_value() || opt.hi.has_value()) {
-      std::vector<size_t> sel;
-      for (size_t k = 0u; k < n_freqs; ++k) {
-        if (opt.lo.has_value() && freqs[k] < *opt.lo) continue;
-        if (opt.hi.has_value() && freqs[k] > *opt.hi) continue;
-        sel.push_back(k);
-      }
-      if (sel.empty()) {
-        throw std::invalid_argument("Frequency band matched 0 bins.");
-      }
-      return sel;
+    if (sel.empty()) {
+      throw std::invalid_argument("Frequency band matched 0 bins.");
     }
+    return sel;
   }
 
   std::vector<size_t> all(n_freqs);
@@ -591,7 +605,8 @@ inline std::string to_lower_ascii(const std::string &s) {
 
 inline FeatureVjp2dResult periodogram_psd_vjp_2d(
     const double *y, size_t T, size_t C, const double *grad_feat,
-    const FeatureOptions &opt, const char *taper_default) {
+    size_t grad_feat_len, const FeatureOptions &opt, const char *taper_default,
+    const std::string &feature_name) {
   const double fs = resolve_effective_fs(opt, nullptr, 0u);
   const double fs_eff = std::max(fs, 1e-12);
   const double eps = opt.eps.value_or(1e-12);
@@ -629,6 +644,14 @@ inline FeatureVjp2dResult periodogram_psd_vjp_2d(
   const std::vector<size_t> sel_bins =
       select_spectral_bins(freqs_all, opt, /*welch_rules=*/false);
   const size_t F_sel = sel_bins.size();
+  const size_t expected_len = tvb::detail::checked_mul(
+      F_sel, C, "periodogram_psd: feature size");
+  if (grad_feat != nullptr && grad_feat_len != 0u &&
+      grad_feat_len != expected_len) {
+    throw std::invalid_argument(
+        "compute_feature_vjp_2d: grad_feat length mismatch for '" +
+        feature_name + "'");
+  }
 
   const double inv_T = 1.0 / static_cast<double>(T);
   std::vector<double> yw(T);
@@ -972,20 +995,31 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
       }
     }
     for (size_t c = 0u; c < C; ++c) {
-      res.features[c] =
-          (den[c] > eps) ? (num[c] / std::max(den[c], eps)) : 0.0;
+      if (!std::isfinite(den[c]) || !std::isfinite(num[c])) {
+        res.features[c] = std::numeric_limits<double>::quiet_NaN();
+      } else if (!(den[c] > eps)) {
+        res.features[c] = 0.0;
+      } else {
+        res.features[c] = num[c] / den[c];
+      }
     }
     if (const double *gf = checked_grad(C)) {
       for (size_t c = 0u; c < C; ++c) {
-        if (den[c] <= eps) continue;
-        const double den2 = std::max(den[c] * den[c], 1e-30);
-        const double g_over_den2 = gf[c] / den2;
+        if (!std::isfinite(den[c]) || !std::isfinite(num[c])) {
+          for (size_t t = 0u; t < T; ++t) {
+            res.grad_input[t * C + c] =
+                std::numeric_limits<double>::quiet_NaN();
+          }
+          continue;
+        }
+        if (!(den[c] > eps)) continue;
+        const double g_over_den = gf[c] / den[c];
+        const double feat_c = res.features[c];
         for (size_t t = 0u; t < T; ++t) {
           const double v = y[t * C + c];
           const double av = abs_y[t * C + c];
           res.grad_input[t * C + c] =
-              g_over_den2 *
-              (static_cast<double>(t) * den[c] - num[c] * (v / av));
+              g_over_den * (static_cast<double>(t) - feat_c * (v / av));
         }
       }
     }
@@ -1110,10 +1144,17 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
     res.grad_input.assign(T * C, 0.0);
     const double *gf = checked_grad(C);
     std::vector<double> col(T);
+    std::vector<size_t> order(T);
     for (size_t c = 0u; c < C; ++c) {
       for (size_t t = 0u; t < T; ++t) col[t] = y[t * C + c];
-      const auto q75 = detail::linear_quantile_and_weights(col.data(), T, 0.75);
-      const auto q25 = detail::linear_quantile_and_weights(col.data(), T, 0.25);
+      std::iota(order.begin(), order.end(), size_t{0});
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return detail::nan_safe_less(col[a], col[b]);
+      });
+      const auto q75 =
+          detail::linear_quantile_from_sorted_order(col.data(), order, 0.75);
+      const auto q25 =
+          detail::linear_quantile_from_sorted_order(col.data(), order, 0.25);
       res.features[c] = q75.val - q25.val;
       if (gf != nullptr) {
         const double gc = gf[c];
@@ -1175,8 +1216,10 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
   if (feature == "welch_psd" || feature == "psd_raw" ||
       feature == "spectral_centroid" || feature == "soft_peak_freq") {
     const double fs = detail::resolve_effective_fs(opt, nullptr, 0u);
+    const int T_clamped = static_cast<int>(std::min<size_t>(
+        T, static_cast<size_t>(std::numeric_limits<int>::max())));
     const auto [eff_np_i, eff_nov_i] = tvb::ir::resolve_welch_window(
-        static_cast<int>(T), opt.nperseg, opt.noverlap);
+        T_clamped, opt.nperseg, opt.noverlap);
     const size_t eff_np = static_cast<size_t>(eff_np_i);
     const size_t eff_nov = static_cast<size_t>(eff_nov_i);
 
@@ -1338,21 +1381,9 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
 
   // --- Periodogram PSD ("psd" / "periodogram_psd") ---
   if (feature == "psd" || feature == "periodogram_psd") {
-    const double *gf = grad_feat;
-    // Defer length check until F_sel is resolved, or validate via wrapper
-    FeatureVjp2dResult res = detail::periodogram_psd_vjp_2d(
-        y, T, C, nullptr, opt, (feature == "psd") ? "hann" : "rect");
-    const size_t expected = res.features.size();
-    if (gf != nullptr) {
-      if (grad_feat_len != 0u && grad_feat_len != expected) {
-        throw std::invalid_argument(
-            "compute_feature_vjp_2d: grad_feat length mismatch for '" +
-            feature + "'");
-      }
-      res = detail::periodogram_psd_vjp_2d(
-          y, T, C, gf, opt, (feature == "psd") ? "hann" : "rect");
-    }
-    return res;
+    return detail::periodogram_psd_vjp_2d(
+        y, T, C, grad_feat, grad_feat_len, opt,
+        (feature == "psd") ? "hann" : "rect", feature);
   }
 
   // --- Spectral Coherence / Band Coherence ---
@@ -1360,8 +1391,10 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
       feature == "band_coherence") {
     const double fs = detail::resolve_effective_fs(opt, nullptr, 0u);
     const double eps = opt.eps.value_or(1e-12);
+    const int T_clamped = static_cast<int>(std::min<size_t>(
+        T, static_cast<size_t>(std::numeric_limits<int>::max())));
     const auto [eff_np_i, eff_nov_i] = tvb::ir::resolve_welch_window(
-        static_cast<int>(T), opt.nperseg, opt.noverlap);
+        T_clamped, opt.nperseg, opt.noverlap);
     const size_t eff_np = static_cast<size_t>(eff_np_i);
     const size_t eff_nov = static_cast<size_t>(eff_nov_i);
 
@@ -1624,12 +1657,19 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
       var_f += df[i] * df[i];
     }
     const double std_f = std::sqrt(var_f * inv_N + eps * eps);
-    const auto q25 =
-        detail::linear_quantile_and_weights(cache.fcd_vals.data(), N_fcd, 0.25);
-    const auto q50 =
-        detail::linear_quantile_and_weights(cache.fcd_vals.data(), N_fcd, 0.50);
-    const auto q75 =
-        detail::linear_quantile_and_weights(cache.fcd_vals.data(), N_fcd, 0.75);
+    std::vector<size_t> fcd_order(N_fcd);
+    std::iota(fcd_order.begin(), fcd_order.end(), size_t{0});
+    std::stable_sort(fcd_order.begin(), fcd_order.end(),
+                     [&](size_t a, size_t b) {
+                       return detail::nan_safe_less(cache.fcd_vals[a],
+                                                    cache.fcd_vals[b]);
+                     });
+    const auto q25 = detail::linear_quantile_from_sorted_order(
+        cache.fcd_vals.data(), fcd_order, 0.25);
+    const auto q50 = detail::linear_quantile_from_sorted_order(
+        cache.fcd_vals.data(), fcd_order, 0.50);
+    const auto q75 = detail::linear_quantile_from_sorted_order(
+        cache.fcd_vals.data(), fcd_order, 0.75);
 
     FeatureVjp2dResult res;
     res.feat_shape = {5u};
@@ -1747,7 +1787,7 @@ template <typename DataT>
 inline Sliced2dPayload<DataT> slice_input_to_2d(
     const FeatureTargetSpec &spec, const double *times, size_t n_times,
     const DataT *data, const std::vector<size_t> &data_shape) {
-  if (data == nullptr || (data_shape.size() != 4u && data_shape.size() != 2u)) {
+  if (data_shape.size() != 4u && data_shape.size() != 2u) {
     throw std::invalid_argument(
         "FeatureTarget('" + spec.feature +
         "') expects 4D (T, V, S, M) or 2D (T, C) data");
@@ -1757,6 +1797,12 @@ inline Sliced2dPayload<DataT> slice_input_to_2d(
     throw std::invalid_argument(
         "FeatureTarget('" + spec.feature +
         "') received 0 post-burn samples; reduce burn_in or increase simulation_length.");
+  }
+  (void)checked_shape_size(data_shape, "FeatureTarget data_shape");
+  if (data == nullptr) {
+    throw std::invalid_argument(
+        "FeatureTarget('" + spec.feature +
+        "') requires non-null data pointer");
   }
 
   Sliced2dPayload<DataT> out;
@@ -1789,6 +1835,14 @@ inline Sliced2dPayload<DataT> slice_input_to_2d(
 
   // Time window [t_start, t_stop) selection
   if (out.eff_opt.t_start.has_value() || out.eff_opt.t_stop.has_value()) {
+    if (out.eff_opt.t_start.has_value() &&
+        !std::isfinite(*out.eff_opt.t_start)) {
+      throw std::invalid_argument("FeatureTarget t_start must be finite");
+    }
+    if (out.eff_opt.t_stop.has_value() &&
+        !std::isfinite(*out.eff_opt.t_stop)) {
+      throw std::invalid_argument("FeatureTarget t_stop must be finite");
+    }
     std::vector<double> synthetic_t;
     const double *t_ptr = times;
     if (t_ptr == nullptr) {
@@ -1810,6 +1864,10 @@ inline Sliced2dPayload<DataT> slice_input_to_2d(
     out.t_idx.reserve(T_raw);
     for (size_t i = 0u; i < T_raw; ++i) {
       const double tv = t_ptr[i];
+      if (!std::isfinite(tv)) {
+        throw std::invalid_argument(
+            "FeatureTarget times contains non-finite value during windowing");
+      }
       if (out.eff_opt.t_start.has_value() && tv < *out.eff_opt.t_start) continue;
       if (out.eff_opt.t_stop.has_value() && tv >= *out.eff_opt.t_stop) continue;
       out.t_idx.push_back(i);
@@ -1889,8 +1947,11 @@ inline Sliced2dPayload<DataT> slice_input_to_2d(
     throw std::invalid_argument("Unsupported SpatialReduction enum value");
   }
 
-  out.C_eff = out.V_eff * out.S_eff * out.M_eff;
-  out.y_2d.resize(out.T_sel * out.C_eff);
+  out.C_eff = tvb::detail::checked_mul(
+      tvb::detail::checked_mul(out.V_eff, out.S_eff, "FeatureTarget C_eff"),
+      out.M_eff, "FeatureTarget C_eff");
+  out.y_2d.resize(tvb::detail::checked_mul(out.T_sel, out.C_eff,
+                                           "FeatureTarget y_2d"));
 
   const size_t stride_m = 1u;
   const size_t stride_s = out.M_raw;
@@ -1949,8 +2010,11 @@ inline Sliced2dPayload<DataT> slice_input_to_2d(
     }
   } else {  // SpatialReduction::MeanStd
     const double inv_S = 1.0 / static_cast<double>(S_raw);
-    const size_t sub_sz = out.T_sel * out.V_eff * S_raw * out.M_eff;
-    const size_t tvm_sz = out.T_sel * out.V_eff * out.M_eff;
+    const size_t tvm_sz = tvb::detail::checked_mul(
+        tvb::detail::checked_mul(out.T_sel, out.V_eff, "FeatureTarget MeanStd"),
+        out.M_eff, "FeatureTarget MeanStd");
+    const size_t sub_sz = tvb::detail::checked_mul(
+        tvm_sz, S_raw, "FeatureTarget MeanStd");
     out.mean_std_diff.resize(sub_sz);
     out.mean_std_std.resize(tvm_sz);
     for (size_t t = 0u; t < out.T_sel; ++t) {
@@ -1989,6 +2053,12 @@ inline void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
                                   const std::vector<double> &gy, double weight,
                                   float *cot_out) {
   if (cot_out == nullptr) return;
+  if (meta.is_4d) {
+    (void)checked_shape_size({meta.T_raw, meta.V_raw, meta.S_raw, meta.M_raw},
+                             "embed_cotan_2d_to_raw");
+  } else {
+    (void)checked_shape_size({meta.T_raw, meta.S_raw}, "embed_cotan_2d_to_raw");
+  }
   const size_t S_raw = meta.S_raw;
   const size_t stride_s = meta.M_raw;
   const size_t stride_v = S_raw * meta.M_raw;
@@ -2018,7 +2088,12 @@ inline void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
     }
   } else if (meta.sr == SpatialReduction::RoiSubset) {
     // Accumulate += on duplicate roi_indices, then scatter-add += on duplicate voi_indices
-    const size_t sub_sz = meta.T_sel * meta.V_eff * S_raw * meta.M_eff;
+    const size_t sub_sz = tvb::detail::checked_mul(
+        tvb::detail::checked_mul(
+            tvb::detail::checked_mul(meta.T_sel, meta.V_eff,
+                                     "embed_cotan_2d_to_raw"),
+            S_raw, "embed_cotan_2d_to_raw"),
+        meta.M_eff, "embed_cotan_2d_to_raw");
     std::vector<double> g_sub(sub_sz, 0.0);
     for (size_t t = 0u; t < meta.T_sel; ++t) {
       for (size_t v = 0u; v < meta.V_eff; ++v) {
@@ -2106,6 +2181,10 @@ inline double eval_feature_target_impl(
     const FeatureTargetSpec &spec, const double *times, size_t n_times,
     const DataT *data, const std::vector<size_t> &data_shape, float *cot_out) {
   reject_if_non_differentiable_feature(spec.feature);
+  if (spec.loss == LossKind::EnvelopePhase) {
+    throw std::invalid_argument(
+        "Unsupported FeatureTarget loss 'envelope_phase'");
+  }
   if (!std::isfinite(spec.weight)) {
     throw std::invalid_argument("FeatureTarget.weight must be finite");
   }
@@ -2113,6 +2192,20 @@ inline double eval_feature_target_impl(
       spec.target_value, spec.target_shape, "FeatureTarget.target_value");
   check_all_finite(spec.target_value,
                    "FeatureTarget.target_value contains non-finite values");
+
+  if (spec.feature == "fcd" || spec.feature == "fcd_wasserstein") {
+    if (spec.loss != LossKind::Mse) {
+      throw std::invalid_argument(
+          "FeatureTarget('" + spec.feature +
+          "') uses built-in 1D Wasserstein loss and only supports default loss='mse' (configure fcd_p_order=1 or 2)");
+    }
+    if (!spec.options.loss_weights.empty() ||
+        !spec.options.loss_weights_shape.empty()) {
+      throw std::invalid_argument(
+          "FeatureTarget('" + spec.feature +
+          "') does not support loss_weights");
+    }
+  }
 
   const auto sliced =
       slice_input_to_2d(spec, times, n_times, data, data_shape);
@@ -2163,7 +2256,7 @@ template <typename DataT>
 inline double eval_trajectory_target_impl(
     const TrajectoryTargetSpec &spec, const DataT *data,
     const std::vector<size_t> &data_shape, float *cot_out) {
-  if (data == nullptr || data_shape.empty()) {
+  if (data_shape.empty()) {
     throw std::invalid_argument(
         "TrajectoryTarget requires non-empty monitor data");
   }
@@ -2171,6 +2264,11 @@ inline double eval_trajectory_target_impl(
   if (T_raw == 0u) {
     throw std::invalid_argument(
         "TrajectoryTarget received 0 post-burn samples; reduce burn_in or increase simulation_length.");
+  }
+  (void)checked_shape_size(data_shape, "TrajectoryTarget");
+  if (data == nullptr) {
+    throw std::invalid_argument(
+        "TrajectoryTarget requires non-empty monitor data");
   }
   if (!std::isfinite(spec.weight)) {
     throw std::invalid_argument("TrajectoryTarget.weight must be finite");
@@ -2224,8 +2322,10 @@ inline double eval_trajectory_target_impl(
     slice_shape.push_back(S_raw);
     if (!spec.mode.has_value()) slice_shape.push_back(M_raw);
 
-    C_eff = V_s * S_raw * M_s;
-    y_flat.resize(T_raw * C_eff);
+    C_eff = tvb::detail::checked_mul(
+        tvb::detail::checked_mul(V_s, S_raw, "TrajectoryTarget C_eff"), M_s,
+        "TrajectoryTarget C_eff");
+    y_flat.resize(tvb::detail::checked_mul(T_raw, C_eff, "TrajectoryTarget"));
     for (size_t t = 0u; t < T_raw; ++t) {
       for (size_t v = 0u; v < V_s; ++v) {
         const size_t vi = spec.voi.has_value() ? v_sel : v;
@@ -2242,24 +2342,35 @@ inline double eval_trajectory_target_impl(
 
     tgt_flat = align_target_shape(spec.target_data, tgt_sh, slice_shape,
                                   "TrajectoryTarget");
-    if (!spec.weights.empty()) {
+    if (!spec.weights.empty() || !spec.weights_shape.empty()) {
       const std::vector<size_t> w_sh = resolve_explicit_shape(
           spec.weights, spec.weights_shape, "TrajectoryTarget.weights");
-      if (w_sh.size() == 4u && w_sh[1] == V_raw && w_sh[3] == M_raw) {
+      check_all_finite(spec.weights,
+                       "TrajectoryTarget weights: weights contain non-finite values");
+      if (w_sh.size() == 4u &&
+          (w_sh[1] == V_raw || w_sh[1] == 1u) &&
+          (w_sh[3] == M_raw || w_sh[3] == 1u)) {
+        const size_t w_V_out = spec.voi.has_value() ? 1u : w_sh[1];
+        const size_t w_M_out = spec.mode.has_value() ? 1u : w_sh[3];
         std::vector<size_t> w_sl_sh{w_sh[0]};
-        if (!spec.voi.has_value()) w_sl_sh.push_back(V_raw);
+        if (!spec.voi.has_value()) w_sl_sh.push_back(w_sh[1]);
         w_sl_sh.push_back(w_sh[2]);
-        if (!spec.mode.has_value()) w_sl_sh.push_back(M_raw);
-        std::vector<double> w_sl(w_sh[0] * V_s * w_sh[2] * M_s);
+        if (!spec.mode.has_value()) w_sl_sh.push_back(w_sh[3]);
+        const size_t w_sl_sz =
+            checked_shape_size(w_sl_sh, "TrajectoryTarget.weights");
+        std::vector<double> w_sl(w_sl_sz);
         for (size_t wt = 0u; wt < w_sh[0]; ++wt) {
-          for (size_t wv = 0u; wv < V_s; ++wv) {
-            const size_t wvi = spec.voi.has_value() ? v_sel : wv;
+          for (size_t wv = 0u; wv < w_V_out; ++wv) {
+            const size_t wvi =
+                spec.voi.has_value() ? ((w_sh[1] == 1u) ? 0u : v_sel) : wv;
             for (size_t ws = 0u; ws < w_sh[2]; ++ws) {
-              for (size_t wm = 0u; wm < M_s; ++wm) {
-                const size_t wmi = spec.mode.has_value() ? m_sel : wm;
+              for (size_t wm = 0u; wm < w_M_out; ++wm) {
+                const size_t wmi =
+                    spec.mode.has_value() ? ((w_sh[3] == 1u) ? 0u : m_sel) : wm;
                 const size_t s_i =
                     ((wt * w_sh[1] + wvi) * w_sh[2] + ws) * w_sh[3] + wmi;
-                const size_t d_i = ((wt * V_s + wv) * w_sh[2] + ws) * M_s + wm;
+                const size_t d_i =
+                    ((wt * w_V_out + wv) * w_sh[2] + ws) * w_M_out + wm;
                 w_sl[d_i] = spec.weights[s_i];
               }
             }
@@ -2285,7 +2396,7 @@ inline double eval_trajectory_target_impl(
     }
     tgt_flat = align_target_shape(spec.target_data, tgt_sh, data_shape,
                                   "TrajectoryTarget");
-    if (!spec.weights.empty()) {
+    if (!spec.weights.empty() || !spec.weights_shape.empty()) {
       const std::vector<size_t> w_sh = resolve_explicit_shape(
           spec.weights, spec.weights_shape, "TrajectoryTarget.weights");
       w_flat = broadcast_weights(spec.weights, w_sh, data_shape,

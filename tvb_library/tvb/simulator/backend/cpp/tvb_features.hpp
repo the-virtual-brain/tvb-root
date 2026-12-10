@@ -3711,19 +3711,39 @@ struct PipelineEntryMeta {
   size_t work_elems = 0u;
 };
 
-inline int resolve_pipeline_threads(int n_threads) {
-  if (n_threads > 0) {
-#ifdef __EMSCRIPTEN__
-    return 1;
-#else
-    return n_threads;
-#endif
+inline size_t checked_i64_to_size(int64_t v, const char *ctx) {
+  if (v < 0 || static_cast<uint64_t>(v) >
+                   static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    throw std::overflow_error(std::string(ctx) + ": size exceeds SIZE_MAX");
   }
+  return static_cast<size_t>(v);
+}
+
+inline float narrow_double_to_float(double v) noexcept {
+  if (std::isfinite(v)) {
+    constexpr double kFltMax =
+        static_cast<double>(std::numeric_limits<float>::max());
+    if (v > kFltMax) return std::numeric_limits<float>::infinity();
+    if (v < -kFltMax) return -std::numeric_limits<float>::infinity();
+  }
+  return static_cast<float>(v);
+}
+
+inline int resolve_pipeline_threads(int n_threads) {
 #ifdef __EMSCRIPTEN__
+  (void)n_threads;
   return 1;
 #else
   const unsigned hc = std::thread::hardware_concurrency();
-  return (hc > 0u) ? static_cast<int>(hc) : 1;
+  const int hw =
+      (hc > 0u &&
+       hc <= static_cast<unsigned>(std::numeric_limits<int>::max()))
+          ? static_cast<int>(hc)
+          : 1;
+  if (n_threads > 0) {
+    return std::min(n_threads, hw);
+  }
+  return hw;
 #endif
 }
 
@@ -3851,13 +3871,14 @@ inline PipelineEntryMeta validate_pipeline_entry(const PipelineBatchEntry &e,
       checked_mul(meta.sm, static_cast<size_t>(e.n_time),
                   "extract_pipeline_batch: sm*n_time"),
       "extract_pipeline_batch: work_elems");
+  const size_t n_sims_sz =
+      checked_i64_to_size(n_sims, "extract_pipeline_batch: n_sims");
   if (n_sims > 0 && (e.data_f64 != nullptr || e.data_f32 != nullptr)) {
-    (void)checked_mul(static_cast<size_t>(n_sims), meta.row_stride,
+    (void)checked_mul(n_sims_sz, meta.row_stride,
                       "extract_pipeline_batch: total input elems");
   }
   if (n_sims > 0 && !e.times_shared && e.times_ms != nullptr) {
-    (void)checked_mul(static_cast<size_t>(n_sims),
-                      static_cast<size_t>(e.n_time),
+    (void)checked_mul(n_sims_sz, static_cast<size_t>(e.n_time),
                       "extract_pipeline_batch: total times_ms elems");
   }
 
@@ -4040,6 +4061,9 @@ inline PipelineBatchResult extract_pipeline_batch(
         "extract_pipeline_batch: n_threads must be >= 0");
   }
 
+  const size_t n_sims_sz =
+      detail::checked_i64_to_size(n_sims, "extract_pipeline_batch: n_sims");
+
   const size_t n_entries = entries.size();
   std::vector<detail::PipelineEntryMeta> metas;
   metas.reserve(n_entries);
@@ -4057,7 +4081,7 @@ inline PipelineBatchResult extract_pipeline_batch(
     return out;
   }
 
-  out.sim_finite.assign(static_cast<size_t>(n_sims), uint8_t{0});
+  out.sim_finite.assign(n_sims_sz, uint8_t{0});
 
   // Compute row 0 sequentially first to discover deterministic column widths,
   // entry offsets, flattened labels, and unwindowed STFT token shape in a
@@ -4100,6 +4124,8 @@ inline PipelineBatchResult extract_pipeline_batch(
       out.entry_feature_widths[ei][fi] = w;
       e_dim += w;
       running_offset += w;
+      const size_t new_row0_sz = detail::checked_i64_to_size(
+          running_offset, "extract_pipeline_batch: feature_dim");
 
       if (bo.is_stft_tokens && !bo.has_windows) {
         out.stft_token_shape = {bo.n_tokens, bo.d_tok};
@@ -4113,18 +4139,19 @@ inline PipelineBatchResult extract_pipeline_batch(
         }
       }
       const size_t prev_sz = row0_buf.size();
-      row0_buf.resize(prev_sz + bo.data.size());
+      row0_buf.resize(new_row0_sz);
       for (size_t k = 0; k < bo.data.size(); ++k) {
-        row0_buf[prev_sz + k] = static_cast<float>(bo.data[k]);
+        row0_buf[prev_sz + k] = detail::narrow_double_to_float(bo.data[k]);
       }
     }
     out.entry_dims[ei] = e_dim;
   }
 
   out.feature_dim = running_offset;
+  const size_t feature_dim_sz = detail::checked_i64_to_size(
+      out.feature_dim, "extract_pipeline_batch: feature_dim");
   const size_t total_out_elems = detail::checked_mul(
-      static_cast<size_t>(n_sims), static_cast<size_t>(out.feature_dim),
-      "extract_pipeline_batch: features");
+      n_sims_sz, feature_dim_sz, "extract_pipeline_batch: features");
   out.features.resize(total_out_elems);
 
   if (out.feature_dim > 0) {
@@ -4146,9 +4173,7 @@ inline PipelineBatchResult extract_pipeline_batch(
       [&](int64_t i, std::vector<double> &thr_work_4d) {
         float *out_row =
             (out.feature_dim > 0)
-                ? (out.features.data() +
-                   static_cast<size_t>(i) *
-                       static_cast<size_t>(out.feature_dim))
+                ? (out.features.data() + static_cast<size_t>(i) * feature_dim_sz)
                 : nullptr;
         bool row_finite = true;
 
@@ -4177,9 +4202,9 @@ inline PipelineBatchResult extract_pipeline_batch(
                   "Inconsistent feature width across rows");
             }
             if (expected_w > 0) {
-              float *dst = out_row + col;
+              float *dst = out_row + static_cast<size_t>(col);
               for (size_t k = 0; k < bo.data.size(); ++k) {
-                dst[k] = static_cast<float>(bo.data[k]);
+                dst[k] = detail::narrow_double_to_float(bo.data[k]);
               }
               col += expected_w;
             }

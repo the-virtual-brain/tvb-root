@@ -557,12 +557,13 @@ std::vector<std::string> to_str_vec(nb::handle h) {
   return out;
 }
 
-std::vector<std::vector<float>> to_float_vec_list(nb::handle h) {
+std::vector<std::vector<float>> to_float_vec_list(
+    nb::handle h, const char *desc = "initial-state arrays") {
   std::vector<std::vector<float>> out;
   if (h.is_none()) return out;
   if (!is_non_string_sequence(h)) {
-    throw std::invalid_argument(
-        "expected a sequence of initial-state arrays or None");
+    throw std::invalid_argument(std::string("expected a sequence of ") + desc +
+                                " or None");
   }
   nb::sequence seq = nb::borrow<nb::sequence>(h);
   out.reserve(nb::len(seq));
@@ -688,6 +689,13 @@ double py_to_f64_scalar(nb::handle h, const char *ctx) {
       nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
     throw std::invalid_argument(std::string(ctx) + ": expected numeric value");
   }
+  if (nb::ndarray_check(h)) {
+    nb::ndarray<> arr;
+    if (!nb::try_cast(h, arr) || arr.ndim() != 0) {
+      throw std::invalid_argument(std::string(ctx) +
+                                  ": expected scalar numeric value");
+    }
+  }
   if (PyObject *raw_dt = PyObject_GetAttrString(h.ptr(), "dtype")) {
     nb::object dt = nb::steal<nb::object>(raw_dt);
     if (PyObject *raw_kind = PyObject_GetAttrString(dt.ptr(), "kind")) {
@@ -749,6 +757,8 @@ void def_opt_rw(NbCls &cls, const char *name, std::optional<T> Cls::*member) {
 
 struct ContigFpView {
   nb::object owner;
+  nb::ndarray<nb::numpy, const float, nb::c_contig, nb::device::cpu> arr32;
+  nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
   const float *f32 = nullptr;
   const double *f64 = nullptr;
   bool is_f32 = false;
@@ -768,13 +778,14 @@ ContigFpView extract_contig_fp_view(nb::handle h, const char *ctx) {
     nb::ndarray<nb::numpy, const float, nb::c_contig, nb::device::cpu> arr32;
     if (nb::try_cast(h, arr32, /*convert=*/false)) {
       out.owner = nb::borrow<nb::object>(h);
-      out.f32 = arr32.data();
+      out.arr32 = std::move(arr32);
+      out.f32 = out.arr32.data();
       out.is_f32 = true;
-      out.shape.resize(arr32.ndim());
-      for (size_t d = 0u; d < arr32.ndim(); ++d) {
-        out.shape[d] = arr32.shape(d);
+      out.shape.resize(out.arr32.ndim());
+      for (size_t d = 0u; d < out.arr32.ndim(); ++d) {
+        out.shape[d] = out.arr32.shape(d);
       }
-      out.total_elems = arr32.size();
+      out.total_elems = out.arr32.size();
       return out;
     }
   }
@@ -782,37 +793,68 @@ ContigFpView extract_contig_fp_view(nb::handle h, const char *ctx) {
     nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
     if (nb::try_cast(h, arr64, /*convert=*/false)) {
       out.owner = nb::borrow<nb::object>(h);
-      out.f64 = arr64.data();
+      out.arr64 = std::move(arr64);
+      out.f64 = out.arr64.data();
       out.is_f32 = false;
-      out.shape.resize(arr64.ndim());
-      for (size_t d = 0u; d < arr64.ndim(); ++d) {
-        out.shape[d] = arr64.shape(d);
+      out.shape.resize(out.arr64.ndim());
+      for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+        out.shape[d] = out.arr64.shape(d);
       }
-      out.total_elems = arr64.size();
+      out.total_elems = out.arr64.size();
       return out;
     }
   }
   auto np = nb::module_::import_("numpy");
-  nb::object c_arr =
-      np.attr("ascontiguousarray")(h, nb::arg("dtype") = "float64");
+  nb::object raw = np.attr("asarray")(h);
+  nb::object dt_obj = raw.attr("dtype");
+  const std::string kind = nb::cast<std::string>(dt_obj.attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  const bool preserve_f32 =
+      (kind == "f" && nb::cast<size_t>(dt_obj.attr("itemsize")) == 4u);
+  if (preserve_f32) {
+    nb::object c_arr = np.attr("asarray")(
+        raw, nb::arg("dtype") = "float32", nb::arg("order") = "C");
+    nb::ndarray<nb::numpy, const float, nb::c_contig, nb::device::cpu> arr32;
+    if (!nb::try_cast(c_arr, arr32, /*convert=*/false)) {
+      throw std::invalid_argument(std::string(ctx) +
+                                  ": expected CPU numeric array or sequence");
+    }
+    out.owner = std::move(c_arr);
+    out.arr32 = std::move(arr32);
+    out.f32 = out.arr32.data();
+    out.is_f32 = true;
+    out.shape.resize(out.arr32.ndim());
+    for (size_t d = 0u; d < out.arr32.ndim(); ++d) {
+      out.shape[d] = out.arr32.shape(d);
+    }
+    out.total_elems = out.arr32.size();
+    return out;
+  }
+  nb::object c_arr = np.attr("asarray")(
+      raw, nb::arg("dtype") = "float64", nb::arg("order") = "C");
   nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
   if (!nb::try_cast(c_arr, arr64, /*convert=*/false)) {
     throw std::invalid_argument(std::string(ctx) +
                                 ": expected CPU numeric array or sequence");
   }
   out.owner = std::move(c_arr);
-  out.f64 = arr64.data();
+  out.arr64 = std::move(arr64);
+  out.f64 = out.arr64.data();
   out.is_f32 = false;
-  out.shape.resize(arr64.ndim());
-  for (size_t d = 0u; d < arr64.ndim(); ++d) {
-    out.shape[d] = arr64.shape(d);
+  out.shape.resize(out.arr64.ndim());
+  for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+    out.shape[d] = out.arr64.shape(d);
   }
-  out.total_elems = arr64.size();
+  out.total_elems = out.arr64.size();
   return out;
 }
 
 struct ContigF64View {
   nb::object owner;
+  nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
   const double *ptr = nullptr;
   std::vector<size_t> shape;
   size_t total_elems = 0u;
@@ -830,30 +872,39 @@ ContigF64View extract_contig_f64_view(nb::handle h, const char *ctx) {
     nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
     if (nb::try_cast(h, arr64, /*convert=*/false)) {
       out.owner = nb::borrow<nb::object>(h);
-      out.ptr = arr64.data();
-      out.shape.resize(arr64.ndim());
-      for (size_t d = 0u; d < arr64.ndim(); ++d) {
-        out.shape[d] = arr64.shape(d);
+      out.arr64 = std::move(arr64);
+      out.ptr = out.arr64.data();
+      out.shape.resize(out.arr64.ndim());
+      for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+        out.shape[d] = out.arr64.shape(d);
       }
-      out.total_elems = arr64.size();
+      out.total_elems = out.arr64.size();
       return out;
     }
   }
   auto np = nb::module_::import_("numpy");
-  nb::object c_arr =
-      np.attr("ascontiguousarray")(h, nb::arg("dtype") = "float64");
+  nb::object raw = np.attr("asarray")(h);
+  const std::string kind =
+      nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  nb::object c_arr = np.attr("asarray")(
+      raw, nb::arg("dtype") = "float64", nb::arg("order") = "C");
   nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
   if (!nb::try_cast(c_arr, arr64, /*convert=*/false)) {
     throw std::invalid_argument(std::string(ctx) +
                                 ": expected CPU float64 array or sequence");
   }
   out.owner = std::move(c_arr);
-  out.ptr = arr64.data();
-  out.shape.resize(arr64.ndim());
-  for (size_t d = 0u; d < arr64.ndim(); ++d) {
-    out.shape[d] = arr64.shape(d);
+  out.arr64 = std::move(arr64);
+  out.ptr = out.arr64.data();
+  out.shape.resize(out.arr64.ndim());
+  for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+    out.shape[d] = out.arr64.shape(d);
   }
-  out.total_elems = arr64.size();
+  out.total_elems = out.arr64.size();
   return out;
 }
 
@@ -4859,8 +4910,8 @@ void bind_ir_module(nb::module_ &parent) {
                nb::object monitor_cotangents) {
               AdjointBatchTask tmp;
               tmp.config = std::move(config);
-              tmp.final_state_cotangents =
-                  to_float_vec_list(final_state_cotangents);
+              tmp.final_state_cotangents = to_float_vec_list(
+                  final_state_cotangents, "final-state cotangent arrays");
               tmp.monitor_cotangents = to_float_vec_list(monitor_cotangents);
               new (self) AdjointBatchTask(std::move(tmp));
             },
@@ -5606,7 +5657,7 @@ void bind_ir_module(nb::module_ &parent) {
     };
 
     auto parse_fit_spatial_reduction =
-        [&parse_spatial_reduction](nb::handle h) -> tvb::SpatialReduction {
+        [parse_spatial_reduction](nb::handle h) -> tvb::SpatialReduction {
       if (h.is_none()) return tvb::SpatialReduction::None;
       tvb::SpatialReduction sr{};
       if (nb::try_cast(h, sr)) return sr;
@@ -6112,8 +6163,14 @@ void bind_ir_module(nb::module_ &parent) {
           const bool has_grad = !grad_h.is_none();
           std::vector<double> gf;
           if (has_grad) {
-            std::vector<size_t> gf_sh;
-            gf = to_double_vec(grad_h, &gf_sh);
+            if (!nb::ndarray_check(grad_h) &&
+                !is_non_string_sequence(grad_h)) {
+              gf = {py_to_f64_scalar(grad_h,
+                                     "compute_feature_vjp_2d grad_feat")};
+            } else {
+              std::vector<size_t> gf_sh;
+              gf = to_double_vec(grad_h, &gf_sh);
+            }
           }
           tvb::fit::feat::FeatureVjp2dResult res;
           {
@@ -6187,9 +6244,6 @@ void bind_ir_module(nb::module_ &parent) {
       double loss = 0.0;
       {
         nb::gil_scoped_release nogil;
-        if (cot_ptr != nullptr) {
-          std::fill(cot_ptr, cot_ptr + dv.total_elems, 0.0f);
-        }
         loss = fn(cot_ptr);
       }
       return nb::make_tuple(loss, nb::cast(cot_arr, nb::rv_policy::move));
@@ -6197,8 +6251,8 @@ void bind_ir_module(nb::module_ &parent) {
 
     fit.def(
         "eval_feature_target",
-        [&eval_with_cotan](const FeatureTargetSpec &spec, nb::handle times_h,
-                           nb::handle data_h, bool compute_grad) {
+        [eval_with_cotan](const FeatureTargetSpec &spec, nb::handle times_h,
+                          nb::handle data_h, bool compute_grad) {
           ContigFpView dv =
               extract_contig_fp_view(data_h, "eval_feature_target data");
           ContigF64View tv =
@@ -6228,8 +6282,8 @@ void bind_ir_module(nb::module_ &parent) {
 
     fit.def(
         "eval_trajectory_target",
-        [&eval_with_cotan](const TrajectoryTargetSpec &spec, nb::handle data_h,
-                           bool compute_grad) {
+        [eval_with_cotan](const TrajectoryTargetSpec &spec, nb::handle data_h,
+                          bool compute_grad) {
           ContigFpView dv =
               extract_contig_fp_view(data_h, "eval_trajectory_target data");
           auto run_eval = [&](float *cot_ptr) -> double {
@@ -6257,8 +6311,8 @@ void bind_ir_module(nb::module_ &parent) {
               tmp.net = std::move(net);
               tmp.plan = std::move(plan);
               tmp.config = std::move(config);
-              tmp.final_state_cotangents =
-                  to_float_vec_list(final_state_cotangents);
+              tmp.final_state_cotangents = to_float_vec_list(
+                  final_state_cotangents, "final-state cotangent arrays");
               new (self) FusedAdjointSeedTask(std::move(tmp));
             },
             nb::arg("net") = nb::none(), nb::arg("plan") = nb::none(),
@@ -6285,7 +6339,8 @@ void bind_ir_module(nb::module_ &parent) {
               return t.final_state_cotangents;
             },
             [](FusedAdjointSeedTask &t, nb::handle v) {
-              t.final_state_cotangents = to_float_vec_list(v);
+              t.final_state_cotangents =
+                  to_float_vec_list(v, "final-state cotangent arrays");
             });
 
     nb::class_<FusedAdjointEvalResult>(fit, "FusedAdjointEvalResult")
@@ -6329,20 +6384,53 @@ void bind_ir_module(nb::module_ &parent) {
 
     fit.def(
         "run_fused_adjoint_targets",
-        [&extract_fit_targets](std::shared_ptr<const CompiledNetwork> net,
-                               std::shared_ptr<const MonitorPlan> plan,
-                               nb::handle tasks_h, nb::handle targets_h,
-                               bool compute_grad,
-                               AdjointBatchConfig batch_cfg) {
+        [extract_fit_targets](std::shared_ptr<const CompiledNetwork> net,
+                              std::shared_ptr<const MonitorPlan> plan,
+                              nb::handle tasks_h, nb::handle targets_h,
+                              bool compute_grad,
+                              AdjointBatchConfig batch_cfg) {
           auto tasks = to_obj_vec<FusedAdjointSeedTask>(tasks_h);
           auto targets = extract_fit_targets(targets_h);
           FusedAdjointEvalResult res;
+#ifdef __EMSCRIPTEN__
           {
             nb::gil_scoped_release nogil;
             res = tvb::fit::optim::run_fused_adjoint_targets(
                 std::move(net), std::move(plan), tasks, targets, compute_grad,
                 batch_cfg);
           }
+#else
+          std::atomic<bool> done{false};
+          std::atomic<bool> cancel{false};
+          std::exception_ptr worker_exc = nullptr;
+          std::thread coord([&]() {
+            try {
+              res = tvb::fit::optim::run_fused_adjoint_targets(
+                  net, plan, tasks, targets, compute_grad, batch_cfg, &cancel);
+            } catch (...) {
+              worker_exc = std::current_exception();
+            }
+            done.store(true, std::memory_order_release);
+          });
+          bool aborted_py = false;
+          while (!done.load(std::memory_order_acquire)) {
+            {
+              nb::gil_scoped_release nogil;
+              std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (PyErr_CheckSignals() != 0) {
+              cancel.store(true, std::memory_order_release);
+              aborted_py = true;
+              break;
+            }
+          }
+          {
+            nb::gil_scoped_release nogil;
+            coord.join();
+          }
+          if (aborted_py) throw nb::python_error();
+          if (worker_exc) std::rethrow_exception(worker_exc);
+#endif
           return res;
         },
         nb::arg("net").none(), nb::arg("plan").none(), nb::arg("tasks"),
@@ -6383,11 +6471,11 @@ void bind_ir_module(nb::module_ &parent) {
 
     fit.def(
         "score_targets_on_sweep",
-        [&extract_fit_targets](const SweepResult &sweep_result,
-                               nb::handle targets_h,
-                               std::shared_ptr<const MonitorPlan> plan,
-                               int burn_in_steps, int n_steps,
-                               int max_workers) {
+        [extract_fit_targets](const SweepResult &sweep_result,
+                              nb::handle targets_h,
+                              std::shared_ptr<const MonitorPlan> plan,
+                              int burn_in_steps, int n_steps,
+                              int max_workers) {
           auto targets = extract_fit_targets(targets_h);
           SweepTargetScoreResult res;
           {
@@ -6414,6 +6502,7 @@ void bind_ir_module(nb::module_ &parent) {
           throw std::invalid_argument(
               "extract_pipeline_batch: n_sims must be >= 0");
         }
+        const size_t n_sims_u = checked_int_cast<size_t>(n_sims);
         if (n_threads < 0) {
           throw std::invalid_argument(
               "extract_pipeline_batch: n_threads must be >= 0");
@@ -6425,8 +6514,10 @@ void bind_ir_module(nb::module_ &parent) {
 
         nb::sequence seq = nb::borrow<nb::sequence>(entries_h);
         const size_t n_entries = nb::len(seq);
-        std::vector<nb::object> owners;
-        owners.reserve(n_entries * 2u);
+        std::vector<ContigFpView> data_views;
+        data_views.reserve(n_entries);
+        std::vector<ContigF64View> time_views;
+        time_views.reserve(n_entries);
         std::vector<tvb::PipelineBatchEntry> entries;
         entries.reserve(n_entries);
 
@@ -6452,9 +6543,7 @@ void bind_ir_module(nb::module_ &parent) {
                 "extract_pipeline_batch: entry['data'] must be 5D (n_sims, "
                 "n_time, n_voi, n_space, n_modes)");
           }
-          if (dv.shape[0] >
-                  static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
-              static_cast<int64_t>(dv.shape[0]) != n_sims) {
+          if (dv.shape[0] != n_sims_u) {
             throw std::invalid_argument(
                 "extract_pipeline_batch: entry n_sims mismatch");
           }
@@ -6478,7 +6567,7 @@ void bind_ir_module(nb::module_ &parent) {
             } else {
               e.data_f64 = dv.f64;
             }
-            owners.push_back(std::move(dv.owner));
+            data_views.push_back(std::move(dv));
           }
 
           nb::object voi_obj = get_key("voi_indices");
@@ -6519,8 +6608,7 @@ void bind_ir_module(nb::module_ &parent) {
                     "when times_shared=True");
               }
             } else {
-              if (tv.shape.size() != 2u ||
-                  tv.shape[0] != static_cast<size_t>(n_sims) ||
+              if (tv.shape.size() != 2u || tv.shape[0] != n_sims_u ||
                   tv.shape[1] != static_cast<size_t>(e.n_time)) {
                 throw std::invalid_argument(
                     "extract_pipeline_batch: times_ms must be 2D (n_sims, "
@@ -6529,7 +6617,7 @@ void bind_ir_module(nb::module_ &parent) {
             }
             if (tv.total_elems > 0u) {
               e.times_ms = tv.ptr;
-              owners.push_back(std::move(tv.owner));
+              time_views.push_back(std::move(tv));
             }
           }
 
@@ -6543,15 +6631,15 @@ void bind_ir_module(nb::module_ &parent) {
                                             nan_fill_value, n_threads);
         }
 
-        const size_t n_sims_u = static_cast<size_t>(res.n_sims);
-        const size_t fdim_u = static_cast<size_t>(res.feature_dim);
-        auto feat_arr = make_owned_array<float>({n_sims_u, fdim_u});
+        const size_t out_n_sims_u = checked_int_cast<size_t>(res.n_sims);
+        const size_t fdim_u = checked_int_cast<size_t>(res.feature_dim);
+        auto feat_arr = make_owned_array<float>({out_n_sims_u, fdim_u});
         if (!res.features.empty()) {
           std::memcpy(feat_arr.data(), res.features.data(),
                       res.features.size() * sizeof(float));
         }
 
-        auto fin_arr = make_owned_array<bool>({n_sims_u});
+        auto fin_arr = make_owned_array<bool>({out_n_sims_u});
         bool *fin_dst = fin_arr.data();
         for (size_t i = 0u; i < res.sim_finite.size(); ++i) {
           fin_dst[i] = (res.sim_finite[i] != 0u);

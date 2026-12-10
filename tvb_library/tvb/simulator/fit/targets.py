@@ -218,6 +218,14 @@ def _build_feature_options(
     freq_mask_bool = None
     freq_mask_indices = None
     raw_mask = opt.get("freq_mask")
+    raw_mask_bool = opt.get("freq_mask_bool")
+    raw_mask_idx = opt.get("freq_mask_indices")
+    n_mask_specs = sum(x is not None for x in (raw_mask, raw_mask_bool, raw_mask_idx))
+    if n_mask_specs > 1:
+        raise ValueError(
+            "Conflicting frequency mask options: specify at most one of "
+            "'freq_mask', 'freq_mask_bool', or 'freq_mask_indices'."
+        )
     if raw_mask is not None:
         m_arr = np.asarray(raw_mask)
         if m_arr.ndim != 1:
@@ -234,13 +242,28 @@ def _build_feature_options(
             raise ValueError(
                 f"freq_mask must have boolean or integer dtype, got {m_arr.dtype}"
             )
-    else:
-        if opt.get("freq_mask_bool") is not None:
-            freq_mask_bool = np.ascontiguousarray(opt["freq_mask_bool"], dtype=bool).ravel()
-        if opt.get("freq_mask_indices") is not None:
-            freq_mask_indices = np.ascontiguousarray(
-                opt["freq_mask_indices"], dtype=np.int64
-            ).ravel()
+    elif raw_mask_bool is not None:
+        mb_arr = np.asarray(raw_mask_bool)
+        if mb_arr.ndim != 1:
+            raise ValueError(
+                f"freq_mask_bool must be a 1D boolean mask, got shape {mb_arr.shape}"
+            )
+        if mb_arr.size > 0 and mb_arr.dtype != bool:
+            raise ValueError(
+                f"freq_mask_bool must have boolean dtype, got {mb_arr.dtype}"
+            )
+        freq_mask_bool = np.ascontiguousarray(mb_arr, dtype=bool)
+    elif raw_mask_idx is not None:
+        mi_arr = np.asarray(raw_mask_idx)
+        if mi_arr.ndim != 1:
+            raise ValueError(
+                f"freq_mask_indices must be a 1D integer index sequence, got shape {mi_arr.shape}"
+            )
+        if mi_arr.size > 0 and not np.issubdtype(mi_arr.dtype, np.integer):
+            raise ValueError(
+                f"freq_mask_indices must have integer dtype, got {mi_arr.dtype}"
+            )
+        freq_mask_indices = np.ascontiguousarray(mi_arr, dtype=np.int64)
 
     surr_temp = (
         _resolve_alias_opt(opt, "surrogates_temp", "temp", float, default=0.05)
@@ -279,7 +302,15 @@ def _build_feature_options(
             loss_weights_shape = list(lw_arr.shape)
 
     roi_raw = opt.get("roi_indices")
-    roi_indices = [int(i) for i in roi_raw] if roi_raw is not None else None
+    roi_indices: Optional[List[int]] = None
+    if roi_raw is not None:
+        roi_indices = []
+        for idx_el in roi_raw:
+            if isinstance(idx_el, (bool, np.bool_)):
+                raise ValueError(
+                    f"FeatureTarget options['roi_indices'] cannot contain bool elements, got {idx_el!r}"
+                )
+            roi_indices.append(int(idx_el))
 
     return _cpp_fit.FeatureOptions(
         fs=fs_val,
@@ -453,7 +484,10 @@ class FeatureTarget(BaseTarget):
         self.feature = _canonicalize_fit_feature(self.feature)
         if self.feature in _NON_DIFFERENTIABLE_VBI_HINTS:
             raise ValueError(_NON_DIFFERENTIABLE_VBI_HINTS[self.feature])
-        self.options = normalize_feature_options(self.options, feature=self.feature)
+        self.options = dict(self.options or {})
+        # Validate option aliases/format upfront without duplicating alias pairs
+        # back into self.options, so subsequent in-place mutation of any alias works.
+        normalize_feature_options(self.options, feature=self.feature)
         if self.target_value is None:
             raise ValueError("FeatureTarget.target_value must not be None")
         arr = np.asarray(self.target_value, dtype=np.float64)
@@ -464,15 +498,6 @@ class FeatureTarget(BaseTarget):
         lk = _parse_loss_kind(self.loss)
         if lk == _cpp_fit.LossKind.EnvelopePhase:
             raise ValueError("Unsupported FeatureTarget loss 'envelope_phase'")
-
-    def _effective_options(self, times: Optional[np.ndarray]) -> Dict[str, Any]:
-        opt = normalize_feature_options(self.options, feature=_canonicalize_fit_feature(self.feature))
-        if opt.get("fs") is None:
-            if opt.get("dt") is not None:
-                opt["fs"] = 1000.0 / max(float(opt["dt"]), 1e-12)
-            elif times is not None:
-                opt["fs"] = infer_fs_hz_from_times_ms(times, default_fs=1000.0)
-        return opt
 
     def to_cpp_spec(
         self, *, times: Optional[np.ndarray] = None, auto_fs: bool = True
@@ -505,7 +530,13 @@ class FeatureTarget(BaseTarget):
         elif isinstance(v_sel, (int, np.integer)):
             voi_indices = [int(v_sel)]
         else:
-            voi_indices = [int(v) for v in v_sel]
+            voi_indices = []
+            for v in v_sel:
+                if isinstance(v, (bool, np.bool_)):
+                    raise ValueError(
+                        f"FeatureTarget.voi cannot contain bool elements, got {v!r}"
+                    )
+                voi_indices.append(int(v))
             if len(voi_indices) == 0:
                 raise ValueError(
                     "FeatureTarget.voi sequence must not be empty (use None for all VOIs)"

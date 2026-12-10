@@ -483,3 +483,126 @@ def test_tier2_batched_cpp_pipeline_transform_parity():
         fp_basic.transform(x_st, backend="invalid")
     with pytest.raises(ValueError, match="n_threads"):
         fp_basic.transform(x_st, backend="cpp", n_threads=-1)
+
+
+def test_tier2_pipeline_edge_cases_noncontiguous_t1_fallback_moments_empty_and_bool_threads(
+    monkeypatch,
+):
+    """Regression tests for non-contiguous arrays, T=1, missing _cpp, moments(order>4), N=0, and bool n_threads."""
+    import sys
+
+    rng = np.random.default_rng(909)
+    has_cpp = _has_cpp_infer()
+
+    # 1. Non-contiguous float64 & float32 sliced and transposed arrays parity
+    fp_nc = FeaturePipeline(
+        ["mean", "std", "temporal_moments", "fc_tril", "welch_psd"],
+        fs=250.0,
+        welch_nperseg=16,
+        welch_noverlap=8,
+    )
+    if has_cpp:
+        base_f64 = rng.normal(size=(3, 128, 2, 4, 1)).astype(np.float64)
+        base_f32 = base_f64.astype(np.float32)
+        t_src_f64 = rng.normal(size=(3, 2, 4, 64, 1)).astype(np.float64)
+        t_src_f32 = t_src_f64.astype(np.float32)
+        nc_cases = [
+            base_f64[:, ::2, :, ::-1, :],
+            base_f32[:, ::2, :, ::-1, :],
+            np.transpose(t_src_f64, (0, 3, 1, 2, 4)),
+            np.transpose(t_src_f32, (0, 3, 1, 2, 4)),
+        ]
+        for arr_nc in nc_cases:
+            assert not arr_nc.flags["C_CONTIGUOUS"]
+            out_py = fp_nc.transform(arr_nc, backend="numpy")
+            out_c1 = fp_nc.transform(arr_nc, backend="cpp", n_threads=1)
+            out_c2 = fp_nc.transform(arr_nc, backend="cpp", n_threads=2)
+            assert out_c1.dtype == np.float32
+            np.testing.assert_allclose(out_c1, out_py, rtol=1e-5, atol=1e-5)
+            np.testing.assert_array_equal(out_c1, out_c2)
+
+    # 2. T=1 single-sample edge case parity across float64 & float32
+    if has_cpp:
+        fp_t1 = FeaturePipeline(
+            [
+                "mean",
+                "var",
+                "std",
+                "rms",
+                "abs_energy",
+                "temporal_moments",
+                "welch_psd",
+                "spectral_centroid",
+                "fc_tril",
+            ],
+            fs=250.0,
+            welch_nperseg=16,
+            welch_noverlap=8,
+        )
+        for dtype in (np.float64, np.float32):
+            arr_t1 = rng.normal(size=(3, 1, 1, 4, 1)).astype(dtype)
+            out_t1_py = fp_t1.transform(arr_t1, backend="numpy")
+            out_t1_c = fp_t1.transform(arr_t1, backend="cpp", n_threads=2)
+            assert out_t1_c.shape == out_t1_py.shape
+            assert out_t1_c.dtype == np.float32
+            np.testing.assert_allclose(
+                out_t1_c, out_t1_py, rtol=1e-5, atol=1e-5, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                out_t1_c[:, :4], arr_t1[:, 0, 0, :, 0].astype(np.float32), rtol=1e-6, atol=1e-6
+            )
+
+    # 3. Missing _cpp fallback: backend="auto" and "numpy" succeed; backend="cpp" raises RuntimeError
+    tr_small = rng.normal(size=(2, 32, 1, 3, 1)).astype(np.float64)
+    fp_fb = FeaturePipeline(["mean", "std", "welch_psd"], fs=250.0, welch_nperseg=16, welch_noverlap=8)
+    ref_fb = fp_fb.transform(tr_small, backend="numpy")
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "tvb.simulator.backend.cpp._cpp", None)
+        out_auto = fp_fb.transform(tr_small, backend="auto")
+        out_def = fp_fb.transform(tr_small)
+        out_np = fp_fb.transform(tr_small, backend="numpy")
+        np.testing.assert_allclose(out_auto, ref_fb, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(out_def, ref_fb, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(out_np, ref_fb, rtol=1e-6, atol=1e-6)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            fp_fb.transform(tr_small, backend="cpp")
+
+    # 4. moments(order > 4) falls back cleanly under backend="auto" / "numpy", raises ValueError under backend="cpp"
+    fp_m6 = FeaturePipeline(["moments"], feature_params={"order": 6})
+    out_m6_np = fp_m6.transform(tr_small, backend="numpy")
+    out_m6_auto = fp_m6.transform(tr_small, backend="auto")
+    out_m6_def = fp_m6.transform(tr_small)
+    assert out_m6_np.shape == (2, 7 * 3)
+    assert np.all(np.isfinite(out_m6_np))
+    np.testing.assert_allclose(out_m6_auto, out_m6_np, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(out_m6_def, out_m6_np, rtol=1e-6, atol=1e-6)
+    if has_cpp:
+        with pytest.raises(ValueError):
+            fp_m6.transform(tr_small, backend="cpp")
+
+    # 5. N=0 parity across "cpp" and "numpy" (empty dict {} and 0-row arrays with 1D times_ms)
+    fp_mm = FeaturePipeline({"Raw": ["mean"], "Bold": ["std"]})
+    empty_5d = np.empty((0, 0, 1, 3, 1), dtype=np.float64)
+    times_1d = np.arange(16, dtype=np.float64) * 4.0
+    for bk in (["numpy", "cpp"] if has_cpp else ["numpy"]):
+        out_dict = fp_mm.transform({}, backend=bk)
+        assert out_dict.shape == (0, 0) and out_dict.dtype == np.float32
+        assert fp_mm.last_feature_names == []
+        assert fp_mm.last_token_shape is None
+
+        out_mm_zero = fp_mm.transform(
+            {"Raw": empty_5d, "Bold": empty_5d},
+            times_ms={"Raw": times_1d, "Bold": times_1d},
+            backend=bk,
+        )
+        assert out_mm_zero.shape == (0, 0) and out_mm_zero.dtype == np.float32
+
+        out_s_zero = fp_fb.transform(empty_5d, times_ms=times_1d, backend=bk)
+        assert out_s_zero.shape == (0, 0) and out_s_zero.dtype == np.float32
+        assert fp_fb.last_feature_names == []
+
+    # 6. Boolean n_threads rejected
+    for bad_nt in (True, False, np.bool_(True)):
+        for bk in (["auto", "numpy", "cpp"] if has_cpp else ["auto", "numpy"]):
+            with pytest.raises(TypeError, match="n_threads"):
+                fp_fb.transform(tr_small, backend=bk, n_threads=bad_nt)
