@@ -3563,7 +3563,7 @@ void bind_ir_module(nb::module_ &parent) {
   };
 
   auto extract_model_dims =
-      [&resolve_model_info](nb::handle id_or_name, int &model_id_out,
+      [resolve_model_info](nb::handle id_or_name, int &model_id_out,
                             int &n_svar_out, int &n_cvar_out, int &n_parm_out,
                             int &default_modes_out, int &n_lc_out,
                             std::vector<std::string> &parm_names_out) {
@@ -3773,7 +3773,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "is_discrete_param",
-      [&extract_model_dims](nb::handle id_or_name, const std::string &param) {
+      [extract_model_dims](nb::handle id_or_name, const std::string &param) {
         int mid = 0, sv = 0, cv = 0, np = 0, dm = 1, nlc = 0;
         std::vector<std::string> pnames;
         extract_model_dims(id_or_name, mid, sv, cv, np, dm, nlc, pnames);
@@ -3783,7 +3783,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "eval_model_jacobian",
-      [&extract_model_dims, &normalize_dtype_f64, &parse_xcp](
+      [extract_model_dims, normalize_dtype_f64, parse_xcp](
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::object drv_obj, nb::object lc_obj,
           const std::string &wrt, const std::string &dtype,
@@ -3920,7 +3920,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "eval_model_jvp",
-      [&extract_model_dims, &normalize_dtype_f64, &parse_xcp](
+      [extract_model_dims, normalize_dtype_f64, parse_xcp](
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::object tx_obj, nb::object tc_obj,
           nb::object tp_obj, nb::object drv_obj, nb::object t_drv_obj,
@@ -4058,7 +4058,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "eval_model_vjp",
-      [&extract_model_dims, &parse_xcp](
+      [extract_model_dims, parse_xcp](
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::handle adj_dx_obj, nb::object drv_obj,
           nb::object lc_obj, bool want_x, bool want_c, bool want_p,

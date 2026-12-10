@@ -106,14 +106,51 @@ def _make_mosaic_net():
 
 
 def test_import_isolation_subprocess():
-    code = (
-        "import sys, tvb.inference, tvb.datatypes.inference; "
+    # 1) Standalone isolation: tvb.inference and tvb.datatypes.inference must
+    #    import cleanly even when tvb_framework, tvb_storage, matplotlib, torch,
+    #    sbi, emcee, fit, and mosaic are completely unavailable.
+    blocked_code = (
+        "import importlib.abc, sys\n"
         "bad = ('matplotlib', 'tvb.core', 'tvb.adapters', 'tvb.interfaces', "
+        "'tvb_storage', 'tqdm', 'torch', 'sbi', 'emcee', "
+        "'tvb.simulator.fit', 'tvb.simulator.mosaic')\n"
+        "class _Block(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, name, path, target=None):\n"
+        "        if any(name == b or name.startswith(b + '.') for b in bad):\n"
+        "            raise ModuleNotFoundError(name)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        "import tvb.inference, tvb.datatypes.inference\n"
+        "found = [m for m in sys.modules if any(m == b or m.startswith(b + '.') for b in bad)]\n"
+        "assert not found, found\n"
+    )
+    proc_blocked = subprocess.run(
+        [sys.executable, "-c", blocked_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_blocked.returncode == 0, proc_blocked.stderr or proc_blocked.stdout
+
+    # 2) Unblocked environment (including monorepo CI where tvb_framework is
+    #    co-installed and tvb.basic.config.settings.WebSettings.__init__
+    #    opportunistically probes the bare tvb.interfaces package): no heavy
+    #    optional or framework submodules may be pulled in.
+    unblocked_code = (
+        "import sys, tvb.inference, tvb.datatypes.inference; "
+        "bad = ('matplotlib', 'tvb.core', 'tvb.adapters', 'tvb.interfaces.', "
         "'tvb_storage', 'tqdm', 'torch', 'sbi', 'emcee'); "
-        "found = [m for m in sys.modules if any(m == b or m.startswith(b + '.') for b in bad)]; "
+        "found = [m for m in sys.modules if any("
+        "(m.startswith(b) if b.endswith('.') else (m == b or m.startswith(b + '.'))) "
+        "for b in bad)]; "
         "assert not found, found"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-c", unblocked_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
