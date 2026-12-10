@@ -5,6 +5,14 @@ from __future__ import annotations
 
 from .inference_bridge import InferencePrior, coerce_fit_priors, fit_params_from_prior
 from .linearized import LinearizedMoments
+from .neural_ode import (
+    estimate_time_derivatives,
+    fine_tune_neural_ode_whole_brain,
+    fit_neural_ode_derivatives,
+    fit_neural_ode_trajectories,
+    make_horizon_curriculum,
+    simulate_neural_mass_batch,
+)
 from .optimizers import AdamWOptimizer, ScipyOptimizer
 from ..backend.cpp.ir_adapters import pack_model_params
 from .params import (
@@ -62,6 +70,12 @@ __all__ = [
     "TrajectoryTarget",
     "available_fit_params",
     "coerce_fit_priors",
+    "estimate_time_derivatives",
+    "fine_tune_neural_ode_whole_brain",
+    "fit_neural_ode_derivatives",
+    "fit_neural_ode_trajectories",
     "fit_params_from_prior",
+    "make_horizon_curriculum",
     "pack_model_params",
+    "simulate_neural_mass_batch",
 ]

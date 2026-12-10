@@ -62,7 +62,7 @@ def _clone_ir_obj(cls: Any, src: Any) -> Any:
         if attr.startswith("_"):
             continue
         val = getattr(src, attr)
-        if attr == "custom_kernel" and val is None:
+        if attr in ("custom_kernel", "neural_ode") and val is None:
             continue
         try:
             setattr(dst, attr, val)
@@ -468,6 +468,74 @@ class FitProblem:
                     self._frozen_indices.discard(idx)
         return self.frozen_indices
 
+    def _neural_ode_layer_z_indices(self, path: str, layers: Sequence[int]) -> List[int]:
+        if path not in self.layout.slot_by_path:
+            raise ValueError(f"Unknown parameter path {path!r}")
+        sl = self.layout.slot_by_path[path]
+        if sl.kind != "neural_ode_weights":
+            raise ValueError(
+                f"Parameter path {path!r} is kind={sl.kind!r}, expected 'neural_ode_weights'"
+            )
+        node_spec = self._base_net_spec.subnets[sl.index].neural_ode
+        if node_spec is None:
+            raise ValueError(f"Subnet {sl.index} has no NeuralOdeSpec")
+        d_in = (
+            int(node_spec.n_svar)
+            + int(node_spec.n_cvar)
+            + int(node_spec.n_lc)
+            + int(node_spec.n_parm)
+        )
+        dims = [d_in] + [int(h) for h in node_spec.hidden_dims] + [int(node_spec.n_svar)]
+        n_layers = len(dims) - 1
+        offsets = []
+        off = 0
+        for i in range(n_layers):
+            sz = dims[i + 1] * dims[i] + dims[i + 1]
+            offsets.append((off, off + sz))
+            off += sz
+        z_idxs: Set[int] = set()
+        for l_raw in layers:
+            li = int(l_raw)
+            if li < 0:
+                li += n_layers
+            if li < 0 or li >= n_layers:
+                raise IndexError(
+                    f"Layer index {l_raw} out of range for NeuralODE with {n_layers} affine layers"
+                )
+            lo, hi = offsets[li]
+            z_idxs.update(range(sl.z_start + lo, sl.z_start + hi))
+        return sorted(z_idxs)
+
+    def freeze_neural_ode_layers(self, path: str, layers: Sequence[int]) -> List[int]:
+        """Freeze specific affine layers of a ``NeuralODE`` weight parameter (supports negative indices)."""
+        self._frozen_indices.update(self._neural_ode_layer_z_indices(path, layers))
+        return self.frozen_indices
+
+    def unfreeze_neural_ode_layers(self, path: str, layers: Sequence[int]) -> List[int]:
+        """Unfreeze specific affine layers of a ``NeuralODE`` weight parameter (supports negative indices)."""
+        for idx in self._neural_ode_layer_z_indices(path, layers):
+            self._frozen_indices.discard(idx)
+        return self.frozen_indices
+
+    def set_neural_ode_trainable_layers(
+        self, path: str, trainable_layers: Sequence[int]
+    ) -> List[int]:
+        """Freeze all layers of ``NeuralODE`` slot *path* except *trainable_layers* (e.g. ``(-1,)``)."""
+        if path not in self.layout.slot_by_path:
+            raise ValueError(f"Unknown parameter path {path!r}")
+        sl = self.layout.slot_by_path[path]
+        if sl.kind != "neural_ode_weights":
+            raise ValueError(
+                f"Parameter path {path!r} is kind={sl.kind!r}, expected 'neural_ode_weights'"
+            )
+        trainable = set(self._neural_ode_layer_z_indices(path, trainable_layers))
+        for idx in range(sl.z_start, sl.z_stop):
+            if idx in trainable:
+                self._frozen_indices.discard(idx)
+            else:
+                self._frozen_indices.add(idx)
+        return self.frozen_indices
+
     def _build_config(
         self,
         unpacked: Dict[str, Any],
@@ -494,12 +562,14 @@ class FitProblem:
             overrides=unpacked["overrides"],
             proj_weight_overrides=unpacked["proj_weight_overrides"],
             proj_length_overrides=unpacked["proj_length_overrides"],
+            neural_ode_weight_overrides=unpacked["neural_ode_weight_overrides"],
             derived_recompute=unpacked.get("derived_recompute", self.layout.derived_recompute),
             monitor_gain_overrides=unpacked["monitor_gain_overrides"],
             monitor_hrf_overrides=unpacked["monitor_hrf_overrides"],
             monitor_bw_overrides=unpacked["monitor_bw_overrides"],
             want_grad_initial_states=compute_grad and self.layout.want_grad_initial_states,
             want_grad_subnet_params=compute_grad and self.layout.want_grad_subnet_params,
+            want_grad_neural_ode_weights=compute_grad and self.layout.want_grad_neural_ode_weights,
             want_grad_coupling_params=compute_grad and self.layout.want_grad_coupling_params,
             want_grad_coupling_scale=compute_grad and self.layout.want_grad_coupling_scale,
             want_grad_proj_weights=compute_grad and self.layout.want_grad_proj_weights,

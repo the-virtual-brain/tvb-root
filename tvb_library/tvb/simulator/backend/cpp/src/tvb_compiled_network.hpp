@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../tvb_neural_ode_desc.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_ir_specs.hpp"
 #include "tvb_model_registry.hpp"
@@ -205,6 +206,12 @@ inline bool is_valid_equation_kind(EquationKind k) {
          v <= static_cast<int32_t>(EquationKind::MixtureOfGammas);
 }
 
+inline bool is_valid_neural_ode_activation(NeuralOdeActivation a) {
+  const int32_t v = static_cast<int32_t>(a);
+  return v >= static_cast<int32_t>(NeuralOdeActivation::Tanh) &&
+         v <= static_cast<int32_t>(NeuralOdeActivation::ELU);
+}
+
 inline bool is_valid_mt_state(const tvb::NumPyMT19937State &st) {
   return st.pos >= 0 && st.pos <= 624 &&
          (st.has_gauss == 0 || st.has_gauss == 1) &&
@@ -269,6 +276,214 @@ struct CompiledNoise {
   std::vector<double> init_eta;   // empty or n_int_svar * n_nodes * n_modes
 };
 
+struct CompiledNeuralOde {
+  tvb_neural_ode_desc desc{};
+  std::vector<float> weights;
+  std::vector<std::string> parm_names;
+  std::vector<float> in_mean;
+  std::vector<float> in_inv_std;
+  std::vector<float> out_scale;
+  std::vector<float> out_bias;
+
+  CompiledNeuralOde() = default;
+
+  void refresh_desc_ptrs() {
+    desc.has_in_norm = (!in_mean.empty() && !in_inv_std.empty()) ? 1 : 0;
+    desc.has_out_norm = (!out_scale.empty() && !out_bias.empty()) ? 1 : 0;
+    desc.in_mean = desc.has_in_norm ? in_mean.data() : nullptr;
+    desc.in_inv_std = desc.has_in_norm ? in_inv_std.data() : nullptr;
+    desc.out_scale = desc.has_out_norm ? out_scale.data() : nullptr;
+    desc.out_bias = desc.has_out_norm ? out_bias.data() : nullptr;
+  }
+
+  CompiledNeuralOde(const CompiledNeuralOde &other)
+      : desc(other.desc),
+        weights(other.weights),
+        parm_names(other.parm_names),
+        in_mean(other.in_mean),
+        in_inv_std(other.in_inv_std),
+        out_scale(other.out_scale),
+        out_bias(other.out_bias) {
+    refresh_desc_ptrs();
+  }
+
+  CompiledNeuralOde(CompiledNeuralOde &&other) noexcept
+      : desc(other.desc),
+        weights(std::move(other.weights)),
+        parm_names(std::move(other.parm_names)),
+        in_mean(std::move(other.in_mean)),
+        in_inv_std(std::move(other.in_inv_std)),
+        out_scale(std::move(other.out_scale)),
+        out_bias(std::move(other.out_bias)) {
+    refresh_desc_ptrs();
+  }
+
+  CompiledNeuralOde &operator=(const CompiledNeuralOde &other) {
+    if (this != &other) {
+      desc = other.desc;
+      weights = other.weights;
+      parm_names = other.parm_names;
+      in_mean = other.in_mean;
+      in_inv_std = other.in_inv_std;
+      out_scale = other.out_scale;
+      out_bias = other.out_bias;
+      refresh_desc_ptrs();
+    }
+    return *this;
+  }
+
+  CompiledNeuralOde &operator=(CompiledNeuralOde &&other) noexcept {
+    if (this != &other) {
+      desc = other.desc;
+      weights = std::move(other.weights);
+      parm_names = std::move(other.parm_names);
+      in_mean = std::move(other.in_mean);
+      in_inv_std = std::move(other.in_inv_std);
+      out_scale = std::move(other.out_scale);
+      out_bias = std::move(other.out_bias);
+      refresh_desc_ptrs();
+    }
+    return *this;
+  }
+};
+
+inline CompiledNeuralOde compile_neural_ode_spec(const NeuralOdeSpec &spec) {
+  if (spec.n_svar < 1 || spec.n_svar > TVB_NEURAL_ODE_MAX_OUT) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: n_svar must be in [1, " +
+        std::to_string(TVB_NEURAL_ODE_MAX_OUT) + "]");
+  }
+  if (spec.n_cvar < 0 || spec.n_cvar > TVB_NEURAL_ODE_MAX_IN) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: n_cvar must be in [0, " +
+        std::to_string(TVB_NEURAL_ODE_MAX_IN) + "]");
+  }
+  if (spec.n_lc < 0 || spec.n_lc > 8) {
+    throw std::invalid_argument("NeuralOdeSpec: n_lc must be in [0, 8]");
+  }
+  if (spec.n_parm < 0 || spec.n_parm > TVB_NEURAL_ODE_MAX_IN) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: n_parm must be in [0, " +
+        std::to_string(TVB_NEURAL_ODE_MAX_IN) + "]");
+  }
+  const int d_in = spec.n_svar + spec.n_cvar + spec.n_lc + spec.n_parm;
+  if (d_in < 1 || d_in > TVB_NEURAL_ODE_MAX_IN) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: total input dim (n_svar + n_cvar + n_lc + n_parm) must be in [1, " +
+        std::to_string(TVB_NEURAL_ODE_MAX_IN) + "]");
+  }
+  if (spec.hidden_dims.empty() ||
+      static_cast<int>(spec.hidden_dims.size()) > TVB_NEURAL_ODE_MAX_LAYERS - 1) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: hidden_dims length must be in [1, " +
+        std::to_string(TVB_NEURAL_ODE_MAX_LAYERS - 1) + "]");
+  }
+  if (!detail::is_valid_neural_ode_activation(spec.activation)) {
+    throw std::invalid_argument("NeuralOdeSpec: invalid activation");
+  }
+  if (!std::isfinite(spec.leaky_slope)) {
+    throw std::invalid_argument("NeuralOdeSpec: leaky_slope must be finite");
+  }
+  if (!spec.parm_names.empty() &&
+      spec.parm_names.size() != static_cast<size_t>(spec.n_parm)) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: parm_names length must be 0 or n_parm");
+  }
+
+  CompiledNeuralOde out;
+  std::memset(&out.desc, 0, sizeof(out.desc));
+  out.desc.n_svar = static_cast<int32_t>(spec.n_svar);
+  out.desc.n_cvar = static_cast<int32_t>(spec.n_cvar);
+  out.desc.n_lc = static_cast<int32_t>(spec.n_lc);
+  out.desc.n_parm = static_cast<int32_t>(spec.n_parm);
+  out.desc.n_layers = static_cast<int32_t>(spec.hidden_dims.size() + 1u);
+  out.desc.dims[0] = static_cast<int32_t>(d_in);
+  for (size_t i = 0; i < spec.hidden_dims.size(); ++i) {
+    const int h = spec.hidden_dims[i];
+    if (h < 1 || h > TVB_NEURAL_ODE_MAX_WIDTH) {
+      throw std::invalid_argument(
+          "NeuralOdeSpec: hidden layer width must be in [1, " +
+          std::to_string(TVB_NEURAL_ODE_MAX_WIDTH) + "]");
+    }
+    out.desc.dims[i + 1u] = static_cast<int32_t>(h);
+  }
+  out.desc.dims[out.desc.n_layers] = static_cast<int32_t>(spec.n_svar);
+
+  int32_t off = 0;
+  for (int l = 0; l < out.desc.n_layers; ++l) {
+    const int32_t in_d = out.desc.dims[l];
+    const int32_t out_d = out.desc.dims[l + 1];
+    out.desc.w_offsets[l] = off;
+    off += out_d * in_d;
+    out.desc.b_offsets[l] = off;
+    off += out_d;
+  }
+  out.desc.total_weights = off;
+  out.desc.activation = static_cast<int32_t>(spec.activation);
+  out.desc.leaky_slope = spec.leaky_slope;
+
+  if (spec.weights.size() != static_cast<size_t>(off)) {
+    throw std::invalid_argument(
+        "NeuralOdeSpec: weights size (" + std::to_string(spec.weights.size()) +
+        ") != expected (" + std::to_string(off) + ")");
+  }
+  for (float w : spec.weights) {
+    if (!std::isfinite(w)) {
+      throw std::invalid_argument("NeuralOdeSpec: weights must be finite");
+    }
+  }
+  out.weights = spec.weights;
+  if (!spec.parm_names.empty()) {
+    out.parm_names = spec.parm_names;
+  } else {
+    out.parm_names.reserve(static_cast<size_t>(spec.n_parm));
+    for (int k = 0; k < spec.n_parm; ++k) {
+      out.parm_names.push_back("p" + std::to_string(k));
+    }
+  }
+
+  const bool has_in_m = !spec.in_mean.empty();
+  const bool has_in_s = !spec.in_inv_std.empty();
+  if (has_in_m || has_in_s) {
+    if (spec.in_mean.size() != static_cast<size_t>(d_in) ||
+        spec.in_inv_std.size() != static_cast<size_t>(d_in)) {
+      throw std::invalid_argument(
+          "NeuralOdeSpec: in_mean and in_inv_std must both have length d_in");
+    }
+    for (size_t k = 0; k < static_cast<size_t>(d_in); ++k) {
+      if (!std::isfinite(spec.in_mean[k]) ||
+          !std::isfinite(spec.in_inv_std[k]) || spec.in_inv_std[k] <= 0.0f) {
+        throw std::invalid_argument(
+            "NeuralOdeSpec: in_mean must be finite and in_inv_std must be finite and > 0");
+      }
+    }
+    out.in_mean = spec.in_mean;
+    out.in_inv_std = spec.in_inv_std;
+  }
+
+  const bool has_out_s = !spec.out_scale.empty();
+  const bool has_out_b = !spec.out_bias.empty();
+  if (has_out_s || has_out_b) {
+    if (spec.out_scale.size() != static_cast<size_t>(spec.n_svar) ||
+        spec.out_bias.size() != static_cast<size_t>(spec.n_svar)) {
+      throw std::invalid_argument(
+          "NeuralOdeSpec: out_scale and out_bias must both have length n_svar");
+    }
+    for (size_t k = 0; k < static_cast<size_t>(spec.n_svar); ++k) {
+      if (!std::isfinite(spec.out_scale[k]) ||
+          !std::isfinite(spec.out_bias[k])) {
+        throw std::invalid_argument(
+            "NeuralOdeSpec: out_scale and out_bias must be finite");
+      }
+    }
+    out.out_scale = spec.out_scale;
+    out.out_bias = spec.out_bias;
+  }
+
+  out.refresh_desc_ptrs();
+  return out;
+}
+
 struct CompiledSubnet {
   std::string name;
   std::string model_name;
@@ -315,6 +530,8 @@ struct CompiledSubnet {
   int n_int_svar = 0;
   bool all_svars_integrated = true;
   std::shared_ptr<const CustomDfunDescriptor> custom_kernel;
+  bool has_neural_ode = false;
+  CompiledNeuralOde neural_ode;
 };
 
 struct CompiledProjection {
@@ -409,6 +626,10 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     }
 
     const ModelInfo *mi = nullptr;
+    if (in.custom_kernel != nullptr && in.neural_ode.has_value()) {
+      throw std::invalid_argument(
+          "compile_network: subnet cannot specify both custom_kernel and neural_ode");
+    }
     if (in.custom_kernel != nullptr) {
       const CustomDfunDescriptor &ck = *in.custom_kernel;
       if (ck.fn == nullptr) {
@@ -450,6 +671,43 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
       out.n_cvar = ck.n_cvar;
       out.n_parm = ck.n_parm;
       out.n_lc_channels = 0;
+    } else if (in.neural_ode.has_value()) {
+      CompiledNeuralOde cnode = compile_neural_ode_spec(*in.neural_ode);
+      if (in.model_id >= 0 && in.model_id != 13) {
+        throw std::invalid_argument(
+            "compile_network: subnet model_id must be -1 or 13 (MOD_NEURAL_ODE) for neural_ode");
+      }
+      if (!in.model_name.empty() && in.model_name != "NeuralODE") {
+        throw std::invalid_argument(
+            "compile_network: subnet model_name must be empty or 'NeuralODE' for neural_ode");
+      }
+      {
+        detail::Fnv1a64 kfp;
+        kfp.update_i32(13);
+        kfp.update_str("NeuralODE");
+        kfp.update_i32(cnode.desc.n_svar);
+        kfp.update_i32(cnode.desc.n_cvar);
+        kfp.update_i32(cnode.desc.n_lc);
+        kfp.update_i32(cnode.desc.n_parm);
+        kfp.update_i32(cnode.desc.n_layers);
+        for (int l = 0; l <= cnode.desc.n_layers; ++l) {
+          kfp.update_i32(cnode.desc.dims[l]);
+        }
+        kfp.update_i32(cnode.desc.activation);
+        kfp.update_f32(cnode.desc.leaky_slope);
+        kfp.update_i32(cnode.desc.has_in_norm);
+        kfp.update_i32(cnode.desc.has_out_norm);
+        net->subnet_kernel_fingerprints[s] = kfp.digest();
+      }
+      out.name = in.name;
+      out.model_name = "NeuralODE";
+      out.model_id = 13;
+      out.n_svar = cnode.desc.n_svar;
+      out.n_cvar = cnode.desc.n_cvar;
+      out.n_parm = cnode.desc.n_parm;
+      out.n_lc_channels = cnode.desc.n_lc;
+      out.has_neural_ode = true;
+      out.neural_ode = std::move(cnode);
     } else {
       if (in.model_id >= 0) {
         mi = reg.find_by_id(in.model_id);
@@ -881,6 +1139,16 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
         } else if (out.model_name == "EpileptorRestingState") {
           lc_sources.push_back(LocalSourceTerm{LocalSourceKind::StateVar, 0, -1});
           lc_sources.push_back(LocalSourceTerm{LocalSourceKind::StateVar, 6, -1});
+        } else if (out.has_neural_ode) {
+          if (out.n_lc_channels <= 0) {
+            throw std::invalid_argument(
+                "compile_network: NeuralODE subnet with local_coupling requires n_lc > 0");
+          }
+          for (int l = 0; l < out.n_lc_channels; ++l) {
+            lc_sources.push_back(
+                LocalSourceTerm{LocalSourceKind::StateVar,
+                                (l < out.n_svar) ? l : 0, -1});
+          }
         } else {
           throw std::invalid_argument(
               "compile_network: local_coupling sources required for model '" +
@@ -907,6 +1175,12 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
           throw std::invalid_argument(
               "compile_network: LarterBreakspearQV requires n_parm >= 32");
         }
+      }
+
+      if (out.has_neural_ode &&
+          static_cast<int>(lc_sources.size()) != out.n_lc_channels) {
+        throw std::invalid_argument(
+            "compile_network: NeuralODE local_coupling sources count must match n_lc");
       }
 
       out.has_local_coupling = true;
@@ -1440,6 +1714,19 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     const CompiledSubnet &sn = net->subnets[s];
     h.update_u64(net->subnet_kernel_fingerprints[s]);
     h.update_u32(sn.custom_kernel ? 1u : 0u);
+    h.update_u32(sn.has_neural_ode ? 1u : 0u);
+    if (sn.has_neural_ode) {
+      h.update_u64(static_cast<uint64_t>(sn.neural_ode.weights.size()));
+      for (float v : sn.neural_ode.weights) h.update_f32(v);
+      h.update_u64(static_cast<uint64_t>(sn.neural_ode.in_mean.size()));
+      for (float v : sn.neural_ode.in_mean) h.update_f32(v);
+      h.update_u64(static_cast<uint64_t>(sn.neural_ode.in_inv_std.size()));
+      for (float v : sn.neural_ode.in_inv_std) h.update_f32(v);
+      h.update_u64(static_cast<uint64_t>(sn.neural_ode.out_scale.size()));
+      for (float v : sn.neural_ode.out_scale) h.update_f32(v);
+      h.update_u64(static_cast<uint64_t>(sn.neural_ode.out_bias.size()));
+      for (float v : sn.neural_ode.out_bias) h.update_f32(v);
+    }
     h.update_str(sn.name);
     h.update_str(sn.model_name);
     h.update_i32(sn.model_id);
