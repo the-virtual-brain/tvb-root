@@ -17,6 +17,8 @@ C++17 analytical MLP VJP and bounded-memory ``AdjointRunner``:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import copy
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -442,6 +444,148 @@ def make_horizon_curriculum(
     return tuple(seq)
 
 
+def _extract_sv_bounds(model: Any) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Extract float32 ``(sv_lo, sv_hi)`` arrays from ``model.state_variable_boundaries``."""
+    bounds = getattr(model, "state_variable_boundaries", None)
+    if not (isinstance(bounds, dict) and bounds):
+        return None, None
+    sv_lo = np.full(int(model.nvar), np.nan, dtype=np.float32)
+    sv_hi = np.full(int(model.nvar), np.nan, dtype=np.float32)
+    svars = list(model.state_variables)
+    for sv_name, bvals in bounds.items():
+        if sv_name in svars:
+            idx = svars.index(sv_name)
+            lo_v, hi_v = bvals[0], bvals[1]
+            if lo_v is not None and np.isfinite(lo_v) and lo_v > -1e30:
+                sv_lo[idx] = float(lo_v)
+            if hi_v is not None and np.isfinite(hi_v) and hi_v < 1e30:
+                sv_hi[idx] = float(hi_v)
+    if np.any(np.isfinite(sv_lo)) or np.any(np.isfinite(sv_hi)):
+        return sv_lo, sv_hi
+    return None, None
+
+
+def _build_coupling_stimuli(
+    coupling: Optional[np.ndarray],
+    n_cvar: int,
+    n_batch: int,
+    dt: float,
+    *,
+    n_steps_hint: Optional[int] = None,
+    allow_partial_channels: bool = False,
+) -> List[Any]:
+    """Build C++ IR ``StimSpec`` list driving coupling slots for an uncoupled batch."""
+    if coupling is None:
+        return []
+    ir = _cpp.ir
+    c_arr = np.asarray(coupling, dtype=np.float32)
+    if n_cvar <= 0:
+        if c_arr.size > 0 and np.any(c_arr != 0.0):
+            raise ValueError(
+                f"coupling was provided with shape {c_arr.shape}, but model has n_cvar=0"
+            )
+        return []
+
+    stims: List[Any] = []
+    if c_arr.ndim in (3, 4):
+        if c_arr.ndim == 4:
+            if c_arr.shape[3] != 1:
+                raise ValueError(
+                    f"4D time-varying coupling must have trailing mode dim 1, got {c_arr.shape}"
+                )
+            c_ts = c_arr[:, :, :, 0]
+        else:
+            c_ts = c_arr
+        n_ch = int(c_ts.shape[1])
+        valid_ch = (1 <= n_ch <= n_cvar) if allow_partial_channels else (n_ch == n_cvar)
+        if not valid_ch or int(c_ts.shape[2]) != n_batch:
+            raise ValueError(
+                f"Time-varying coupling must have shape (T, {n_cvar}, {n_batch}[, 1]), "
+                f"got {c_arr.shape}"
+            )
+        if n_steps_hint is not None and int(c_ts.shape[0]) < int(n_steps_hint):
+            raise ValueError(
+                f"Time-varying coupling length ({c_ts.shape[0]}) < n_steps ({n_steps_hint})"
+            )
+        for cv in range(n_ch):
+            c_cv = np.ascontiguousarray(c_ts[:, cv, :], dtype=np.float32)  # (T_c, B)
+            if not np.any(c_cv != 0.0):
+                continue
+            if n_batch == 1 or np.allclose(c_cv, c_cv[:, :1], rtol=0.0, atol=0.0):
+                st = ir.StimSpec()
+                st.target = ir.StimTarget.CouplingSlot
+                st.target_indices = [cv]
+                st.spatial_weights = np.ones(n_batch, dtype=np.float32)
+                st.use_analytic_temporal = False
+                st.discrete_step_offset = 1
+                st.discrete_temporal = np.ascontiguousarray(c_cv[:, 0], dtype=np.float32)
+                stims.append(st)
+            else:
+                for b_i in range(n_batch):
+                    col_t = np.ascontiguousarray(c_cv[:, b_i], dtype=np.float32)
+                    if not np.any(col_t != 0.0):
+                        continue
+                    sw_vec = np.zeros(n_batch, dtype=np.float32)
+                    sw_vec[b_i] = 1.0
+                    st = ir.StimSpec()
+                    st.target = ir.StimTarget.CouplingSlot
+                    st.target_indices = [cv]
+                    st.spatial_weights = sw_vec
+                    st.use_analytic_temporal = False
+                    st.discrete_step_offset = 1
+                    st.discrete_temporal = col_t
+                    stims.append(st)
+        return stims
+
+    # Constant-in-time coupling
+    if c_arr.ndim == 0:
+        if allow_partial_channels or n_cvar == 1:
+            c_mat = np.full((n_batch, 1), float(c_arr), dtype=np.float32)
+        else:
+            raise ValueError(
+                f"Scalar coupling requires n_cvar=1 (model has n_cvar={n_cvar})"
+            )
+    elif c_arr.ndim == 1:
+        if allow_partial_channels and c_arr.size == n_batch:
+            c_mat = c_arr[:, np.newaxis]
+        elif c_arr.size == n_cvar:
+            c_mat = np.broadcast_to(c_arr[np.newaxis, :], (n_batch, n_cvar))
+        elif allow_partial_channels and c_arr.size == 1:
+            c_mat = np.broadcast_to(c_arr[np.newaxis, :], (n_batch, 1))
+        else:
+            raise ValueError(
+                f"1D coupling must have length {n_batch} or {n_cvar}, got shape {c_arr.shape}"
+            )
+    elif c_arr.ndim == 2:
+        r0, r1 = int(c_arr.shape[0]), int(c_arr.shape[1])
+        if r0 == n_batch and ((1 <= r1 <= n_cvar) if allow_partial_channels else (r1 == n_cvar)):
+            c_mat = c_arr
+        elif r1 == n_batch and ((1 <= r0 <= n_cvar) if allow_partial_channels else (r0 == n_cvar)):
+            c_mat = c_arr.T
+        else:
+            raise ValueError(
+                f"coupling must have shape ({n_batch}, {n_cvar}), ({n_cvar}, {n_batch}), "
+                f"({n_cvar},), or (T, {n_cvar}, {n_batch}[, 1]), got {c_arr.shape}"
+            )
+    else:
+        raise ValueError(f"Unsupported coupling ndim={c_arr.ndim} (shape {c_arr.shape})")
+
+    const_eq = ir.EquationSpec(ir.EquationKind.Linear, [0.0, 1.0])
+    for cv in range(int(c_mat.shape[1])):
+        col = np.ascontiguousarray(c_mat[:, cv], dtype=np.float32)
+        if np.any(col != 0.0):
+            st = ir.StimSpec()
+            st.target = ir.StimTarget.CouplingSlot
+            st.target_indices = [cv]
+            st.spatial_weights = col
+            st.use_analytic_temporal = True
+            st.temporal_eq = const_eq
+            st.stim_dt = float(dt)
+            st.stim_t0 = 0.0
+            stims.append(st)
+    return stims
+
+
 def _build_batch_ode_network(
     model: NeuralODE,
     n_batch: int,
@@ -451,8 +595,9 @@ def _build_batch_ode_network(
     params: Optional[np.ndarray],
     *,
     n_steps_hint: Optional[int] = None,
+    allow_partial_channels: bool = False,
 ):
-    """Build an uncoupled ``n_nodes = n_batch`` C++ IR network for vectorized ODE training."""
+    """Build an uncoupled ``n_nodes = n_batch`` C++ IR network for vectorized ODE execution."""
     ir = _cpp.ir
     sn = ir.SubnetSpec()
     sn.name = "node"
@@ -467,9 +612,30 @@ def _build_batch_ode_network(
     if model.n_parm > 0:
         if params is None:
             p_mat = model.pack_conditioning_params(n_batch)
+        elif isinstance(params, Mapping):
+            unknown = [k for k in params if k not in model.param_names]
+            if unknown:
+                raise ValueError(
+                    f"Unknown NeuralODE conditioning parameter(s) {unknown}; "
+                    f"available: {model.param_names}"
+                )
+            p_mat = model.pack_conditioning_params(n_batch).copy()
+            for j, pname in enumerate(model.param_names):
+                if pname in params:
+                    val = np.asarray(params[pname], dtype=np.float32).ravel()
+                    if val.size == 1:
+                        p_mat[:, j] = val[0]
+                    elif val.size == n_batch:
+                        p_mat[:, j] = val
+                    else:
+                        raise ValueError(
+                            f"Parameter '{pname}' must have length 1 or {n_batch}, got {val.size}"
+                        )
         else:
             p_arr = np.asarray(params, dtype=np.float32)
-            if p_arr.ndim == 1 and p_arr.size == model.n_parm:
+            if p_arr.ndim == 1 and model.n_parm == 1 and p_arr.size == n_batch:
+                p_mat = p_arr[:, np.newaxis]
+            elif p_arr.ndim == 1 and p_arr.size == model.n_parm:
                 p_mat = np.broadcast_to(p_arr[np.newaxis, :], (n_batch, model.n_parm))
             elif p_arr.shape == (n_batch, model.n_parm):
                 p_mat = p_arr
@@ -479,99 +645,20 @@ def _build_batch_ode_network(
                 )
         sn.params = np.ascontiguousarray(p_mat, dtype=np.float32).ravel()
 
-    # Optional state boundaries (e.g., r >= 0 for MPR)
-    bounds = getattr(model, "state_variable_boundaries", None)
-    if isinstance(bounds, dict) and bounds:
-        sv_lo = np.full(model.nvar, np.nan, dtype=np.float32)
-        sv_hi = np.full(model.nvar, np.nan, dtype=np.float32)
-        for sv_name, bvals in bounds.items():
-            if sv_name in model.state_variables:
-                idx = model.state_variables.index(sv_name)
-                lo_v, hi_v = bvals[0], bvals[1]
-                if lo_v is not None and np.isfinite(lo_v) and lo_v > -1e30:
-                    sv_lo[idx] = float(lo_v)
-                if hi_v is not None and np.isfinite(hi_v) and hi_v < 1e30:
-                    sv_hi[idx] = float(hi_v)
-        if np.any(np.isfinite(sv_lo)) or np.any(np.isfinite(sv_hi)):
-            sn.sv_lo = sv_lo
-            sn.sv_hi = sv_hi
+    sv_lo, sv_hi = _extract_sv_bounds(model)
+    if sv_lo is not None:
+        sn.sv_lo = sv_lo
+        sn.sv_hi = sv_hi
 
-    # Coupling input via StimSpec: supports constant (B, n_cvar) / (n_cvar, B) / (n_cvar,)
-    # AND time-varying (T, n_cvar, B[, 1]) trajectories via discrete_temporal.
-    if model.n_cvar > 0 and coupling is not None:
-        c_arr = np.asarray(coupling, dtype=np.float32)
-        stims = []
-        if c_arr.ndim in (3, 4):
-            if c_arr.ndim == 4:
-                if c_arr.shape[3] != 1:
-                    raise ValueError(
-                        f"4D time-varying coupling must have trailing mode dim 1, got {c_arr.shape}"
-                    )
-                c_ts = c_arr[:, :, :, 0]
-            else:
-                c_ts = c_arr
-            if c_ts.shape[1] != model.n_cvar or c_ts.shape[2] != n_batch:
-                raise ValueError(
-                    f"Time-varying coupling must have shape (T, {model.n_cvar}, {n_batch}[, 1]), "
-                    f"got {c_arr.shape}"
-                )
-            if n_steps_hint is not None and c_ts.shape[0] < int(n_steps_hint):
-                raise ValueError(
-                    f"Time-varying coupling length ({c_ts.shape[0]}) < n_steps ({n_steps_hint})"
-                )
-            for cv in range(model.n_cvar):
-                c_cv = np.ascontiguousarray(c_ts[:, cv, :], dtype=np.float32)  # (T_c, B)
-                if not np.any(c_cv != 0.0):
-                    continue
-                if n_batch == 1 or np.allclose(c_cv, c_cv[:, :1], rtol=0.0, atol=0.0):
-                    st = ir.StimSpec()
-                    st.target = ir.StimTarget.CouplingSlot
-                    st.target_indices = [cv]
-                    st.spatial_weights = np.ones(n_batch, dtype=np.float32)
-                    st.use_analytic_temporal = False
-                    st.discrete_step_offset = 1
-                    st.discrete_temporal = np.ascontiguousarray(c_cv[:, 0], dtype=np.float32)
-                    stims.append(st)
-                else:
-                    for b_i in range(n_batch):
-                        col_t = np.ascontiguousarray(c_cv[:, b_i], dtype=np.float32)
-                        if not np.any(col_t != 0.0):
-                            continue
-                        sw_vec = np.zeros(n_batch, dtype=np.float32)
-                        sw_vec[b_i] = 1.0
-                        st = ir.StimSpec()
-                        st.target = ir.StimTarget.CouplingSlot
-                        st.target_indices = [cv]
-                        st.spatial_weights = sw_vec
-                        st.use_analytic_temporal = False
-                        st.discrete_step_offset = 1
-                        st.discrete_temporal = col_t
-                        stims.append(st)
-        else:
-            if c_arr.ndim == 1 and c_arr.size == model.n_cvar:
-                c_mat = np.broadcast_to(c_arr[np.newaxis, :], (n_batch, model.n_cvar))
-            elif c_arr.shape == (n_batch, model.n_cvar):
-                c_mat = c_arr
-            elif c_arr.shape == (model.n_cvar, n_batch):
-                c_mat = c_arr.T
-            else:
-                raise ValueError(
-                    f"coupling must have shape ({n_batch}, {model.n_cvar}), ({model.n_cvar}, {n_batch}), "
-                    f"({model.n_cvar},), or (T, {model.n_cvar}, {n_batch}[, 1]), got {c_arr.shape}"
-                )
-            const_eq = ir.EquationSpec(ir.EquationKind.Linear, [0.0, 1.0])
-            for cv in range(model.n_cvar):
-                col = np.ascontiguousarray(c_mat[:, cv], dtype=np.float32)
-                if np.any(col != 0.0):
-                    st = ir.StimSpec()
-                    st.target = ir.StimTarget.CouplingSlot
-                    st.target_indices = [cv]
-                    st.spatial_weights = col
-                    st.use_analytic_temporal = True
-                    st.temporal_eq = const_eq
-                    st.stim_dt = float(dt)
-                    st.stim_t0 = 0.0
-                    stims.append(st)
+    stims = _build_coupling_stimuli(
+        coupling,
+        int(model.n_cvar),
+        n_batch,
+        dt,
+        n_steps_hint=n_steps_hint,
+        allow_partial_channels=allow_partial_channels,
+    )
+    if stims:
         sn.stimuli = stims
 
     ns = ir.NetworkSpec()
@@ -588,6 +675,189 @@ def _build_batch_ode_network(
     net = ir.compile_network(ns)
     plan = ir.plan_monitors(net, [ms])
     return net, plan
+
+
+def simulate_neural_mass_batch(
+    model: Any,
+    initial_states: np.ndarray,
+    dt: float,
+    n_steps: int,
+    *,
+    coupling: Optional[np.ndarray] = None,
+    params: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+    integrator: Any = "heun",
+    include_initial: bool = True,
+) -> np.ndarray:
+    """Simulate a batch of ``B`` independent uncoupled neural mass trajectories.
+
+    Works uniformly for both built-in analytical TVB models (e.g.
+    :class:`~tvb.simulator.models.MontbrioPazoRoxin`,
+    :class:`~tvb.simulator.models.ReducedWongWang`,
+    :class:`~tvb.simulator.models.Generic2dOscillator`) and
+    :class:`~tvb.simulator.models.NeuralODE`, running vectorized on TVB's C++17
+    SIMD engine without exposing internal IR plumbing.
+
+    Parameters
+    ----------
+    model : tvb.simulator.models.Model or NeuralODE
+        Neural mass model to integrate. Not mutated in place.
+    initial_states : array_like
+        Initial state tensor of shape ``(n_svar, B, 1)``, ``(n_svar, B)``, or
+        ``(n_svar,)`` (single trajectory, ``B = 1``).
+    dt : float
+        Integration time step in ms (must be finite and ``> 0``).
+    n_steps : int
+        Number of integration steps (must be ``>= 1``).
+    coupling : array_like, optional
+        Constant or time-varying afferent coupling input per trajectory:
+
+        - ``(B,)`` or scalar — drives coupling slot ``0``;
+        - ``(B, k)`` or ``(k, B)`` with ``1 <= k <= n_cvar`` — constant
+          coupling across ``k`` channels;
+        - ``(T, k, B)`` or ``(T, k, B, 1)`` with ``T >= n_steps`` —
+          time-varying coupling per step.
+    params : array_like or Mapping[str, array_like], optional
+        Per-trajectory parameter overrides. Any TVB model accepts a
+        ``{param_name: values}`` mapping (length ``1`` or ``B`` per key).
+        :class:`NeuralODE` also accepts a conditioning array of shape
+        ``(B, n_parm)``, ``(n_parm,)``, or ``(B,)`` (when ``n_parm == 1``).
+    integrator : str or Integrator, default ``"heun"``
+        Deterministic ODE integrator (``"euler"``, ``"heun"``, ``"rk4"``, or a
+        TVB integrator instance).
+    include_initial : bool, default ``True``
+        If ``True``, prepend ``initial_states`` so the output has shape
+        ``(n_steps + 1, n_svar, B, 1)`` (ready for
+        :func:`estimate_time_derivatives` and
+        :func:`fit_neural_ode_trajectories`). Otherwise shape is
+        ``(n_steps, n_svar, B, 1)``.
+
+    Returns
+    -------
+    ndarray, float32
+        Simulated state trajectories of shape ``(n_steps + 1, n_svar, B, 1)``
+        (or ``(n_steps, n_svar, B, 1)`` when ``include_initial=False``).
+    """
+    dt_f = float(dt)
+    if not (np.isfinite(dt_f) and dt_f > 0.0):
+        raise ValueError(f"dt must be finite and > 0, got {dt!r}")
+    n_st = int(n_steps)
+    if n_st < 1:
+        raise ValueError(f"n_steps must be >= 1, got {n_steps!r}")
+
+    n_svar = int(model.nvar)
+    x0_arr = np.asarray(initial_states, dtype=np.float32)
+    if x0_arr.ndim == 1:
+        if x0_arr.shape[0] != n_svar:
+            raise ValueError(
+                f"1D initial_states must have length n_svar={n_svar}, got {x0_arr.shape}"
+            )
+        x0 = x0_arr[:, np.newaxis, np.newaxis]
+    elif x0_arr.ndim == 2:
+        if x0_arr.shape[0] != n_svar:
+            raise ValueError(
+                f"2D initial_states must have shape (n_svar={n_svar}, B), got {x0_arr.shape}"
+            )
+        x0 = x0_arr[:, :, np.newaxis]
+    elif x0_arr.ndim == 3:
+        if x0_arr.shape[0] != n_svar or x0_arr.shape[2] != 1:
+            raise ValueError(
+                f"3D initial_states must have shape (n_svar={n_svar}, B, 1), got {x0_arr.shape}"
+            )
+        x0 = x0_arr
+    else:
+        raise ValueError(
+            f"initial_states must be 1D, 2D, or 3D, got shape {x0_arr.shape}"
+        )
+    x0 = np.ascontiguousarray(x0, dtype=np.float32)
+    n_batch = int(x0.shape[1])
+    if n_batch < 1:
+        raise ValueError(f"Batch size B must be >= 1, got {n_batch}")
+
+    ikind = _resolve_integrator_kind(integrator)
+    ir = _cpp.ir
+
+    if isinstance(model, NeuralODE):
+        net, plan = _build_batch_ode_network(
+            model,
+            n_batch,
+            dt_f,
+            ikind,
+            coupling,
+            params,
+            n_steps_hint=n_st,
+            allow_partial_channels=True,
+        )
+    else:
+        from tvb.simulator.backend.cpp.ir_adapters import pack_model_params
+
+        work_model = copy.deepcopy(model)
+        if params is not None:
+            if not isinstance(params, Mapping):
+                raise TypeError(
+                    "For analytical TVB models, params must be a mapping "
+                    f"{{param_name: values}}, got {type(params).__name__}"
+                )
+            for pname, pval in params.items():
+                if not hasattr(work_model, pname):
+                    raise ValueError(
+                        f"Model {type(work_model).__name__} has no parameter '{pname}'"
+                    )
+                arr = np.asarray(pval, dtype=np.float64).ravel()
+                if arr.size not in (1, n_batch):
+                    raise ValueError(
+                        f"Parameter '{pname}' must have length 1 or {n_batch}, got {arr.size}"
+                    )
+                setattr(work_model, pname, arr)
+        work_model.configure()
+
+        sn = ir.SubnetSpec()
+        sn.name = "node"
+        sn.model_name = type(work_model).__name__
+        sn.n_nodes = n_batch
+        sn.n_modes = 1
+        sn.dt = dt_f
+        sn.integrator = ikind
+        sn.params = np.ascontiguousarray(
+            pack_model_params(work_model, n_batch), dtype=np.float32
+        ).ravel()
+
+        sv_lo, sv_hi = _extract_sv_bounds(work_model)
+        if sv_lo is not None:
+            sn.sv_lo = sv_lo
+            sn.sv_hi = sv_hi
+
+        n_cvar = int(len(getattr(work_model, "cvar", ())))
+        stims = _build_coupling_stimuli(
+            coupling,
+            n_cvar,
+            n_batch,
+            dt_f,
+            n_steps_hint=n_st,
+            allow_partial_channels=True,
+        )
+        if stims:
+            sn.stimuli = stims
+
+        ns = ir.NetworkSpec()
+        ns.profile = ir.ScientificProfile.UnifiedV2
+        ns.coupling_schedule = ir.CouplingStageMode.OncePerStep
+        ns.subnets = [sn]
+
+        ms = ir.MonitorSpec()
+        ms.kind = ir.MonitorKind.Raw
+        ms.scope = ir.MonitorScope.Global
+        ms.subnet_idx = 0
+        ms.period = dt_f
+
+        net = ir.compile_network(ns)
+        plan = ir.plan_monitors(net, [ms])
+
+    runner = ir.IrRunner(net, plan)
+    runner.set_initial_state(0, x0)
+    (_, y_out), = runner.run(n_st)
+    if include_initial:
+        return np.concatenate([x0[np.newaxis, ...], y_out], axis=0)
+    return y_out
 
 
 def fit_neural_ode_trajectories(

@@ -10,6 +10,7 @@ from .neural_ode import (
     fit_neural_ode_derivatives,
     fit_neural_ode_trajectories,
     make_horizon_curriculum,
+    simulate_neural_mass_batch,
 )
 from .optimizers import AdamWOptimizer, ScipyOptimizer
 from ..backend.cpp.ir_adapters import pack_model_params
@@ -72,4 +73,5 @@ __all__ = [
     "fit_neural_ode_trajectories",
     "make_horizon_curriculum",
     "pack_model_params",
+    "simulate_neural_mass_batch",
 ]

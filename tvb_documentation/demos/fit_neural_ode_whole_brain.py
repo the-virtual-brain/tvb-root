@@ -25,15 +25,19 @@
 # and paired with a single-pass analytical reverse-mode VJP, a learned `NeuralODE` behaves
 # identically to any built-in neural mass model across:
 #
-# - single-node or batched ODE training (`fit_neural_ode_derivatives`, `fit_neural_ode_trajectories`),
-# - classic `tvb.simulator.Simulator` and Mosaic `NetworkSet` whole-brain simulations,
-# - multithreaded SIMD parameter sweeps (`run_ir_sweep` / `CppBackend.sweep`), and
-# - whole-brain reverse-mode gradient fitting (`FitProblem`, `ShootingProblem`).
+# - vectorized batch simulation and training (`simulate_neural_mass_batch`,
+#   `fit_neural_ode_derivatives`, `fit_neural_ode_trajectories`),
+# - standard Mosaic whole-brain networks (`Subnetwork`, `IntraProjection`, `NetworkSet`,
+#   `mosaic.Simulator`) and classic `tvb.simulator.Simulator`,
+# - multithreaded SIMD parameter sweeps (`tvb.simulator.backend.cpp.notebook.sweep`), and
+# - whole-brain reverse-mode gradient fine-tuning (`fine_tune_neural_ode_whole_brain`,
+#   `FitProblem`, `ShootingProblem`).
 #
 # **What you'll learn**
 #
 # 1. Generate synthetic time-series trajectories from an existing analytical neural mass
-#    model (`MontbrioPazoRoxin`) spanning its bistable `(c, tau)` phase space.
+#    model (`MontbrioPazoRoxin`) spanning its bistable `(c, tau)` phase space via
+#    `simulate_neural_mass_batch`.
 # 2. Recover the neural mass dynamics purely from time series in two fast stages:
 #    - **Stage 1** (`fit_neural_ode_derivatives`): batched derivative matching with automatic
 #      input/output normalization (`auto_normalize=True`) and L-BFGS-B polish via C++
@@ -41,15 +45,16 @@
 #    - **Stage 2** (`fit_neural_ode_trajectories`): curriculum ODE rollout fine-tuning
 #      through TVB-KH's C++ `AdjointRunner` over growing horizons.
 # 3. Validate held-out trajectory recovery on unseen `(c, tau, r0, V0)` conditions.
-# 4. Drop the learned `NeuralODE` into a **76-region whole-brain TVB `Simulator`**
-#    (`Connectivity.from_file()`, delayed `Linear` coupling, matched `HeunStochastic` Philox
-#    noise) and compare regional time series and 76×76 empirical functional connectivity (FC)
-#    against ground-truth `MontbrioPazoRoxin`.
-# 5. Run a fast C++ SIMD `(tau, G)` parameter sweep on the learned whole-brain `NeuralODE`.
+# 4. Drop the learned `NeuralODE` into a **76-region whole-brain Mosaic network**
+#    (`Connectivity.from_file()`, delayed `IntraProjection`, `HeunStochastic` with matched
+#    Philox noise) and compare regional time series and 76×76 empirical functional
+#    connectivity (FC) against ground-truth `MontbrioPazoRoxin`.
+# 5. Run a fast C++ SIMD `(tau, G)` parameter sweep on the learned whole-brain Mosaic
+#    network via `nb.sweep(..., grid=True)`.
 # 6. **Stage 3** (`fine_tune_neural_ode_whole_brain`): relax the single-node pre-trained
 #    `NeuralODE` (head-only `trainable_layers=(-1,)` + elastic anchor prior + per-group
-#    AdamW learning rates) jointly with global coupling `G` to adapt to a shifted 76-region
-#    empirical whole-brain target.
+#    AdamW learning rates) jointly with global coupling `cortex.intra.a` to adapt to a
+#    shifted 76-region empirical whole-brain target.
 
 # %% [markdown]
 # ## 1. Imports and simulation setup
@@ -58,12 +63,12 @@
 import pathlib
 import time
 import numpy as np
+import scipy.sparse as sp
 import matplotlib.pyplot as plt
 
 from tvb.datatypes import connectivity
-from tvb.simulator import coupling, integrators, models, monitors, noise, simulator
-from tvb.simulator.backend.cpp import _cpp
-from tvb.simulator.backend.cpp.ir_adapters import pack_model_params, run_ir_sweep
+from tvb.simulator import integrators, models, monitors, noise
+from tvb.simulator.backend.cpp import notebook as nb
 from tvb.simulator.fit import (
     FitParameter,
     TrajectoryTarget,
@@ -71,8 +76,15 @@ from tvb.simulator.fit import (
     fine_tune_neural_ode_whole_brain,
     fit_neural_ode_derivatives,
     fit_neural_ode_trajectories,
+    simulate_neural_mass_batch,
 )
-from tvb.simulator.fit.neural_ode import _build_batch_ode_network
+from tvb.simulator.mosaic import (
+    IntraProjection,
+    NetworkSet,
+    Simulator as MosaicSimulator,
+    Subnetwork,
+    coupling as mosaic_coupling,
+)
 
 _FIG_DIR = (
     (pathlib.Path(__file__).resolve().parent / "figures")
@@ -93,77 +105,15 @@ N_ROLLOUT_STEPS = 80
 # conditioning parameter `tau`, afferent coupling `c` on `r` with `cr = 1.0, cv = 0.0`) as an
 # unknown ground-truth dynamical system observed only via sampled state time series.
 #
-# Sampling `c`, `tau`, `r0`, and `V0` **independently** across the physiological range ensures
-# the learned vector field covers both equilibrium basins *and* ignition transitions where a
-# quiet down-state region (`r ≈ 0.05, V ≈ -2.2`) receives strong afferent coupling (`c ≈ 4–7`)
-# from active neighbors.
+# `simulate_neural_mass_batch(...)` integrates all `B = 128` uncoupled `(c, tau, r0, V0)`
+# conditions in one vectorized C++ call. Stratifying `c` across both the low-coupling
+# ignition band `[0.0, 2.5]` and the active up-state band `[2.5, 9.0]` ensures the learned
+# vector field covers equilibrium basins and network recruitment transitions without
+# extrapolation.
 
 # %%
-def simulate_mpr_batch(
-    c_vals: np.ndarray,
-    tau_vals: np.ndarray,
-    r0_vals: np.ndarray,
-    v0_vals: np.ndarray,
-    n_steps: int,
-    dt: float,
-) -> np.ndarray:
-    """Simulate a batch of B independent MontbrioPazoRoxin nodes on C++ IrRunner."""
-    B = len(c_vals)
-    mpr = models.MontbrioPazoRoxin(
-        tau=np.asarray(tau_vals, dtype=np.float64),
-        cr=np.array([1.0]),
-        cv=np.array([0.0]),
-    )
-    mpr.configure()
-
-    ir = _cpp.ir
-    sn = ir.SubnetSpec()
-    sn.name = "mpr"
-    sn.model_name = "MontbrioPazoRoxin"
-    sn.n_nodes = B
-    sn.n_modes = 1
-    sn.dt = dt
-    sn.integrator = ir.IntegratorKind.Heun
-    sn.params = pack_model_params(mpr, B).ravel()
-    sn.sv_lo = np.array([0.0, np.nan], dtype=np.float32)
-    sn.sv_hi = np.array([np.nan, np.nan], dtype=np.float32)
-
-    # Constant per-node coupling input c_vals via analytic Linear(0, 1) stimulus
-    st = ir.StimSpec()
-    st.target = ir.StimTarget.CouplingSlot
-    st.target_indices = [0]
-    st.spatial_weights = np.asarray(c_vals, dtype=np.float32)
-    st.use_analytic_temporal = True
-    st.temporal_eq = ir.EquationSpec(ir.EquationKind.Linear, [0.0, 1.0])
-    st.stim_dt = dt
-    st.stim_t0 = 0.0
-    sn.stimuli = [st]
-
-    ns = ir.NetworkSpec()
-    ns.profile = ir.ScientificProfile.UnifiedV2
-    ns.subnets = [sn]
-    ms = ir.MonitorSpec()
-    ms.kind = ir.MonitorKind.Raw
-    ms.scope = ir.MonitorScope.Global
-    ms.subnet_idx = 0
-    ms.period = dt
-
-    net = ir.compile_network(ns)
-    plan = ir.plan_monitors(net, [ms])
-    x0 = np.zeros((2, B, 1), dtype=np.float32)
-    x0[0, :, 0] = np.asarray(r0_vals, dtype=np.float32)
-    x0[1, :, 0] = np.asarray(v0_vals, dtype=np.float32)
-
-    runner = ir.IrRunner(net, plan)
-    runner.set_initial_state(0, x0)
-    (_, y_out), = runner.run(n_steps)
-    return np.concatenate([x0[np.newaxis, ...], y_out], axis=0)  # (n_steps+1, 2, B, 1)
-
-
 rng = np.random.default_rng(42)
 B_TRAIN = 128
-# Stratified coupling sampling: dense coverage of both the low-coupling ignition
-# band [0.0, 2.5] and the active up-state network band [2.5, 9.0] (no extrapolation)
 n_low = B_TRAIN // 3
 c_train = np.concatenate(
     [rng.uniform(0.0, 2.5, size=n_low), rng.uniform(2.5, 9.0, size=B_TRAIN - n_low)]
@@ -171,10 +121,19 @@ c_train = np.concatenate(
 tau_train = rng.uniform(1.0, 2.2, size=B_TRAIN)
 r0_train = rng.uniform(0.01, 1.30, size=B_TRAIN)
 v0_train = rng.uniform(-2.5, 1.0, size=B_TRAIN)
+x0_train = np.stack([r0_train, v0_train], axis=0)  # (2, B_TRAIN)
+
+mpr_teacher = models.MontbrioPazoRoxin(cr=np.array([1.0]), cv=np.array([0.0]))
 
 t0 = time.perf_counter()
-traj_fine = simulate_mpr_batch(
-    c_train, tau_train, r0_train, v0_train, n_steps=N_OBS_STEPS, dt=DT_OBS
+traj_fine = simulate_neural_mass_batch(
+    mpr_teacher,
+    x0_train,
+    DT_OBS,
+    N_OBS_STEPS,
+    coupling=c_train,
+    params={"tau": tau_train},
+    integrator="heun",
 )
 dx_fine = estimate_time_derivatives(traj_fine, DT_OBS, order=4)
 
@@ -187,13 +146,14 @@ sample_weights = np.where(in_phys, 1.0, 0.005).astype(np.float32)
 
 # Coarser dt=0.05 trajectories (strided across both coupling strata) for Stage 2 rollouts
 idx_s2 = np.arange(0, B_TRAIN, 2)
-traj_s2 = simulate_mpr_batch(
-    c_train[idx_s2],
-    tau_train[idx_s2],
-    r0_train[idx_s2],
-    v0_train[idx_s2],
-    n_steps=N_ROLLOUT_STEPS,
-    dt=DT_WB,
+traj_s2 = simulate_neural_mass_batch(
+    mpr_teacher,
+    x0_train[:, idx_s2],
+    DT_WB,
+    N_ROLLOUT_STEPS,
+    coupling=c_train[idx_s2],
+    params={"tau": tau_train[idx_s2]},
+    integrator="heun",
 )
 print(
     f"Simulated {B_TRAIN} MPR training trajectories in {time.perf_counter() - t0:.3f}s "
@@ -273,9 +233,9 @@ print(
 # %% [markdown]
 # ## 4. Validate held-out single-node trajectory recovery
 #
-# We evaluate the trained `NeuralODE` on 6 unseen `(c, tau, r0, V0)` conditions over `100`
-# Heun steps (`5.0 ms` at `dt = 0.05 ms`), spanning both low-coupling down-state relaxation
-# and high-coupling up-state transitions.
+# We evaluate the trained `NeuralODE` against ground-truth `MontbrioPazoRoxin` on 6 unseen
+# `(c, tau, r0, V0)` conditions over `100` Heun steps (`5.0 ms` at `dt = 0.05 ms`), using the
+# same `simulate_neural_mass_batch` helper for both models.
 
 # %%
 N_EVAL_STEPS = 100
@@ -283,24 +243,26 @@ c_test = np.array([0.2, 1.5, 3.0, 5.2, 6.2, 8.0])
 tau_test = np.array([1.15, 1.45, 1.75, 2.05, 1.35, 2.10])
 r0_test = np.array([0.35, 0.15, 0.55, 0.45, 0.25, 0.70])
 v0_test = np.array([-2.1, -1.8, -1.2, -1.0, -1.2, -0.5])
+x0_test = np.stack([r0_test, v0_test], axis=0)
 
-traj_test_true = simulate_mpr_batch(
-    c_test, tau_test, r0_test, v0_test, n_steps=N_EVAL_STEPS, dt=DT_WB
-)
-
-net_eval, plan_eval = _build_batch_ode_network(
-    node_model,
-    len(c_test),
+traj_test_true = simulate_neural_mass_batch(
+    mpr_teacher,
+    x0_test,
     DT_WB,
-    _cpp.ir.IntegratorKind.Heun,
-    c_test[:, np.newaxis],
-    tau_test[:, np.newaxis],
+    N_EVAL_STEPS,
+    coupling=c_test,
+    params={"tau": tau_test},
+    integrator="heun",
 )
-x0_eval = traj_test_true[0].astype(np.float32)
-runner_eval = _cpp.ir.IrRunner(net_eval, plan_eval)
-runner_eval.set_initial_state(0, x0_eval)
-(_, pred_out), = runner_eval.run(N_EVAL_STEPS)
-traj_test_pred = np.concatenate([x0_eval[np.newaxis, ...], pred_out], axis=0)
+traj_test_pred = simulate_neural_mass_batch(
+    node_model,
+    x0_test,
+    DT_WB,
+    N_EVAL_STEPS,
+    coupling=c_test,
+    params={"tau": tau_test},
+    integrator="heun",
+)
 
 r2_all = 1.0 - float(np.sum((traj_test_pred - traj_test_true) ** 2)) / float(
     np.sum((traj_test_true - np.mean(traj_test_true)) ** 2)
@@ -318,14 +280,15 @@ print(
 assert r2_all > 0.95
 
 # %% [markdown]
-# ## 5. Deploy the learned `NeuralODE` in a 76-region whole-brain TVB `Simulator`
+# ## 5. Deploy the learned `NeuralODE` in a 76-region whole-brain Mosaic network
 #
-# Now we plug the learned `NeuralODE` directly into a standard TVB whole-brain simulation on
-# the default 76-region human connectome (`Connectivity.from_file()`), with finite axonal
-# conduction delays (`speed = 4.0 mm/ms`), degree-normalized structural weights, and
-# `HeunStochastic` integration (`G = 8.5`, `tau = 1.5`). Seeding the 4 highest-degree
-# structural hubs in the up-state while the remaining 72 regions start in the down-state
-# launches a reproducible, connectome-guided recruitment wave across the cortex.
+# Now we drop the learned `NeuralODE` into a standard Mosaic whole-brain network on the
+# default 76-region human connectome (`Connectivity.from_file()`), wired via an
+# `IntraProjection` with finite axonal conduction delays (`cv = 4.0 mm/ms`), degree-normalized
+# structural weights, and `HeunStochastic` integration (`G = 8.5`, `tau = 1.5`). Seeding the
+# 4 highest-degree structural hubs in the up-state while the remaining 72 regions start in
+# the down-state launches a reproducible, connectome-guided recruitment wave across the
+# cortex.
 #
 # Both ground-truth `MontbrioPazoRoxin` and the trained `NeuralODE` receive identical
 # initial conditions and an identical C++ Philox noise stream (`rng_mode="philox"`), allowing
@@ -336,37 +299,94 @@ conn = connectivity.Connectivity.from_file()
 conn.weights = conn.weights / np.max(conn.weights.sum(axis=1))
 conn.speed = np.array([4.0])
 conn.configure()
-conn.set_idelays(DT_WB)
 
 N_REGIONS = conn.number_of_regions
 G_WB = 8.5
 TAU_WB = 1.5
+CV_WB = 4.0
 WB_LENGTH = 600.0  # ms (12,000 integration steps)
 
+W_CSR = sp.csr_matrix(conn.weights)
+L_CSR = sp.csr_matrix(
+    (conn.tract_lengths[W_CSR.nonzero()], W_CSR.indices, W_CSR.indptr),
+    shape=W_CSR.shape,
+)
+
 hub_indices = np.argsort(conn.weights.sum(axis=1))[-4:]
-ic_wb = np.zeros((conn.horizon, 2, N_REGIONS, 1), dtype=np.float64)
-ic_wb[:, 0, :, 0] = 0.12
-ic_wb[:, 1, :, 0] = -2.0
-ic_wb[:, 0, hub_indices, 0] = 0.90
-ic_wb[:, 1, hub_indices, 0] = -0.1
+ic_wb = np.zeros((2, N_REGIONS, 1), dtype=np.float64)
+ic_wb[0, :, 0] = 0.12
+ic_wb[1, :, 0] = -2.0
+ic_wb[0, hub_indices, 0] = 0.90
+ic_wb[1, hub_indices, 0] = -0.1
 
 
-def build_whole_brain_sim(mass_model, g_val: float = G_WB, sim_seed: int = 123):
-    sim = simulator.Simulator(
-        model=mass_model,
-        connectivity=conn,
-        coupling=coupling.Linear(a=np.array([g_val])),
-        integrator=integrators.HeunStochastic(
+def clone_neural_ode(src: models.NeuralODE, tau_val: float = TAU_WB) -> models.NeuralODE:
+    """Create an independent copy of a trained NeuralODE with its normalization intact."""
+    cloned = models.NeuralODE.from_model(
+        models.MontbrioPazoRoxin(),
+        param_names=src.param_names,
+        cvar=src.cvar.copy(),
+        hidden_dims=src.hidden_dims,
+        activation=src.activation,
+    )
+    cloned.set_weights(src.weights.copy())
+    if src.in_mean is not None:
+        cloned.set_normalization(
+            in_mean=src.in_mean,
+            in_std=1.0 / src.in_inv_std,
+            out_scale=src.out_scale,
+            out_bias=src.out_bias,
+        )
+    cloned.set_param("tau", np.array([tau_val]))
+    return cloned
+
+
+def build_mosaic_whole_brain_sim(
+    mass_model,
+    *,
+    g_val: float = G_WB,
+    sim_length: float = WB_LENGTH,
+    stochastic: bool = True,
+    sim_seed: int = 123,
+):
+    """Assemble a 76-region delayed whole-brain Mosaic Simulator on the C++ backend."""
+    proj = IntraProjection(
+        weights=W_CSR,
+        lengths=L_CSR,
+        cv=CV_WB,
+        dt=DT_WB,
+        cfun=mosaic_coupling.Linear(a=np.array([g_val])),
+        source_cvar=np.r_[0],
+        target_cvar=np.r_[0],
+    )
+    if stochastic:
+        scheme = integrators.HeunStochastic(
             dt=DT_WB,
             noise=noise.Additive(
                 nsig=np.array([0.004, 0.06]),
                 random_stream=np.random.RandomState(sim_seed),
             ),
-        ),
-        monitors=(monitors.TemporalAverage(period=1.0),),
-        initial_conditions=ic_wb.copy(),
+        )
+        rng_mode = "philox"
+    else:
+        scheme = integrators.HeunDeterministic(dt=DT_WB)
+        rng_mode = "numpy"
+
+    cortex = Subnetwork(
+        name="cortex",
+        model=mass_model,
+        scheme=scheme,
+        nnodes=N_REGIONS,
+        node_indices=np.arange(N_REGIONS),
+        projections=[proj],
+    ).configure()
+    nets = NetworkSet(subnets=[cortex]).configure()
+    sim = MosaicSimulator(
+        nets=nets,
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        simulation_length=sim_length,
         backend="cpp",
-        rng_mode="philox",
+        rng_mode=rng_mode,
     )
     sim.configure()
     return sim
@@ -375,33 +395,17 @@ def build_whole_brain_sim(mass_model, g_val: float = G_WB, sim_seed: int = 123):
 mpr_wb = models.MontbrioPazoRoxin(
     tau=np.array([TAU_WB]), cr=np.array([1.0]), cv=np.array([0.0])
 )
-# Clone the trained NeuralODE and set its conditioning parameter tau for whole-brain deployment
-node_wb = models.NeuralODE.from_model(
-    models.MontbrioPazoRoxin(),
-    param_names=("tau",),
-    cvar=np.array([0], dtype=np.int32),
-    hidden_dims=node_model.hidden_dims,
-    activation=node_model.activation,
-)
-node_wb.set_weights(node_model.weights.copy())
-if node_model.in_mean is not None:
-    node_wb.set_normalization(
-        in_mean=node_model.in_mean,
-        in_std=1.0 / node_model.in_inv_std,
-        out_scale=node_model.out_scale,
-        out_bias=node_model.out_bias,
-    )
-node_wb.set_param("tau", np.array([TAU_WB]))
+node_wb = clone_neural_ode(node_model, tau_val=TAU_WB)
 
-sim_mpr = build_whole_brain_sim(mpr_wb)
-sim_node = build_whole_brain_sim(node_wb)
+sim_mpr = build_mosaic_whole_brain_sim(mpr_wb)
+sim_node = build_mosaic_whole_brain_sim(node_wb)
 
 t_wb0 = time.perf_counter()
-(t_wb, y_mpr_wb), = sim_mpr.run(simulation_length=WB_LENGTH)
+(t_wb, y_mpr_wb), = sim_mpr.run(initial_conditions=[ic_wb])
 dt_mpr = time.perf_counter() - t_wb0
 
 t_wb1 = time.perf_counter()
-(_, y_node_wb), = sim_node.run(simulation_length=WB_LENGTH)
+(_, y_node_wb), = sim_node.run(initial_conditions=[ic_wb])
 dt_node = time.perf_counter() - t_wb1
 
 # Compute 76x76 empirical Functional Connectivity after a brief 10 ms initial transient
@@ -415,7 +419,7 @@ fc_corr = float(np.corrcoef(fc_mpr[iu], fc_node[iu])[0, 1])
 ts_corr = float(np.corrcoef(r_mpr.ravel(), r_node.ravel())[0, 1])
 
 print(
-    f"76-region whole-brain run ({int(WB_LENGTH / DT_WB)} steps): "
+    f"76-region Mosaic whole-brain run ({int(WB_LENGTH / DT_WB)} steps): "
     f"MPR {dt_mpr:.3f}s | NeuralODE {dt_node:.3f}s"
 )
 print(
@@ -432,39 +436,39 @@ assert ts_corr > 0.80
 assert fc_corr > 0.85
 
 # %% [markdown]
-# ## 6. Fast C++ SIMD `(tau, G)` parameter sweep on the learned whole-brain `NeuralODE`
+# ## 6. Fast C++ SIMD `(tau, G)` parameter sweep on the learned Mosaic network
 #
 # Because `tau` is preserved as an explicit conditioning parameter on `NeuralODE`, we can
-# sweep both the regional timescale `tau` and global coupling `G` directly via TVB-KH's
-# vectorized C++ `run_ir_sweep` across 16 whole-brain simulations simultaneously (`width=8`).
+# sweep both regional timescale `cortex.tau` and global coupling `cortex.intra.a` directly
+# with `nb.sweep(..., grid=True)` across 16 whole-brain simulations simultaneously (`width=8`).
 
 # %%
 tau_grid = np.array([1.1, 1.4, 1.7, 2.0])
 g_grid = np.array([5.5, 6.5, 7.5, 8.5])
-TT, GG = np.meshgrid(tau_grid, g_grid, indexing="ij")
 
 t_sw0 = time.perf_counter()
-sweep_res = run_ir_sweep(
+sweep_res = nb.sweep(
     sim_node,
-    {
-        "classic.tau": TT.ravel().astype(np.float32),
-        "coupling.a": GG.ravel().astype(np.float32),
-    },
     n_steps=6000,  # 300 ms per sweep point
-    initial_states=[ic_wb[0].astype(np.float32)],
+    grid=True,
+    initial_states=[ic_wb.astype(np.float32)],
     width=8,
-    n_workers=2,
+    workers=2,
     shared_noise=True,
     seed=123,
+    **{
+        "cortex.tau": tau_grid,
+        "cortex.intra.a": g_grid,
+    },
 )
 dt_sweep = time.perf_counter() - t_sw0
-# monitor_outputs[0] = (times, data) with data shape (n_sweep, n_t, n_var, n_nodes, 1)
-_, sweep_data = sweep_res.monitor_outputs[0]
-r_sweep = sweep_data[:, 50:, 0, :, 0]
+# squeezed("cortex") has shape (n_sweep, n_t, n_var, n_nodes)
+r_sweep = sweep_res.squeezed("cortex")[:, 50:, 0, :]
 mean_r_grid = r_sweep.mean(axis=(1, 2)).reshape(len(tau_grid), len(g_grid))
 
 print(
-    f"Completed {TT.size} x 76-region NeuralODE whole-brain sweep points in {dt_sweep:.2f}s"
+    f"Completed {len(tau_grid) * len(g_grid)} x 76-region NeuralODE whole-brain sweep points "
+    f"in {dt_sweep:.2f}s"
 )
 for i, tv in enumerate(tau_grid):
     row_str = "  ".join(f"G={gv:.1f}: <r>={mean_r_grid[i, j]:.3f}" for j, gv in enumerate(g_grid))
@@ -479,9 +483,9 @@ for i, tv in enumerate(tau_grid):
 # local excitability shifted from $\eta = -5.0 \to -4.2$ (unparameterized in `node_wb`) and
 # global coupling shifted from $G = 8.5 \to 9.2$.
 #
-# `fine_tune_neural_ode_whole_brain(...)` handles this in one call:
-# 1. **Phase 1 macro warm-up** (`warmup_macro_steps=8`): aligns global coupling `coupling.a`
-#    while holding MLP weights frozen.
+# `fine_tune_neural_ode_whole_brain(...)` handles this in one call on our Mosaic `Simulator`:
+# 1. **Phase 1 macro warm-up** (`warmup_macro_steps=8`): aligns global coupling
+#    `cortex.intra.a` while holding MLP weights frozen.
 # 2. **Phase 2 head-only joint relaxation** (`trainable_layers=(-1,)`, `anchor_std=0.25`):
 #    unfreezes only the output layer with an elastic Gaussian anchor around the pre-trained
 #    weights and separate AdamW learning rates (`lr_macro=0.15` vs `lr_weights=3e-3`), then
@@ -494,9 +498,10 @@ for i, tv in enumerate(tau_grid):
 
 # %%
 N_FT_STEPS = 400  # 20 ms whole-brain evoked window (76 regions)
-ic_ft = np.zeros((conn.horizon, 2, N_REGIONS, 1), dtype=np.float64)
-ic_ft[:, 0, :, 0] = 0.25
-ic_ft[:, 1, :, 0] = -1.6
+FT_LENGTH = N_FT_STEPS * DT_WB
+ic_ft = np.zeros((2, N_REGIONS, 1), dtype=np.float64)
+ic_ft[0, :, 0] = 0.25
+ic_ft[1, :, 0] = -1.6
 
 mpr_emp = models.MontbrioPazoRoxin(
     tau=np.array([TAU_WB]),
@@ -504,68 +509,33 @@ mpr_emp = models.MontbrioPazoRoxin(
     cr=np.array([1.0]),
     cv=np.array([0.0]),
 )
-sim_emp = simulator.Simulator(
-    model=mpr_emp,
-    connectivity=conn,
-    coupling=coupling.Linear(a=np.array([9.2])),  # shifted global coupling G
-    integrator=integrators.HeunDeterministic(dt=DT_WB),
-    monitors=(monitors.TemporalAverage(period=1.0),),
-    initial_conditions=ic_ft.copy(),
-    backend="cpp",
+sim_emp = build_mosaic_whole_brain_sim(
+    mpr_emp, g_val=9.2, sim_length=FT_LENGTH, stochastic=False
 )
-sim_emp.configure()
-(_, y_emp_ft), = sim_emp.run(simulation_length=N_FT_STEPS * DT_WB)
+(_, y_emp_ft), = sim_emp.run(initial_conditions=[ic_ft])
 
 # Clone pre-trained whole-brain NeuralODE so node_wb remains untouched for comparison
-node_ft = models.NeuralODE.from_model(
-    models.MontbrioPazoRoxin(),
-    param_names=("tau",),
-    cvar=np.array([0], dtype=np.int32),
-    hidden_dims=node_wb.hidden_dims,
-    activation=node_wb.activation,
-)
-node_ft.set_weights(node_wb.weights.copy())
-if node_wb.in_mean is not None:
-    node_ft.set_normalization(
-        in_mean=node_wb.in_mean,
-        in_std=1.0 / node_wb.in_inv_std,
-        out_scale=node_wb.out_scale,
-        out_bias=node_wb.out_bias,
-    )
-node_ft.set_param("tau", np.array([TAU_WB]))
+node_ft = clone_neural_ode(node_wb, tau_val=TAU_WB)
 
 # Measure pre-adaptation whole-brain mismatch at G=8.5
-sim_pre_ft = simulator.Simulator(
-    model=node_ft,
-    connectivity=conn,
-    coupling=coupling.Linear(a=np.array([G_WB])),
-    integrator=integrators.HeunDeterministic(dt=DT_WB),
-    monitors=(monitors.TemporalAverage(period=1.0),),
-    initial_conditions=ic_ft.copy(),
-    backend="cpp",
+sim_pre_ft = build_mosaic_whole_brain_sim(
+    node_ft, g_val=G_WB, sim_length=FT_LENGTH, stochastic=False
 )
-sim_pre_ft.configure()
-(_, y_before_ft), = sim_pre_ft.run(simulation_length=N_FT_STEPS * DT_WB)
+(_, y_before_ft), = sim_pre_ft.run(initial_conditions=[ic_ft])
 mse_before_ft = float(np.mean((y_before_ft - y_emp_ft) ** 2))
 
-# Fresh simulator instance with clean initial history for Stage-3 whole-brain fine-tuning
-sim_ft = simulator.Simulator(
-    model=node_ft,
-    connectivity=conn,
-    coupling=coupling.Linear(a=np.array([G_WB])),
-    integrator=integrators.HeunDeterministic(dt=DT_WB),
-    monitors=(monitors.TemporalAverage(period=1.0),),
-    initial_conditions=ic_ft.copy(),
-    backend="cpp",
+# Fresh Mosaic Simulator for Stage-3 whole-brain fine-tuning
+sim_ft = build_mosaic_whole_brain_sim(
+    node_ft, g_val=G_WB, sim_length=FT_LENGTH, stochastic=False
 )
-sim_ft.configure()
 w_before_ft = node_ft.weights.copy()
 
 t_ft0 = time.perf_counter()
 res_ft = fine_tune_neural_ode_whole_brain(
     sim_ft,
     targets=[TrajectoryTarget(monitor_idx=0, target_data=y_emp_ft)],
-    extra_params=[FitParameter("coupling.a", bounds=(2.0, 14.0))],
+    extra_params=[FitParameter("cortex.intra.a", bounds=(2.0, 14.0))],
+    initial_states=[ic_ft.astype(np.float32)],
     trainable_layers=(-1,),
     anchor_std=0.25,
     anchor_weight=1e-3,
@@ -585,7 +555,7 @@ print(
     f"Stage 3 whole-brain fine-tuning (head-only + G) in {dt_ft:.2f}s: "
     f"MSE {mse_before_ft:.4e} -> {res_ft.data_loss:.4e} "
     f"({mse_before_ft / max(res_ft.data_loss, 1e-12):.1f}x reduction) | "
-    f"G: {G_WB:.2f} -> {float(res_ft.params['coupling.a'][0]):.2f} (target 9.20)"
+    f"G: {G_WB:.2f} -> {float(res_ft.params['cortex.intra.a'][0]):.2f} (target 9.20)"
 )
 
 # %% [markdown]
@@ -712,17 +682,20 @@ plt.show()
 # %% [markdown]
 # ## Summary & Practical Takeaways
 #
+# - **Clean high-level workflow**: `simulate_neural_mass_batch` generates training batches and
+#   evaluates held-out rollouts for both analytical TVB models and `NeuralODE` without touching
+#   any internal backend IR.
 # - **Time-series-only recovery**: A compact `NeuralODE` (`hidden_dims=(32, 32)`, `silu`)
 #   recovers `MontbrioPazoRoxin` dynamics across its bistable regime purely from time series
 #   in seconds using C++ analytical VJPs (Stage 1 derivative matching + Stage 2 curriculum
 #   ODE rollouts).
-# - **First-class whole-brain deployment**: The trained model drops directly into TVB's
-#   76-region delayed stochastic `Simulator` (preserving `r >= 0` state bounds), matching both
-#   whole-brain regional time series and 76×76 empirical functional connectivity.
-# - **Stage-3 whole-brain fine-tuning**: `fine_tune_neural_ode_whole_brain(...)` relaxes a
-#   pre-trained `NeuralODE` inside a 76-region network to empirical/shifted whole-brain data
-#   using macro warm-up, layer-selective adaptation (`trainable_layers=(-1,)`), an elastic
-#   anchor prior, and per-group AdamW learning rates.
-# - **Full TVB-KH ecosystem**: Conditioning parameters (`tau`) remain sweepable and fittable
-#   via `run_ir_sweep` / `CppBackend.sweep` and `FitProblem` / `ShootingProblem`, with
-#   portable `.save_weights()` / `.load_weights()` persistence.
+# - **First-class Mosaic whole-brain deployment**: The trained model plugs directly into a
+#   76-region Mosaic `Subnetwork` / `IntraProjection` / `NetworkSet` / `Simulator` (preserving
+#   `r >= 0` state bounds), matching both whole-brain regional time series and 76×76 empirical
+#   functional connectivity.
+# - **Stage-3 whole-brain fine-tuning & SIMD sweeps**: `nb.sweep(..., grid=True)` sweeps
+#   `(cortex.tau, cortex.intra.a)` across 16 whole-brain points in seconds, and
+#   `fine_tune_neural_ode_whole_brain(...)` relaxes the pre-trained `NeuralODE` inside the
+#   76-region Mosaic network to empirical/shifted data with macro warm-up, head-only
+#   adaptation (`trainable_layers=(-1,)`), an elastic anchor prior, and per-group AdamW
+#   learning rates.

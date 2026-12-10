@@ -974,3 +974,126 @@ def test_review_edge_cases_huber_nonmutation_serialization_validation_and_local_
     lp_x = float(np.sum(ir.AdjointRunner(net_lc, plan_lc, ir.AdjointConfig(n_steps=8, initial_states=[xp], want_grad_initial_states=False, want_grad_neural_ode_weights=False)).forward().outputs[0][1]))
     lm_x = float(np.sum(ir.AdjointRunner(net_lc, plan_lc, ir.AdjointConfig(n_steps=8, initial_states=[xm], want_grad_initial_states=False, want_grad_neural_ode_weights=False)).forward().outputs[0][1]))
     assert np.isclose(gx0_lc[0, 1, 0], (lp_x - lm_x) / (2.0 * eps), rtol=3e-2, atol=1e-3)
+
+
+def test_simulate_neural_mass_batch_analytical_and_neural_ode():
+    """Public simulate_neural_mass_batch works uniformly for analytical TVB models and NeuralODE."""
+    from tvb.simulator.fit import simulate_neural_mass_batch
+
+    dt = 0.05
+    n_steps = 30
+    B = 5
+    c_vals = np.array([0.0, 0.8, 2.0, 4.5, 6.5], dtype=np.float64)
+    tau_vals = np.array([1.1, 1.3, 1.5, 1.8, 2.0], dtype=np.float64)
+    x0 = np.stack(
+        [
+            np.array([0.1, 0.2, 0.35, 0.5, 0.7], dtype=np.float64),
+            np.array([-2.0, -1.8, -1.4, -1.0, -0.5], dtype=np.float64),
+        ],
+        axis=0,
+    )  # (2, B)
+
+    # 1) Analytical MontbrioPazoRoxin with dict params + 1D coupling (non-mutating)
+    mpr = MontbrioPazoRoxin(tau=np.array([1.0]), cr=np.array([1.0]), cv=np.array([0.0]))
+    tau_orig = mpr.tau.copy()
+    traj_mpr = simulate_neural_mass_batch(
+        mpr,
+        x0,
+        dt,
+        n_steps,
+        coupling=c_vals,
+        params={"tau": tau_vals},
+        integrator="heun",
+    )
+    assert traj_mpr.shape == (n_steps + 1, 2, B, 1)
+    assert traj_mpr.dtype == np.float32
+    np.testing.assert_allclose(traj_mpr[0, :, :, 0], x0, rtol=1e-6, atol=1e-6)
+    assert np.all(traj_mpr[:, 0, :, :] >= 0.0)  # r >= 0 boundary preserved
+    # Caller's model must not be mutated
+    np.testing.assert_array_equal(mpr.tau, tau_orig)
+
+    # Verify parity against pure-Python Heun loop
+    mpr_ref = MontbrioPazoRoxin(tau=tau_vals[:, None], cr=np.array([1.0]), cv=np.array([0.0]))
+    mpr_ref.configure()
+    state = x0[:, :, None].copy()
+    c_ref = np.zeros((2, B, 1), dtype=np.float64)
+    c_ref[0, :, 0] = c_vals
+    for t_i in range(n_steps):
+        d1 = mpr_ref.dfun(state, c_ref)
+        inter = state + dt * d1
+        inter[0] = np.maximum(inter[0], 0.0)
+        d2 = mpr_ref.dfun(inter, c_ref)
+        state = state + 0.5 * dt * (d1 + d2)
+        state[0] = np.maximum(state[0], 0.0)
+    np.testing.assert_allclose(traj_mpr[-1], state, rtol=1e-4, atol=1e-4)
+
+    # include_initial=False and 1D initial_states (B=1)
+    traj_no_init = simulate_neural_mass_batch(
+        mpr,
+        x0[:, 2],
+        dt,
+        n_steps,
+        coupling=float(c_vals[2]),
+        params={"tau": float(tau_vals[2])},
+        include_initial=False,
+    )
+    assert traj_no_init.shape == (n_steps, 2, 1, 1)
+    np.testing.assert_allclose(traj_no_init[:, :, 0, 0], traj_mpr[1:, :, 2, 0], rtol=1e-5, atol=1e-5)
+
+    # 2) NeuralODE with both array and dict params + time-varying coupling
+    node = NeuralODE.from_model(
+        MontbrioPazoRoxin(),
+        param_names=("tau",),
+        cvar=np.array([0], dtype=np.int32),
+        hidden_dims=(12, 12),
+        activation="silu",
+        seed=7,
+    )
+    traj_arr = simulate_neural_mass_batch(
+        node, x0[:, :, None], dt, n_steps, coupling=c_vals, params=tau_vals[:, None]
+    )
+    traj_dict = simulate_neural_mass_batch(
+        node, x0, dt, n_steps, coupling=c_vals[:, None], params={"tau": tau_vals}
+    )
+    assert traj_arr.shape == (n_steps + 1, 2, B, 1)
+    np.testing.assert_allclose(traj_arr, traj_dict, rtol=0.0, atol=0.0)
+
+    # Time-varying coupling (T, 1, B)
+    t_grid = np.arange(n_steps, dtype=np.float32) * dt
+    c_tv = (1.0 + 0.5 * np.sin(t_grid[:, None] + np.arange(B)[None, :]))[:, None, :]
+    traj_tv = simulate_neural_mass_batch(
+        node, x0, dt, n_steps, coupling=c_tv, params={"tau": tau_vals}
+    )
+    assert traj_tv.shape == (n_steps + 1, 2, B, 1)
+    assert np.all(np.isfinite(traj_tv))
+    assert not np.allclose(traj_tv, traj_arr)
+
+
+def test_simulate_neural_mass_batch_validation():
+    """simulate_neural_mass_batch rejects malformed shapes, dt/n_steps, and unknown params."""
+    from tvb.simulator.fit import simulate_neural_mass_batch
+
+    mpr = MontbrioPazoRoxin()
+    x0 = np.zeros((2, 3), dtype=np.float32)
+    with pytest.raises(ValueError, match="dt"):
+        simulate_neural_mass_batch(mpr, x0, 0.0, 10)
+    with pytest.raises(ValueError, match="n_steps"):
+        simulate_neural_mass_batch(mpr, x0, 0.05, 0)
+    with pytest.raises(ValueError, match="n_svar"):
+        simulate_neural_mass_batch(mpr, np.zeros((3, 3)), 0.05, 5)
+    with pytest.raises(TypeError, match="mapping"):
+        simulate_neural_mass_batch(mpr, x0, 0.05, 5, params=np.ones((3, 1)))
+    with pytest.raises(ValueError, match="no parameter"):
+        simulate_neural_mass_batch(mpr, x0, 0.05, 5, params={"not_a_param": 1.0})
+
+    node = NeuralODE.from_model(
+        MontbrioPazoRoxin(),
+        param_names=("tau",),
+        cvar=np.array([0], dtype=np.int32),
+        hidden_dims=(8,),
+        seed=0,
+    )
+    with pytest.raises(ValueError, match="Unknown NeuralODE"):
+        simulate_neural_mass_batch(node, x0, 0.05, 5, params={"bogus": 1.0})
+    with pytest.raises(ValueError, match="length"):
+        simulate_neural_mass_batch(node, x0, 0.05, 5, params={"tau": np.ones(5)})
