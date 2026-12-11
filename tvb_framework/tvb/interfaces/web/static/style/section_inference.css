@@ -298,8 +298,8 @@ button.sbi-history-title:hover {
     border: none;
     margin: 0;
     padding: 0 10px;
-    line-height: 24px;
     font: inherit;
+    line-height: 24px;
     color: #faf7e4;
     cursor: pointer;
 }
