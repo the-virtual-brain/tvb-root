@@ -194,7 +194,7 @@ class BaseMosaicTest(BaseTestCase):
                 ),
                 InterProjection(
                     source=thalamus, target=cortex,
-                    source_cvar=np.r_[0], target_cvar=np.r_[1],
+                    source_cvar=np.r_[0], target_cvar=np.r_[0],
                     scale=1e-4,
                     weights=weights_t_c_sparse,
                     lengths=lengths_t_c_sparse, cv=default_cv, dt=default_dt, # Use sparse lengths

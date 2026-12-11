@@ -88,7 +88,7 @@ def _make_network(model_cls) -> NetworkSet:
     lengths = sp.eye(NNODES, format="csr")
     proj = IntraProjection(
         source_cvar=sn.model.cvar[:1],
-        target_cvar=sn.model.cvar[:1],
+        target_cvar=np.array([0], dtype=np.int_),
         weights=weights,
         lengths=lengths,
         cv=1.0,

@@ -258,26 +258,34 @@ def resolve_target_cvar(model, cvar_spec):
 
 
 def validate_target_cvar_indices(model, cvar_indices):
-    """Validate that *cvar_indices* are valid coupling-slot indices.
+    """Validate that *cvar_indices* are valid incoming coupling-slot indices.
 
     Parameters
     ----------
     model : Model
     cvar_indices : ndarray of int
-        Must satisfy ``0 <= idx < len(model.cvar)`` for every element.
+        Must satisfy ``0 <= idx < n_slots`` for every element, where
+        ``n_slots`` is the number of incoming coupling terms consumed by the
+        model (``min(len(model.cvar), len(model.coupling_terms))`` when
+        ``model.coupling_terms`` is defined, otherwise ``len(model.cvar)``).
 
     Raises
     ------
     ValueError
         If any index is out of range.
     """
-    n_slots = len(model.cvar)
+    cvar_indices = np.atleast_1d(np.asarray(cvar_indices))
+    coupling_terms = getattr(model, "coupling_terms", None)
+    if coupling_terms:
+        n_slots = min(len(model.cvar), len(coupling_terms))
+    else:
+        n_slots = len(model.cvar)
     if np.any(cvar_indices < 0) or np.any(cvar_indices >= n_slots):
         invalid = cvar_indices[(cvar_indices < 0) | (cvar_indices >= n_slots)]
         raise ValueError(
             f"Invalid target cvar indices {invalid} for model "
             f"{model.__class__.__name__}. Model has {n_slots} coupling "
-            f"variable(s) (slots 0-{n_slots - 1})."
+            f"term(s) (slots 0-{n_slots - 1})."
         )
     return True
 

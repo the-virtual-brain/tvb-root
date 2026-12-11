@@ -82,7 +82,7 @@ def _slice_lengths(row_slice, col_slice):
 #   driven solely by the cortical input.  This lets us clearly see the
 #   coupling effect.
 # - **Inter-projection**: cortical excitatory output `y1` feeds into
-#   the thalamic `y0` variable via a swept `Linear` coupling function.
+#   the thalamic `y1` variable via a swept `Linear` coupling function.
 #
 # Both subnets share the same model type (JR), same VOI count (4), and
 # are numerically stable at `dt=0.1`.
@@ -123,7 +123,7 @@ tl_inter = _slice_lengths((N_CORTEX, N_TOTAL), (0, N_CORTEX))
 c2t = InterProjection(
     source=ctx, target=thal,
     source_cvar=1,        # JR y1
-    target_cvar=0,        # JR y0
+    target_cvar=0,        # JR y1
     weights=sp.csr_matrix(w_inter),
     lengths=sp.csr_matrix(tl_inter),
     cv=1.0, dt=DT, scale=1.0,

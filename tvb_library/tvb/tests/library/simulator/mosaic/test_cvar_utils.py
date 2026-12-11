@@ -301,12 +301,39 @@ class TestSourceTargetCvarResolution:
     # ------------------------------------------------------------------ #
 
     def test_validate_target_cvar_valid(self):
-        """Valid slot indices 0 and 1 pass validation for JR (2 coupling vars)."""
+        """Slot 0 passes validation for JR (1 incoming coupling term)."""
         m = self._jr()
-        validate_target_cvar_indices(m, np.array([0, 1]))  # should not raise
+        validate_target_cvar_indices(m, np.array([0]))  # should not raise
+
+    def test_validate_target_cvar_unread_slot_raises(self):
+        """Slot 1 is rejected for JR (cvar=[1, 2], but only 1 coupling term)."""
+        m = self._jr()
+        with pytest.raises(ValueError, match="Invalid target cvar indices"):
+            validate_target_cvar_indices(m, np.array([1]))
 
     def test_validate_target_cvar_out_of_range_raises(self):
-        """Slot index 2 is out of range for JR (only slots 0 and 1 exist)."""
+        """Out-of-range slot indices raise ValueError."""
         m = self._jr()
+        with pytest.raises(ValueError, match="Invalid target cvar indices"):
+            validate_target_cvar_indices(m, np.array([2]))
+
+    def test_validate_target_cvar_multi_coupling_terms(self):
+        """A model with 2 coupling terms accepts slots 0 and 1, rejects 2."""
+        from tvb.simulator.models import MontbrioPazoRoxin
+
+        m = MontbrioPazoRoxin()
+        m.configure()
+        validate_target_cvar_indices(m, np.array([0, 1]))
+        with pytest.raises(ValueError, match="Invalid target cvar indices"):
+            validate_target_cvar_indices(m, np.array([2]))
+
+    def test_validate_target_cvar_fallback_without_coupling_terms(self):
+        """Models without ``coupling_terms`` fall back to ``len(model.cvar)``."""
+
+        class _MinimalModel:
+            cvar = np.array([0, 1])
+
+        m = _MinimalModel()
+        validate_target_cvar_indices(m, np.array([0, 1]))
         with pytest.raises(ValueError, match="Invalid target cvar indices"):
             validate_target_cvar_indices(m, np.array([2]))
