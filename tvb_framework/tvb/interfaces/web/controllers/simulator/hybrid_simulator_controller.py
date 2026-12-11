@@ -1451,6 +1451,8 @@ class HybridSimulatorController(BurstBaseController):
     def _integrator_params_form(self, dynamics):
         form = self.algorithm_service.prepare_adapter_form(
             form_instance=get_form_for_integrator(type(dynamics.integrator))())
+        form.dt.doc += (' In a Hybrid simulation all Subnetworks use the same step size, so a value '
+                        'entered here also applies to the other Subnetworks.')
         if hasattr(form, 'noise'):
             # the Noise parameters are the next section
             form.noise.display_subform = False
