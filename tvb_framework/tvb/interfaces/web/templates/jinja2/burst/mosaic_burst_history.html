@@ -7,8 +7,8 @@
         {% for burst in burst_list %}
             <li class="burst {{ 'burst-started' if burst.status == 'running' else 'burst-canceled' if burst.status == 'canceled' else 'burst-error' if burst.status == 'error' else 'burst-finished' }}"
                 id='mosaic_burst_id_{{ burst.id }}'>
-                <a href="#" title="Load this mosaic simulation"
-                   onclick="loadMosaicBurst({{ burst.id }}); return false;">{{ burst.name }}</a>
+                <button type="button" class="mosaic-burst-link" title="Load this mosaic simulation"
+                        onclick="loadMosaicBurst({{ burst.id }});">{{ burst.name }}</button>
             </li>
         {% endfor %}
     </ul>

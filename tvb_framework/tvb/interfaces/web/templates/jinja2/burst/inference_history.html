@@ -1,7 +1,7 @@
 <div>
     <h4>History</h4>
-    <a href="#" title="Reset inference wizard state" class="column-control action action-big-new"
-       onclick="TVB_INFERENCE.resetConfiguration(); return false;">New</a>
+    <button type="button" title="Reset inference wizard state" class="column-control action action-big-new"
+            onclick="TVB_INFERENCE.resetConfiguration();">New</button>
 </div>
 <div class="sbi-section-block">
 
@@ -11,10 +11,10 @@
             {% for post in posteriors %}
                 <li class="sbi-history-item {{ 'is-selected' if state.selected_posterior_gid == post.gid else '' }}"
                     data-gid="{{ post.gid }}">
-                    <a href="#" class="sbi-history-title"
-                       onclick="TVB_INFERENCE.selectPosterior('{{ post.gid }}'); return false;">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectPosterior('{{ post.gid }}');">
                         {{ post.estimator_kind }} &times;{{ post.ensemble_size }} ({{ post.param_dim }}D)
-                    </a>
+                    </button>
                     <div class="sbi-history-meta">
                         {{ post.backend_kind }} &middot; {{ post.feature_dim }}F
                         {% if post.date %} &middot; {{ post.date }}{% endif %}
@@ -38,10 +38,10 @@
             {% for cal in calibrations %}
                 <li class="sbi-history-item {{ 'is-selected' if state.selected_calibration_gid == cal.gid else '' }}"
                     data-gid="{{ cal.gid }}">
-                    <a href="#" class="sbi-history-title"
-                       onclick="TVB_INFERENCE.selectCalibration('{{ cal.gid }}'); return false;">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectCalibration('{{ cal.gid }}');">
                         Cal {{ cal.n_calibration }} cases ({{ cal.param_dim }}D)
-                    </a>
+                    </button>
                     <div class="sbi-history-meta">
                         KS p<sub>min</sub>: {{ '%.3g'|format(cal.min_ks_pvalue) if cal.min_ks_pvalue is not none else 'N/A' }}
                     </div>
@@ -58,10 +58,10 @@
             {% for res in results %}
                 <li class="sbi-history-item {{ 'is-selected' if state.selected_result_gid == res.gid else '' }}"
                     data-gid="{{ res.gid }}">
-                    <a href="#" class="sbi-history-title"
-                       onclick="TVB_INFERENCE.selectResult('{{ res.gid }}'); return false;">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectResult('{{ res.gid }}');">
                         {{ res.n_samples }} samples ({{ res.param_dim }}D)
-                    </a>
+                    </button>
                     <div class="sbi-history-meta">
                         {% if res.has_active_subspace %}Active Subspace &middot; {% endif %}
                         {{ res.date }}
@@ -94,10 +94,10 @@
             {% for bank in banks %}
                 <li class="sbi-history-item {{ 'is-selected' if state.selected_bank_gid == bank.gid else '' }}"
                     data-gid="{{ bank.gid }}">
-                    <a href="#" class="sbi-history-title"
-                       onclick="TVB_INFERENCE.selectBank('{{ bank.gid }}'); return false;">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectBank('{{ bank.gid }}');">
                         Bank {{ bank.n_valid }}/{{ bank.n_sims }} ({{ bank.param_dim }}D)
-                    </a>
+                    </button>
                     <div class="sbi-history-meta">{{ bank.feature_dim }}F &middot; {{ bank.date }}</div>
                 </li>
             {% endfor %}

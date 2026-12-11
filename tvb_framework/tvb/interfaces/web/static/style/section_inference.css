@@ -84,6 +84,21 @@
     margin-bottom: 3px;
 }
 
+button.sbi-history-title {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    font-weight: bold;
+    text-align: left;
+    cursor: pointer;
+    width: 100%;
+}
+
+button.sbi-history-title:hover {
+    text-decoration: underline;
+}
+
 .sbi-history-meta {
     font-size: 10px;
     color: rgba(250, 247, 228, 0.72);
@@ -275,6 +290,24 @@
 /* Col 3 & Standalone Visualizer Containers */
 .sbi-viz-tabs {
     margin-bottom: 6px;
+}
+
+.sbi-viz-tabs li button.sbi-viz-tab-btn {
+    display: block;
+    background: none;
+    border: none;
+    margin: 0;
+    padding: 0 10px;
+    line-height: 24px;
+    font: inherit;
+    color: #faf7e4;
+    cursor: pointer;
+}
+
+.sbi-viz-tabs li:not(.disabled).active button.sbi-viz-tab-btn,
+.sbi-viz-tabs li:not(.disabled) button.sbi-viz-tab-btn:hover {
+    color: #ffffff;
+    font-weight: bold;
 }
 
 .sbi-viz-host {

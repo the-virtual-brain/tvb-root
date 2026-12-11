@@ -36,16 +36,16 @@
 
         <ul id="inference-viz-tabs" class="view-switcher tabswitcher sbi-viz-tabs">
             <li class="{{ 'active' if active_viz_tab == 'loss' else '' }}" data-viz-tab="loss">
-                <a href="#" onclick="TVB_INFERENCE.switchVizTab('loss'); return false;">Loss Curve</a>
+                <button type="button" class="sbi-viz-tab-btn" onclick="TVB_INFERENCE.switchVizTab('loss');">Loss Curve</button>
             </li>
             <li class="{{ 'active' if active_viz_tab == 'calibration' else '' }}" data-viz-tab="calibration">
-                <a href="#" onclick="TVB_INFERENCE.switchVizTab('calibration'); return false;">Calibration</a>
+                <button type="button" class="sbi-viz-tab-btn" onclick="TVB_INFERENCE.switchVizTab('calibration');">Calibration</button>
             </li>
             <li class="{{ 'active' if active_viz_tab == 'pairplot' else '' }}" data-viz-tab="pairplot">
-                <a href="#" onclick="TVB_INFERENCE.switchVizTab('pairplot'); return false;">Pairplot</a>
+                <button type="button" class="sbi-viz-tab-btn" onclick="TVB_INFERENCE.switchVizTab('pairplot');">Pairplot</button>
             </li>
             <li class="{{ 'active' if active_viz_tab == 'subspace' else '' }}" data-viz-tab="subspace">
-                <a href="#" onclick="TVB_INFERENCE.switchVizTab('subspace'); return false;">Active Subspace</a>
+                <button type="button" class="sbi-viz-tab-btn" onclick="TVB_INFERENCE.switchVizTab('subspace');">Active Subspace</button>
             </li>
         </ul>
 

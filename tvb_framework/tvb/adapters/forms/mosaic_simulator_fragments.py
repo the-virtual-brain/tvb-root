@@ -317,7 +317,7 @@ class MosaicProjectionsFragment(ABCAdapterForm):
         for idx in range(self._subnetwork_count):
             prefix = 'sn_{}_'.format(idx)
             amp = float(getattr(self, prefix + 'stimulus_amp').data or 0.0)
-            if amp != 0.0:
+            if abs(amp) > 0.0:
                 dur_field = getattr(self, prefix + 'stimulus_duration')
                 per_field = getattr(self, prefix + 'stimulus_period')
                 if dur_field.data is None or float(dur_field.data) <= 0.0:

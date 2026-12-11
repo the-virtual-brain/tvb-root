@@ -197,7 +197,7 @@ def build_mosaic_simulation(view_model, connectivity):
             'scheme': scheme,
         }
         stim_amp = float(sn_vm.stimulus_amp or 0.0)
-        if stim_amp != 0.0:
+        if abs(stim_amp) > 0.0:
             pulse = PulseTrain(parameters={
                 'amp': stim_amp,
                 'onset': float(sn_vm.stimulus_onset),
