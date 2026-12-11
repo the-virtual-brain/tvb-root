@@ -13,9 +13,10 @@
         <p class="errorMessage">{{ renderer.load_error }}</p>
     {% else %}
         <p class="mosaic-subnetworks-hint">
+            An IntraProjection couples the regions of one Subnetwork to one another; an InterProjection
+            carries the activity of one Subnetwork into another.
             No Projection is part of the simulation until it is added: pick one, set it up and add it. The
-            step lists the ones added, marked here with a check. Changes apply as soon as they are made,
-            and a Projection removed again keeps its settings. The weights and tract lengths are the
+            step lists the ones added, marked here with a check. The weights and tract lengths are the
             Connectivity's, between the regions of the Subnetworks.
         </p>
         {% set selected_row = renderer.projection_row %}
@@ -56,7 +57,8 @@
                         <select id="mosaic-inter-source" tabindex="1" onclick="event.stopPropagation()"
                                 onchange="mosaicSelectInterProjection()">
                             {% for source in renderer.inter_sources %}
-                                <option value="{{ source.id }}" {{ 'selected' if source.is_selected else '' }}>{{ source.name }}</option>
+                                <option value="{{ source.id }}" {{ 'selected' if source.is_selected else '' }}
+                                        {{ '' if source.is_connected else 'disabled' }}>{{ source.name }}{{ '' if source.is_connected else ' (no connections)' }}</option>
                             {% endfor %}
                         </select>
                     </label>
@@ -64,7 +66,8 @@
                         <select id="mosaic-inter-target" tabindex="1" onclick="event.stopPropagation()"
                                 onchange="mosaicSelectInterProjection()">
                             {% for target in renderer.inter_targets %}
-                                <option value="{{ target.id }}" {{ 'selected' if target.is_selected else '' }}>{{ '✓ ' if target.included else '' }}{{ target.name }}</option>
+                                <option value="{{ target.id }}" {{ 'selected' if target.is_selected else '' }}
+                                        {{ '' if target.is_connected else 'disabled' }}>{{ '✓ ' if target.included else '' }}{{ target.name }}{{ '' if target.is_connected else ' (no connections)' }}</option>
                             {% endfor %}
                         </select>
                     </label>

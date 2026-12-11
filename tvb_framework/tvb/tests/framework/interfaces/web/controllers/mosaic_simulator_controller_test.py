@@ -24,6 +24,7 @@
 #
 #
 
+import copy
 import json
 import os
 import re
@@ -1453,8 +1454,6 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert len(rows) == 1
         assert rows[0]['kind'] == 'Intra'
         assert rows[0]['shape'] == '{n} x {n}'.format(n=self.connectivity.number_of_regions)
-        # nothing to connect to, so no pair is left out either
-        assert rendering_rules['renderer'].unconnected_pairs == []
 
     def test_two_subnetworks_generate_intra_and_inter_projections(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1532,23 +1531,44 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         return saved, self._reach_projections()
 
     def _stored_projections(self):
+        """The Projections stored in the session: the added ones only."""
         return list(self.mosaic_controller.context.mosaic_simulator.projections)
+
+    def _offered_projections(self):
+        """Every Projection the grouping allows, the way the step and the editor offer them."""
+        mosaic_simulator = self.mosaic_controller.context.mosaic_simulator
+        connectivity = h5.load_from_gid(mosaic_simulator.connectivity)
+        projections, _ = self.mosaic_controller.mosaic_simulator_service.reconcile_projections(
+            connectivity, mosaic_simulator.subnetworks, copy.deepcopy(mosaic_simulator.projections))
+        return projections
 
     def _key(self, projection):
         return self.mosaic_controller.mosaic_simulator_service.projection_key(projection)
 
+    def _stored_summary(self):
+        """What the session holds now, read at once: a later change may edit the same objects."""
+        return [(self._key(projection), projection.included, projection.scale)
+                for projection in self._stored_projections()]
+
     def _inter_keys(self):
-        return [self._key(projection) for projection in self._stored_projections() if not projection.is_intra]
+        return [self._key(projection) for projection in self._offered_projections() if not projection.is_intra]
 
     def _inter_key(self):
         return self._inter_keys()[0]
 
+    PROJECTION_FIELDS = {'source_cvar': 'V', 'target_cvar': 'V', 'scale': '1.0', 'cv': '3.0', 'coupling': 'Linear',
+                         'a': '[0.00390625]', 'b': '[0.0]'}
+
     def _post_projection(self, projection_key, **data):
-        posted = {'source_cvar': 'V', 'target_cvar': 'V', 'scale': '1.0', 'cv': '3.0', 'coupling': 'Linear',
-                  'a': '[0.00390625]', 'b': '[0.0]'}
-        posted.update(data)
         cherrypy.request.method = "POST"
-        return self.mosaic_controller.set_projection(projection_key=projection_key, **posted)
+        return self.mosaic_controller.set_projection(projection_key=projection_key,
+                                                     **dict(self.PROJECTION_FIELDS, **data))
+
+    def _add_projection(self, projection_key, **data):
+        """Press Add on the Projection's editor, which posts the fields it shows."""
+        cherrypy.request.method = "POST"
+        return self.mosaic_controller.set_projection_included(projection_key=projection_key, included='true',
+                                                              **dict(self.PROJECTION_FIELDS, **data))
 
     def _projections_editor(self):
         """The Projections editor the step declares for the third column."""
@@ -1559,16 +1579,19 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         return [projection for projection in self._stored_projections()
                 if self._key(projection) == projection_key][0]
 
-    def test_the_projections_step_stores_the_configuration_and_opens_its_editor(self):
+    def test_the_projections_step_stores_nothing_and_opens_its_editor(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             _, rendering_rules = self._two_saved_subnetworks_at_the_projections()
             stored = self._stored_projections()
             editor = self._projections_editor()
+            stored_after_the_editor = self._stored_projections()
 
         renderer = rendering_rules['renderer']
-        # every generated Projection is configured, and stored on the configuration
-        assert len(stored) == len(renderer.projection_rows) >= 3
+        # every Projection the grouping allows is offered with the defaults
+        assert len(renderer.projection_rows) >= 3
         assert all(row['coupling'] == 'Linear' for row in renderer.projection_rows)
+        # but none is stored in the session until the user adds it
+        assert stored == [] and stored_after_the_editor == []
         # none of them part of the simulation until the user adds it
         assert not any(row['included'] for row in renderer.projection_rows)
         # the step lists them, and declares the editor for the third column
@@ -1598,10 +1621,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
+            self._add_projection(inter_key)
             answer = self._post_projection(inter_key, scale='2.5', cv='6.0', a='[0.2]', b='[0.1]')
             projection = self._projection(inter_key)
 
         assert answer['renderer'].projection_applied
+        assert answer['renderer'].is_modified
         assert projection.scale == 2.5
         assert projection.cv == 6.0
         assert list(projection.coupling.a) == [0.2]
@@ -1614,6 +1639,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             editor = self.mosaic_controller.select_projection(projection_key=inter_key)['renderer']
+            self._add_projection(inter_key)
             answer = self._post_projection(inter_key, source_cvar='V', target_cvar='V')
             projection = self._projection(inter_key)
 
@@ -1643,6 +1669,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
+            self._add_projection(inter_key)
             # the parameters on screen still belong to Linear when Kuramoto is picked
             answer = self._post_projection(inter_key, coupling='Kuramoto', a='[0.2]')
             kuramoto = self._projection(inter_key).coupling
@@ -1660,6 +1687,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
+            self._add_projection(inter_key)
             answers = [self._post_projection(inter_key, cv='0', scale='9.0'),
                        self._post_projection(inter_key, scale='nine'),
                        self._post_projection(inter_key, a='not an array', scale='9.0'),
@@ -1675,37 +1703,83 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert answers[3]['renderer'].projection_form.source_cvar.errors
         assert projection.scale == 1.0 and projection.cv > 0
 
-    def test_adding_and_removing_a_projection_keeps_its_settings(self):
+    def test_an_edit_to_a_projection_not_added_stays_on_screen(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            answer = self._post_projection(inter_key, scale='2.5')
+            stored = self._stored_projections()
+
+        renderer = answer['renderer']
+        # checked and shown as entered, but not stored, and the list on the step has nothing to refresh
+        assert renderer.projection_applied and not renderer.is_modified
+        assert renderer.projection_form.scale.value == 2.5
+        assert renderer.projection_row['scale'] == 2.5 and not renderer.projection_row['included']
+        assert stored == []
+
+    def test_adding_a_projection_stores_it_with_the_settings_on_screen(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._post_projection(inter_key, scale='2.5')
             nothing_added_step = self._reach_projections()['renderer']
 
-            cherrypy.request.method = "POST"
-            added = self.mosaic_controller.set_projection_included(projection_key=inter_key, included='true')
-            was_added = self._projection(inter_key).included
+            added = self._add_projection(inter_key, scale='2.5')
+            stored_added = self._stored_summary()
             added_step = self._reach_projections()['renderer']
+            cherrypy.request.method = "POST"
             removed = self.mosaic_controller.set_projection_included(projection_key=inter_key, included='false')
-            was_removed = not self._projection(inter_key).included
-            added_again = self.mosaic_controller.set_projection_included(projection_key=inter_key, included='true')
-            added_again_projection = self._projection(inter_key)
+            stored_removed = self._stored_projections()
+            added_again = self._add_projection(inter_key, scale='2.5')
+            stored_added_again = self._stored_summary()
 
-        # nothing is added to begin with, which the step says once rather than per Projection
+        # nothing is added to begin with
         assert not any(row['included'] for row in nothing_added_step.projection_rows)
-        assert nothing_added_step.projection_warnings == []
-        # added, and listed on the step
+        # added with what was set up on screen, stored, and listed on the step
         added_row = [row for row in added['renderer'].projection_rows if row['key'] == inter_key][0]
-        assert added_row['included'] and was_added
+        assert added_row['included']
+        assert stored_added == [(inter_key, True, 2.5)]
         assert [row['key'] for row in added_step.projection_rows if row['included']] == [inter_key]
-        # with what is still uncoupled: the regions of each Subnetwork, whose IntraProjection is not added
-        assert sum('are not coupled to one another' in warning for warning in added_step.projection_warnings) == 2
         # every answer follows a change of the configuration, which the list on the step follows
         assert added['renderer'].is_modified and removed['renderer'].is_modified
-        # removed, then added again, with what it was configured with
-        assert was_removed
-        assert added_again_projection.included and added_again_projection.scale == 2.5
+        # removed: out of the session, its settings still on screen so adding it straight back keeps them
+        assert stored_removed == []
+        assert removed['renderer'].projection_row['scale'] == 2.5
+        assert not removed['renderer'].projection_row['included']
+        assert stored_added_again == [(inter_key, True, 2.5)]
         assert added_again['renderer'].is_modified
+
+    def test_a_projection_is_not_added_with_settings_that_are_refused(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            answer = self._add_projection(inter_key, cv='0')
+            stored = self._stored_projections()
+
+        renderer = answer['renderer']
+        assert not renderer.projection_applied and not renderer.is_modified
+        assert renderer.projection_form.cv.errors
+        assert not renderer.projection_row['included']
+        assert stored == []
+
+    def test_a_coupling_function_chosen_before_adding_is_added_with_its_parameters(self):
+        from tvb.simulator.mosaic.coupling import Kuramoto
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            picked = self._post_projection(inter_key, coupling='Kuramoto', a='[0.2]')
+            # the parameters on screen are Kuramoto's now, which the editor says, as nothing is stored
+            edited = self._post_projection(inter_key, coupling='Kuramoto', a='[0.3]',
+                                           coupling_parameters_for='Kuramoto')
+            self._add_projection(inter_key, coupling='Kuramoto', a='[0.3]', coupling_parameters_for='Kuramoto')
+            (projection,) = self._stored_projections()
+
+        assert picked['renderer'].coupling_parameters_for == 'Kuramoto'
+        assert list(picked['renderer'].coupling_form.a.data) == list(Kuramoto.a.default)
+        assert edited['renderer'].projection_applied
+        assert list(edited['renderer'].coupling_form.a.data) == [0.3]
+        assert type(projection.coupling) is Kuramoto and list(projection.coupling.a) == [0.3]
 
     def test_the_inter_tab_picks_among_the_inter_projections(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1738,6 +1812,43 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             assert renderer.inter_projection == renderer.selected_projection
             assert [source['is_selected'] for source in renderer.inter_sources] == [False, True]
             assert [target['name'] for target in renderer.inter_targets] == [first.name]
+
+    def test_the_inter_pickers_list_every_subnetwork_and_disable_the_unconnected_ones(self):
+        from tvb.core.services.mosaic_simulator_service import MosaicSimulatorService
+        are_connected = MosaicSimulatorService.are_connected
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_mosaic_simulator()
+            self.mosaic_controller.add_subnetwork()
+            self.mosaic_controller.add_subnetwork()
+            self.mosaic_controller.move_regions(subnetwork_index='1', node_indices=json.dumps([0, 1, 2]))
+            self.mosaic_controller.move_regions(subnetwork_index='2', node_indices=json.dumps([3, 4, 5]))
+            self.mosaic_controller.save_subnetworks()
+            first, second, third = self._saved_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            cherrypy.request.method = "POST"
+            self.mosaic_controller.save_subnetwork_dynamics()
+
+            def connected(connectivity, source, target):
+                # no weight from the second Subnetwork to the first, nor any out of the third
+                if (source.id, target.id) == (second.id, first.id) or source.id == third.id:
+                    return False
+                return are_connected(connectivity, source, target)
+
+            with patch.object(MosaicSimulatorService, 'are_connected', staticmethod(connected)):
+                self._reach_projections()
+                cherrypy.request.method = "POST"
+                from_second = self.mosaic_controller.select_inter_projection(
+                    source_id=second.id, target_id=third.id)['renderer']
+
+        # every Subnetwork is a source, the third one disabled since it reaches no other
+        assert [(source['name'], source['is_connected']) for source in from_second.inter_sources] == \
+               [(first.name, True), (second.name, True), (third.name, False)]
+        # and every other Subnetwork a target, the unconnected one listed but disabled
+        assert [(target['name'], target['is_connected']) for target in from_second.inter_targets] == \
+               [(first.name, False), (third.name, True)]
+        assert from_second.selected_projection == '{}:{}'.format(second.id, third.id)
 
     def test_each_tab_points_at_the_last_projection_it_opened(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1782,11 +1893,104 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert 'Remove from the simulation' in html
         # and the editor under it is framed in the Inter colour
         assert 'class="mosaic-projection-block is-inter"' in html
+        # no kind badge in the editor: it says where it carries the activity, on a strip in its colour
+        assert 'mosaic-projection-kind' not in html
+        assert 'carries its activity' in html and 'into {}'.format(saved[1].name) in html
+        assert 'mosaic-projection-tabs is-inter' in html
+
+    def test_a_projection_can_go_without_delays(self):
+        from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum
+
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            self.mosaic_controller.select_projection(projection_key=inter_key)
+            with_delays_html = self._projections_editor_html()
+            self._add_projection(inter_key)
+            without_delays_html = self._post_projection(inter_key, delays='None')
+            stored = self._projection(inter_key).delays
+            step_html = self._reach_projections()
+            # an editor rendered before the choice existed does not post it, and changes nothing of it
+            self._post_projection(inter_key, scale='2.0')
+            kept = self._projection(inter_key).delays
+            # without delays the hidden speed is not used, so it is not refused either
+            zero_speed_html = self._post_projection(inter_key, delays='None', cv='0')
+            zero_speed = self._projection(inter_key).cv
+
+        # two choices, as radio buttons, the Connectivity's to begin with
+        assert re.search(r'<input type="radio"[^>]*name="delays"[^>]*value="Connectivity tract lengths"[^>]*checked',
+                         with_delays_html)
+        assert 'longest delay' in with_delays_html
+        assert stored == MosaicProjectionDelaysEnum.NONE and kept == MosaicProjectionDelaysEnum.NONE
+        assert re.search(r'<input type="radio"[^>]*name="delays"[^>]*value="None"[^>]*checked', without_delays_html)
+        assert 'no delays' in without_delays_html and 'longest delay' not in without_delays_html
+        # and the step's list says so in its Delays column
+        assert '<td class="mosaic-projection-delays">No</td>' in step_html
+        # the conduction speed is shown with delays and hidden without, still in the editor so it is posted
+        assert '<div class="mosaic-projection-speed ">' in with_delays_html
+        assert '<div class="mosaic-projection-speed is-hidden">' in without_delays_html
+        assert 'name="cv"' in without_delays_html
+        assert 'data-mosaic-applied="true"' in zero_speed_html and zero_speed == 0.0
+
+    def test_the_projection_fields_follow_the_signal(self):
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            html = self._projections_editor_html()
+
+        # what is connected and whether it is delayed, the speed, the coupling function and its
+        # parameters, then the Scale it is multiplied by
+        order = ['name="source_cvar"', 'name="target_cvar"', 'name="delays"', 'name="cv"', 'name="coupling"',
+                 'name="a"', 'name="scale"']
+        positions = [html.index(marker) for marker in order]
+        assert positions == sorted(positions)
+
+    def test_a_projection_can_go_without_a_coupling_function(self):
+        from tvb.simulator.mosaic.coupling import Linear
+
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            self._add_projection(inter_key)
+            # what the drop down posts for its None choice
+            without_html = self._post_projection(inter_key, coupling='explicit-None-value', scale='0.2')
+            without = self._projection(inter_key)
+            without_coupling, without_scale = without.coupling, without.scale
+            # a post without the field leaves the Projection without one, as it was, rather than choosing
+            cherrypy.request.method = "POST"
+            fields = {k: v for k, v in self.PROJECTION_FIELDS.items() if k not in ('coupling', 'a', 'b')}
+            self.mosaic_controller.set_projection(projection_key=inter_key, **dict(fields, scale='0.3'))
+            still_without = self._projection(inter_key)
+            still = (still_without.coupling, still_without.scale)
+            back_html = self._post_projection(inter_key, coupling='Linear')
+            back = self._projection(inter_key).coupling
+
+        # stored without a coupling function, which the editor offers, selected, and has no parameters for
+        assert without_coupling is None and without_scale == 0.2
+        assert re.search(r'<option value="explicit-None-value"\s+selected[^>]*>None \(weighted sum only\)</option>',
+                         without_html)
+        assert 'parameters</h5>' not in without_html and 'coupling_parameters_for' not in without_html
+        # the help, shown with the online help, says how the Scale and the coupling function relate
+        from tvb.adapters.forms.mosaic_projection_forms import MosaicProjectionForm
+        form = MosaicProjectionForm(['V'], ['V'])
+        assert 'Scale x a' in form.scale.doc
+        assert 'the Scale alone sets the coupling strength' in form.coupling.doc
+        assert still == (None, 0.3)
+        # and Linear comes back with the classic Simulator's defaults
+        assert type(back) is Linear and list(back.a) == [0.00390625]
+        assert 'Linear parameters</h5>' in back_html
+
+    def _projections_editor_html(self):
+        cherrypy.request.method = "GET"
+        return self.mosaic_controller.configure_projections()
 
     def test_projection_settings_survive_leaving_and_reopening_the_step(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
+            self._add_projection(inter_key)
             self._post_projection(inter_key, scale='2.5')
             reopened = self._reach_projections()
 
@@ -1798,7 +2002,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             cherrypy.request.method = "POST"
             # every IntraProjection added, and no InterProjection
-            for projection in self._stored_projections():
+            for projection in self._offered_projections():
                 if projection.is_intra:
                     self.mosaic_controller.set_projection_included(projection_key=self._key(projection),
                                                                    included='true')
@@ -1807,7 +2011,9 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             network_set = self.mosaic_controller.mosaic_simulator_service.build_network_set(
                 connectivity, mosaic_simulator.subnetworks, mosaic_simulator.dt, mosaic_simulator.projections)
 
-        # what the adapter builds holds the added Projections only
+        # only the added Projections are stored, and what the adapter builds holds them only
+        assert all(projection.is_intra for projection in mosaic_simulator.projections)
+        assert len(mosaic_simulator.projections) == len(mosaic_simulator.subnetworks)
         assert network_set.projections == []
         assert all(len(subnet.projections) == 1 for subnet in network_set.subnets)
 

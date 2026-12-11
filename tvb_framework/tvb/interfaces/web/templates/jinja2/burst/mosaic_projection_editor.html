@@ -1,13 +1,13 @@
 {#- ============================================================================ -#}
 {#- The editor of the selected Projection, framed under its tab in the third     -#}
-{#- column, in the colour of its kind. Every change is applied as soon as it is  -#}
+{#- column, in the colour of its kind - green for Intra, blue for Inter. Every change is applied as soon as it is  -#}
 {#- made: static/js/mosaic_simulator.js posts the fields of this block, and the  -#}
 {#- answer is the whole Projections editor again.                               -#}
 {#-                                                                             -#}
 {#- It is a block rather than a form: its fields are read and posted by the     -#}
 {#- client. They sit in a fieldset, which is what gives the wizard's fields      -#}
-{#- their layout. Adding the Projection to the simulation, or removing it, is    -#}
-{#- stored the moment its button is pressed.                                     -#}
+{#- their layout. Only an added Projection is stored in the session: one not    -#}
+{#- added yet is set up here only, and its button adds it with these fields.     -#}
 {#- ============================================================================ -#}
 {% set editor = renderer %}
 {% set row = editor.projection_row %}
@@ -16,16 +16,25 @@
      data-mosaic-applied="{{ 'true' if editor.projection_applied else 'false' }}">
     <p class="mosaic-projection-summary">
         {% if row.kind == 'Intra' %}
-            Within <strong>{{ row.source }}</strong>
+            Within <strong>{{ row.source }}</strong>: couples its regions to one another
         {% else %}
-            From <strong>{{ row.source }}</strong> to <strong>{{ row.target }}</strong>
+            From <strong>{{ row.source }}</strong> to <strong>{{ row.target }}</strong>: carries its activity
+            into {{ row.target }}
         {% endif %}
         &middot; {{ row.connections }} connections
-        {% if row.max_delay is not none %}&middot; longest delay {{ '%.2f' | format(row.max_delay) }} ms{% endif %}
+        {% if not row.has_delays %}&middot; no delays
+        {% elif row.max_delay is not none %}&middot; longest delay {{ '%.2f' | format(row.max_delay) }} ms{% endif %}
         {% if row.included %}
             <span class="mosaic-projection-added">&#10003; in the simulation</span>
         {% else %}
-            <span class="mosaic-projection-excluded">not in the simulation</span>
+            {#- what leaving it out means, a note rather than a warning: it is a modelling choice -#}
+            <span class="mosaic-projection-excluded">not in the simulation:
+                {% if row.kind == 'Intra' %}
+                    the regions of {{ row.source }} are not coupled to one another
+                {% else %}
+                    the activity of {{ row.source }} does not reach {{ row.target }}
+                {% endif %}
+            </span>
         {% endif %}
         {% if row.was_reset %}
             <span class="mosaic-projection-reset">coupling variables reset to the defaults: a Model changed</span>
@@ -34,24 +43,49 @@
 
     <fieldset class="mosaic-projection-fields">
 
-    {% with renderer = {'form': editor.projection_form} %}
+    {#- The fields in the order the signal goes through them: what is connected and whether it is
+        delayed, the speed making the delays, the coupling function with its parameters, then the Scale
+        applied to what that function produces. -#}
+    {% set form = editor.projection_form %}
+    {% with renderer = {'form': {'ordered_fields': form.connection_fields}} %}
         {% include 'burst/mosaic_form_fields.html' %}
     {% endwith %}
 
-    {#- the parameters of the chosen coupling function belong to it, so they sit one tab in -#}
+    {#- without delays the conduction speed is not used: hidden, not disabled, so it is still posted -#}
+    <div class="mosaic-projection-speed {{ '' if form.has_delays else 'is-hidden' }}">
+        {% with renderer = {'form': {'ordered_fields': form.speed_fields}} %}
+            {% include 'burst/mosaic_form_fields.html' %}
+        {% endwith %}
+    </div>
+
+    {% with renderer = {'form': {'ordered_fields': form.function_fields}} %}
+        {% include 'burst/mosaic_form_fields.html' %}
+    {% endwith %}
+
+    {#- the parameters of the chosen coupling function belong to it, so they sit one tab in. Without a
+        coupling function there is nothing to set: the weighted sum is passed on unchanged. -#}
+    {% if editor.coupling_form %}
     <div class="mosaic-editor-level-1">
         <h5 class="mosaic-editor-group">{{ row.coupling }} parameters</h5>
+        {#- the function these parameters belong to, which is not stored for a Projection not added yet -#}
+        <input type="hidden" name="coupling_parameters_for"
+               value="{{ editor.coupling_parameters_for }}"/>
         {% with renderer = {'form': editor.coupling_form} %}
             {% include 'burst/mosaic_form_fields.html' %}
         {% endwith %}
     </div>
+    {% endif %}
+
+    {% with renderer = {'form': {'ordered_fields': form.strength_fields}} %}
+        {% include 'burst/mosaic_form_fields.html' %}
+    {% endwith %}
 
     </fieldset>
 
     <div class="mosaic-projection-actions">
         {% if row.included %}
             <button type="button" class="btn btn-primary" tabindex="1" id="mosaic-projection-toggle"
-                    title="Leave this Projection out of the simulation; it keeps its settings"
+                    title="Leave this Projection out of the simulation"
                     onclick="mosaicSetProjectionIncluded('{{ row.key }}', false)">Remove from the simulation
             </button>
         {% else %}
