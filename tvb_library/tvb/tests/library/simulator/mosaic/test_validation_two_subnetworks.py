@@ -132,13 +132,16 @@ class TestValidationTwoSubnetworks(ValidationTestBase):
 
         # source_cvar: state-variable indices used to *read* from the history buffer.
         # target_cvar: 0-based coupling-slot indices used to *write* into the
-        #              coupling array (shape = (len(cvar), nnodes, modes)).
-        # For models where cvar starts at 0 (e.g. G2d: cvar=[0]) the two are
-        # identical.  For JansenRit (cvar=[1,2]) source=[1,2] but target=[0,1].
-        cvar_src_a = model_a.cvar
-        cvar_tgt_a = np.arange(len(model_a.cvar))
-        cvar_src_b = model_b.cvar
-        cvar_tgt_b = np.arange(len(model_b.cvar))
+        #              coupling array (bounded by the model's incoming coupling_terms).
+        # With element-wise Linear coupling, only the first len(coupling_terms)
+        # slots are read by dfun (e.g. JansenRit: cvar=[1,2], coupling_terms=1 ->
+        # source=[1], target=[0]).
+        n_tgt_a = len(getattr(model_a, "coupling_terms", None) or model_a.cvar)
+        n_tgt_b = len(getattr(model_b, "coupling_terms", None) or model_b.cvar)
+        cvar_src_a = model_a.cvar[:n_tgt_a]
+        cvar_tgt_a = np.arange(n_tgt_a)
+        cvar_src_b = model_b.cvar[:n_tgt_b]
+        cvar_tgt_b = np.arange(n_tgt_b)
 
         # Intra-subnet projections (diagonal blocks: W_AA, W_BB)
         sub_aa = projection_utils.extract_connectivity_subset(conn, ia, ia)

@@ -45,7 +45,7 @@ import pytest
 import scipy.sparse as sp
 
 from tvb.simulator.mosaic.inter_projection import InterProjection
-from tvb.simulator.models import JansenRit
+from tvb.simulator.models import MontbrioPazoRoxin
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.simulator.mosaic import Subnetwork, NetworkSet
 
@@ -55,13 +55,13 @@ from tvb.simulator.mosaic import Subnetwork, NetworkSet
 # ---------------------------------------------------------------------------
 
 def _make_subnets(n_src=4, n_tgt=3):
-    """Return a configured (source, target) pair of JansenRit subnetworks."""
+    """Return a configured (source, target) pair of 2-coupling-term subnetworks."""
     scheme = HeunDeterministic(dt=0.1)
     src = Subnetwork(
-        name="src", model=JansenRit(), scheme=scheme, nnodes=n_src
+        name="src", model=MontbrioPazoRoxin(), scheme=scheme, nnodes=n_src
     ).configure()
     tgt = Subnetwork(
-        name="tgt", model=JansenRit(), scheme=scheme, nnodes=n_tgt
+        name="tgt", model=MontbrioPazoRoxin(), scheme=scheme, nnodes=n_tgt
     ).configure()
     return src, tgt
 

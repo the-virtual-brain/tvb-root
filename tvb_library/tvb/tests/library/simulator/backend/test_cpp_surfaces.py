@@ -706,14 +706,16 @@ def test_local_coupling_models_3way_surface_parity(case_fn):
         ctx = make_synthetic_cortex(conn, coupling_strength=strength)
         lcp = LocalConnectivityProjection.from_cortex(ctx)
         cvar_idx = np.asarray(m.cvar, dtype=int).ravel()
+        coupling_terms = getattr(m, "coupling_terms", None)
+        n_tgt = min(cvar_idx.size, len(coupling_terms)) if coupling_terms else cvar_idx.size
         intra = IntraProjection(
             weights=sp.csr_matrix(_SURF_WEIGHTS_5_SPARSE.copy()),
             lengths=sp.csr_matrix(conn.tract_lengths.copy()),
             cv=1.0,
             dt=dt,
             scale=1.0,
-            source_cvar=cvar_idx.copy(),
-            target_cvar=np.arange(cvar_idx.size, dtype=int),
+            source_cvar=cvar_idx[:n_tgt].copy(),
+            target_cvar=np.arange(n_tgt, dtype=int),
             cfun=mosaic_coupling.Linear(a=np.array([c_a]), b=np.array([0.0])),
         )
         sn = Subnetwork(
