@@ -119,8 +119,8 @@ print("  VOIs        :", list(thalamus.model.variables_of_interest))
 #
 # | Projection | Source cvar | Target cvar |
 # |---|---|---|
-# | Cortex → Thalamus | `y1` (index 1) | `V` (index 0) |
-# | Thalamus → Cortex | `V` (index 0) | `y1` (index 1) |
+# | Cortex → Thalamus | `y1` (index 1) | `V` (slot 0) |
+# | Thalamus → Cortex | `V` (index 0) | `y1` (slot 1) |
 
 # %% Create projections
 rng = np.random.RandomState(42)
@@ -144,7 +144,7 @@ proj_thal_ctx = InterProjection(
     source=thalamus,
     target=cortex,
     source_cvar=np.array([0]),
-    target_cvar=np.array([1]),
+    target_cvar=np.array([0]),
     weights=w_sparse,
     lengths=l_sparse,
     cv=1.0,
