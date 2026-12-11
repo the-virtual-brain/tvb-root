@@ -121,6 +121,7 @@ class HybridSimulatorFragmentRenderingRules(object):
         self.projection_row = None
         self.projection_applied = False
         self.projection_error = None
+        self.projection_refused = False
         # the legend a Monitor parameters step carries, the way the classic Cockpit titles its own
         self.monitor_name = None
         # a step of the Monitors section: the Monitor selection and each Monitor's parameters, outlined

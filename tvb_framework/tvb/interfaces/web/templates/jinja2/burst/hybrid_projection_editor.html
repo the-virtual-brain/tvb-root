@@ -56,7 +56,12 @@
             </button>
         {% else %}
             <button type="button" class="btn btn-primary btn-next" tabindex="1" id="hybrid-projection-toggle"
-                    title="Make this Projection part of the simulation, as it is set up here"
+                    {% if editor.projection_refused %}
+                        disabled="disabled"
+                        title="Correct the refused value before adding this Projection"
+                    {% else %}
+                        title="Make this Projection part of the simulation, as it is set up here"
+                    {% endif %}
                     onclick="hybridSetProjectionIncluded('{{ row.key }}', true)">Add to the simulation
             </button>
         {% endif %}

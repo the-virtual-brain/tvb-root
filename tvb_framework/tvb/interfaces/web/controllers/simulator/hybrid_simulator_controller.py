@@ -624,6 +624,9 @@ class HybridSimulatorController(BurstBaseController):
             rules.coupling_form = edit['coupling_form']
             rules.projection_applied = edit.get('applied', False)
             rules.projection_error = edit.get('error')
+            # the "Add to the simulation" button would store the last accepted values, not the refused ones on screen
+            rules.projection_refused = bool(rules.projection_error) or any(
+                field.errors for form in (rules.projection_form, rules.coupling_form) for field in form.fields)
             rules.projection_row = [row for row in rules.projection_rows if row['key'] == rules.selected_projection][0]
         return rules
 

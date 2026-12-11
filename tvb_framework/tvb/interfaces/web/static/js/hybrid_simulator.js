@@ -947,10 +947,15 @@ function _replaceHybridProjectionsEditor(response, focusedId, done) {
 
 function _postHybridProjection(url, data, failure) {
     _queueHybridRequest(function (done) {
+        const payload = typeof data === "function" ? data() : data;
+        if (payload === null) {
+            done();
+            return;
+        }
         doAjaxCall({
             type: "POST",
             url: url,
-            data: typeof data === "function" ? data() : data,
+            data: payload,
             traditional: true,
             success: function (response) {
                 // read now rather than when the change fired: a change fires before the focus moves on
@@ -989,8 +994,15 @@ function hybridSelectInterProjection() {
 
 /** Add a Projection to the simulation, or remove it; it keeps its settings either way. */
 function hybridSetProjectionIncluded(projectionKey, included) {
-    _postHybridProjection("/burst/hybrid/set_projection_included/",
-        {projection_key: projectionKey, included: included}, "This Projection could not be changed.");
+    _postHybridProjection("/burst/hybrid/set_projection_included/", function () {
+        // Clicking Add takes the focus off the field being edited, so its change is sent first.
+        // If that value was refused, Add is disabled by now and nothing is added.
+        const toggle = document.getElementById("hybrid-projection-toggle");
+        if (included && toggle !== null && toggle.disabled) {
+            return null;
+        }
+        return {projection_key: projectionKey, included: included};
+    }, "This Projection could not be changed.");
 }
 
 /**
