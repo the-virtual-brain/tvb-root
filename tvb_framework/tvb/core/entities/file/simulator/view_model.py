@@ -25,7 +25,7 @@
 
 import uuid
 
-from tvb.basic.neotraits.api import Attr, Float, List, EnumAttr, TupleEnum
+from tvb.basic.neotraits.api import Attr, Float, List, EnumAttr, TupleEnum, TVBEnum
 from tvb.core.entities.file.simulator.simulation_history_h5 import SimulationHistory
 from tvb.core.neotraits.view_model import ViewModel, DataTypeGidAttr
 from tvb.datatypes.connectivity import Connectivity
@@ -513,10 +513,22 @@ class MosaicCouplingFunctionsEnum(TupleEnum):
     KURAMOTO = (mosaic_coupling.Kuramoto, "Kuramoto")
 
 
+class MosaicProjectionDelaysEnum(TVBEnum):
+    """
+    Where a Mosaic Simulator Projection takes its conduction delays from: the Connectivity's tract lengths,
+    turned into delays by the Projection's conduction speed, or nowhere, so the coupling is instantaneous.
+    """
+    CONNECTIVITY = "Connectivity tract lengths"
+    NONE = "None"
+
+
 def coupling_label(coupling):
     """
-    :return: the name the coupling function selector gives the class of this coupling function
+    :return: the name the coupling function selector gives the class of this coupling function, and None
+             when there is no coupling function, which passes the weighted sum on unchanged
     """
+    if coupling is None:
+        return 'None'
     for member in MosaicCouplingFunctionsEnum:
         if member.value is type(coupling):
             return str(member)
@@ -549,8 +561,8 @@ class MosaicProjectionViewModel(ViewModel):
         field_type=bool,
         default=False,
         label='Included',
-        doc='Whether this Projection is part of the simulation. None is until the user adds it; one left '
-            'out is kept, so it can be added again with its settings, but it is not built.'
+        doc='Whether this Projection is part of the simulation. None is until the user adds it, and only '
+            'the added ones are kept on the configuration; one that is not is not built.'
     )
 
     source_cvar = List(
@@ -571,17 +583,26 @@ class MosaicProjectionViewModel(ViewModel):
         doc='Factor applied to the weighted sum, after the coupling function'
     )
 
+    delays = EnumAttr(
+        default=MosaicProjectionDelaysEnum.CONNECTIVITY,
+        label='Delays',
+        doc='Where the conduction delays come from: the Connectivity tract lengths, divided by the conduction '
+            'speed, or none at all, which makes the coupling instantaneous'
+    )
+
     cv = Float(
         default=3.0,
         label='Conduction speed',
-        doc='Conduction speed turning the Connectivity tract lengths into delays, in mm/ms'
+        doc='Conduction speed turning the Connectivity tract lengths into delays, in mm/ms. Not used when '
+            'the Projection has no delays.'
     )
 
     coupling = Attr(
         field_type=mosaic_coupling.Coupling,
         required=False,
         label='Coupling function',
-        doc='The function applied around the weighted sum of the delayed source activity'
+        doc='The function applied around the weighted sum of the delayed source activity. None, as for '
+            'BaseProjection.cfun, passes the weighted sum on unchanged.'
     )
 
     @property
@@ -606,7 +627,8 @@ class MosaicSimulatorAdapterModel(ViewModel):
     projections = List(
         of=MosaicProjectionViewModel,
         label='Projections',
-        doc='How every Projection generated from the Connectivity and the grouping is configured'
+        doc='How the Projections the user added to the simulation are configured. The other Projections '
+            'the Connectivity and the grouping allow are not kept: they are offered with the defaults.'
     )
 
     dt = Float(

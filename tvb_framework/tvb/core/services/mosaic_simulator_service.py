@@ -40,11 +40,12 @@ import json
 import keyword
 import re
 import numpy
+from scipy import sparse
 
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.basic.logger.builder import get_logger
-from tvb.core.entities.file.simulator.view_model import MosaicProjectionViewModel, MosaicSubnetworkDynamics, \
-    MosaicSubnetworkViewModel, coupling_label
+from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum, MosaicProjectionViewModel, \
+    MosaicSubnetworkDynamics, MosaicSubnetworkViewModel, coupling_label
 from tvb.core.entities.load import load_entity_by_gid
 from tvb.core.neocom import h5
 from tvb.core.services.burst_config_serialization import SerializationManager
@@ -53,7 +54,8 @@ from tvb.simulator.mosaic import NetworkSet
 from tvb.simulator.mosaic import Subnetwork as LibrarySubnetwork
 from tvb.simulator.coupling import Linear as ClassicLinear
 from tvb.simulator.mosaic import coupling as mosaic_coupling
-from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection
+from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection, \
+    extract_connectivity_subset
 from tvb.simulator.monitors import Projection, Raw, SpatialAverage
 from tvb.storage.h5.file.exceptions import FileStorageException
 
@@ -674,6 +676,8 @@ class MosaicSimulatorService(object):
                             connectivity=connectivity, dt=dt, cv=configuration.cv, scale=configuration.scale,
                             # each build gets its own, the configuration keeps being edited
                             coupling=copy.deepcopy(configuration.coupling))
+            if not cls.has_delays(configuration):
+                settings.update(cls._weights_without_delays(connectivity, source, target))
             if configuration.is_intra:
                 source.projections.append(create_intra_projection(source, **settings))
             else:
@@ -688,7 +692,26 @@ class MosaicSimulatorService(object):
         network_set.configure()
         return network_set
 
+    @staticmethod
+    def _weights_without_delays(connectivity, source, target):
+        """
+        :return: the factory arguments building a Projection with the Connectivity's weights and no delays:
+                 the weights block, sliced by the library, and lengths of zero. The Connectivity itself is
+                 not passed on, since create_intra_projection would take its tract lengths from it, nor the
+                 conduction speed, which zero lengths do not use: the factories' own default stands in.
+        """
+        block = extract_connectivity_subset(connectivity, source.node_indices, target.node_indices,
+                                            use_lengths=False)
+        weights = block['weights']
+        return dict(connectivity=None, weights=weights, lengths=sparse.csr_matrix(weights.shape, dtype=float),
+                    cv=None)
+
     # ---------------------------------------------------------------- Projection configuration
+
+    @staticmethod
+    def has_delays(projection):
+        """:return: True when the Projection takes its delays from the Connectivity tract lengths"""
+        return projection.delays != MosaicProjectionDelaysEnum.NONE
 
     @staticmethod
     def coupling_variable_names(model):
@@ -754,8 +777,8 @@ class MosaicSimulatorService(object):
     def reconcile_projections(cls, connectivity, subnetworks, projections):
         """
         Bring the Projection configurations in line with the grouping: a pair that still exists keeps its
-        configuration, a new pair gets the defaults, and the configuration of a pair that no longer exists
-        is dropped. A coupling variable the Subnetwork's current Model does not have falls back to that
+        configuration, a pair without one - which is every pair the user has not added - gets the
+        defaults, and the configuration of a pair that no longer exists is dropped. A coupling variable the Subnetwork's current Model does not have falls back to that
         Model's first one.
 
         :return: the configurations, in the order the Projections are listed and built, and the ones whose
@@ -787,7 +810,15 @@ class MosaicSimulatorService(object):
         return reconciled, reset
 
     @staticmethod
-    def validate_projection(projection):
+    def added_projections(projections):
+        """
+        :return: the Projection configurations the user added to the simulation, the only ones the
+                 configuration keeps: the others are generated with the defaults whenever they are offered
+        """
+        return [projection for projection in projections or [] if projection.included]
+
+    @classmethod
+    def validate_projection(cls, projection):
         """
         What the library only refuses once the simulation runs, refused while it is configured.
 
@@ -800,7 +831,8 @@ class MosaicSimulatorService(object):
         if sources and targets and sources != targets and sources != 1 and targets != 1:
             errors['target_cvar'] = ('{} source and {} target coupling variables: there have to be as many of '
                                      'each, or a single one on either side.'.format(sources, targets))
-        if projection.cv is None or projection.cv <= 0:
+        # without delays the conduction speed is not used, nor shown, so it is not refused either
+        if cls.has_delays(projection) and (projection.cv is None or projection.cv <= 0):
             errors['cv'] = 'The conduction speed has to be positive.'
         if projection.scale is None or not numpy.isfinite(projection.scale):
             errors['scale'] = 'The scale has to be a number.'
@@ -828,6 +860,7 @@ class MosaicSimulatorService(object):
             lengths = numpy.asarray(connectivity.tract_lengths)[block] if connectivity.tract_lengths is not None \
                 else numpy.zeros_like(weights)
             longest = float(lengths[connected].max()) if numpy.any(connected) else 0.0
+            has_delays = cls.has_delays(projection)
 
             rows.append({
                 'key': cls.projection_key(projection),
@@ -842,56 +875,11 @@ class MosaicSimulatorService(object):
                 'coupling': coupling_label(projection.coupling),
                 'scale': projection.scale,
                 'cv': projection.cv,
-                'max_delay': longest / projection.cv if projection.cv else None,
+                'has_delays': has_delays,
+                'max_delay': longest / projection.cv if has_delays and projection.cv else None,
                 'was_reset': cls.projection_key(projection) in reset_keys
             })
         return rows
-
-    @staticmethod
-    def pairs_without_projection(subnetworks, projections):
-        """
-        :return: the ordered Subnetwork pairs the Connectivity holds no weight for, and which so have no
-                 Projection at all - worked out from the configurations rather than from a built
-                 NetworkSet, which leaves the excluded Projections out as well
-        """
-        configured = {(projection.source_id, projection.target_id) for projection in projections or []}
-        return [{'source': source.name, 'target': target.name}
-                for source in subnetworks or [] for target in subnetworks or []
-                if source is not target and (source.id, target.id) not in configured]
-
-    @staticmethod
-    def projection_warnings(subnetworks, projections):
-        """
-        :return: what leaving Projections out leaves uncoupled, once any Projection is added: a
-                 Subnetwork whose IntraProjection is not added, and a pair of Subnetworks between which no
-                 Projection is. Before any is added, nothing is coupled, and saying so for every one of
-                 them would only repeat it.
-        """
-        names = {subnetwork.id: subnetwork.name for subnetwork in subnetworks or []}
-        warnings = []
-        if not any(projection.included for projection in projections or []):
-            return warnings
-
-        for projection in projections or []:
-            if projection.is_intra and not projection.included:
-                warnings.append("The regions of {} are not coupled to one another: its IntraProjection is "
-                                "not added.".format(names[projection.source_id]))
-
-        pairs = {}
-        for projection in projections or []:
-            if projection.is_intra:
-                continue
-            pair = frozenset((projection.source_id, projection.target_id))
-            pairs.setdefault(pair, []).append(projection)
-        for subnetwork in subnetworks or []:
-            for other in subnetworks or []:
-                if names[subnetwork.id] >= names[other.id]:
-                    continue
-                between = pairs.get(frozenset((subnetwork.id, other.id)))
-                if between and not any(projection.included for projection in between):
-                    warnings.append("{} and {} are simulated independently: no Projection between them is "
-                                    "added.".format(subnetwork.name, other.name))
-        return warnings
 
     @staticmethod
     def are_connected(connectivity, source, target):

@@ -315,8 +315,10 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             self.mosaic_controller.save_subnetwork_dynamics()
 
             projections_html = self.mosaic_controller.set_projections()
-            (projection,) = self.mosaic_controller.context.mosaic_simulator.projections
-            key = self.mosaic_controller.mosaic_simulator_service.projection_key(projection)
+            # nothing is stored until a Projection is added: the only one is the Subnetwork's own
+            assert self.mosaic_controller.context.mosaic_simulator.projections == []
+            (subnetwork,) = self.mosaic_controller.context.mosaic_simulator.subnetworks
+            key = '{0}:{0}'.format(subnetwork.id)
 
             # the editor the step declares for the third column, answering a click on the Projection's
             # tab, and its answers to an edit
@@ -354,9 +356,10 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         # once added, it is listed by name, as it was set up before being added
         assert '<span class="mosaic-projection-kind is-intra">Intra</span>' in added_step_html
         assert 'V &rarr; V' in added_step_html
-        # the list shows what connects what, nothing of how: that stays in the editor
-        for header in ('Kind', 'From', 'To', 'Coupling variables'):
+        # the list shows what connects what, and whether it has delays; the rest of how stays in the editor
+        for header in ('Kind', 'From', 'To', 'Coupling variables', 'Delays'):
             assert '<th scope="col">{}</th>'.format(header) in added_step_html, header
+        assert '<td class="mosaic-projection-delays">Yes</td>' in added_step_html
         assert '<th scope="col">Coupling</th>' not in added_step_html
         assert '<th scope="col">Speed</th>' not in added_step_html
         assert 'Kuramoto &times;' not in added_step_html and 'mm/ms' not in added_step_html
@@ -381,6 +384,12 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert '<button type="button" tabindex="1" role="tab"' not in configure_html
         # and the Projection's editor is framed under it, in the colour of its kind
         assert 'class="mosaic-projection-block is-intra" id="mosaic-projection-editor"' in configure_html
+        # the kind is badged on its tab only; the editor says what the Projection does, and the hint what
+        # each kind is, in plain text
+        assert '<span class="mosaic-projection-group is-intra">Intra</span>' in configure_html
+        assert 'IntraProjection</span>' not in configure_html
+        assert 'couples its regions to one another' in configure_html
+        assert 'An IntraProjection couples the regions of one Subnetwork' in configure_html
         assert 'Source coupling variable' in configure_html
         assert '<select name="source_cvar"' in configure_html
         # opening it changes nothing, so the list on the step is not reloaded
@@ -393,21 +402,26 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert "mosaicSetProjectionIncluded('{}', true)".format(key) in editor_html
         assert 'Add to the simulation' in editor_html
         assert 'not in the simulation' in editor_html
-        for field in ('source_cvar', 'target_cvar', 'scale', 'cv', 'coupling', 'a', 'b'):
+        # and says what leaving it out means
+        assert 'the regions of Subnetwork A are not coupled to one another' in editor_html
+        for field in ('source_cvar', 'target_cvar', 'scale', 'delays', 'cv', 'coupling', 'a', 'b'):
             assert 'name="{}"'.format(field) in editor_html, field
         assert 'Linear parameters' in editor_html
         assert '<div class="mosaic-editor-level-1">' in editor_html
         assert 'data-mosaic-applied="false"' in editor_html
 
-        # an applied edit says so, and asks for the list to be reloaded; a refused one does neither, and
-        # shows why
+        # an applied edit says so; the Projection is not added yet, so nothing is stored and the list on the
+        # step is not reloaded. A refused one is not applied either, and shows why
         assert 'data-mosaic-applied="true"' in applied_html
-        assert 'data-mosaic-changed="true"' in applied_html
+        assert 'data-mosaic-changed="false"' in applied_html
+        # the editor says which coupling function its parameters belong to, as it is not stored
+        assert '<input type="hidden" name="coupling_parameters_for"\n               value="Linear"/>' in applied_html
         assert 'data-mosaic-applied="false"' in refused_html
         assert 'data-mosaic-changed="false"' in refused_html
         assert 'The conduction speed has to be positive.' in refused_html
         # a new coupling function brings its own parameters
         assert 'Kuramoto parameters' in kuramoto_html
+        assert 'value="Kuramoto"/>' in kuramoto_html
         assert 'name="b"' not in kuramoto_html
 
         # removed again, it is no longer checked in the editor, and leaves the list on the step

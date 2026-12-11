@@ -640,13 +640,25 @@ table.mosaic-projections-summary th[scope="row"] {
     margin: 2px 10px 6px 10px;
 }
 
+/* the conduction speed, hidden without delays; still posted, as a hidden field is */
+.mosaic-projection-speed.is-hidden {
+    display: none;
+}
+
+/* the editor's groups of fields stack the way a single list of them would */
+.mosaic-projection-fields > dl,
+.mosaic-projection-fields > .mosaic-projection-speed,
+.mosaic-projection-fields > .mosaic-editor-level-1 {
+    clear: both;
+}
+
 .mosaic-projection-fields {
     border: none;
     margin-bottom: 0;
 }
 
 .mosaic-projections-config .mosaic-projection-block {
-    background: #d9e2d4;
+    background: var(--mosaic-kind-ground);
 }
 
 /**
@@ -714,11 +726,74 @@ form[id="/burst/mosaic/set_connectivity"] + form[id="/burst/mosaic/set_subnetwor
 }
 
 /**
- * The Projections editor, in the Subnetwork editor's design: the Intra and Inter tabs on a baseline, and
- * under them the selected one's editor in an outlined block the selected tab opens into. Green, the
- * Subnetwork editor's colour, marks the selected tab, whichever kind it is; the tabs' labels and pickers
- * tell the kinds apart. The selected tab and its colour come from the Subnetwork tabs' own rules.
+ * Each kind of Projection has its own colour, wherever a Projection is shown: green, the Subnetwork
+ * editor's, for an IntraProjection, which stays within one Subnetwork, and blue for an InterProjection,
+ * which goes from one to another. --mosaic-kind is the accent - badges, outlines, baselines -,
+ * --mosaic-kind-light the selected tab, and the grounds the editor block on the light configuration
+ * column and on the darker third column. All opaque, for the reason the Subnetwork tabs' are.
  */
+.mosaic-projection-tabs.is-intra,
+.mosaic-projection-kind.is-intra,
+.mosaic-projection-group.is-intra,
+.mosaic-projection-block.is-intra,
+.mosaic-projection-row.is-intra {
+    --mosaic-kind: #41921f;
+    --mosaic-kind-light: #b3c4ab;
+    --mosaic-kind-ground: #d9e2d4;
+    --mosaic-kind-tint: rgba(65, 146, 31, 0.05);
+}
+
+.mosaic-projection-tabs.is-inter,
+.mosaic-projection-kind.is-inter,
+.mosaic-projection-group.is-inter,
+.mosaic-projection-block.is-inter,
+.mosaic-projection-row.is-inter {
+    --mosaic-kind: #2a6db0;
+    --mosaic-kind-light: #adc3db;
+    --mosaic-kind-ground: #d3dee9;
+    --mosaic-kind-tint: rgba(42, 109, 176, 0.06);
+}
+
+/* The kind, as a badge: on the tabs, in the editor's summary line, in the hint and on the step's list */
+.mosaic-projection-kind,
+.mosaic-projection-group {
+    background: var(--mosaic-kind);
+    border-radius: 3px;
+    color: #ffffff;
+    display: inline-block;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 0.05em;
+    line-height: 1.4;
+    padding: 0 5px;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+/* the step's list: each row marked down its side in the colour of its kind */
+table.mosaic-projections-summary tr.mosaic-projection-row > th[scope="row"] {
+    border-left: 4px solid var(--mosaic-kind);
+}
+
+/**
+ * The Projections editor, in the Subnetwork editor's design: the Intra and Inter tabs on a baseline, and
+ * under them the selected one's editor in an outlined block the selected tab opens into. The baseline,
+ * the selected tab and the block take the colour of the selected kind; the selected tab's rules come
+ * from the Subnetwork tabs', through their colour variables.
+ */
+.mosaic-projection-tabs {
+    --mosaic-tab-accent: var(--mosaic-kind);
+    --mosaic-tab-selected: var(--mosaic-kind-light);
+}
+
+/* a tab not selected keeps a stripe of its kind's colour, so both kinds read apart at a glance */
+.mosaic-projection-tab.is-intra:not(.is-selected) {
+    box-shadow: inset 0 3px 0 #41921f;
+}
+
+.mosaic-projection-tab.is-inter:not(.is-selected) {
+    box-shadow: inset 0 3px 0 #2a6db0;
+}
 .mosaic-projection-tabs {
     gap: 2px;
     margin-bottom: 0;
@@ -751,10 +826,6 @@ form[id="/burst/mosaic/set_connectivity"] + form[id="/burst/mosaic/set_subnetwor
 
 .mosaic-projection-group:first-child {
     margin-left: 0;
-}
-
-.mosaic-picker-tab .mosaic-projection-group {
-    color: #3e4252;
 }
 
 /**
@@ -819,10 +890,10 @@ form[id="/burst/mosaic/set_connectivity"] + form[id="/burst/mosaic/set_subnetwor
     display: flow-root;
 }
 
-/* in the selected tab's green, whichever kind of Projection it edits */
+/* in the colour of the kind of Projection it edits, which is the selected tab's */
 .mosaic-projection-block {
-    background: rgba(65, 146, 31, 0.05);
-    border-color: #41921f;
+    background: var(--mosaic-kind-tint);
+    border-color: var(--mosaic-kind);
 }
 
 .mosaic-projection-summary {
@@ -855,10 +926,18 @@ form[id="/burst/mosaic/set_connectivity"] + form[id="/burst/mosaic/set_subnetwor
 
 .mosaic-projection-excluded,
 .mosaic-projection-reset {
-    color: #a06800;
     font-size: 10px;
     font-style: italic;
     margin-left: 4px;
+}
+
+/* a Projection left out is a choice, explained in a neutral note; a reset needs the user's attention */
+.mosaic-projection-excluded {
+    color: rgba(0, 0, 0, 0.6);
+}
+
+.mosaic-projection-reset {
+    color: #a06800;
 }
 
 /**

@@ -971,10 +971,20 @@ function mosaicSelectInterProjection() {
         {source_id: source.value, target_id: target.value}, "This Projection could not be opened.");
 }
 
-/** Add a Projection to the simulation, or remove it; it keeps its settings either way. */
+/**
+ * Add a Projection to the simulation, or remove it. Only an added Projection is stored on the server, so
+ * one being added carries the settings its editor shows: they were set up on screen only. They are read
+ * when the request is sent, so an edit queued before it is included.
+ */
 function mosaicSetProjectionIncluded(projectionKey, included) {
-    _postMosaicProjection("/burst/mosaic/set_projection_included/",
-        {projection_key: projectionKey, included: included}, "This Projection could not be changed.");
+    _postMosaicProjection("/burst/mosaic/set_projection_included/", function () {
+        const action = $.param({projection_key: projectionKey, included: included});
+        const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
+        if (!included || editor === null || editor.dataset.projectionKey !== projectionKey) {
+            return action;
+        }
+        return $(editor).find(":input").serialize() + "&" + action;
+    }, "This Projection could not be changed.");
 }
 
 /**

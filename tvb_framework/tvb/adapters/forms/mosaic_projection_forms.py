@@ -34,7 +34,7 @@ PreSigmoidal). Their forms are therefore built from each class's own traits rath
 """
 
 from tvb.basic.neotraits.api import Attr, EnumAttr, Float, Int, NArray
-from tvb.core.entities.file.simulator.view_model import MosaicCouplingFunctionsEnum
+from tvb.core.entities.file.simulator.view_model import MosaicCouplingFunctionsEnum, MosaicProjectionDelaysEnum
 from tvb.core.neotraits.forms import ArrayField, BoolField, Form, FloatField, IntField, Option, SelectField
 
 
@@ -91,6 +91,25 @@ class CouplingVariableSelectField(SelectField):
             )
 
 
+class CouplingFunctionSelectField(SelectField):
+    """
+    The coupling function drop down, which also offers no coupling function at all. SelectField labels that
+    choice "None"; here it says what it does, since leaving the function out still couples: the weighted sum
+    is passed on unchanged.
+    """
+    NONE_LABEL = 'None (weighted sum only)'
+
+    def __init__(self, trait_attribute, name=None, disabled=False):
+        super(CouplingFunctionSelectField, self).__init__(trait_attribute, name, disabled,
+                                                          display_none_choice=True)
+
+    def options(self):
+        for option in super(CouplingFunctionSelectField, self).options():
+            if option.value == self.missing_value:
+                option = option._replace(label=self.NONE_LABEL)
+            yield option
+
+
 class MosaicProjectionForm(Form):
     """
     What is edited on one Projection besides its coupling function's parameters: the coupling variables
@@ -116,20 +135,59 @@ class MosaicProjectionForm(Form):
                  choices=tuple(target_names),
                  doc='The coupling variable of the target Model this Projection writes into'),
             name='target_cvar')
-        self.scale = FloatField(Float(label='Scale', default=1.0, required=True,
-                                      doc='Factor applied to the weighted sum, after the coupling function'),
-                                name='scale')
+        # two choices, so radio buttons: whether there are delays, then the speed that makes them
+        self.delays = SelectField(
+            EnumAttr(label='Delays', default=MosaicProjectionDelaysEnum.CONNECTIVITY,
+                     doc='From the Connectivity tract lengths, divided by the conduction speed, or none, which '
+                         'makes the coupling instantaneous'),
+            name='delays', display_none_choice=False)
         self.cv = FloatField(Float(label='Conduction speed (mm/ms)', default=3.0, required=True,
-                                   doc='Conduction speed turning the Connectivity tract lengths into delays'),
+                                   doc='Conduction speed turning the Connectivity tract lengths into delays. '
+                                       'Not used without delays.'),
                              name='cv')
-        self.coupling = SelectField(
-            EnumAttr(label='Coupling function', default=MosaicCouplingFunctionsEnum.LINEAR,
-                     doc='The function applied around the weighted sum of the delayed source activity'),
+        # optional, as BaseProjection.cfun is: None passes the weighted sum on unchanged
+        self.coupling = CouplingFunctionSelectField(
+            EnumAttr(label='Coupling function', default=MosaicCouplingFunctionsEnum.LINEAR, required=False,
+                     doc='The function applied around the weighted sum of the delayed source activity: before '
+                         'summing, on each connection, after summing, or both. None leaves the weighted sum '
+                         'unchanged, so the Scale alone sets the coupling strength.'),
             name='coupling')
+        # last, as it is applied last: it multiplies what the coupling function produces
+        self.scale = FloatField(Float(label='Scale', default=1.0, required=True,
+                                      doc='Multiplies what the coupling function produces, after it is applied. '
+                                          'With Linear the strength is Scale x a, so the two set the same '
+                                          'gain; without a coupling function the Scale alone sets it.'),
+                                name='scale')
+
+    # The editor shows the fields in the order the signal goes through them, in groups: what is connected
+    # and whether it is delayed, the speed making those delays, the coupling function - its own parameters
+    # follow it - and the Scale applied to what the function produces.
+
+    @property
+    def connection_fields(self):
+        return self.source_cvar, self.target_cvar, self.delays
+
+    @property
+    def speed_fields(self):
+        return self.cv,
+
+    @property
+    def function_fields(self):
+        return self.coupling,
+
+    @property
+    def strength_fields(self):
+        return self.scale,
+
+    @property
+    def has_delays(self):
+        """:return: whether the Delays chosen use the conduction speed, which is hidden otherwise"""
+        return self.delays.value != MosaicProjectionDelaysEnum.NONE
 
     def fill_from_projection(self, projection):
         self.source_cvar.data = projection.source_cvar[0] if projection.source_cvar else None
         self.target_cvar.data = projection.target_cvar[0] if projection.target_cvar else None
         self.scale.data = projection.scale
+        self.delays.data = projection.delays
         self.cv.data = projection.cv
-        self.coupling.data = type(projection.coupling)
+        self.coupling.data = type(projection.coupling) if projection.coupling is not None else None

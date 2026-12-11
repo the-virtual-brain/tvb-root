@@ -97,8 +97,6 @@ class MosaicSimulatorFragmentRenderingRules(object):
         # the wizard step listing the generated Projections
         self.is_projections_fragment = False
         self.projection_rows = []
-        self.unconnected_pairs = []
-        self.projection_warnings = []
         # the Inter tab's pickers: the Subnetworks sending an InterProjection, the targets of the one
         # chosen, the InterProjection they point at, and how many of them are added to the simulation
         self.inter_sources = []
@@ -117,6 +115,8 @@ class MosaicSimulatorFragmentRenderingRules(object):
         # pair it connects, whether the last change reached the configuration and why not
         self.projection_form = None
         self.coupling_form = None
+        # the coupling function the parameters on screen belong to
+        self.coupling_parameters_for = None
         self.projection_row = None
         self.projection_applied = False
         self.projection_error = None

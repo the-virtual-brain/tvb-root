@@ -753,6 +753,22 @@ class TestMosaicSimulatorService(object):
         return {(names[projection.source_id], names[projection.target_id]): projection
                 for projection in projections}
 
+    def test_only_the_added_projections_are_kept(self):
+        connectivity = self._connectivity()
+        subnetworks = self._two_blocks()
+        projections = self._projections(connectivity, subnetworks)
+        projections[2].included = True
+        projections[2].scale = 2.5
+
+        added = self.service.added_projections(projections)
+        # and offered again from them, the added one as configured, the others with the defaults
+        offered = self._projections(connectivity, subnetworks, added)
+
+        assert added == [projections[2]]
+        assert self.service.added_projections(None) == []
+        assert [(projection.included, projection.scale) for projection in offered] == \
+               [(False, 1.0), (False, 1.0), (True, 2.5)]
+
     def test_every_projection_starts_with_linear_at_the_connectivity_speed(self):
         from tvb.simulator.coupling import Linear as ClassicLinear
         from tvb.simulator.mosaic.coupling import Linear
@@ -842,6 +858,65 @@ class TestMosaicSimulatorService(object):
         assert network_set.projections == []
         assert [len(subnet.projections) for subnet in network_set.subnets] == [1, 0]
 
+    def test_a_projection_without_delays_keeps_the_weights_and_has_no_delays(self):
+        from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum
+
+        connectivity = self._connectivity()
+        subnetworks = self._two_blocks()
+        projections = self._projections(connectivity, subnetworks)
+        for projection in projections:
+            projection.included = True
+        # a Projection starts with the Connectivity's delays
+        assert all(self.service.has_delays(projection) for projection in projections)
+
+        with_delays = self.service.build_network_set(connectivity, subnetworks, 0.1, projections)
+        for projection in projections:
+            projection.delays = MosaicProjectionDelaysEnum.NONE
+        without_delays = self.service.build_network_set(connectivity, subnetworks, 0.1, projections)
+
+        def built(network_set):
+            return [projection for subnet in network_set.subnets for projection in subnet.projections] + \
+                   list(network_set.projections)
+
+        # the tract lengths of 10 mm make delays, for an IntraProjection and an InterProjection alike
+        assert [projection.idelays.max() > 0 for projection in built(with_delays)] == [True, True, True]
+        # without them every delay is zero, and the weights are still the Connectivity's block
+        assert [projection.idelays.max() for projection in built(without_delays)] == [0, 0, 0]
+        for delayed, instantaneous in zip(built(with_delays), built(without_delays)):
+            assert numpy.allclose(delayed.weights.toarray(), instantaneous.weights.toarray())
+
+    def test_a_projection_without_a_coupling_function_passes_the_weighted_sum_on(self):
+        connectivity = self._connectivity()
+        subnetworks = self._two_blocks()
+        projections = self._projections(connectivity, subnetworks)
+        for projection in projections:
+            projection.included = True
+        projections[2].coupling = None
+
+        network_set = self.service.build_network_set(connectivity, subnetworks, 0.1, projections)
+        rows = self.service.describe_projections(connectivity, subnetworks, projections)
+
+        # BaseProjection.cfun is optional: None is handed to the library as it is
+        (inter,) = network_set.projections
+        assert inter.cfun is None
+        assert all(subnet.projections[0].cfun is not None for subnet in network_set.subnets)
+        assert [row['coupling'] for row in rows] == ['Linear', 'Linear', 'None']
+
+    def test_a_projection_without_delays_is_described_so(self):
+        from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum
+
+        connectivity = self._connectivity()
+        subnetworks = self._two_blocks()
+        projections = self._projections(connectivity, subnetworks)
+        projections[2].delays = MosaicProjectionDelaysEnum.NONE
+
+        rows = self.service.describe_projections(connectivity, subnetworks, projections)
+
+        assert [row['has_delays'] for row in rows] == [True, True, False]
+        # 10 mm at the Connectivity's speed for the others, and no longest delay at all without delays
+        assert rows[0]['max_delay'] == pytest.approx(10.0 / projections[0].cv)
+        assert rows[2]['max_delay'] is None
+
     def test_reconciling_follows_the_grouping(self):
         connectivity = self._connectivity()
         subnetworks = self._two_blocks()
@@ -901,30 +976,6 @@ class TestMosaicSimulatorService(object):
         projection.target_cvar = ['c']
         projection.cv = 3.0
         assert self.service.validate_projection(projection) == {}
-
-    def test_excluding_projections_is_reported(self):
-        connectivity = self._connectivity()
-        subnetworks = self._two_blocks()
-        projections = self._projections(connectivity, subnetworks)
-        by_pair = self._by_pair(projections, subnetworks)
-
-        # nothing is added yet, so nothing is coupled, which the step says once rather than per Projection
-        assert self.service.projection_warnings(subnetworks, projections) == []
-
-        for projection in projections:
-            projection.included = True
-        assert self.service.projection_warnings(subnetworks, projections) == []
-
-        by_pair[('Subnetwork B', 'Subnetwork B')].included = False
-        by_pair[('Subnetwork A', 'Subnetwork B')].included = False
-        warnings = self.service.projection_warnings(subnetworks, projections)
-
-        assert len(warnings) == 2
-        assert 'Subnetwork B are not coupled to one another' in warnings[0]
-        assert 'simulated independently' in warnings[1]
-        # the pair the Connectivity holds nothing for has no Projection at all, excluded or not
-        assert self.service.pairs_without_projection(subnetworks, projections) == \
-               [{'source': 'Subnetwork B', 'target': 'Subnetwork A'}]
 
     def test_the_projections_are_described_by_name_the_ones_not_added_included(self):
         connectivity = self._connectivity()
