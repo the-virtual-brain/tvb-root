@@ -120,7 +120,7 @@ print("  VOIs        :", list(thalamus.model.variables_of_interest))
 # | Projection | Source cvar | Target cvar |
 # |---|---|---|
 # | Cortex → Thalamus | `y1` (index 1) | `V` (slot 0) |
-# | Thalamus → Cortex | `V` (index 0) | `y1` (slot 1) |
+# | Thalamus → Cortex | `V` (index 0) | `y1` (slot 0) |
 
 # %% Create projections
 rng = np.random.RandomState(42)
