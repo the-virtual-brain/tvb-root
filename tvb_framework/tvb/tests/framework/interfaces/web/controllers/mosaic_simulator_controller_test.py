@@ -32,11 +32,18 @@ from uuid import UUID, uuid4
 import cherrypy
 from cherrypy.lib.sessions import RamSession
 
+from tvb.adapters.datatypes.db.mosaic_network import MosaicNetworkIndex
+from tvb.adapters.datatypes.db.time_series import TimeSeriesRegionIndex
+from tvb.adapters.forms.mosaic_simulator_fragments import MosaicModelsFragment
 from tvb.basic.profile import TvbProfile
-from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel
+from tvb.core.adapters.abcadapter import ABCAdapter
+from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel, SimulatorAdapterModel
 from tvb.core.entities.model.model_burst import BurstConfiguration
+from tvb.core.entities.model.model_operation import STATUS_FINISHED
 from tvb.core.entities.storage import dao
 from tvb.core.neocom import h5
+from tvb.core.services.burst_service import BurstService
+from tvb.core.services.operation_service import OperationService
 from tvb.interfaces.web.controllers.common import KEY_PROJECT, KEY_USER
 from tvb.interfaces.web.controllers.simulator.mosaic_simulator_controller import MosaicSimulatorController, \
     MosaicSimulatorURLs
@@ -207,8 +214,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert renderer.context_title == "Subnetworks"
         assert renderer.include_previous_button
         assert renderer.previous_button_label == 'Previous'
-        # Model and Integrator configuration is a later phase, so Next has nowhere to go yet
-        assert not renderer.next_button_enabled
+        assert renderer.next_button_enabled
         # nothing was edited yet, so the board holds exactly what the step lists
         assert not renderer.is_modified
 
@@ -654,3 +660,228 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             result_dict = self.simulator_controller.index()
 
         assert result_dict['mainContent'] == 'burst/main_burst'
+
+    def test_burst_submenu_includes_mosaic_simulator(self):
+        links = [entry['link'] for entry in self.mosaic_controller.burst_submenu]
+        assert any(link.endswith('/burst/mosaic') for link in links)
+
+    def test_wizard_steps_3_to_5_and_validation(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_mosaic_simulator()
+            self.mosaic_controller.add_subnetwork()
+            self.mosaic_controller.move_regions(subnetwork_index='1', node_indices=json.dumps([0, 1]))
+            self.mosaic_controller.save_subnetworks()
+
+            cherrypy.request.method = "POST"
+            step3_rules = self.mosaic_controller.set_subnetworks(subnetworks_submitted='1')
+            assert step3_rules['renderer'].form_action_url == MosaicSimulatorURLs.SET_MODELS_URL
+            assert step3_rules['renderer'].previous_form_action_url == MosaicSimulatorURLs.SET_SUBNETWORKS_URL
+
+            bad_models = self.mosaic_controller.set_models(
+                sn_0_model_class='Generic2dOscillator',
+                sn_0_model_params='not-json',
+                sn_0_integrator_class='HeunDeterministic',
+                sn_0_integrator_dt='0.1',
+                sn_0_noise_nsig='0.0',
+                sn_1_model_class='ReducedWongWangExcInh',
+                sn_1_model_params='{}',
+                sn_1_integrator_class='HeunDeterministic',
+                sn_1_integrator_dt='0.1',
+                sn_1_noise_nsig='0.0',
+            )
+            assert bad_models['renderer'].form_action_url == MosaicSimulatorURLs.SET_MODELS_URL
+            assert bad_models['renderer'].form.sn_0_model_params.errors
+
+            step4_rules = self.mosaic_controller.set_models(
+                sn_0_model_class='Generic2dOscillator',
+                sn_0_model_params='{"a": [-2.1]}',
+                sn_0_integrator_class='HeunStochastic',
+                sn_0_integrator_dt='0.2',
+                sn_0_noise_nsig='0.005',
+                sn_1_model_class='ReducedWongWangExcInh',
+                sn_1_model_params='{}',
+                sn_1_integrator_class='HeunDeterministic',
+                sn_1_integrator_dt='0.2',
+                sn_1_noise_nsig='0.0',
+            )
+            assert step4_rules['renderer'].form_action_url == MosaicSimulatorURLs.SET_PROJECTIONS_URL
+
+            step5_rules = self.mosaic_controller.set_projections(
+                conduction_speed='4.0',
+                inter_coupling_class='Linear',
+                inter_coupling_a='0.02',
+                inter_scale='1.2',
+                sn_0_intra_coupling_class='Sigmoidal',
+                sn_0_intra_coupling_a='0.04',
+                sn_0_intra_scale='1.5',
+                sn_0_stimulus_amp='0.2',
+                sn_0_stimulus_onset='2.0',
+                sn_0_stimulus_duration='3.0',
+                sn_0_stimulus_period='20.0',
+                sn_1_intra_coupling_class='Linear',
+                sn_1_intra_coupling_a='0.0154',
+                sn_1_intra_scale='1.0',
+                sn_1_stimulus_amp='0.0',
+                sn_1_stimulus_onset='25.0',
+                sn_1_stimulus_duration='10.0',
+                sn_1_stimulus_period='100.0',
+            )
+            assert step5_rules['renderer'].form_action_url == MosaicSimulatorURLs.SET_MONITORS_URL
+            assert step5_rules['renderer'].include_launch_button
+            assert not step5_rules['renderer'].include_next_button
+
+            saved_rules = self.mosaic_controller.set_monitors(
+                monitor_kind='TemporalAverage',
+                monitor_period='1.0',
+                backend='python',
+                rng_mode='philox',
+                simulation_length='6.0',
+                simulation_name='WizardMosaicRun',
+            )
+            assert saved_rules['renderer'].form_action_url == MosaicSimulatorURLs.SET_MONITORS_URL
+            mosaic_vm = self.mosaic_controller.context.mosaic_simulator
+            assert mosaic_vm.subnetworks[0].model_params == {'a': [-2.1]}
+            assert mosaic_vm.subnetworks[0].stimulus_amp == 0.2
+            assert mosaic_vm.conduction_speed == 4.0
+            assert mosaic_vm.rng_mode == 'numpy'
+            assert mosaic_vm.simulation_name == 'WizardMosaicRun'
+
+    def test_launch_mosaic_history_and_load_burst(self):
+        def _inline_launch(op_self, operation_id, send_to_cluster=False, adapter_instance=None):
+            op = dao.get_operation_by_id(operation_id)
+            adapter = adapter_instance or ABCAdapter.build_adapter(op.algorithm)
+            op_self.initiate_prelaunch(op, adapter)
+            BurstService().persist_operation_state(dao.get_operation_by_id(operation_id), STATUS_FINISHED)
+
+        class _InlineThread:
+            def __init__(self, target=None, kwargs=None):
+                self._target = target
+                self._kwargs = kwargs or {}
+
+            def start(self):
+                self._target(**self._kwargs)
+
+        with patch('cherrypy.session', self.sess_mock, create=True), \
+                patch('tvb.interfaces.web.controllers.simulator.mosaic_simulator_controller.threading.Thread', _InlineThread), \
+                patch.object(OperationService, 'launch_operation', _inline_launch):
+            self._configured_mosaic_simulator()
+            self.mosaic_controller.add_subnetwork()
+            self.mosaic_controller.move_regions(subnetwork_index='1', node_indices=json.dumps([0, 1]))
+            self.mosaic_controller.save_subnetworks()
+            cherrypy.request.method = "POST"
+            launch_resp = json.loads(self.mosaic_controller.launch(
+                monitor_kind='TemporalAverage',
+                monitor_period='1.0',
+                backend='cpp',
+                rng_mode='philox',
+                simulation_length='8.0',
+                simulation_name='LaunchedMosaicBurst',
+            ))
+
+            assert 'id' in launch_resp
+            mosaic_burst_id = launch_resp['id']
+
+            # Create a classic simulator burst in the same project to verify filtering
+            classic_algo = self.mosaic_controller.algorithm_service.get_algorithm_by_module_and_class(
+                SimulatorController().cached_simulator_algorithm.module,
+                SimulatorController().cached_simulator_algorithm.classname,
+            )
+            classic_vm = SimulatorAdapterModel()
+            classic_vm.connectivity = UUID(self.connectivity.gid)
+            classic_op = OperationService().prepare_operation(
+                self.test_user.id, self.test_project, classic_algo, view_model=classic_vm
+            )
+            classic_burst = BurstConfiguration(self.test_project.id)
+            classic_burst.name = 'ClassicExcludedBurst'
+            classic_burst.fk_simulation = classic_op.id
+            dao.store_entity(classic_burst)
+
+            history_data = self.mosaic_controller.load_mosaic_history()
+            assert [b.id for b in history_data['burst_list']] == [mosaic_burst_id]
+            assert history_data['burst_list'][0].name == 'LaunchedMosaicBurst'
+
+            net_indexes = dao.get_generic_entity(MosaicNetworkIndex, self.connectivity.gid, 'fk_connectivity_gid')
+            ts_indexes = dao.get_generic_entity(TimeSeriesRegionIndex, self.connectivity.gid, 'fk_connectivity_gid')
+            assert len(net_indexes) == 1
+            assert len(ts_indexes) == 1
+
+            # Reset session and load the saved Mosaic burst back from DB/H5
+            self.mosaic_controller.reset_mosaic_simulator_configuration()
+            assert self.mosaic_controller.context.mosaic_simulator.simulation_name == ''
+
+            load_rules = self.mosaic_controller.load_burst(mosaic_burst_id)
+            reloaded_vm = self.mosaic_controller.context.mosaic_simulator
+            assert load_rules['renderer'].form_action_url == MosaicSimulatorURLs.SET_MONITORS_URL
+            assert reloaded_vm.simulation_name == 'LaunchedMosaicBurst'
+            assert reloaded_vm.simulation_length == 8.0
+            assert len(reloaded_vm.subnetworks) == 2
+            assert self.mosaic_controller.context.last_loaded_fragment_url == MosaicSimulatorURLs.SET_MONITORS_URL
+
+    def test_load_burst_project_isolation_launch_copy_and_fragment_xss(self):
+        from tvb.core.entities.file.simulator.view_model import MosaicSubnetworkViewModel
+
+        other_project = TestFactory.create_project(self.test_user, "MosaicCtrl_OtherProject")
+        other_burst = BurstConfiguration(other_project.id)
+        other_burst.name = "ForeignBurst"
+        other_burst.fk_simulation = 1
+        other_burst.simulator_gid = uuid4().hex
+        other_burst = dao.store_entity(other_burst)
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_mosaic_simulator()
+            self.mosaic_controller.context.mosaic_simulator.simulation_name = "LocalKeep"
+            self.mosaic_controller.context.set_mosaic_simulator(
+                self.mosaic_controller.context.mosaic_simulator
+            )
+
+            # Cross-project load_burst must be rejected without clobbering local session (and accepts cache-buster _)
+            bad_rules = self.mosaic_controller.load_burst(other_burst.id, _="1700000002")
+            assert bad_rules['renderer'].load_error
+            assert "Could not load Mosaic burst" in bad_rules['renderer'].load_error
+            assert self.mosaic_controller.context.mosaic_simulator.simulation_name == "LocalKeep"
+
+            # Consecutive launches deepcopy session ViewModel with distinct GIDs
+            launched_vms = []
+
+            class _NoopThread:
+                def __init__(self, target=None, kwargs=None):
+                    launched_vms.append(kwargs['simulator'])
+
+                def start(self):
+                    return None
+
+            with patch(
+                'tvb.interfaces.web.controllers.simulator.mosaic_simulator_controller.threading.Thread',
+                _NoopThread,
+            ):
+                cherrypy.request.method = "POST"
+                r1 = json.loads(
+                    self.mosaic_controller.launch(
+                        monitor_kind='TemporalAverage',
+                        monitor_period='1.0',
+                        simulation_length='4.0',
+                        backend='python',
+                        rng_mode='numpy',
+                    )
+                )
+                r2 = json.loads(
+                    self.mosaic_controller.launch(
+                        monitor_kind='TemporalAverage',
+                        monitor_period='1.0',
+                        simulation_length='6.0',
+                        backend='python',
+                        rng_mode='numpy',
+                    )
+                )
+                assert 'id' in r1 and 'id' in r2
+                assert len(launched_vms) == 2
+                assert launched_vms[0].gid != launched_vms[1].gid
+                assert launched_vms[0].simulation_length == 4.0
+                assert launched_vms[1].simulation_length == 6.0
+
+        # XSS payload in subnetwork name is escaped in doc tooltip
+        frag = MosaicModelsFragment(
+            subnetworks=[MosaicSubnetworkViewModel(name='X<script>alert(1)</script>', node_indices=[0, 1])]
+        )
+        assert '<script>' not in frag.sn_0_model_class.doc
+        assert '&lt;script&gt;' in frag.sn_0_model_class.doc

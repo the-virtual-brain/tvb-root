@@ -29,11 +29,18 @@ from io import BytesIO
 import flask
 import pytest
 
-from tvb.core.entities.file.simulator.view_model import SimulatorAdapterModel
+from tvb.adapters.simulator.mosaic_simulator_adapter import MosaicSimulatorAdapter
+from tvb.config.init.introspector_registry import IntrospectionRegistry
+from tvb.core.entities.file.simulator.view_model import (
+    MosaicSimulatorAdapterModel,
+    MosaicSubnetworkViewModel,
+    SimulatorAdapterModel,
+)
 from tvb.core.entities.model.model_operation import Operation
 from tvb.core.neocom import h5
+from tvb.core.services.algorithm_service import AlgorithmService
 from tvb.core.services.simulator_service import SimulatorService
-from tvb.interfaces.rest.commons.exceptions import InvalidIdentifierException
+from tvb.interfaces.rest.commons.exceptions import InvalidIdentifierException, InvalidInputException
 from tvb.interfaces.rest.commons.strings import RequestFileKey
 from tvb.interfaces.rest.server.resources.simulator.simulation_resource import FireSimulationResource
 from tvb.storage.storage_interface import StorageInterface
@@ -77,15 +84,16 @@ class TestSimulationResource(RestResourceTest):
 
         with pytest.raises(InvalidIdentifierException): self.simulation_resource.post(project_gid='')
 
-    def test_server_fire_simulation(self, mocker, connectivity_factory):
+    def test_server_fire_simulation(self, mocker):
         self._mock_user(mocker)
+        conn_idx = TestFactory.import_zip_connectivity(self.test_user, self.test_project)
         input_folder = self.storage_interface.get_project_folder(self.test_project.name)
         sim_dir = os.path.join(input_folder, 'test_sim')
         if not os.path.isdir(sim_dir):
             os.makedirs(sim_dir)
 
         simulator = SimulatorAdapterModel()
-        simulator.connectivity = connectivity_factory().gid
+        simulator.connectivity = conn_idx.gid
         h5.store_view_model(simulator, sim_dir)
 
         zip_filename = os.path.join(input_folder, RequestFileKey.SIMULATION_FILE_NAME.value)
@@ -107,3 +115,81 @@ class TestSimulationResource(RestResourceTest):
 
         assert type(operation_gid) is str
         assert status == 201
+
+    def test_server_fire_mosaic_simulation(self, mocker):
+        self._mock_user(mocker)
+        conn_idx = TestFactory.import_zip_connectivity(self.test_user, self.test_project)
+        input_folder = self.storage_interface.get_project_folder(self.test_project.name)
+        sim_dir = os.path.join(input_folder, 'test_mosaic_sim')
+        os.makedirs(sim_dir, exist_ok=True)
+
+        mosaic_vm = MosaicSimulatorAdapterModel(
+            connectivity=conn_idx.gid,
+            subnetworks=[MosaicSubnetworkViewModel(name='All', node_indices=[0, 1])],
+        )
+        h5.store_view_model(mosaic_vm, sim_dir)
+
+        zip_filename = os.path.join(input_folder, 'mosaic_' + RequestFileKey.SIMULATION_FILE_NAME.value)
+        self.storage_interface.write_zip_folder(zip_filename, sim_dir)
+
+        request_mock = mocker.patch.object(flask, 'request', spec={})
+        fp = open(zip_filename, 'rb')
+        request_mock.files = {RequestFileKey.SIMULATION_FILE_KEY.value: FileStorage(fp, os.path.basename(zip_filename))}
+
+        captured = {}
+
+        def launch_sim(self, user_id, project, algorithm, zip_folder_path, simulator_file):
+            captured['algorithm'] = algorithm
+            captured['simulator_file'] = simulator_file
+            return Operation('', '', '', {})
+
+        mocker.patch.object(SimulatorService, 'prepare_simulation_on_server', launch_sim)
+
+        operation_gid, status = self.simulation_resource.post(project_gid=self.test_project.gid)
+        fp.close()
+
+        assert type(operation_gid) is str
+        assert status == 201
+        assert captured['algorithm'].classname == MosaicSimulatorAdapter.__name__
+        assert captured['algorithm'].module == IntrospectionRegistry.MOSAIC_SIMULATOR_MODULE
+        assert captured['simulator_file'].endswith('.h5')
+
+    def test_server_fire_simulation_rejects_cross_project_connectivity_and_missing_algo(self, mocker):
+        self._mock_user(mocker)
+        other_project = TestFactory.create_project(self.test_user, 'Rest_Other_Project', users=[self.test_user.id])
+        foreign_conn = TestFactory.import_zip_connectivity(self.test_user, other_project)
+
+        input_folder = self.storage_interface.get_project_folder(self.test_project.name)
+        sim_dir = os.path.join(input_folder, 'test_foreign_sim')
+        os.makedirs(sim_dir, exist_ok=True)
+        sim_vm = SimulatorAdapterModel()
+        sim_vm.connectivity = foreign_conn.gid
+        h5.store_view_model(sim_vm, sim_dir)
+
+        zip_filename = os.path.join(input_folder, 'foreign_' + RequestFileKey.SIMULATION_FILE_NAME.value)
+        self.storage_interface.write_zip_folder(zip_filename, sim_dir)
+
+        request_mock = mocker.patch.object(flask, 'request', spec={})
+        with open(zip_filename, 'rb') as fp:
+            request_mock.files = {
+                RequestFileKey.SIMULATION_FILE_KEY.value: FileStorage(fp, os.path.basename(zip_filename))
+            }
+            with pytest.raises(InvalidInputException):
+                self.simulation_resource.post(project_gid=self.test_project.gid)
+
+        # Owned connectivity but missing registered Algorithm raises InvalidIdentifierException (404), not 500
+        own_conn = TestFactory.import_zip_connectivity(self.test_user, self.test_project)
+        own_dir = os.path.join(input_folder, 'test_own_sim')
+        os.makedirs(own_dir, exist_ok=True)
+        own_vm = SimulatorAdapterModel()
+        own_vm.connectivity = own_conn.gid
+        h5.store_view_model(own_vm, own_dir)
+        own_zip = os.path.join(input_folder, 'own_' + RequestFileKey.SIMULATION_FILE_NAME.value)
+        self.storage_interface.write_zip_folder(own_zip, own_dir)
+        mocker.patch.object(AlgorithmService, 'get_algorithm_by_module_and_class', return_value=None)
+        with open(own_zip, 'rb') as fp:
+            request_mock.files = {
+                RequestFileKey.SIMULATION_FILE_KEY.value: FileStorage(fp, os.path.basename(own_zip))
+            }
+            with pytest.raises(InvalidIdentifierException):
+                self.simulation_resource.post(project_gid=self.test_project.gid)

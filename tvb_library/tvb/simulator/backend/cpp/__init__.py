@@ -1,4 +1,29 @@
 # -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
 """C++ simulator backend for TVB.
 
 Single-engine C++17 typed-IR executor (`IrRunner`, `SweepRunner`) with runtime
@@ -7,7 +32,7 @@ generated model kernels.  Internal neural state evolves in float32 with float64
 precision islands (HRF/Balloon-Windkessel/projection accumulators, RNG/OU);
 classic `Simulator(backend='auto'|'cpp')` returns float64 outputs under
 ``classic_compat``.  The extension is built with **nanobind + scikit-build-core**
-targeting CPython >= 3.12 via the ``cp312`` stable ABI.
+targeting CPython 3.11 (``cp311``) and >= 3.12 (``cp312`` stable ABI).
 
 Notebook-facing helpers
 -----------------------
@@ -19,6 +44,7 @@ Notebook-facing helpers
 """
 
 try:
+    from . import _cpp  # noqa: F401
     from ._cpp import (  # noqa: F401
         OnlineFeatureAccum,
         active_isa,
@@ -28,15 +54,38 @@ try:
         generic_model_table,
         ir,
     )
-    from .backend import CompiledCppSim, CppBackend, SweepResult  # noqa: F401
-    from .ir_adapters import eval_model_dfun  # noqa: F401
     _HAS_EXTENSION = True
 except ImportError:
     _HAS_EXTENSION = False
-    try:
-        from tvb.simulator.backend.mosaic_common import SweepResult  # noqa: F401
-    except ImportError:
-        SweepResult = None
+
+
+def __getattr__(name: str):
+    if name in ("CompiledCppSim", "CppBackend", "SweepResult"):
+        if _HAS_EXTENSION:
+            from .backend import CompiledCppSim, CppBackend, SweepResult
+
+            globals().update(
+                CompiledCppSim=CompiledCppSim,
+                CppBackend=CppBackend,
+                SweepResult=SweepResult,
+            )
+            return globals()[name]
+        if name == "SweepResult":
+            try:
+                from tvb.simulator.backend.mosaic_common import SweepResult
+            except ImportError:
+                SweepResult = None
+            globals()["SweepResult"] = SweepResult
+            return SweepResult
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "eval_model_dfun":
+        if _HAS_EXTENSION:
+            from .ir_adapters import eval_model_dfun
+
+            globals()["eval_model_dfun"] = eval_model_dfun
+            return eval_model_dfun
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "SweepResult",

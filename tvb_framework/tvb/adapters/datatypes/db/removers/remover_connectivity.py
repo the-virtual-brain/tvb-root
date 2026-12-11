@@ -25,6 +25,7 @@
 #
 from tvb.adapters.datatypes.db.annotation import ConnectivityAnnotationsIndex
 from tvb.adapters.datatypes.db.graph import ConnectivityMeasureIndex
+from tvb.adapters.datatypes.db.mosaic_network import MosaicNetworkIndex
 from tvb.adapters.datatypes.db.patterns import StimuliRegionIndex
 from tvb.adapters.datatypes.db.region_mapping import RegionMappingIndex, RegionVolumeMappingIndex
 from tvb.adapters.datatypes.db.time_series import TimeSeriesRegionIndex
@@ -50,10 +51,13 @@ class ConnectivityRemover(ABCRemover):
             associated_rm = dao.get_generic_entity(RegionMappingIndex, self.handled_datatype.gid, key)
             associated_rvm = dao.get_generic_entity(RegionVolumeMappingIndex, self.handled_datatype.gid, key)
             associated_ts = dao.get_generic_entity(TimeSeriesRegionIndex, self.handled_datatype.gid, key)
+            associated_mosaic = dao.get_generic_entity(MosaicNetworkIndex, self.handled_datatype.gid, key)
             msg = "Connectivity cannot be removed as it is used by at least one "
 
             if len(associated_ts) > 0:
                 raise RemoveDataTypeException(msg + " TimeSeriesRegion.")
+            if len(associated_mosaic) > 0:
+                raise RemoveDataTypeException(msg + " MosaicNetwork.")
             if len(associated_rm) > 0:
                 raise RemoveDataTypeException(msg + " RegionMapping.")
             if len(associated_stim) > 0:

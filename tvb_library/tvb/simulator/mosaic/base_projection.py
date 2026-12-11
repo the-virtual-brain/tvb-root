@@ -64,11 +64,60 @@ removed once the structure is established.
 
 from __future__ import annotations
 
+import copy
 import inspect
 
 import numpy as np
 from scipy import sparse as sp
 import tvb.basic.neotraits.api as t
+from tvb.basic.neotraits.ex import TraitFinalAttributeError
+
+from .coupling import Coupling, from_classic_coupling
+
+
+def _deepcopy_mosaic_hastraits(obj, memodict=None):
+    """Memoizing ``__deepcopy__`` for Mosaic ``HasTraits`` graphs with circular refs."""
+    memo = {} if memodict is None else memodict
+    oid = id(obj)
+    if oid in memo:
+        return memo[oid]
+    cls = type(obj)
+    copied = cls()
+    memo[oid] = copied
+    for k in cls.declarative_attrs:
+        attr = getattr(obj, k)
+        if isinstance(attr, np.ndarray):
+            copied_attr = attr.copy()
+        else:
+            copied_attr = copy.deepcopy(attr, memo)
+        try:
+            setattr(copied, k, copied_attr)
+        except TraitFinalAttributeError:
+            pass
+    copied.set_title()
+    return copied
+
+
+class _CouplingAttr(t.Attr):
+    """Trait attribute coercing classic TVB couplings into Mosaic ``Coupling``."""
+
+    def _validate_set(self, instance, value):
+        if value is not None:
+            value = from_classic_coupling(value)
+        return super()._validate_set(instance, value)
+
+
+def _csr_equal(a, b) -> bool:
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    return (
+        a.shape == b.shape
+        and np.array_equal(a.indptr, b.indptr)
+        and np.array_equal(a.indices, b.indices)
+        and np.array_equal(a.data, b.data)
+    )
 
 
 class BaseProjection(t.HasTraits):
@@ -126,8 +175,8 @@ class BaseProjection(t.HasTraits):
     InterProjection : Inter-subnetwork projection (explicit mode map).
     """
 
-    source_cvar = t.NArray(dtype=np.int_)
-    target_cvar = t.NArray(dtype=np.int_)
+    source_cvar = t.NArray(dtype=np.int_, required=False, default=None)
+    target_cvar = t.NArray(dtype=np.int_, required=False, default=None)
     scale: float = t.Float(default=1.0)
     target_scales = t.NArray(
         required=False,
@@ -137,28 +186,55 @@ class BaseProjection(t.HasTraits):
         mapping, on top of the global ``scale``.  Must have the same length as
         ``target_cvar``.  When *None* the global ``scale`` alone is used.""",
     )
-    weights = t.Attr(sp.csr_matrix)
-    lengths = t.Attr(sp.csr_matrix)
+    weights = t.Attr(sp.csr_matrix, required=False, default=None)
+    lengths = t.Attr(sp.csr_matrix, required=False, default=None)
     cv = t.Float(required=False, default=None)
     dt = t.Float(required=False, default=None)
-    cfun = t.Attr(object, required=False, default=None)
+    cfun = _CouplingAttr(Coupling, required=False, default=None)
 
-    # Internal attributes derived in __init__
+    # Internal attributes derived in __init__ / configure()
     idelays = t.NArray(dtype=np.int_, required=False, default=None)
     max_delay = t.Int(required=False, default=2)  # Default minimum delay steps
 
-    # Internal attributes for history buffer management
+    # Internal attributes for history buffer and mutation tracking
     _history_buffer: np.ndarray | None = None
     _horizon: int = 0
+    _csr_initialized: bool = False
+    _raw_weights = None
+    _raw_lengths = None
+    _finalized_w = None
+    _finalized_l = None
+    _finalized_idelays = None
+    _finalized_cv = None
+    _finalized_dt = None
+
+    def __deepcopy__(self, memodict=None):
+        copied = _deepcopy_mosaic_hastraits(self, memodict)
+        memo = {} if memodict is None else memodict
+        copied._horizon = self._horizon
+        copied._csr_initialized = self._csr_initialized
+        copied._history_buffer = self._history_buffer.copy() if self._history_buffer is not None else None
+        copied._raw_weights = copy.deepcopy(self._raw_weights, memo)
+        copied._raw_lengths = copy.deepcopy(self._raw_lengths, memo)
+        copied._finalized_w = copy.deepcopy(self._finalized_w, memo)
+        copied._finalized_l = copy.deepcopy(self._finalized_l, memo)
+        copied._finalized_idelays = self._finalized_idelays.copy() if self._finalized_idelays is not None else None
+        copied._finalized_cv = self._finalized_cv
+        copied._finalized_dt = self._finalized_dt
+        for attr in ("_pending_source_cvar", "_pending_target_cvar"):
+            if hasattr(self, attr):
+                object.__setattr__(copied, attr, copy.deepcopy(getattr(self, attr), memo))
+        return copied
 
     def __init__(self, **kwargs):
         """Validate inputs, compute integer delays, and prime the sparsity structure.
 
-        Checks that ``weights`` (and ``lengths``, if given) are CSR matrices
-        with matching shapes, then applies the epsilon trick to guarantee
-        uniform row coverage, harmonises the sparsity patterns, computes
-        ``idelays`` from ``lengths / cv / dt``, and finally zeroes the
-        epsilon sentinel values in ``weights.data``.
+        Supports zero-argument construction for deserialization: when
+        ``weights`` is omitted (``None``), CSR epsilon padding and delay
+        calculation are deferred until :meth:`configure` (or
+        :meth:`configure_buffer`) is called after attributes are populated.
+        Classic :mod:`tvb.simulator.coupling` instances passed as ``cfun`` are
+        automatically converted via :func:`from_classic_coupling`.
 
         Parameters
         ----------
@@ -172,18 +248,56 @@ class BaseProjection(t.HasTraits):
         ------
         TypeError
             If ``weights`` or ``lengths`` is not a
-            ``scipy.sparse.csr_matrix``.
+            ``scipy.sparse.csr_matrix``, or if ``cfun`` is an unsupported
+            coupling object.
         ValueError
             If ``lengths.shape != weights.shape``, or if ``lengths``
             contains non-zero entries but ``cv`` or ``dt`` is not
             provided.
         """
+        if "cfun" in kwargs and kwargs["cfun"] is not None:
+            kwargs["cfun"] = from_classic_coupling(kwargs["cfun"])
         super().__init__(**kwargs)
-        # Initialize buffer attributes
+        # Initialize buffer and snapshot attributes
         self._history_buffer = None
         self._horizon = 0
+        self._csr_initialized = False
+        self._raw_weights = None
+        self._raw_lengths = None
+        self._finalized_w = None
+        self._finalized_l = None
+        self._finalized_idelays = None
+        self._finalized_cv = None
+        self._finalized_dt = None
 
-        # Validation: Ensure weights and lengths (if provided) are CSR
+        if self.source_cvar is not None:
+            self.source_cvar = np.atleast_1d(self.source_cvar)
+        if self.target_cvar is not None:
+            self.target_cvar = np.atleast_1d(self.target_cvar)
+
+        if self.weights is not None:
+            self._finalize_weights_and_delays()
+
+    def _compute_idelays(self, lengths_csr: sp.csr_matrix, has_nonzero_lengths: bool) -> np.ndarray:
+        if self.cv is not None and self.dt is not None and lengths_csr.nnz > 0:
+            if lengths_csr.data.size > 0:
+                return np.round(lengths_csr.data / self.cv / self.dt).astype(np.int_)
+            return np.zeros(self.weights.nnz, dtype=np.int_)
+        if has_nonzero_lengths:
+            raise ValueError(
+                "cv and dt must be provided if lengths are non-zero and non-empty."
+            )
+        return np.zeros(self.weights.nnz, dtype=np.int_)
+
+    def _snapshot_finalized(self):
+        self._finalized_w = self.weights.copy()
+        self._finalized_l = self.lengths.copy()
+        self._finalized_idelays = self.idelays.copy() if self.idelays is not None else None
+        self._finalized_cv = self.cv
+        self._finalized_dt = self.dt
+
+    def _finalize_weights_and_delays(self):
+        """Validate CSR weights/lengths, harmonize sparsity, and compute integer delays."""
         if not isinstance(self.weights, sp.csr_matrix):
             raise TypeError(
                 f"Weights must be provided as a scipy.sparse.csr_matrix, got {type(self.weights)}"
@@ -197,79 +311,161 @@ class BaseProjection(t.HasTraits):
                 f"Lengths shape {self.lengths.shape} must match weights shape {self.weights.shape}"
             )
 
-        # If lengths is None, default to zero-lengths matrix (no conduction delays)
         if self.lengths is None:
             self.lengths = sp.csr_matrix(self.weights.shape, dtype=np.float64)
 
-        r, c = self.weights.shape
-        eps_val = 2 * np.finfo(self.weights.dtype).eps
-        eps_data = np.full(r, eps_val, dtype=self.weights.dtype)
+        w_unchanged = self._csr_initialized and _csr_equal(self.weights, self._finalized_w)
+        l_unchanged = self._csr_initialized and _csr_equal(self.lengths, self._finalized_l)
+        cv_dt_unchanged = (
+            self._csr_initialized
+            and self.cv == self._finalized_cv
+            and self.dt == self._finalized_dt
+        )
+        idelays_unchanged = (
+            self._csr_initialized
+            and self.idelays is not None
+            and self._finalized_idelays is not None
+            and np.array_equal(self.idelays, self._finalized_idelays)
+        )
+
+        if w_unchanged and l_unchanged and cv_dt_unchanged and idelays_unchanged:
+            self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
+            self._horizon = max(1, int(self.max_delay) + 1)
+            return
+
+        if w_unchanged and l_unchanged and not cv_dt_unchanged:
+            has_nonzero_lengths = bool(np.any(self.lengths.data != 0))
+            self.idelays = self._compute_idelays(self.lengths, has_nonzero_lengths)
+            self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
+            self._horizon = max(1, int(self.max_delay) + 1)
+            self._snapshot_finalized()
+            return
+
+        # Preserve already-finalized deserialized projections (weights/lengths/idelays loaded from disk)
+        if (
+            not self._csr_initialized
+            and self.idelays is not None
+            and self.weights.nnz == self.lengths.nnz == len(self.idelays)
+            and np.array_equal(self.weights.indptr, self.lengths.indptr)
+            and np.array_equal(self.weights.indices, self.lengths.indices)
+            and (self.weights.shape[0] == 0 or np.all(np.diff(self.weights.indptr) > 0))
+        ):
+            self._raw_weights = self.weights.copy()
+            self._raw_lengths = self.lengths.copy()
+            self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
+            self._horizon = max(1, int(self.max_delay) + 1)
+            self._csr_initialized = True
+            self._snapshot_finalized()
+            return
+
+        if w_unchanged and self._raw_weights is not None:
+            w_base = self._raw_weights.copy()
+        else:
+            w_base = self.weights.copy()
+            self._raw_weights = w_base.copy()
+
+        if l_unchanged and self._raw_lengths is not None:
+            l_base = self._raw_lengths.copy()
+        else:
+            l_base = self.lengths.copy()
+            self._raw_lengths = l_base.copy()
+
+        w_base.sort_indices()
+        l_base.sort_indices()
+
+        has_nonzero_lengths = bool(np.any(l_base.data != 0))
+        r, c = w_base.shape
+        eps_val = 2 * np.finfo(w_base.dtype).eps
+        eps_data = np.full(r, eps_val, dtype=w_base.dtype)
         row_indices = np.arange(r)
         col_indices = np.zeros(r, dtype=int)
         eps_matrix = sp.csr_matrix(
             (eps_data, (row_indices, col_indices)),
             shape=(r, c),
-            dtype=self.weights.dtype,
+            dtype=w_base.dtype,
         )
-        self.weights = self.weights + eps_matrix
+        w_harm = w_base + eps_matrix
+        w_harm.sort_indices()
+
         # Apply epsilon to lengths only if lengths are not all zero, to maintain sparsity if L=0
-        if np.any(self.lengths.data != 0):
-            self.lengths = self.lengths + eps_matrix  # Add sparse matrices
-        else:  # If lengths are all zero, adding eps_matrix would make them non-zero, changing idelays.
-            # Instead, ensure it has the same nnz as weights if it was all zero.
-            if self.weights.nnz > 0 and self.lengths.nnz == 0:
-                # Create a zero-valued sparse matrix with same sparsity as weights for nnz consistency
-                self.lengths = sp.csr_matrix(
-                    (
-                        np.zeros(self.weights.nnz, dtype=self.lengths.dtype),
-                        self.weights.indices,
-                        self.weights.indptr,
-                    ),
-                    shape=self.weights.shape,
-                )
+        if has_nonzero_lengths:
+            l_harm = l_base + eps_matrix
+            l_harm.sort_indices()
+        elif w_harm.nnz > 0 and l_base.nnz == 0:
+            l_harm = sp.csr_matrix(
+                (
+                    np.zeros(w_harm.nnz, dtype=l_base.dtype),
+                    w_harm.indices.copy(),
+                    w_harm.indptr.copy(),
+                ),
+                shape=w_harm.shape,
+            )
+        else:
+            l_harm = l_base
 
-        # Harmonize sparsity patterns: reconstruct lengths to match weights' pattern
-        if self.weights.nnz != self.lengths.nnz:
-            w_coo = self.weights.tocoo()
-            lengths_full = self.lengths.toarray()
-            new_data = lengths_full[w_coo.row, w_coo.col].astype(self.lengths.dtype)
-            self.lengths = sp.csr_matrix(
+        # Harmonize sparsity patterns via exact CSR coordinates
+        same_sparsity = (
+            np.array_equal(w_harm.indptr, l_harm.indptr)
+            and np.array_equal(w_harm.indices, l_harm.indices)
+        )
+        if not same_sparsity:
+            w_coo = w_harm.tocoo()
+            lengths_full = l_harm.toarray()
+            new_data = lengths_full[w_coo.row, w_coo.col].astype(l_base.dtype)
+            l_harm = sp.csr_matrix(
                 (new_data, (w_coo.row, w_coo.col)),
-                shape=self.weights.shape,
+                shape=w_harm.shape,
             )
+            l_harm.sort_indices()
 
-        if self.weights.nnz != self.lengths.nnz:
+        if not (
+            np.array_equal(w_harm.indptr, l_harm.indptr)
+            and np.array_equal(w_harm.indices, l_harm.indices)
+        ):
             raise ValueError(
-                f"Mismatch nnz: weights {self.weights.nnz}, lengths {self.lengths.nnz}"
+                f"Mismatch CSR sparsity: weights nnz={w_harm.nnz}, lengths nnz={l_harm.nnz}"
             )
 
-        # Modify idelays calculation to match original TVB simulator (round, no +2)
-        if self.cv is not None and self.dt is not None and self.lengths.nnz > 0:
-            # Ensure lengths.data is not empty before division
-            if self.lengths.data.size > 0:
-                self.idelays = np.round(self.lengths.data / self.cv / self.dt).astype(
-                    np.int_
-                )
-            else:  # This case implies lengths.nnz > 0 but lengths.data is empty, which is inconsistent for CSR.
-                # However, to be safe, if lengths.data is empty, idelays should be empty or zero.
-                # Given lengths.nnz > 0, this path should ideally not be taken if CSR is valid.
-                # If lengths.nnz > 0 but lengths.data is empty, it implies an issue with lengths matrix construction.
-                # For robustness, treat as zero delays if data is unexpectedly empty despite nnz > 0.
-                self.idelays = np.zeros(self.weights.nnz, dtype=np.int_)
-        elif self.lengths.nnz > 0:  # lengths provided but cv or dt missing
+        # Replace 2*eps placeholder values in weights with structural zeros
+        w_harm.data[w_harm.data == eps_val] = 0
+
+        self.weights = w_harm
+        self.lengths = l_harm
+        self.idelays = self._compute_idelays(self.lengths, has_nonzero_lengths)
+        self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
+        self._horizon = max(1, int(self.max_delay) + 1)
+        self._csr_initialized = True
+        self._snapshot_finalized()
+
+    def configure(self):
+        """Finalize weights, delays, and horizon, recomputing on post-init edits.
+
+        Returns
+        -------
+        BaseProjection
+            ``self``, for chained configuration calls.
+        """
+        if self.weights is None:
             raise ValueError(
-                "cv and dt must be provided if lengths are non-zero and non-empty."
+                f"{type(self).__name__}.weights must be set before configure()."
             )
-        else:  # No lengths or all lengths are zero (lengths.nnz == 0)
-            self.idelays = np.zeros(self.weights.nnz, dtype=np.int_)
-
-        # now that the sparse matrices are formed, replace the 2*eps values by zeros
-        self.weights.data[self.weights.data == eps_val] = 0
-
-        self.max_delay = np.max(self.idelays) if self.idelays.size > 0 else 0
-        # Ensure cvars are arrays
+        if self.source_cvar is None or self.target_cvar is None:
+            raise ValueError(
+                f"{type(self).__name__}.source_cvar and target_cvar must be set before configure()."
+            )
         self.source_cvar = np.atleast_1d(self.source_cvar)
         self.target_cvar = np.atleast_1d(self.target_cvar)
+
+        self._finalize_weights_and_delays()
+
+        if self.target_scales is not None and len(self.target_scales) != len(self.target_cvar):
+            raise ValueError(
+                f"target_scales length ({len(self.target_scales)}) must equal "
+                f"target_cvar length ({len(self.target_cvar)})."
+            )
+
+        self._horizon = max(1, int(self.max_delay) + 1)
+        return self
 
     def reset(self, cv=None, dt=None):
         """Update conduction velocity and/or dt and recompute integer delays.
@@ -323,6 +519,7 @@ class BaseProjection(t.HasTraits):
             else:
                 old_buf.fill(0.0)
         self._horizon = new_horizon
+        self._snapshot_finalized()
         return self
 
     def configure_buffer(self, n_vars_src: int, n_nodes_src: int, n_modes_src: int):
@@ -344,8 +541,17 @@ class BaseProjection(t.HasTraits):
             Number of modes in the source model
             (``model.number_of_modes``).
         """
+        if self.weights is not None and (not self._csr_initialized or self.idelays is None):
+            self._finalize_weights_and_delays()
+        if self.source_cvar is not None:
+            self.source_cvar = np.atleast_1d(self.source_cvar)
+        if self.target_cvar is not None:
+            self.target_cvar = np.atleast_1d(self.target_cvar)
+
         # Validate target_scales length when provided
         if self.target_scales is not None:
+            if self.target_cvar is None:
+                raise ValueError("target_scales requires target_cvar to be set.")
             if len(self.target_scales) != len(self.target_cvar):
                 raise ValueError(
                     f"target_scales length ({len(self.target_scales)}) must equal "
@@ -353,11 +559,7 @@ class BaseProjection(t.HasTraits):
                 )
 
         # Horizon = max_delay + 1, matching classic TVB n_time
-        self._horizon = self.max_delay + 1
-        if (
-            self._horizon == 0
-        ):  # Should not happen if max_delay is at least 0, but defensive
-            self._horizon = 1
+        self._horizon = max(1, int(self.max_delay) + 1)
 
         buffer_shape = (n_vars_src, n_nodes_src, n_modes_src, self._horizon)
         self._history_buffer = np.zeros(buffer_shape, "f")

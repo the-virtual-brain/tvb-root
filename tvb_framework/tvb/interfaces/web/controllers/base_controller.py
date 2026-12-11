@@ -44,6 +44,7 @@ from tvb.core.services.project_service import ProjectService
 from tvb.core.services.user_service import UserService
 from tvb.interfaces.web.controllers import common
 from tvb.interfaces.web.controllers.decorators import using_template
+from tvb.interfaces.web.entities.context_inference import InferenceContext
 from tvb.interfaces.web.entities.context_mosaic_simulator import MosaicSimulatorContext
 from tvb.interfaces.web.entities.context_simulator import SimulatorContext
 from tvb.interfaces.web.structure import WebStructure
@@ -104,8 +105,10 @@ class BaseController(object):
 
         self.burst_submenu = [dict(link=self.build_path('/burst'), subsection=WebStructure.SUB_SECTION_BURST,
                                    title='Simulation Cockpit', description='Manage simulations'),
-                              # dict(link=self.build_path('/burst/mosaic'), subsection='mosaic',
-                              #      title='Mosaic Simulator', description='Configure mosaic simulations'),
+                              dict(link=self.build_path('/burst/mosaic'), subsection='mosaic',
+                                   title='Mosaic Simulator', description='Configure mosaic simulations'),
+                              dict(link=self.build_path('/burst/inference'), subsection=WebStructure.SUB_SECTION_INFERENCE,
+                                   title='Bayesian Inference', description='SBI & CDE posterior inference cockpit'),
                               dict(link=self.build_path('/burst/dynamic'), subsection='dynamic',
                                    title='Phase plane', description='Configure model dynamics')]
 
@@ -148,6 +151,7 @@ class BaseController(object):
             # Clean Burst selection from session in case of a different project.
             SimulatorContext().clean_project_data_from_session()
             MosaicSimulatorContext.clean_project_data_from_session()
+            InferenceContext.clean_project_data_from_session()
             # Store in DB new project selection
             user = common.get_from_session(common.KEY_USER)
             if user is not None:

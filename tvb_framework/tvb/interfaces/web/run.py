@@ -58,6 +58,7 @@ from tvb.interfaces.web.controllers.common import KEY_PROJECT
 from tvb.interfaces.web.controllers.flow_controller import FlowController
 from tvb.interfaces.web.controllers.help.help_controller import HelpController
 from tvb.interfaces.web.controllers.hpc_controller import HPCController
+from tvb.interfaces.web.controllers.inference.inference_controller import InferenceController
 from tvb.interfaces.web.controllers.kube_controller import KubeController
 from tvb.interfaces.web.controllers.project.figure_controller import FigureController
 from tvb.interfaces.web.controllers.project.project_controller import ProjectController
@@ -144,6 +145,7 @@ def init_cherrypy(arguments=None):
     cherrypy.tree.mount(HelpController(), BaseController.build_path("/help/"), config=CONFIGUER)
     cherrypy.tree.mount(SimulatorController(), BaseController.build_path("/burst/"), config=CONFIGUER)
     cherrypy.tree.mount(MosaicSimulatorController(), BaseController.build_path("/burst/mosaic/"), config=CONFIGUER)
+    cherrypy.tree.mount(InferenceController(), BaseController.build_path("/burst/inference/"), config=CONFIGUER)
     cherrypy.tree.mount(ParameterExplorationController(), BaseController.build_path("/burst/explore/"),
                         config=CONFIGUER)
     cherrypy.tree.mount(DynamicModelController(), BaseController.build_path("/burst/dynamic/"), config=CONFIGUER)

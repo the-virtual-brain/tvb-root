@@ -37,7 +37,12 @@ from tvb.core.neocom._registry import Registry
 from tvb.core.neotraits.h5 import H5File
 from tvb.core.neotraits.view_model import ViewModel
 
-REGISTRY = Registry()
+def _lazy_populate_registry():
+    from tvb.config.init.datatypes_registry import populate_datatypes_registry
+    populate_datatypes_registry()
+
+
+REGISTRY = Registry(populate_fn=_lazy_populate_registry)
 
 
 def path_for_stored_index(dt_index_instance):
@@ -160,6 +165,10 @@ def store(datatype, destination, recursive=False):
     """
     Stores the given datatype in a tvb h5 file at the given path
     """
+    from tvb.basic import readers
+
+    if not readers.H5PY_SUPPORT:
+        raise ImportError("h5py is required to store HDF5 files.")
     if recursive:
         loader = DirLoader(os.path.dirname(destination), REGISTRY, recursive)
         loader.store(datatype, os.path.basename(destination))
@@ -274,12 +283,12 @@ def gather_all_references_by_index(h5_file, ref_files):
         if not gid:
             continue
         index = load_entity_by_gid(gid)
-        h5_file = h5_file_for_index(index)
-
-        if h5_file.path not in ref_files:
-            ref_files.append(h5_file.path)
-
-        gather_all_references_by_index(h5_file, ref_files)
+        if index is None:
+            continue
+        with h5_file_for_index(index) as ref_h5_file:
+            if ref_h5_file.path not in ref_files:
+                ref_files.append(ref_h5_file.path)
+            gather_all_references_by_index(ref_h5_file, ref_files)
 
 
 def gather_references_of_view_model(gid, base_dir, only_view_models=False):
@@ -295,9 +304,11 @@ def gather_references_of_view_model(gid, base_dir, only_view_models=False):
             if not gid:
                 continue
             index = load_entity_by_gid(gid)
-            h5_file = h5_file_for_index(index)
-            uuid_files.append(h5_file.path)
-            gather_all_references_by_index(h5_file, uuid_files)
+            if index is None:
+                continue
+            with h5_file_for_index(index) as ref_h5_file:
+                uuid_files.append(ref_h5_file.path)
+                gather_all_references_by_index(ref_h5_file, uuid_files)
         ref_files.extend(uuid_files)
 
     vm_refs = []

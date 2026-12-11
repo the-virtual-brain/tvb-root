@@ -24,20 +24,46 @@
 #
 #
 
+import copy
+from datetime import datetime
 import json
+import threading
+import uuid
 import cherrypy
+
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
-from tvb.adapters.forms.mosaic_simulator_fragments import MosaicConnectivityFragment, MosaicSubnetworksFragment
+from tvb.adapters.forms.mosaic_simulator_fragments import (
+    MosaicConnectivityFragment,
+    MosaicModelsFragment,
+    MosaicMonitorsFragment,
+    MosaicProjectionsFragment,
+    MosaicSubnetworksFragment,
+)
+from tvb.adapters.simulator.mosaic_simulator_adapter import MosaicSimulatorAdapter
+from tvb.config.init.introspector_registry import IntrospectionRegistry
 from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel
+from tvb.core.entities.generic_attributes import GenericAttributes
+from tvb.core.entities.load import load_entity_in_project
+from tvb.core.entities.model.model_burst import BurstConfiguration
+from tvb.core.entities.storage import dao
+from tvb.core.neocom import h5
+from tvb.core.services.burst_service import BurstService, MAX_BURSTS_DISPLAYED
 from tvb.core.services.mosaic_simulator_service import MosaicSimulatorService, MosaicSubnetworkException
 from tvb.core.services.simulator_service import SimulatorService
 from tvb.interfaces.web.controllers import common
 from tvb.interfaces.web.controllers.autologging import traced
 from tvb.interfaces.web.controllers.burst.base_controller import BurstBaseController
-from tvb.interfaces.web.controllers.decorators import expose_fragment, expose_page, expose_json, settings, \
-    context_selected
+from tvb.interfaces.web.controllers.decorators import (
+    context_selected,
+    expose_fragment,
+    expose_json,
+    expose_page,
+    parse_positional_params,
+    settings,
+)
 from tvb.interfaces.web.controllers.simulator.simulator_fragment_rendering_rules import POST_REQUEST
 from tvb.interfaces.web.entities.context_mosaic_simulator import MosaicSimulatorContext
+from tvb.storage.storage_interface import StorageInterface
 
 
 class MosaicSimulatorURLs(object):
@@ -51,9 +77,20 @@ class MosaicSimulatorURLs(object):
     REMOVE_SUBNETWORK_URL = '/burst/mosaic/remove_subnetwork'
     RENAME_SUBNETWORK_URL = '/burst/mosaic/rename_subnetwork'
     MOVE_REGIONS_URL = '/burst/mosaic/move_regions'
+    SET_MODELS_URL = '/burst/mosaic/set_models'
+    SET_PROJECTIONS_URL = '/burst/mosaic/set_projections'
+    SET_MONITORS_URL = '/burst/mosaic/set_monitors'
+    LAUNCH_URL = '/burst/mosaic/launch'
+    LOAD_BURST_URL = '/burst/mosaic/load_burst'
     SET_FRAGMENT_URL = '/burst/mosaic/set_fragment_url'
     # the wizard steps, in order: the ones a page reload may bring back on screen
-    WIZARD_STEPS = (SET_CONNECTIVITY_URL, SET_SUBNETWORKS_URL)
+    WIZARD_STEPS = (
+        SET_CONNECTIVITY_URL,
+        SET_SUBNETWORKS_URL,
+        SET_MODELS_URL,
+        SET_PROJECTIONS_URL,
+        SET_MONITORS_URL,
+    )
 
 
 class MosaicSimulatorFragmentRenderingRules(object):
@@ -61,9 +98,10 @@ class MosaicSimulatorFragmentRenderingRules(object):
 
     def __init__(self, form, form_action_url, previous_form_action_url=None, is_first_fragment=False,
                  is_subnetworks_summary_fragment=False, fragment_title=None, next_button_label='Next',
-                 previous_button_label='Previous', next_button_enabled=True, region_labels=None,
-                 subnetworks=None, context_form_url=None, context_title=None, is_modified=False,
-                 load_error=None):
+                 previous_button_label='Previous', next_button_enabled=True, include_next_button=True,
+                 include_launch_button=False, launch_url=MosaicSimulatorURLs.LAUNCH_URL,
+                 region_labels=None, subnetworks=None, context_form_url=None, context_title=None,
+                 is_modified=False, load_error=None):
         self.form = form
         self.form_action_url = form_action_url
         self.previous_form_action_url = previous_form_action_url
@@ -74,6 +112,9 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.next_button_label = next_button_label
         self.previous_button_label = previous_button_label
         self.next_button_enabled = next_button_enabled
+        self.include_next_button = include_next_button
+        self.include_launch_button = include_launch_button
+        self.launch_url = launch_url
         self.region_labels = region_labels
         self.subnetworks = subnetworks
         # The configuration this step exposes in the third column, when it has one. That column follows
@@ -132,11 +173,23 @@ class MosaicSimulatorController(BurstBaseController):
         BurstBaseController.__init__(self)
         self.context = MosaicSimulatorContext()
         self.simulator_service = SimulatorService()
+        self.burst_service = BurstService()
         self.mosaic_simulator_service = MosaicSimulatorService()
 
     @staticmethod
     def get_available_mosaic_bursts(project_id):
-        return []
+        return dao.get_mosaic_bursts_for_project(
+            project_id,
+            MosaicSimulatorAdapter.__name__,
+            algorithm_module=MosaicSimulatorAdapter.__module__,
+            page_size=MAX_BURSTS_DISPLAYED,
+        )
+
+    def _get_mosaic_algorithm(self):
+        return self.algorithm_service.get_algorithm_by_module_and_class(
+            IntrospectionRegistry.MOSAIC_SIMULATOR_MODULE,
+            IntrospectionRegistry.MOSAIC_SIMULATOR_CLASS,
+        )
 
     def _prepare_connectivity_form(self):
         self.context.set_mosaic_simulator()
@@ -178,6 +231,7 @@ class MosaicSimulatorController(BurstBaseController):
         return self.fill_default_attributes(template_specification, subsection='mosaic')
 
     @expose_json
+    @context_selected
     def set_fragment_url(self, url=None, **data):
         """
         Remember the wizard step the user stepped back to, which is not otherwise requested from the server.
@@ -188,17 +242,20 @@ class MosaicSimulatorController(BurstBaseController):
             self.logger.error("Cannot remember '{}' as the last Mosaic Simulator step.".format(url))
 
     @expose_fragment('burst/mosaic_burst_history')
-    def load_mosaic_history(self):
+    @context_selected
+    def load_mosaic_history(self, **_data):
         return {'burst_list': self.get_available_mosaic_bursts(self.context.project.id)}
 
     @expose_fragment('mosaic_simulator_fragment')
-    def reset_mosaic_simulator_configuration(self):
+    @context_selected
+    def reset_mosaic_simulator_configuration(self, **_data):
         self.context.reset_mosaic_simulator()
         self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_CONNECTIVITY_URL)
         form = self._prepare_connectivity_form()
         return self._connectivity_rendering_rules(form).to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
     def set_connectivity(self, **data):
         if cherrypy.request.method == POST_REQUEST:
             form = self.algorithm_service.prepare_adapter_form(form_instance=MosaicConnectivityFragment(),
@@ -225,11 +282,18 @@ class MosaicSimulatorController(BurstBaseController):
         return self._connectivity_rendering_rules(form).to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
     def set_subnetworks(self, **data):
         """
         The wizard step listing the saved Subnetworks, rendered in the cockpit configuration column.
-        It declares the grouping board as the configuration belonging to the third column.
+        When submitted via the Next button (carrying ``subnetworks_submitted``), advances to Step 3 (Models).
         """
+        if cherrypy.request.method == POST_REQUEST and data.get('subnetworks_submitted'):
+            try:
+                self._load_subnetworks_configuration()
+            except MosaicSubnetworkException as excep:
+                return self._back_to_connectivity(str(excep))
+            return self._models_step()
         return self._subnetworks_step()
 
     def _subnetworks_step(self):
@@ -241,7 +305,166 @@ class MosaicSimulatorController(BurstBaseController):
 
         return self._subnetworks_step_rules(region_labels, subnetworks, draft).to_dict()
 
+    @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
+    def set_models(self, **data):
+        try:
+            mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        form = MosaicModelsFragment(subnetworks=subnetworks)
+        if cherrypy.request.method == POST_REQUEST and data:
+            form.fill_from_post(data)
+            if not form.validate():
+                self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_MODELS_URL)
+                return self._models_rendering_rules(form).to_dict()
+            form.fill_trait(mosaic_simulator)
+            self.context.set_mosaic_simulator(mosaic_simulator)
+            return self._projections_step()
+
+        return self._models_step()
+
+    @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
+    def set_projections(self, **data):
+        try:
+            mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        form = MosaicProjectionsFragment(subnetworks=subnetworks)
+        if cherrypy.request.method == POST_REQUEST and data:
+            form.fill_from_post(data)
+            if not form.validate():
+                self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_PROJECTIONS_URL)
+                return self._projections_rendering_rules(form).to_dict()
+            form.fill_trait(mosaic_simulator)
+            self.context.set_mosaic_simulator(mosaic_simulator)
+            return self._monitors_step()
+
+        return self._projections_step()
+
+    @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
+    def set_monitors(self, **data):
+        try:
+            mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        form = MosaicMonitorsFragment()
+        if cherrypy.request.method == POST_REQUEST and data:
+            form.fill_from_post(data)
+            if not form.validate():
+                self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_MONITORS_URL)
+                return self._monitors_rendering_rules(form).to_dict()
+            form.fill_trait(mosaic_simulator)
+            self.context.set_mosaic_simulator(mosaic_simulator)
+            return self._monitors_rendering_rules(form).to_dict()
+
+        return self._monitors_step()
+
+    @expose_json
+    @context_selected
+    def launch(self, **data):
+        try:
+            mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return {'error': str(excep)}
+
+        if data:
+            form = MosaicMonitorsFragment()
+            form.fill_from_post(data)
+            if not form.validate():
+                errors = []
+                for field in form.ordered_fields:
+                    errors.extend(field.errors)
+                return {'error': '; '.join(str(err) for err in errors) or 'Invalid Mosaic simulation monitor settings.'}
+            form.fill_trait(mosaic_simulator)
+            self.context.set_mosaic_simulator(mosaic_simulator)
+
+        if load_entity_in_project(
+            getattr(mosaic_simulator, 'connectivity', None),
+            self.context.project.id,
+            expected_cls=ConnectivityIndex,
+        ) is None:
+            return {'error': 'Selected Connectivity is not available in the current project.'}
+
+        launch_simulator = copy.deepcopy(mosaic_simulator)
+        launch_simulator.gid = uuid.uuid4()
+        launch_simulator.generic_attributes = GenericAttributes()
+        if launch_simulator.backend == 'python' and launch_simulator.rng_mode == 'philox':
+            launch_simulator.rng_mode = 'numpy'
+
+        if not self.simulator_service.operation_service.fits_max_operation_size(
+                MosaicSimulatorAdapter(), launch_simulator, self.context.project.id):
+            return {'error': 'Simulation exceeds maximum operation storage quota.'}
+
+        burst_config = BurstConfiguration(self.context.project.id)
+        burst_name = (launch_simulator.simulation_name or '').strip()
+        burst_config.name = burst_name or 'Mosaic simulation'
+        burst_config.start_time = datetime.now()
+        burst_config.status = BurstConfiguration.BURST_RUNNING
+        session_burst_config = self.burst_service.store_burst(burst_config)
+
+        simulator_algo = self._get_mosaic_algorithm()
+        if simulator_algo is None:
+            self.burst_service.mark_burst_finished(
+                session_burst_config,
+                burst_status=BurstConfiguration.BURST_ERROR,
+                error_message='MosaicSimulatorAdapter algorithm is not registered.',
+            )
+            return {'error': 'MosaicSimulatorAdapter algorithm is not registered.'}
+
+        thread = threading.Thread(
+            target=self.simulator_service.async_launch_and_prepare_simulation,
+            kwargs={
+                'burst_config': session_burst_config,
+                'user': self.context.logged_user,
+                'project': self.context.project,
+                'simulator_algo': simulator_algo,
+                'simulator': launch_simulator,
+            },
+        )
+        thread.start()
+        return {'id': session_burst_config.id}
+
+    @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
+    @parse_positional_params
+    def load_burst(self, burst_id: int, **_data):
+        burst_config = self.burst_service.load_burst_configuration(burst_id)
+        if (
+            burst_config is None
+            or int(burst_config.fk_project) != int(self.context.project.id)
+            or burst_config.fk_simulation is None
+            or not burst_config.simulator_gid
+        ):
+            return self._back_to_connectivity("Could not load Mosaic burst {}.".format(burst_id))
+
+        storage_path = StorageInterface().get_project_folder(
+            self.context.project.name, str(burst_config.fk_simulation)
+        )
+        loaded_model = h5.load_view_model(burst_config.simulator_gid, storage_path)
+        if not isinstance(loaded_model, MosaicSimulatorAdapterModel):
+            return self._back_to_connectivity("Selected burst is not a Mosaic simulation.")
+        if load_entity_in_project(
+            getattr(loaded_model, 'connectivity', None),
+            self.context.project.id,
+            expected_cls=ConnectivityIndex,
+        ) is None:
+            return self._back_to_connectivity(
+                "Connectivity referenced by Mosaic burst {} is unavailable in this project.".format(burst_id)
+            )
+
+        self.context.set_mosaic_simulator(loaded_model)
+        self.context.set_subnetworks_draft(self.mosaic_simulator_service.copy_subnetworks(loaded_model.subnetworks))
+        self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_MONITORS_URL)
+        return self._monitors_step()
+
     @expose_fragment('burst/mosaic_subnetworks')
+    @context_selected
     def configure_subnetworks(self, **data):
         """
         The board on which the Connectivity regions are grouped into Subnetworks, shown in the third
@@ -260,6 +483,7 @@ class MosaicSimulatorController(BurstBaseController):
             is_modified=self._is_modified(subnetworks, draft)).to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
+    @context_selected
     def save_subnetworks(self, **data):
         """
         Store the grouping currently on the board onto the Mosaic Simulator configuration and answer with
@@ -286,11 +510,13 @@ class MosaicSimulatorController(BurstBaseController):
     # ---------------------------------------------------------------- Subnetwork editing
 
     @expose_json
+    @context_selected
     def add_subnetwork(self, **data):
         return self._change_subnetworks(self.mosaic_simulator_service.add_subnetwork,
                                         "New Subnetwork created.")
 
     @expose_json
+    @context_selected
     def remove_subnetwork(self, subnetwork_index=None, **data):
         index = self._parse_index(subnetwork_index)
         return self._change_subnetworks(
@@ -298,6 +524,7 @@ class MosaicSimulatorController(BurstBaseController):
             "Subnetwork removed.")
 
     @expose_json
+    @context_selected
     def rename_subnetwork(self, subnetwork_index=None, name=None, **data):
         index = self._parse_index(subnetwork_index)
         return self._change_subnetworks(
@@ -305,6 +532,7 @@ class MosaicSimulatorController(BurstBaseController):
             "Subnetwork renamed.")
 
     @expose_json
+    @context_selected
     def move_regions(self, subnetwork_index=None, node_indices=None, **data):
         index = self._parse_index(subnetwork_index)
         try:
@@ -327,13 +555,83 @@ class MosaicSimulatorController(BurstBaseController):
             fragment_title="Subnetworks", region_labels=region_labels, subnetworks=subnetworks,
             context_form_url=MosaicSimulatorURLs.CONFIGURE_SUBNETWORKS_URL, context_title="Subnetworks",
             is_modified=self._is_modified(subnetworks, draft),
-            # Model and Integrator configuration is the next wizard step, it does not exist yet
-            next_button_enabled=False)
+            next_button_enabled=True)
+
+    @staticmethod
+    def _models_rendering_rules(form):
+        return MosaicSimulatorFragmentRenderingRules(
+            form,
+            MosaicSimulatorURLs.SET_MODELS_URL,
+            MosaicSimulatorURLs.SET_SUBNETWORKS_URL,
+            fragment_title="Models & Integrators",
+        )
+
+    def _models_step(self):
+        self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_MODELS_URL)
+        try:
+            mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        form = MosaicModelsFragment(subnetworks=subnetworks)
+        form.fill_from_trait(mosaic_simulator)
+        return self._models_rendering_rules(form).to_dict()
+
+    @staticmethod
+    def _projections_rendering_rules(form):
+        return MosaicSimulatorFragmentRenderingRules(
+            form,
+            MosaicSimulatorURLs.SET_PROJECTIONS_URL,
+            MosaicSimulatorURLs.SET_MODELS_URL,
+            fragment_title="Couplings & Stimuli",
+        )
+
+    def _projections_step(self):
+        self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_PROJECTIONS_URL)
+        try:
+            mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        form = MosaicProjectionsFragment(subnetworks=subnetworks)
+        form.fill_from_trait(mosaic_simulator)
+        return self._projections_rendering_rules(form).to_dict()
+
+    @staticmethod
+    def _monitors_rendering_rules(form):
+        return MosaicSimulatorFragmentRenderingRules(
+            form,
+            MosaicSimulatorURLs.SET_MONITORS_URL,
+            MosaicSimulatorURLs.SET_PROJECTIONS_URL,
+            fragment_title="Monitors & Execution",
+            next_button_enabled=False,
+            include_next_button=False,
+            include_launch_button=True,
+            launch_url=MosaicSimulatorURLs.LAUNCH_URL,
+        )
+
+    def _monitors_step(self):
+        self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_MONITORS_URL)
+        try:
+            mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        form = MosaicMonitorsFragment()
+        form.fill_from_trait(mosaic_simulator)
+        return self._monitors_rendering_rules(form).to_dict()
 
     def _back_to_connectivity(self, message):
         common.set_error_message(message)
         self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_CONNECTIVITY_URL)
-        return self._connectivity_rendering_rules(self._prepare_connectivity_form()).to_dict()
+        form = self._prepare_connectivity_form()
+        return MosaicSimulatorFragmentRenderingRules(
+            form,
+            MosaicSimulatorURLs.SET_CONNECTIVITY_URL,
+            is_first_fragment=True,
+            fragment_title="Connectivity",
+            load_error=message,
+        ).to_dict()
 
     def _is_modified(self, subnetworks, draft):
         """

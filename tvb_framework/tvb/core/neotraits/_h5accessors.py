@@ -25,15 +25,22 @@
 #
 
 import abc
+import inspect
 import json
 import typing
 import uuid
+import h5py
 import numpy
 import scipy.sparse
 
 from tvb.basic.neotraits.api import HasTraits, Attr, NArray, Range, TVBEnum
 from tvb.datatypes import equations
-from tvb.storage.h5.file.exceptions import MissingDataSetException
+from tvb.storage.h5.file.exceptions import FileStructureException, MissingDataSetException
+
+_SPARSE_TYPES = tuple(
+    cls for cls in (getattr(scipy.sparse, "spmatrix", None), getattr(scipy.sparse, "sparray", None))
+    if cls is not None
+)
 
 
 class Accessor(object, metaclass=abc.ABCMeta):
@@ -222,18 +229,47 @@ class DataSet(Accessor):
         if data is None:
             return
 
-        self.owner.storage_manager.store_data(data, self.field_name)
+        store_data = data
+        if getattr(data, 'dtype', None) is not None and data.dtype.kind == 'U':
+            store_data = numpy.asarray(data, dtype=h5py.string_dtype(encoding='utf-8'))
+
+        self.owner.storage_manager.store_data(store_data, self.field_name)
         # cache some array information
         self.owner.storage_manager.set_metadata(
-            DataSetMetaData.from_array(data).to_dict(),
+            DataSetMetaData.from_array(store_data).to_dict(),
             self.field_name
         )
+
+    def _decode_unicode_if_needed(self, data):
+        if data is None:
+            return None
+        attr_dtype = getattr(self.trait_attribute, 'dtype', None)
+        if attr_dtype is None:
+            return data
+        try:
+            target_dtype = numpy.dtype(attr_dtype)
+        except TypeError:
+            return data
+        if target_dtype.kind != 'U':
+            return data
+        if data.dtype.kind in ('O', 'S'):
+            decoded = [
+                elem.decode('utf-8') if isinstance(elem, (bytes, bytearray)) else str(elem)
+                for elem in data.flat
+            ]
+            out_dtype = str if attr_dtype is str else target_dtype
+            return numpy.asarray(decoded, dtype=out_dtype).reshape(data.shape)
+        if data.dtype.kind != 'U':
+            return data.astype(str if attr_dtype is str else target_dtype)
+        return data
 
     def load(self):
         # type: () -> numpy.ndarray
         if not self.trait_attribute.required:
-            return self.owner.storage_manager.get_data(self.field_name, ignore_errors=True)
-        return self.owner.storage_manager.get_data(self.field_name)
+            data = self.owner.storage_manager.get_data(self.field_name, ignore_errors=True)
+        else:
+            data = self.owner.storage_manager.get_data(self.field_name)
+        return self._decode_unicode_if_needed(data)
 
     def __getitem__(self, data_slice):
         # type: (typing.Tuple[slice, ...]) -> numpy.ndarray
@@ -337,14 +373,20 @@ class SparseMatrixMetaData(DataSetMetaData):
         if not shapestr or shapestr[0] != '(' or shapestr[-1] != ')':
             raise ValueError('can not parse shape "{}"'.format(shapestr))
         frags = shapestr[1:-1].split(',')
-        return tuple(int(e) for e in frags)
+        return tuple(int(e) for e in frags if e.strip())
 
     @classmethod
     def from_array(cls, mtx):
+        if mtx.data.size == 0:
+            minimum, maximum, mean = 0.0, 0.0, 0.0
+        else:
+            minimum = mtx.data.min()
+            maximum = mtx.data.max()
+            mean = mtx.data.mean()
         return cls(
-            minimum=mtx.data.min(),
-            maximum=mtx.data.max(),
-            mean=mtx.data.mean(),
+            minimum=minimum,
+            maximum=maximum,
+            mean=mean,
             format=mtx.format,
             dtype=mtx.dtype,
             shape=mtx.shape,
@@ -374,21 +416,27 @@ class SparseMatrixMetaData(DataSetMetaData):
 
 class SparseMatrix(Accessor):
     """
-    Stores and loads a scipy.sparse csc or csr matrix in h5.
+    Stores and loads a scipy.sparse csc or csr matrix/array in h5.
     """
     constructors = {'csr': scipy.sparse.csr_matrix, 'csc': scipy.sparse.csc_matrix}
+    array_constructors = (
+        {'csr': scipy.sparse.csr_array, 'csc': scipy.sparse.csc_array}
+        if getattr(scipy.sparse, 'sparray', None) is not None else {}
+    )
 
     def store(self, mtx):
-        # type: (scipy.sparse.spmatrix) -> None
+        # type: (typing.Any) -> None
         # noinspection PyProtectedMember
         mtx = self.trait_attribute._validate_set(None, mtx)
         if mtx is None:
             return
+        if not isinstance(mtx, _SPARSE_TYPES):
+            raise TypeError("expected scipy.sparse matrix or array, got {}".format(type(mtx)))
         if mtx.format not in self.constructors:
             raise ValueError('sparse format {} not supported'.format(mtx.format))
 
-        if not isinstance(mtx, scipy.sparse.spmatrix):
-            raise TypeError("expected scipy.sparse.spmatrix, got {}".format(type(mtx)))
+        if not isinstance(mtx, scipy.sparse.spmatrix) and getattr(mtx, 'ndim', 2) == 2:
+            mtx = self.constructors[mtx.format](mtx)
 
         self.owner.storage_manager.store_data(
             mtx.data,
@@ -418,7 +466,12 @@ class SparseMatrix(Accessor):
         meta = self.get_metadata()
         if meta.format not in self.constructors:
             raise ValueError('sparse format {} not supported'.format(meta.format))
-        constructor = self.constructors[meta.format]
+        sparray_cls = getattr(scipy.sparse, 'sparray', None)
+        field_type = getattr(self.trait_attribute, 'field_type', None)
+        if sparray_cls is not None and inspect.isclass(field_type) and issubclass(field_type, sparray_cls):
+            constructor = self.array_constructors[meta.format]
+        else:
+            constructor = self.constructors[meta.format]
         data = self.owner.storage_manager.get_data(
             'data',
             where=self.field_name,
@@ -461,6 +514,101 @@ class Json(Scalar):
         return json.loads(val)
 
 
+H5_ATTR_MAX_BYTES = 48000
+
+
+class JsonSanitizingEncoder(json.JSONEncoder):
+    """JSON encoder normalizing NumPy scalars/arrays and UUIDs cleanly."""
+
+    def default(self, obj):
+        if isinstance(obj, uuid.UUID):
+            return str(obj)
+        if isinstance(obj, numpy.bool_):
+            return bool(obj)
+        if isinstance(obj, numpy.integer):
+            return int(obj)
+        if isinstance(obj, numpy.floating):
+            return float(obj)
+        if isinstance(obj, numpy.ndarray):
+            return obj.tolist()
+        return super().default(obj)
+
+
+class OverflowSafeJson(Json):
+    """
+    ``Json`` accessor storing serialized UTF-8 payloads > 48 KB into an
+    auxiliary ``_attr_json_<field>`` uint8 dataset instead of exceeding the
+    HDF5 64 KB attribute limit, cleanly replacing prior inline or overflow data.
+    """
+
+    def __init__(self, trait_attribute, h5file, name=None, json_encoder=None, json_decoder=None):
+        super(OverflowSafeJson, self).__init__(
+            trait_attribute,
+            h5file,
+            name=name,
+            json_encoder=json_encoder or JsonSanitizingEncoder,
+            json_decoder=json_decoder,
+        )
+
+    @property
+    def _overflow_dataset_name(self):
+        return "_attr_json_{}".format(self.field_name)
+
+    def _remove_overflow_dataset(self):
+        if (
+            self.owner.storage_manager.get_data(
+                self._overflow_dataset_name,
+                ignore_errors=True,
+            )
+            is not None
+        ):
+            self.owner.storage_manager.remove_data(self._overflow_dataset_name)
+
+    def store(self, val):
+        if isinstance(val, tuple):
+            val = list(val)
+        encoded = json.dumps(val, cls=self.json_encoder)
+        raw_bytes = encoded.encode("utf-8")
+        if len(raw_bytes) <= H5_ATTR_MAX_BYTES:
+            self._remove_overflow_dataset()
+            self.owner.storage_manager.set_metadata({self.field_name: encoded})
+        else:
+            self._remove_overflow_dataset()
+            self.owner.storage_manager.store_data(
+                numpy.frombuffer(raw_bytes, dtype=numpy.uint8),
+                self._overflow_dataset_name,
+            )
+            self.owner.storage_manager.remove_metadata(self.field_name, check_existence=True)
+        self.owner.metadata_cache = None
+
+    def load(self):
+        raw_arr = self.owner.storage_manager.get_data(
+            self._overflow_dataset_name,
+            ignore_errors=True,
+        )
+        if raw_arr is not None:
+            decoded = numpy.asarray(raw_arr, dtype=numpy.uint8).tobytes().decode("utf-8")
+            if self.json_decoder:
+                return self.json_decoder().decode(decoded)
+            return json.loads(decoded)
+
+        if self.owner.metadata_cache is None:
+            self.owner.metadata_cache = self.owner.storage_manager.get_metadata()
+        if self.field_name in self.owner.metadata_cache:
+            val = self.owner.metadata_cache[self.field_name]
+            if val is None or val == "":
+                raise MissingDataSetException(self.field_name)
+            if self.json_decoder:
+                return self.json_decoder().decode(val)
+            return json.loads(val)
+        raise MissingDataSetException(self.field_name)
+
+
+_H5_ATTR_MAX_BYTES = H5_ATTR_MAX_BYTES
+_JsonSanitizingEncoder = JsonSanitizingEncoder
+_OverflowSafeJson = OverflowSafeJson
+
+
 class JsonRange(Scalar):
     """
     Stores and loads a Range in the form of a json in h5.
@@ -489,11 +637,11 @@ class JsonFinal(Json):
     A python json like data structure accessor meant to be used with Final(dict)
     """
 
-    class StateVariablesEncoder(json.JSONEncoder):
+    class StateVariablesEncoder(JsonSanitizingEncoder):
         def default(self, o):
             if isinstance(o, numpy.ndarray):
-                o = o.tolist()
-            return o
+                return o.tolist()
+            return super(JsonFinal.StateVariablesEncoder, self).default(o)
 
     class StateVariablesDecoder(json.JSONDecoder):
         def __init__(self):

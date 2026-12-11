@@ -1,0 +1,341 @@
+<div class="sbi-stepper" id="sbi-wizard-stepper">
+    {% for s_idx in [1, 2, 3, 4] %}
+        <button type="button"
+                class="sbi-step-tab {{ 'is-active' if current_step == s_idx else '' }}"
+                data-step-index="{{ s_idx }}"
+                onclick="TVB_INFERENCE.selectStep({{ s_idx }})">
+            {{ s_idx }}.
+            {% if s_idx == 1 %}Prior &amp; Bank{% elif s_idx == 2 %}Train CDE{% elif s_idx == 3 %}Calibrate{% else %}Infer &amp; Reuse{% endif %}
+        </button>
+    {% endfor %}
+</div>
+
+<div class="sbi-wizard-body">
+    <div class="sbi-step-header">
+        <h5>{{ step_title }}</h5>
+    </div>
+
+    {% if step_errors %}
+        <div class="sbi-inline-alert">
+            {% for err in step_errors %}
+                <div>{{ err }}</div>
+            {% endfor %}
+        </div>
+    {% endif %}
+
+    <form id="sbi-step-form" data-step-index="{{ current_step }}" onsubmit="return false;">
+        {% if current_step == 1 %}
+            <div class="sbi-form-grid">
+                <div class="sbi-field">
+                    <label for="sbi_s1_mosaic_network">Mosaic Network (optional)</label>
+                    <select id="sbi_s1_mosaic_network" name="mosaic_network">
+                        <option value="">-- Fallback to Connectivity --</option>
+                        {% for item in inputs.mosaic_networks %}
+                            <option value="{{ item.gid }}" {{ 'selected' if step_config.mosaic_network == item.gid else '' }}>
+                                {{ item.label }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_connectivity">Connectivity</label>
+                    <select id="sbi_s1_connectivity" name="connectivity">
+                        <option value="">-- Select Connectivity --</option>
+                        {% for item in inputs.connectivities %}
+                            <option value="{{ item.gid }}" {{ 'selected' if step_config.connectivity == item.gid else '' }}>
+                                {{ item.label }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field is-full">
+                    <label for="sbi_s1_priors_json">Priors JSON</label>
+                    <textarea id="sbi_s1_priors_json" name="priors_json">{{ step_config.priors_json }}</textarea>
+                </div>
+                <div class="sbi-field is-full">
+                    <label for="sbi_s1_features_json">Summary Features JSON</label>
+                    <input id="sbi_s1_features_json" type="text" name="features_json" value="{{ step_config.features_json }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_n_sims">Simulations (n_sims)</label>
+                    <input id="sbi_s1_n_sims" type="number" min="1" name="n_sims" value="{{ step_config.n_sims }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_sim_len">Simulation Length (ms)</label>
+                    <input id="sbi_s1_sim_len" type="number" step="any" min="0.1" name="simulation_length" value="{{ step_config.simulation_length }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_mon_period">Monitor Period (ms)</label>
+                    <input id="sbi_s1_mon_period" type="number" step="any" min="0.01" name="monitor_period" value="{{ step_config.monitor_period }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_chunk_size">Chunk Size (0 = auto)</label>
+                    <input id="sbi_s1_chunk_size" type="number" min="0" name="chunk_size" value="{{ step_config.chunk_size }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_seed">Prior Seed</label>
+                    <input id="sbi_s1_seed" type="number" name="seed" value="{{ step_config.seed }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s1_backend">Execution Backend</label>
+                    <select id="sbi_s1_backend" name="backend">
+                        {% for bk in ['auto', 'cpp', 'numpy'] %}
+                            <option value="{{ bk }}" {{ 'selected' if step_config.backend == bk else '' }}>{{ bk }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+            <div class="sbi-wizard-actions">
+                <button type="button" class="btn btn-primary"
+                        onclick="TVB_INFERENCE.launchStep(1, '/burst/inference/launch_prior_bank')">
+                    Generate Prior Bank
+                </button>
+                <button type="button" class="btn btn-next"
+                        onclick="TVB_INFERENCE.selectStep(2, true)">
+                    Next: Train CDE &rarr;
+                </button>
+            </div>
+
+        {% elif current_step == 2 %}
+            <div class="sbi-inline-info">
+                Leave <strong>Simulation Bank</strong> empty to run <em>Inline Online Mode</em> directly from Step 1's simulator and priors without saving raw sweeps.
+            </div>
+            <div class="sbi-form-grid">
+                <div class="sbi-field is-full">
+                    <label for="sbi_s2_bank">Simulation Bank (optional — empty = Inline Online Mode)</label>
+                    <select id="sbi_s2_bank" name="simulation_bank">
+                        <option value="">-- Inline Online Mode (Zero Trace Retention) --</option>
+                        {% for b in inputs.banks %}
+                            <option value="{{ b.gid }}" {{ 'selected' if step_config.simulation_bank == b.gid else '' }}>
+                                {{ b.display_name }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_est">CDE Estimator</label>
+                    <select id="sbi_s2_est" name="estimator_kind">
+                        {% for ek in ['MAF', 'NSF', 'MDN', 'AttnMAF'] %}
+                            <option value="{{ ek }}" {{ 'selected' if step_config.estimator_kind == ek else '' }}>{{ ek }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_ens">Ensemble Size</label>
+                    <input id="sbi_s2_ens" type="number" min="1" name="ensemble_size" value="{{ step_config.ensemble_size }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_hdims">Hidden Dims JSON</label>
+                    <input id="sbi_s2_hdims" type="text" name="hidden_dims_json" value="{{ step_config.hidden_dims_json }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_nblocks">Blocks / Components</label>
+                    <input id="sbi_s2_nblocks" type="number" min="1" name="n_blocks_or_components" value="{{ step_config.n_blocks_or_components }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_epochs">Epochs</label>
+                    <input id="sbi_s2_epochs" type="number" min="1" name="n_epochs" value="{{ step_config.n_epochs }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_batch">Batch Size</label>
+                    <input id="sbi_s2_batch" type="number" min="1" name="batch_size" value="{{ step_config.batch_size }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_lr">Learning Rate</label>
+                    <input id="sbi_s2_lr" type="number" step="any" min="1e-6" name="learning_rate" value="{{ step_config.learning_rate }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_patience">Early Stop Patience</label>
+                    <input id="sbi_s2_patience" type="number" min="0" name="patience" value="{{ step_config.patience }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_valfrac">Validation Fraction</label>
+                    <input id="sbi_s2_valfrac" type="number" step="0.05" min="0" max="0.5" name="validation_fraction" value="{{ step_config.validation_fraction }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_attn">Attention Type (AttnMAF)</label>
+                    <select id="sbi_s2_attn" name="attn_type" {{ '' if step_config.estimator_kind == 'AttnMAF' else 'disabled="disabled"' }}>
+                        {% for at in ['softmax', 'linear'] %}
+                            <option value="{{ at }}" {{ 'selected' if step_config.attn_type == at else '' }}>{{ at }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_ncal">Inline Calibration Cases</label>
+                    <input id="sbi_s2_ncal" type="number" min="1" name="n_calibration_sims" value="{{ step_config.n_calibration_sims }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s2_backend">Backend</label>
+                    <select id="sbi_s2_backend" name="backend">
+                        {% for bk in ['auto', 'cpp', 'numpy'] %}
+                            <option value="{{ bk }}" {{ 'selected' if step_config.backend == bk else '' }}>{{ bk }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field is-full">
+                    <div class="sbi-checkbox-row">
+                        <input id="sbi_s2_run_cal" type="checkbox" name="run_calibration" value="true"
+                               {{ 'checked' if step_config.run_calibration else '' }}/>
+                        <label for="sbi_s2_run_cal">Run Held-Out Calibration After Training</label>
+                    </div>
+                    <div class="sbi-checkbox-row">
+                        <input id="sbi_s2_save_bank" type="checkbox" name="save_simulation_bank" value="true"
+                               {{ 'checked' if step_config.save_simulation_bank else '' }}/>
+                        <label for="sbi_s2_save_bank">Persist SimulationBank in Inline Mode</label>
+                    </div>
+                </div>
+            </div>
+            <div class="sbi-wizard-actions">
+                <button type="button" class="btn" onclick="TVB_INFERENCE.selectStep(1, true)">&larr; Previous</button>
+                <button type="button" class="btn btn-primary"
+                        onclick="TVB_INFERENCE.launchStep(2, '/burst/inference/launch_train_cde')">
+                    Train CDE Posterior
+                </button>
+                <button type="button" class="btn btn-next" onclick="TVB_INFERENCE.selectStep(3, true)">
+                    Next: Calibrate &rarr;
+                </button>
+            </div>
+
+        {% elif current_step == 3 %}
+            <div class="sbi-form-grid">
+                <div class="sbi-field is-full">
+                    <label for="sbi_s3_post">Amortized Posterior</label>
+                    <select id="sbi_s3_post" name="posterior">
+                        <option value="">-- Select Posterior --</option>
+                        {% for p in inputs.posteriors %}
+                            <option value="{{ p.gid }}" {{ 'selected' if step_config.posterior == p.gid else '' }}>
+                                {{ p.display_name }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field is-full">
+                    <label for="sbi_s3_calbank">Calibration Bank (optional; uses simulator if omitted)</label>
+                    <select id="sbi_s3_calbank" name="calibration_bank">
+                        <option value="">-- Simulate Held-Out Cases from Simulator --</option>
+                        {% for b in inputs.banks %}
+                            <option value="{{ b.gid }}" {{ 'selected' if step_config.calibration_bank == b.gid else '' }}>
+                                {{ b.display_name }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s3_mosaic">Mosaic Network (optional)</label>
+                    <select id="sbi_s3_mosaic" name="mosaic_network">
+                        <option value="">-- Inherit from Step 1 --</option>
+                        {% for item in inputs.mosaic_networks %}
+                            <option value="{{ item.gid }}" {{ 'selected' if step_config.mosaic_network == item.gid else '' }}>
+                                {{ item.label }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s3_conn">Connectivity (optional)</label>
+                    <select id="sbi_s3_conn" name="connectivity">
+                        <option value="">-- Inherit from Step 1 --</option>
+                        {% for item in inputs.connectivities %}
+                            <option value="{{ item.gid }}" {{ 'selected' if step_config.connectivity == item.gid else '' }}>
+                                {{ item.label }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s3_ncal">Calibration Cases</label>
+                    <input id="sbi_s3_ncal" type="number" min="1" name="n_calibration" value="{{ step_config.n_calibration }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s3_nsamp">Posterior Samples / Case</label>
+                    <input id="sbi_s3_nsamp" type="number" min="1" name="n_posterior_samples" value="{{ step_config.n_posterior_samples }}"/>
+                </div>
+            </div>
+            <div class="sbi-wizard-actions">
+                <button type="button" class="btn" onclick="TVB_INFERENCE.selectStep(2, true)">&larr; Previous</button>
+                <button type="button" class="btn btn-primary"
+                        onclick="TVB_INFERENCE.launchStep(3, '/burst/inference/launch_calibrate')">
+                    Run Calibration
+                </button>
+                <button type="button" class="btn btn-next" onclick="TVB_INFERENCE.selectStep(4, true)">
+                    Next: Infer &amp; Reuse &rarr;
+                </button>
+            </div>
+
+        {% else %}
+            <div class="sbi-form-grid">
+                <div class="sbi-field is-full">
+                    <label for="sbi_s4_post">Amortized Posterior</label>
+                    <select id="sbi_s4_post" name="posterior">
+                        <option value="">-- Select Trained Posterior --</option>
+                        {% for p in inputs.posteriors %}
+                            <option value="{{ p.gid }}" {{ 'selected' if step_config.posterior == p.gid else '' }}>
+                                {{ p.display_name }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field is-full">
+                    <label for="sbi_s4_ts">Observed Time Series</label>
+                    <select id="sbi_s4_ts" name="observed_time_series">
+                        <option value="">-- Or provide x_obs JSON below --</option>
+                        {% for ts in inputs.time_series %}
+                            <option value="{{ ts.gid }}" {{ 'selected' if step_config.observed_time_series == ts.gid else '' }}>
+                                {{ ts.label }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field is-full">
+                    <label for="sbi_s4_xobs">Observed Features JSON (x_obs_json)</label>
+                    <textarea id="sbi_s4_xobs" name="x_obs_json" placeholder="[0.1, 0.2, ...]">{{ step_config.x_obs_json }}</textarea>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s4_nsamp">Posterior Samples</label>
+                    <input id="sbi_s4_nsamp" type="number" min="1" name="n_samples" value="{{ step_config.n_samples }}"/>
+                </div>
+                <div class="sbi-field">
+                    <label for="sbi_s4_seed">Sampling Seed</label>
+                    <input id="sbi_s4_seed" type="number" name="seed" value="{{ step_config.seed }}"/>
+                </div>
+                <div class="sbi-field is-full">
+                    <label for="sbi_s4_compare">Compare With Result (Multi-Recording Overlay)</label>
+                    <select id="sbi_s4_compare" name="compare_result"
+                            onchange="TVB_INFERENCE.compareWithResult(this.value)">
+                        <option value="">-- No Comparison Overlay --</option>
+                        {% for r in inputs.results %}
+                            <option value="{{ r.gid }}" {{ 'selected' if state.compare_result_gid == r.gid else '' }}>
+                                {{ r.display_name }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="sbi-field is-full">
+                    <div class="sbi-checkbox-row">
+                        <input id="sbi_s4_subspace" type="checkbox" name="compute_active_subspace" value="true"
+                               {{ 'checked' if step_config.compute_active_subspace else '' }}/>
+                        <label for="sbi_s4_subspace">Compute Active Subspace (&nabla;&theta; log q(&theta;|x))</label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sbi-reuse-card">
+                <h6>1-Click Amortized Reuse on New Recording</h6>
+                <div class="sbi-wizard-actions" style="border-top: none; margin-top: 4px; padding-top: 0;">
+                    <button type="button" class="btn btn-primary"
+                            onclick="TVB_INFERENCE.launchStep(4, '/burst/inference/launch_infer')">
+                        Infer Posterior
+                    </button>
+                    <button type="button" class="btn"
+                            onclick="TVB_INFERENCE.reuseFromForm()">
+                        Reuse &amp; Compare Recording
+                    </button>
+                </div>
+            </div>
+
+            <div class="sbi-wizard-actions">
+                <button type="button" class="btn" onclick="TVB_INFERENCE.selectStep(3, true)">&larr; Previous</button>
+            </div>
+        {% endif %}
+    </form>
+</div>

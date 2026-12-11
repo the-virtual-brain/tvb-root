@@ -34,6 +34,8 @@ in a later step of the Mosaic Simulator workflow.
 .. moduleauthor:: TVB Team
 """
 
+import copy
+
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.basic.logger.builder import get_logger
 from tvb.core.entities.file.simulator.view_model import MosaicSubnetworkViewModel
@@ -81,7 +83,13 @@ class MosaicSimulatorService(object):
                                             "Please select another one.")
         try:
             with h5.h5_file_for_index(connectivity_index) as conn_h5:
-                return [str(label) for label in conn_h5.get_region_labels()]
+                labels = []
+                for label in conn_h5.get_region_labels():
+                    if isinstance(label, (bytes, bytearray)):
+                        labels.append(label.rstrip(b'\x00').decode('utf-8', errors='replace'))
+                    else:
+                        labels.append(str(label))
+                return labels
         except FileStorageException as excep:
             self.logger.exception(excep)
             raise MosaicSubnetworkException("The data of the selected Connectivity could not be read. "
@@ -169,8 +177,25 @@ class MosaicSimulatorService(object):
         MosaicSubnetworkViewModel instances in place, so the draft edited on the board and the saved
         configuration must never share them, or editing the draft would also change what the wizard shows.
         """
-        return [MosaicSubnetworkViewModel(name=subnetwork.name, node_indices=list(subnetwork.node_indices))
-                for subnetwork in subnetworks or []]
+        return [
+            MosaicSubnetworkViewModel(
+                name=subnetwork.name,
+                node_indices=list(subnetwork.node_indices),
+                model_class=subnetwork.model_class,
+                model_params=copy.deepcopy(subnetwork.model_params or {}),
+                integrator_class=subnetwork.integrator_class,
+                integrator_dt=subnetwork.integrator_dt,
+                noise_nsig=subnetwork.noise_nsig,
+                intra_coupling_class=subnetwork.intra_coupling_class,
+                intra_coupling_a=subnetwork.intra_coupling_a,
+                intra_scale=subnetwork.intra_scale,
+                stimulus_amp=subnetwork.stimulus_amp,
+                stimulus_onset=subnetwork.stimulus_onset,
+                stimulus_duration=subnetwork.stimulus_duration,
+                stimulus_period=subnetwork.stimulus_period,
+            )
+            for subnetwork in subnetworks or []
+        ]
 
     @classmethod
     def same_grouping(cls, subnetworks, other_subnetworks):

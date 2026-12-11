@@ -76,6 +76,8 @@ class SweepResult:
     online_features: Optional[dict] = None
     bw_global: Optional[tuple] = None
     bw_local: dict = dataclasses.field(default_factory=dict)
+    had_non_finite: Optional[np.ndarray] = None
+    stft_token_shape: Optional[tuple] = None
 
     @property
     def elapsed_seconds(self) -> float:
@@ -139,12 +141,26 @@ class SweepResult:
             "spectrum_stats",
             "spectrum_moments",
             "order_stats",
+            "fc_summary",
+            "fcd_summary",
+            "kuramoto_sync",
         })
         out = {}
         remaining = []
         # Fast path: reuse precomputed online/sweep features when available.
+        _custom_ext_keys = frozenset({
+            "burn_in_ms", "windows_ms", "peak_threshold",
+            "peak_min_distance_ms", "sc_tril", "fcd_win_samples",
+            "fcd_step_samples", "stft_win_samples", "stft_hop_samples",
+            "stft_f_max_hz", "spatial_reduction", "roi_indices",
+        })
+        has_custom_ext = any(k in _custom_ext_keys for k in params)
         onl_src = None
-        if self.online_features is not None and not params.get("indices"):
+        if (
+            self.online_features is not None
+            and not params.get("indices")
+            and not has_custom_ext
+        ):
             if subnet is not None and subnet in self.online_features:
                 onl_src = self.online_features[subnet]
             elif subnet is None and len(self.online_features) == 1:
@@ -163,8 +179,16 @@ class SweepResult:
                 ):
                     remaining.append(k)
                     continue
-                if k in _multi_comp_features:
-                    if arr.ndim == 5:
+                if k == "stft_tokens":
+                    out[k] = arr
+                elif k in _multi_comp_features:
+                    if arr.ndim == 6:
+                        # (n_sweep, n_win, n_comp, n_voi, n_space, n_modes)
+                        sub = arr[:, :, :, svar, :, :]
+                        if sub.shape[-1] == 1:
+                            sub = sub[..., 0]
+                        out[k] = np.moveaxis(sub, 2, 0)
+                    elif arr.ndim == 5:
                         # (n_sweep, n_comp, n_voi, n_space, n_modes)
                         sub = arr[:, :, svar, :, :]
                         if sub.shape[-1] == 1:
@@ -179,7 +203,12 @@ class SweepResult:
                             f"online feature {k!r} with shape {arr.shape}"
                         )
                 elif k == "psd_raw":
-                    if arr.ndim == 5:
+                    if arr.ndim == 6:
+                        sub = arr[:, :, svar, :, :, :]
+                        if sub.shape[-2] == 1:
+                            sub = sub[:, :, :, 0, :]
+                        out[k] = sub
+                    elif arr.ndim == 5:
                         # (n_sweep, n_voi, n_space, n_modes, n_freq)
                         sub = arr[:, svar, :, :, :]
                         if sub.shape[-2] == 1:
@@ -194,7 +223,13 @@ class SweepResult:
                             f"'psd_raw' with shape {arr.shape}"
                         )
                 else:
-                    if arr.ndim == 4:
+                    if arr.ndim == 5:
+                        # (n_sweep, n_win, n_voi, n_space, n_modes)
+                        sub = arr[:, :, svar, :, :]
+                        if sub.shape[-1] == 1:
+                            sub = sub[..., 0]
+                        out[k] = sub
+                    elif arr.ndim == 4:
                         # (n_sweep, n_voi, n_space, n_modes)
                         sub = arr[:, svar, :, :]
                         if sub.shape[-1] == 1:
@@ -1490,7 +1525,145 @@ def _lookup_projection_entry(registry: list, proj_key: str):
     return None
 
 
-def _resolve_named_params(network_set, params):
+def _build_monitor_registry(
+    monitors=None,
+    subnet_monitors=None,
+    network_set=None,
+) -> list:
+    """Build deterministic monitor registry with collision-safe canonical names.
+
+    Ordering matches ``ir_adapters.lower_mosaic_network``:
+      1. Global monitors in ``monitors``
+      2. Per-subnetwork monitors in ``subnet_monitors``
+    """
+    subnets = list(getattr(network_set, "subnets", None) or ()) if network_set is not None else []
+    subnet_names = [str(getattr(sn, "name", "")) for sn in subnets]
+
+    raw_entries = []
+    explicit_name_counts: dict[str, int] = {}
+
+    def _explicit_mon_name(mon_obj) -> Optional[str]:
+        nm = getattr(mon_obj, "name", None)
+        if nm is not None and str(nm).strip():
+            return str(nm).strip()
+        return None
+
+    for mon in (monitors or ()):
+        en = _explicit_mon_name(mon)
+        if en:
+            explicit_name_counts[en] = explicit_name_counts.get(en, 0) + 1
+    if subnet_monitors:
+        for _sname, mlist in subnet_monitors.items():
+            for mon in (mlist or ()):
+                en = _explicit_mon_name(mon)
+                if en:
+                    explicit_name_counts[en] = explicit_name_counts.get(en, 0) + 1
+
+    for mon in (monitors or ()):
+        cls_name = type(mon).__name__
+        en = _explicit_mon_name(mon)
+        sn_name = None
+        if hasattr(mon, "subnet_idx") and isinstance(getattr(mon, "subnet_idx"), int):
+            sidx = int(getattr(mon, "subnet_idx"))
+            if 0 <= sidx < len(subnet_names):
+                scope = getattr(mon, "scope", None)
+                if scope is not None and "Local" in str(scope):
+                    sn_name = subnet_names[sidx]
+        bkey = en if en else cls_name
+        raw_entries.append((mon, sn_name, cls_name, en, bkey))
+
+    if subnet_monitors:
+        for sname, mlist in subnet_monitors.items():
+            for mon in (mlist or ()):
+                cls_name = type(mon).__name__
+                en = _explicit_mon_name(mon)
+                base = en if en else cls_name
+                if en and explicit_name_counts.get(en, 0) == 1:
+                    bkey = en
+                else:
+                    bkey = f"{sname}.{base}"
+                raw_entries.append((mon, str(sname), cls_name, en, bkey))
+
+    base_counts: dict[str, int] = {}
+    for _m, _sn, _cn, _en, bkey in raw_entries:
+        base_counts[bkey] = base_counts.get(bkey, 0) + 1
+    base_seen: dict[str, int] = {}
+
+    registry = []
+    for idx, (mon, sn_name, cls_name, en, bkey) in enumerate(raw_entries):
+        occ = base_seen.get(bkey, 0)
+        base_seen[bkey] = occ + 1
+        canonical = f"{bkey}#{occ}" if base_counts[bkey] > 1 else bkey
+        aliases = {canonical, bkey, f"monitor_{idx}"}
+        if en:
+            aliases.add(en)
+        if cls_name:
+            aliases.add(cls_name)
+        if sn_name:
+            aliases.add(f"{sn_name}.{cls_name}")
+            aliases.add(f"{sn_name}.monitor_{idx}")
+            if en:
+                aliases.add(f"{sn_name}.{en}")
+        registry.append({
+            "index": idx,
+            "monitor": mon,
+            "subnet_name": sn_name,
+            "canonical": canonical,
+            "aliases": aliases,
+        })
+    return registry
+
+
+def _lookup_monitor_entry(registry: list, mon_key: str):
+    """Resolve *mon_key* against monitor *registry*, raising ``ValueError`` if ambiguous."""
+    key = str(mon_key)
+    for entry in registry:
+        if key == entry["canonical"]:
+            return entry
+
+    exact_matches = [e for e in registry if key in e["aliases"]]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        cands = [e["canonical"] for e in exact_matches]
+        raise ValueError(
+            f"Ambiguous monitor name {key!r}: matches multiple monitors "
+            f"{cands}. Give each monitor a distinct '.name' or qualify with '<subnet>.<monitor>'."
+        )
+
+    suffix = "." + key
+    suffix_matches = [
+        e for e in registry if any(a.endswith(suffix) for a in e["aliases"])
+    ]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    if len(suffix_matches) > 1:
+        cands = [e["canonical"] for e in suffix_matches]
+        raise ValueError(
+            f"Ambiguous monitor name {key!r}: matches multiple monitors {cands}."
+        )
+    return None
+
+
+def _parse_indexed_param_name(raw_name: str):
+    """Parse ``'<name>'`` or ``'<name>[<node_idx>]'``."""
+    raw = str(raw_name)
+    if raw.endswith("]") and "[" in raw:
+        head, tail = raw[:-1].rsplit("[", 1)
+        try:
+            node_idx = int(tail)
+        except ValueError:
+            return raw, -1
+        return head, node_idx
+    return raw, -1
+
+
+def _resolve_named_params(
+    network_set,
+    params,
+    monitors=None,
+    subnet_monitors=None,
+):
     """Resolve a named-parameter dict to ``(sweep_descriptor, sweep_values)``."""
     subnets = list(getattr(network_set, "subnets", None) or ())
     subnet_by_name = {str(sn.name): sn for sn in subnets}
@@ -1499,6 +1672,23 @@ def _resolve_named_params(network_set, params):
     # Inter-first view for top-level alias fallback ('coupling_scale', etc.)
     reg_inter_first = [e for e in registry if e["is_inter"]] + [
         e for e in registry if not e["is_inter"]
+    ]
+    has_mon_info = monitors is not None or subnet_monitors is not None
+    mon_registry = (
+        _build_monitor_registry(
+            monitors=monitors, subnet_monitors=subnet_monitors, network_set=network_set
+        )
+        if has_mon_info
+        else []
+    )
+
+    from tvb.simulator.integrators import IntegratorStochastic
+
+    stoch_subnets = [
+        sn
+        for sn in subnets
+        if isinstance(getattr(sn, "scheme", None), IntegratorStochastic)
+        and getattr(getattr(sn, "scheme", None), "noise", None) is not None
     ]
 
     dims = []
@@ -1563,6 +1753,68 @@ def _resolve_named_params(network_set, params):
             })
             continue
 
+        # Top-level noise_scale shorthand when unambiguously targeting a single stochastic subnet
+        if key == "noise_scale":
+            if len(stoch_subnets) == 1:
+                sweep_descriptor.append({
+                    "type": "noise_scale", "subnet": stoch_subnets[0].name,
+                })
+                continue
+            if len(stoch_subnets) == 0:
+                raise ValueError(
+                    "Cannot resolve 'noise_scale': no subnetwork has a stochastic "
+                    "integrator with noise."
+                )
+            raise ValueError(
+                f"Ambiguous sweep parameter 'noise_scale': multiple stochastic "
+                f"subnetworks {[sn.name for sn in stoch_subnets]}. "
+                f"Specify '<subnet>.noise_scale'."
+            )
+
+        # Subnet noise overrides: "{subnet}.noise_scale", "{subnet}.nsig", "{subnet}.nsig.{svar}"
+        if parts[0] in subnet_by_name and len(parts) in (2, 3):
+            sname = parts[0]
+            if len(parts) == 2 and parts[1] == "noise_scale":
+                sweep_descriptor.append({
+                    "type": "noise_scale", "subnet": sname,
+                })
+                continue
+            base1, node_idx1 = _parse_indexed_param_name(parts[1])
+            if len(parts) == 2 and base1 == "nsig":
+                sweep_descriptor.append({
+                    "type": "nsig", "subnet": sname, "svar": None, "node_idx": node_idx1,
+                })
+                continue
+            if len(parts) == 3 and parts[1] == "nsig":
+                sv_name, node_idx2 = _parse_indexed_param_name(parts[2])
+                sweep_descriptor.append({
+                    "type": "nsig", "subnet": sname, "svar": sv_name, "node_idx": node_idx2,
+                })
+                continue
+
+        # Monitor observation noise scale: "{monitor}.obsnoise_scale" / "{subnet}.{monitor}.obsnoise_scale"
+        if len(parts) >= 2 and parts[-1] == "obsnoise_scale":
+            mon_key = key.rsplit(".", 1)[0]
+            if has_mon_info:
+                mentry = _lookup_monitor_entry(mon_registry, mon_key)
+                if mentry is None:
+                    raise ValueError(
+                        f"Unknown monitor {mon_key!r} for '{key}'. "
+                        f"Monitors: {[e['canonical'] for e in mon_registry]}."
+                    )
+                sweep_descriptor.append({
+                    "type": "obsnoise_scale",
+                    "monitor": mentry["canonical"],
+                    "monitor_idx": int(mentry["index"]),
+                })
+            else:
+                sweep_descriptor.append({
+                    "type": "obsnoise_scale",
+                    "monitor": mon_key,
+                })
+            continue
+
+        # Stimulus scale: "{subnet}.stim.{idx}.scale" or "{subnet}.stim.scale"
         if (
             len(parts) == 4
             and parts[0] in subnet_by_name
@@ -1777,8 +2029,9 @@ def _resolve_named_params(network_set, params):
 
         raise ValueError(
             f"Cannot resolve sweep parameter '{key}'. Use 'coupling_scale', "
-            f"'{{proj}}.{{attr}}', '{{proj}}.scale', '{{subnet}}.{{param}}', "
-            f"or '{{subnet}}.stim.{{idx}}.scale'. "
+            f"'noise_scale', '{{subnet}}.nsig', '{{subnet}}.noise_scale', "
+            f"'{{monitor}}.obsnoise_scale', '{{proj}}.{{attr}}', '{{proj}}.scale', "
+            f"'{{subnet}}.{{param}}', or '{{subnet}}.stim.{{idx}}.scale'. "
             f"Projections: {[e['canonical'] for e in registry]}. "
             f"Subnets: {[sn.name for sn in subnets]}."
         )

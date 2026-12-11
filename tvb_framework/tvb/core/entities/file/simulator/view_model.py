@@ -23,7 +23,7 @@
 # https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 #
 
-from tvb.basic.neotraits.api import Attr, List, EnumAttr, TupleEnum
+from tvb.basic.neotraits.api import Attr, List, EnumAttr, TupleEnum, Float
 from tvb.core.entities.file.simulator.simulation_history_h5 import SimulationHistory
 from tvb.core.neotraits.view_model import ViewModel, DataTypeGidAttr
 from tvb.datatypes.connectivity import Connectivity
@@ -411,8 +411,8 @@ class SimulatorAdapterModel(ViewModel, Simulator):
 class MosaicSubnetworkViewModel(ViewModel):
     """
     Configuration of a single Mosaic Simulator Subnetwork, as gathered from the web UI.
-    It only keeps the name and the Connectivity nodes assigned to it. The corresponding
-    tvb.simulator.mosaic.Subnetwork instances are built from this configuration at a later step.
+    It keeps the name, assigned Connectivity nodes, local dynamical model, integrator,
+    intra-subnetwork coupling, and optional pulse stimulus configuration.
     """
 
     name = Attr(
@@ -425,6 +425,71 @@ class MosaicSubnetworkViewModel(ViewModel):
         of=int,
         label='Node indices',
         doc='Indices of the assigned nodes, in the original Connectivity ordering'
+    )
+
+    model_class = Attr(
+        field_type=str,
+        default='Generic2dOscillator',
+        label='Local dynamic model',
+    )
+
+    model_params = Attr(
+        field_type=dict,
+        required=False,
+        default=dict,
+        label='Model parameters',
+    )
+
+    integrator_class = Attr(
+        field_type=str,
+        default='HeunDeterministic',
+        label='Integration scheme',
+    )
+
+    integrator_dt = Float(
+        label='dt (ms)',
+        default=0.1,
+    )
+
+    noise_nsig = Float(
+        label='Noise nsig',
+        default=0.0,
+    )
+
+    intra_coupling_class = Attr(
+        field_type=str,
+        default='Linear',
+        label='Intra-subnetwork coupling',
+    )
+
+    intra_coupling_a = Float(
+        label='Intra coupling a',
+        default=0.0154,
+    )
+
+    intra_scale = Float(
+        label='Intra scale',
+        default=1.0,
+    )
+
+    stimulus_amp = Float(
+        label='Stimulus amplitude',
+        default=0.0,
+    )
+
+    stimulus_onset = Float(
+        label='Stimulus onset (ms)',
+        default=25.0,
+    )
+
+    stimulus_duration = Float(
+        label='Stimulus width (ms)',
+        default=10.0,
+    )
+
+    stimulus_period = Float(
+        label='Stimulus period (ms)',
+        default=100.0,
     )
 
 
@@ -440,4 +505,67 @@ class MosaicSimulatorAdapterModel(ViewModel):
         of=MosaicSubnetworkViewModel,
         label='Subnetworks',
         doc='Partition of the Connectivity nodes into Subnetworks'
+    )
+
+    conduction_speed = Float(
+        label='Conduction speed (mm/ms)',
+        default=3.0,
+    )
+
+    inter_coupling_class = Attr(
+        field_type=str,
+        default='Linear',
+        label='Inter-subnetwork coupling',
+    )
+
+    inter_coupling_a = Float(
+        label='Inter coupling a',
+        default=0.0154,
+    )
+
+    inter_scale = Float(
+        label='Inter coupling scale',
+        default=1.0,
+    )
+
+    monitor_kind = Attr(
+        field_type=str,
+        default='TemporalAverage',
+        label='Monitor',
+    )
+
+    monitor_period = Float(
+        label='Monitor period (ms)',
+        default=1.0,
+    )
+
+    monitors_config = Attr(
+        field_type=list,
+        required=False,
+        default=list,
+        label='Monitors configuration',
+    )
+
+    backend = Attr(
+        field_type=str,
+        default='cpp',
+        label='Execution backend',
+    )
+
+    rng_mode = Attr(
+        field_type=str,
+        default='philox',
+        label='RNG mode',
+    )
+
+    simulation_length = Float(
+        label='Simulation length (ms)',
+        default=100.0,
+    )
+
+    simulation_name = Attr(
+        field_type=str,
+        required=False,
+        default='',
+        label='Simulation name',
     )

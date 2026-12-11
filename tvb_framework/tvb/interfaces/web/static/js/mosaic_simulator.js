@@ -33,7 +33,13 @@ const MOSAIC_CONTEXT_DIV = "mosaic-context-column";
 const MOSAIC_RESULTS_DIV = "mosaic-results-view";
 const MOSAIC_SUBNETWORKS_STEP_URL = "/burst/mosaic/set_subnetworks";
 // the cockpit steps, in wizard order, used to rebuild the stack when a step is no longer on screen
-const MOSAIC_WIZARD_STEPS = ["/burst/mosaic/set_connectivity", MOSAIC_SUBNETWORKS_STEP_URL];
+const MOSAIC_WIZARD_STEPS = [
+    "/burst/mosaic/set_connectivity",
+    MOSAIC_SUBNETWORKS_STEP_URL,
+    "/burst/mosaic/set_models",
+    "/burst/mosaic/set_projections",
+    "/burst/mosaic/set_monitors"
+];
 
 function _mosaicFormsDiv() {
     return document.getElementById(MOSAIC_FORMS_DIV);
@@ -55,7 +61,12 @@ function _afterMosaicRender() {
         setupMenuEvents();
     }
     _syncMosaicContextColumn();
-    $("button.btn-next").last().focus();
+    const launchBtn = document.getElementById("launch_mosaic_simulation");
+    if (launchBtn !== null) {
+        launchBtn.focus();
+    } else {
+        $("button.btn-next").last().focus();
+    }
 }
 
 // ---------------------------------------------------------------- contextual configuration column
@@ -200,6 +211,55 @@ function _renderMosaicStack(stepUrls) {
     loadNext();
 }
 
+let _mosaicHistoryPollTimer = null;
+let _mosaicHistoryPollRemaining = 0;
+let _mosaicPendingBurstId = null;
+
+function _escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text == null ? "" : String(text);
+    return div.innerHTML;
+}
+
+function _scheduleMosaicHistoryPoll() {
+    if (_mosaicHistoryPollTimer !== null) {
+        clearTimeout(_mosaicHistoryPollTimer);
+        _mosaicHistoryPollTimer = null;
+    }
+    const pendingElem = _mosaicPendingBurstId
+        ? document.getElementById("mosaic_burst_id_" + _mosaicPendingBurstId)
+        : null;
+    let pendingFinished = false;
+    if (pendingElem !== null && !pendingElem.classList.contains("burst-started")) {
+        _mosaicPendingBurstId = null;
+        pendingFinished = true;
+    }
+    if (pendingFinished) {
+        displayMosaicResultsTree();
+    }
+    const runningItems = document.querySelectorAll("#mosaic-burst-history li.burst-started");
+    if (runningItems.length === 0 && _mosaicPendingBurstId === null) {
+        _mosaicHistoryPollRemaining = 0;
+        return;
+    }
+    if (_mosaicHistoryPollRemaining <= 0) {
+        _mosaicHistoryPollRemaining = 60;
+    }
+    _mosaicHistoryPollRemaining -= 1;
+    if (_mosaicHistoryPollRemaining <= 0) {
+        _mosaicPendingBurstId = null;
+        return;
+    }
+    const delayMs = (_mosaicPendingBurstId !== null && pendingElem === null) ? 750 : 2000;
+    _mosaicHistoryPollTimer = setTimeout(function () {
+        _mosaicHistoryPollTimer = null;
+        loadMosaicBurstHistory();
+        if (pendingElem !== null || _mosaicPendingBurstId === null) {
+            displayMosaicResultsTree();
+        }
+    }, delayMs);
+}
+
 /**
  * Bring back on screen, after a page reload, the wizard steps up to the one the user was configuring.
  * The page itself only renders the first step.
@@ -209,6 +269,7 @@ function restoreMosaicWizard(lastStepUrl) {
     if (upTo > 0) {
         _renderMosaicStack(MOSAIC_WIZARD_STEPS.slice(0, upTo + 1));
     }
+    _scheduleMosaicHistoryPoll();
 }
 
 function resetToNewMosaicSimulator() {
@@ -233,9 +294,62 @@ function loadMosaicBurstHistory() {
         success: function (response) {
             const historyElem = $("#section-view-history");
             renderWithMathjax(historyElem, response, true);
+            _scheduleMosaicHistoryPoll();
         },
         error: function () {
             displayMessage("Mosaic simulator history could not be loaded.", "errorMessage");
+        }
+    });
+}
+
+function launchMosaicSimulation(currentForm, launchUrl) {
+    const targetUrl = launchUrl || "/burst/mosaic/launch";
+    const formData = $(currentForm).serialize();
+    displayMessage("Launching Mosaic simulation...", "warningMessage");
+    doAjaxCall({
+        type: "POST",
+        url: targetUrl,
+        data: formData,
+        traditional: true,
+        success: function (response) {
+            const result = typeof response === "string" ? $.parseJSON(response) : response;
+            if (result && result.error) {
+                displayMessage(_escapeHtml(result.error), "errorMessage");
+                return;
+            }
+            _mosaicPendingBurstId = (result && result.id !== undefined && result.id !== null)
+                ? String(result.id)
+                : null;
+            _mosaicHistoryPollRemaining = 60;
+            loadMosaicBurstHistory();
+            displayMosaicResultsTree();
+            displayMessage("Mosaic simulation launched.");
+        },
+        error: function () {
+            displayMessage("Mosaic simulation could not be launched.", "errorMessage");
+        }
+    });
+}
+
+function loadMosaicBurst(burstId) {
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/mosaic/load_burst/" + encodeURIComponent(String(burstId)),
+        success: function (response) {
+            const fragment = _asFragment(response);
+            const formElem = fragment.querySelector("form");
+            const loadErr = formElem ? (formElem.getAttribute("data-load-error") || "") : "";
+            if (loadErr) {
+                _replaceMosaicFragments(response);
+                displayMessage(_escapeHtml(loadErr), "errorMessage");
+                return;
+            }
+            _renderMosaicStack(MOSAIC_WIZARD_STEPS);
+            displayMosaicResultsTree();
+            displayMessage("Mosaic simulation loaded.");
+        },
+        error: function () {
+            displayMessage("Selected Mosaic simulation could not be loaded.", "errorMessage");
         }
     });
 }
@@ -245,11 +359,9 @@ function loadMosaicBurstHistory() {
  * When the server answers with the same step again the configuration was rejected, so that step is
  * replaced in place instead of being stacked on top of itself.
  */
-function mosaicSubmit(currentForm) {
-    // the wizard buttons are type="button" so nothing would submit anyway, but keep the guard for
-    // any caller that does arrive through a real event. window.event only exists during dispatch.
-    if (typeof event !== "undefined" && event !== null) {
-        event.preventDefault();
+function mosaicSubmit(currentForm, evt) {
+    if (evt && typeof evt.preventDefault === "function") {
+        evt.preventDefault();
     }
     const formData = $(currentForm).serialize();
     doAjaxCall({

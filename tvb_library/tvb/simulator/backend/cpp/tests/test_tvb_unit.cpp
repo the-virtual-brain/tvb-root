@@ -6,7 +6,10 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "../tvb_abi.hpp"
@@ -16,6 +19,8 @@
 #include "../tvb_rng.hpp"
 #include "../tvb_stim.hpp"
 #include "../src/tvb_equations.hpp"
+#include "../src/tvb_feature_registry.hpp"
+#include "../src/tvb_priors.hpp"
 
 // ---------------------------------------------------------------------------
 // Minimal self-contained test runner (~35 lines)
@@ -60,6 +65,26 @@ void record_failure(const char *expr, const char *file, int line) {
                 << #a << " (" << _va << ") != " << #b << " (" << _vb      \
                 << ") within " << (tol) << "\n";                          \
       ++g_failures;                                                       \
+    }                                                                     \
+  } while (0)
+
+#define CHECK_THROWS(expr, ExcType)                                       \
+  do {                                                                    \
+    bool _caught = false;                                                 \
+    try {                                                                 \
+      (void)(expr);                                                       \
+    } catch (const ExcType &) {                                           \
+      _caught = true;                                                     \
+    } catch (const std::exception &e) {                                   \
+      std::cerr << "  FAIL " << __FILE__ << ":" << __LINE__ << ": "       \
+                << #expr << " threw unexpected exception: " << e.what()   \
+                << "\n";                                                  \
+      ++g_failures;                                                       \
+      _caught = true;                                                     \
+    }                                                                     \
+    if (!_caught) {                                                       \
+      record_failure("expected throw " #ExcType " from " #expr, __FILE__, \
+                     __LINE__);                                           \
     }                                                                     \
   } while (0)
 
@@ -895,6 +920,1437 @@ TEST(equations_all_17_kinds_and_hrf_grids) {
   {
     EquationSpec eq{EquationKind::MixtureOfGammas, {6.0, 13.0, 1.0, 0.4, 1.0, 1.0}};
     CHECK_NEAR(eval_equation(eq, 5.0), 0x1.648b3956432dep-3, 1e-15);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. FeatureRegistry, tvb_features predicates, resolve_welch_window & EquationInfo
+// ---------------------------------------------------------------------------
+TEST(feature_registry_and_equation_info) {
+  using tvb::ir::FeatureRegistry;
+  using tvb::ir::FeatureSpec;
+  using tvb::ir::FeatureTier;
+
+  const auto &reg = FeatureRegistry::instance();
+  const auto all_feats = reg.list_features();
+  CHECK(all_feats.size() == 52u);
+
+  // Lookup & alias behavior
+  const FeatureSpec *sp_mad = reg.find("mad");
+  const FeatureSpec *sp_med_ad = reg.find("median_abs_dev");
+  const FeatureSpec *sp_mean_ad = reg.find("mean_abs_dev");
+  CHECK(sp_mad != nullptr);
+  CHECK(sp_med_ad != nullptr);
+  CHECK(sp_mean_ad != nullptr);
+  CHECK(sp_mad != sp_med_ad);
+  CHECK(sp_mad->canonical_name == "mad");
+  CHECK(sp_med_ad->canonical_name == "median_abs_dev");
+  CHECK(sp_mean_ad == sp_mad);
+  CHECK(reg.canonicalize("mean_abs_dev") == "mad");
+  CHECK(reg.canonicalize("mad") == "mad");
+  CHECK(reg.canonicalize("median_abs_dev") == "median_abs_dev");
+  CHECK(reg.canonicalize("coherence") == "spectral_coherence");
+  CHECK(reg.canonicalize("kuramoto") == "kuramoto_sync");
+  CHECK(reg.canonicalize("fc_corrcoef_tril") == "fc_tril");
+  CHECK(reg.canonicalize("custom_unknown") == "custom_unknown");
+  CHECK(reg.find("nonexistent_feature") == nullptr);
+
+  const auto aliases = reg.aliases_map();
+  CHECK(aliases.size() == 4u);
+
+  // Distinct FitOnly vs pipeline specs
+  const FeatureSpec *sp_coh = reg.find("coherence");
+  const FeatureSpec *sp_scoh = reg.find("spectral_coherence");
+  CHECK(sp_coh != nullptr && sp_scoh != nullptr);
+  CHECK(sp_coh->canonical_name == "coherence");
+  CHECK(!sp_coh->supports_online);
+  CHECK(!sp_coh->supports_pipeline);
+  CHECK(sp_coh->supports_fit_target);
+  CHECK(sp_coh->requires_fs);
+  CHECK(sp_scoh->canonical_name == "spectral_coherence");
+  CHECK(sp_scoh->supports_online);
+  CHECK(sp_scoh->supports_pipeline);
+  CHECK(sp_scoh->is_coherence);
+  CHECK(sp_scoh->is_pair_feature);
+  CHECK(sp_scoh->is_multi_component);
+  CHECK(sp_scoh->fixed_n_components == 0);
+  CHECK(sp_scoh->min_space == 2);
+
+  // requires_fs vs scales_with_fs for auc_trapz
+  const FeatureSpec *sp_trapz = reg.find("auc_trapz");
+  CHECK(sp_trapz != nullptr);
+  CHECK(!sp_trapz->requires_fs);
+  CHECK(sp_trapz->scales_with_fs);
+
+  // Count online / pipeline / differentiable / fs flags across all 52 specs
+  int n_online = 0;
+  int n_pipeline = 0;
+  int n_nondiff = 0;
+  int n_req_fs = 0;
+  int n_scales_fs = 0;
+  for (const auto &sp : all_feats) {
+    if (sp.supports_online) ++n_online;
+    if (sp.supports_pipeline) ++n_pipeline;
+    if (!sp.is_differentiable) {
+      ++n_nondiff;
+      CHECK(!sp.supports_fit_target);
+      CHECK(!sp.differentiable_alternative.empty());
+    }
+    if (sp.requires_fs) ++n_req_fs;
+    if (sp.scales_with_fs) ++n_scales_fs;
+  }
+  CHECK(n_online == 44);
+  CHECK(n_pipeline == 44);
+  CHECK(n_nondiff == 13);
+  CHECK(n_req_fs == 13);
+  CHECK(n_scales_fs == 14);
+
+  // Exact predicate preservation on tvb::detail & OnlineFeatureAccum
+  const std::vector<std::string> online_44 = {
+      "mean", "var", "std", "min", "max", "rms", "abs_energy", "average_power",
+      "log_power", "auc", "auc_trapz", "zero_crossing", "burstiness",
+      "skewness", "kurtosis", "centroid", "temporal_centroid", "moments",
+      "temporal_moments", "n_peaks", "first_peak_time", "mean_ibi", "fc_tril",
+      "fc_fisher_z", "fc_summary", "fc_sc_corr", "fc_eigenspectrum", "median",
+      "mad", "median_abs_dev", "iqr", "entropy", "welch_psd", "psd_raw",
+      "spectrum_stats", "spectrum_auc", "spectrum_moments", "spectral_centroid",
+      "soft_peak_freq", "spectral_coherence", "band_coherence", "fcd_summary",
+      "kuramoto_sync", "stft_tokens",
+  };
+  for (const auto &fn : online_44) {
+    CHECK(tvb::detail::is_known_feature(fn));
+  }
+  const std::vector<std::string> non_online = {
+      "fc", "fc_corrcoef_tril", "fcd_wasserstein", "kuramoto",
+      "periodogram_psd", "psd", "coherence", "surrogates", "mean_abs_dev",
+      "unknown_feature",
+  };
+  for (const auto &fn : non_online) {
+    CHECK(!tvb::detail::is_known_feature(fn));
+    CHECK(!tvb::detail::is_order_feature(fn));
+    CHECK(!tvb::detail::is_welch_feature(fn));
+    CHECK(!tvb::detail::is_coherence_feature(fn));
+    CHECK(!tvb::detail::is_fc_feature(fn));
+    CHECK(!tvb::detail::is_multi_component_feature(fn));
+  }
+
+  CHECK(tvb::detail::is_tier1_scalar_feature("mean"));
+  CHECK(tvb::detail::is_tier1_scalar_feature("temporal_centroid"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("spectral_centroid"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("moments"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("temporal_moments"));
+  CHECK(!tvb::detail::is_tier1_scalar_feature("fc_fisher_z"));
+
+  CHECK(tvb::OnlineFeatureAccum<1>::is_online_feature("mean"));
+  CHECK(tvb::OnlineFeatureAccum<1>::is_online_feature("moments"));
+  CHECK(tvb::OnlineFeatureAccum<1>::is_online_feature("temporal_moments"));
+  CHECK(!tvb::OnlineFeatureAccum<1>::is_online_feature("spectral_centroid"));
+  CHECK(!tvb::OnlineFeatureAccum<1>::is_online_feature("fc_fisher_z"));
+
+  CHECK(tvb::detail::is_peak_feature("n_peaks"));
+  CHECK(tvb::detail::is_peak_feature("first_peak_time"));
+  CHECK(tvb::detail::is_peak_feature("mean_ibi"));
+  CHECK(!tvb::detail::is_peak_feature("soft_peak_freq"));
+
+  CHECK(tvb::detail::is_fc_feature("fc_tril"));
+  CHECK(tvb::detail::is_fc_feature("fc_fisher_z"));
+  CHECK(tvb::detail::is_fc_feature("fc_summary"));
+  CHECK(tvb::detail::is_fc_feature("fc_sc_corr"));
+  CHECK(tvb::detail::is_fc_feature("fc_eigenspectrum"));
+
+  CHECK(tvb::detail::is_order_feature("median"));
+  CHECK(tvb::detail::is_order_feature("mad"));
+  CHECK(tvb::detail::is_order_feature("median_abs_dev"));
+  CHECK(tvb::detail::is_order_feature("iqr"));
+  CHECK(tvb::detail::is_order_feature("entropy"));
+
+  CHECK(tvb::detail::is_welch_feature("psd_raw"));
+  CHECK(tvb::detail::is_welch_feature("welch_psd"));
+  CHECK(tvb::detail::is_welch_feature("spectrum_stats"));
+  CHECK(tvb::detail::is_welch_feature("spectrum_auc"));
+  CHECK(tvb::detail::is_welch_feature("spectrum_moments"));
+  CHECK(tvb::detail::is_welch_feature("spectral_centroid"));
+  CHECK(tvb::detail::is_welch_feature("soft_peak_freq"));
+
+  CHECK(tvb::detail::is_coherence_feature("spectral_coherence"));
+  CHECK(tvb::detail::is_coherence_feature("band_coherence"));
+
+  CHECK(tvb::detail::is_tier2_sbi_feature("fcd_summary"));
+  CHECK(tvb::detail::is_tier2_sbi_feature("kuramoto_sync"));
+  CHECK(tvb::detail::is_tier2_sbi_feature("stft_tokens"));
+
+  CHECK(tvb::detail::is_multi_component_feature("moments"));
+  CHECK(tvb::detail::is_multi_component_feature("temporal_moments"));
+  CHECK(tvb::detail::is_multi_component_feature("spectrum_stats"));
+  CHECK(tvb::detail::is_multi_component_feature("spectrum_moments"));
+  CHECK(tvb::detail::is_multi_component_feature("fc_summary"));
+  CHECK(tvb::detail::is_multi_component_feature("fcd_summary"));
+  CHECK(tvb::detail::is_multi_component_feature("kuramoto_sync"));
+  CHECK(tvb::detail::is_multi_component_feature("welch_psd"));
+  CHECK(tvb::detail::is_multi_component_feature("spectral_coherence"));
+  CHECK(!tvb::detail::is_multi_component_feature("psd_raw"));
+  CHECK(!tvb::detail::is_multi_component_feature("stft_tokens"));
+  CHECK(!tvb::detail::is_multi_component_feature("fc_fisher_z"));
+
+  // Component counts
+  CHECK(reg.find("temporal_moments")->fixed_n_components == 5);
+  CHECK(reg.find("fc_summary")->fixed_n_components == 5);
+  CHECK(reg.find("fcd_summary")->fixed_n_components == 5);
+  CHECK(reg.find("spectrum_stats")->fixed_n_components == 3);
+  CHECK(reg.find("kuramoto_sync")->fixed_n_components == 2);
+  CHECK(reg.find("moments")->fixed_n_components == 0);
+  CHECK(reg.find("spectrum_moments")->fixed_n_components == 0);
+  CHECK(reg.find("welch_psd")->fixed_n_components == 0);
+  CHECK(reg.find("psd_raw")->fixed_n_components == 0);
+  CHECK(reg.find("stft_tokens")->fixed_n_components == 0);
+  CHECK(reg.find("mean")->tier == FeatureTier::Tier1Scalar);
+
+  // resolve_welch_window edge cases
+  CHECK((tvb::ir::resolve_welch_window(100, 64, -1) ==
+         std::pair<int, int>{64, 32}));
+  CHECK((tvb::ir::resolve_welch_window(30, 64, -1) ==
+         std::pair<int, int>{30, 15}));
+  CHECK((tvb::ir::resolve_welch_window(30, 64, 40) ==
+         std::pair<int, int>{30, 29}));
+  CHECK((tvb::ir::resolve_welch_window(1, 16, 8) ==
+         std::pair<int, int>{1, 0}));
+  CHECK((tvb::ir::resolve_welch_window(0, 16, -1) ==
+         std::pair<int, int>{1, 0}));
+  CHECK((tvb::ir::resolve_welch_window(-5, 16, -1) ==
+         std::pair<int, int>{1, 0}));
+  CHECK((tvb::ir::resolve_welch_window(500, 0, -1) ==
+         std::pair<int, int>{256, 128}));
+
+  // list_equations(): 17 equations with exact names & defaults
+  const auto &eqs = tvb::ir::list_equations();
+  CHECK(eqs.size() == 17u);
+  const std::vector<std::string> expected_names = {
+      "Linear",
+      "RescaleInterval",
+      "Absolute",
+      "Identity",
+      "Logarithm",
+      "Gaussian",
+      "DoubleGaussian",
+      "Sigmoid",
+      "GeneralizedSigmoid",
+      "Sinusoid",
+      "Cosine",
+      "Alpha",
+      "PulseTrain",
+      "Gamma",
+      "DoubleExponential",
+      "FirstOrderVolterra",
+      "MixtureOfGammas",
+  };
+  for (size_t i = 0; i < eqs.size(); ++i) {
+    CHECK(static_cast<size_t>(eqs[i].kind) == i);
+    CHECK(eqs[i].name == expected_names[i]);
+    CHECK(eqs[i].param_names.size() == eqs[i].param_defaults.size());
+  }
+  CHECK((eqs[0].param_names == std::vector<std::string>{"a", "b"}));
+  CHECK((eqs[0].param_defaults == std::vector<double>{1.0, 0.0}));
+  CHECK(eqs[2].param_names.empty());
+  CHECK(eqs[3].param_names.empty());
+  CHECK(eqs[4].param_names.empty());
+  CHECK((eqs[14].param_names == std::vector<std::string>{
+                                    "tau_1", "f_1", "amp_1", "tau_2", "f_2",
+                                    "amp_2", "a", "pi"}));
+  CHECK_NEAR(eqs[14].param_defaults[7], 3.141592653589793, 1e-15);
+  CHECK((eqs[16].param_names == std::vector<std::string>{
+                                    "a_1", "a_2", "l", "c", "gamma_a_1",
+                                    "gamma_a_2"}));
+  CHECK((eqs[16].param_defaults ==
+         std::vector<double>{6.0, 13.0, 1.0, 0.4, 1.0, 1.0}));
+}
+
+TEST(resolve_feature_layout_and_registry_invariants) {
+  using tvb::ir::FeatureRegistry;
+  using tvb::ir::FeatureTier;
+
+  const auto &reg = FeatureRegistry::instance();
+  const int n_outer = 2;
+  const int n_sp = 4;
+  const int n_modes = 3;
+  const size_t ng = static_cast<size_t>(n_outer) * static_cast<size_t>(n_modes);
+  const size_t ns_eff = ng * static_cast<size_t>(n_sp);
+  const size_t n_pairs_eff = tvb::detail::pair_count_tril(n_sp);
+  const int max_welch_nfreq = 17;
+  const int max_welch_nsel = 5;
+  const int stft_n_f_tok = 9;
+  const int max_stft_tokens = 7;
+  const int d_tok = static_cast<int>(ns_eff) * stft_n_f_tok;
+
+  auto layout_of = [&](const std::string &name, int order = 4) {
+    return tvb::detail::resolve_feature_layout(
+        name, order, n_sp, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+        max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok);
+  };
+
+  // 1) Matrix across every layout type
+  {
+    const auto fl = layout_of("mean");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == 0);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.n_tokens == 0);
+    CHECK(fl.d_tok == 0);
+    CHECK(!fl.is_multi_component);
+    CHECK(!fl.is_psd_raw);
+    CHECK(!fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ns_eff);
+  }
+  for (int ord = 0; ord <= 4; ++ord) {
+    const auto fl = layout_of("moments", ord);
+    CHECK(fl.n_components == ord + 1);
+    CHECK(fl.n_freq == 0);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_psd_raw);
+    CHECK(!fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == static_cast<size_t>(ord + 1) * ns_eff);
+  }
+  {
+    const auto fl = layout_of("temporal_moments");
+    CHECK(fl.n_components == 5);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(fl.per_win == 5u * ns_eff);
+  }
+  {
+    const auto fl = layout_of("spectrum_stats");
+    CHECK(fl.n_components == 3);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(fl.per_win == 3u * ns_eff);
+  }
+  for (int ord : {0, 4, 64}) {
+    const auto fl = layout_of("spectrum_moments", ord);
+    CHECK(fl.n_components == ord + 1);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(fl.per_win == static_cast<size_t>(ord + 1) * ns_eff);
+  }
+  {
+    const auto fl = layout_of("psd_raw");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == max_welch_nfreq);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(!fl.is_multi_component);
+    CHECK(fl.is_psd_raw);
+    CHECK(!fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ns_eff * static_cast<size_t>(max_welch_nfreq));
+  }
+  {
+    const auto fl = layout_of("welch_psd");
+    CHECK(fl.n_components == max_welch_nsel);
+    CHECK(fl.n_freq == max_welch_nsel);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_psd_raw);
+    CHECK(fl.per_win == static_cast<size_t>(max_welch_nsel) * ns_eff);
+  }
+  {
+    const auto fl = layout_of("spectral_coherence");
+    CHECK(fl.n_components == max_welch_nsel);
+    CHECK(fl.n_freq == max_welch_nsel);
+    CHECK(fl.n_space_out == static_cast<int>(n_pairs_eff));
+    CHECK(fl.is_multi_component);
+    CHECK(fl.is_pair_feature);
+    CHECK(fl.per_win == static_cast<size_t>(max_welch_nsel) * ng * n_pairs_eff);
+  }
+  for (const char *pf : {"band_coherence", "fc_tril", "fc_fisher_z"}) {
+    const auto fl = layout_of(pf);
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == 0);
+    CHECK(fl.n_space_out == static_cast<int>(n_pairs_eff));
+    CHECK(!fl.is_multi_component);
+    CHECK(fl.is_pair_feature);
+    CHECK(fl.per_win == ng * n_pairs_eff);
+  }
+  {
+    const auto fl = layout_of("fc_eigenspectrum");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(!fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ns_eff);
+  }
+  for (const char *sf : {"fc_summary", "fcd_summary"}) {
+    const auto fl = layout_of(sf);
+    CHECK(fl.n_components == 5);
+    CHECK(fl.n_space_out == 1);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == 5u * ng);
+  }
+  {
+    const auto fl = layout_of("kuramoto_sync");
+    CHECK(fl.n_components == 2);
+    CHECK(fl.n_space_out == 1);
+    CHECK(fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == 2u * ng);
+  }
+  {
+    const auto fl = layout_of("fc_sc_corr");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_space_out == 1);
+    CHECK(!fl.is_multi_component);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win == ng);
+  }
+  {
+    const auto fl = layout_of("stft_tokens");
+    CHECK(fl.n_components == 1);
+    CHECK(fl.n_freq == stft_n_f_tok);
+    CHECK(fl.n_space_out == n_sp);
+    CHECK(fl.n_tokens == max_stft_tokens);
+    CHECK(fl.d_tok == d_tok);
+    CHECK(!fl.is_multi_component);
+    CHECK(fl.is_stft_tokens);
+    CHECK(!fl.is_pair_feature);
+    CHECK(fl.per_win ==
+          static_cast<size_t>(max_stft_tokens) * static_cast<size_t>(d_tok));
+  }
+
+  // Canonical alias resolution in resolve_feature_layout while FitOnly specs
+  // retain distinct find() metadata.
+  {
+    const auto fl_mad = layout_of("mean_abs_dev");
+    CHECK(fl_mad.n_components == 1 && fl_mad.per_win == ns_eff);
+
+    const auto fl_coh = layout_of("coherence");
+    CHECK(fl_coh.n_components == max_welch_nsel && fl_coh.is_pair_feature);
+    CHECK(fl_coh.per_win ==
+          static_cast<size_t>(max_welch_nsel) * ng * n_pairs_eff);
+    CHECK(reg.find("coherence")->tier == FeatureTier::FitOnly);
+    CHECK(!reg.find("coherence")->supports_online);
+
+    const auto fl_kura = layout_of("kuramoto");
+    CHECK(fl_kura.n_components == 2 && fl_kura.per_win == 2u * ng);
+    CHECK(reg.find("kuramoto")->tier == FeatureTier::FitOnly);
+
+    const auto fl_fc = layout_of("fc_corrcoef_tril");
+    CHECK(fl_fc.is_pair_feature && fl_fc.per_win == ng * n_pairs_eff);
+    CHECK(reg.find("fc_corrcoef_tril")->tier == FeatureTier::FitOnly);
+  }
+
+  // 2) Spatial reductions & parity with compute_batch_features_nd
+  {
+    const int b_outer = 2, b_space = 5, b_modes = 2, b_time = 32;
+    std::vector<double> ts(
+        static_cast<size_t>(b_outer) * b_space * b_modes * b_time, 0.0);
+    for (size_t i = 0; i < ts.size(); ++i) {
+      ts[i] = std::sin(0.13 * static_cast<double>(i)) +
+              0.2 * std::cos(0.07 * static_cast<double>(i));
+    }
+
+    struct SrCase {
+      tvb::SpatialReduction sr;
+      std::vector<int32_t> roi;
+      int expected_n_sp;
+    };
+    const std::vector<SrCase> sr_cases = {
+        {tvb::SpatialReduction::None, {}, 5},
+        {tvb::SpatialReduction::Mean, {}, 1},
+        {tvb::SpatialReduction::MeanStd, {}, 2},
+        {tvb::SpatialReduction::RoiSubset, {0, 2, 4}, 3},
+    };
+    const std::vector<std::string> b_names = {"mean", "moments", "fc_tril",
+                                              "fc_summary"};
+    for (const auto &sc : sr_cases) {
+      tvb::FeatureParams fp;
+      fp.fs = 100.0;
+      fp.order = 3;
+      fp.spatial_reduction = sc.sr;
+      fp.roi_indices = sc.roi;
+      CHECK(tvb::effective_spatial_count(fp, b_space) == sc.expected_n_sp);
+      const size_t b_ng = static_cast<size_t>(b_outer) * b_modes;
+      const size_t b_ns = b_ng * static_cast<size_t>(sc.expected_n_sp);
+      const size_t b_pairs = tvb::detail::pair_count_tril(sc.expected_n_sp);
+      const auto outs = tvb::compute_batch_features_nd(
+          ts.data(), b_outer, b_space, b_modes, b_time, b_names, fp);
+      CHECK(outs.size() == b_names.size());
+      for (size_t fi = 0; fi < b_names.size(); ++fi) {
+        const auto fl = tvb::detail::resolve_feature_layout(
+            b_names[fi], fp.order, sc.expected_n_sp, b_pairs, b_ns, b_ng, 0, 0,
+            0, 0, 0);
+        CHECK(outs[fi].n_components == fl.n_components);
+        CHECK(outs[fi].n_space_out == fl.n_space_out);
+        CHECK(outs[fi].is_multi_component == fl.is_multi_component);
+        CHECK(outs[fi].is_pair_feature == fl.is_pair_feature);
+        CHECK(outs[fi].data.size() == fl.per_win);
+      }
+    }
+
+    tvb::FeatureParams fp_zero;
+    fp_zero.spatial_reduction = tvb::SpatialReduction::Mean;
+    CHECK(tvb::effective_spatial_count(fp_zero, 0) == 0);
+    fp_zero.spatial_reduction = tvb::SpatialReduction::MeanStd;
+    CHECK(tvb::effective_spatial_count(fp_zero, 0) == 0);
+
+    tvb::FeatureParams fp_bad_roi;
+    fp_bad_roi.spatial_reduction = tvb::SpatialReduction::RoiSubset;
+    CHECK_THROWS(tvb::validate_feature_params(fp_bad_roi, b_space),
+                 std::invalid_argument);
+    fp_bad_roi.roi_indices = {0, b_space};
+    CHECK_THROWS(tvb::validate_feature_params(fp_bad_roi, b_space),
+                 std::out_of_range);
+  }
+
+  // 3) Reject FitOnly (non-aliased), unknown, out-of-range order, and <0 dims
+  for (const char *bad_name :
+       {"fc", "psd", "periodogram_psd", "fcd_wasserstein", "surrogates", "",
+        "unknown_feature"}) {
+    CHECK_THROWS(layout_of(bad_name), std::invalid_argument);
+  }
+  CHECK_THROWS(layout_of("mean", -1), std::invalid_argument);
+  CHECK_THROWS(layout_of("moments", -1), std::invalid_argument);
+  CHECK_THROWS(layout_of("moments", 5), std::invalid_argument);
+  CHECK_THROWS(layout_of("spectrum_moments", 65), std::invalid_argument);
+  CHECK_THROWS(layout_of("mean", std::numeric_limits<int>::max()),
+               std::invalid_argument);
+  CHECK_THROWS(layout_of("moments", std::numeric_limits<int>::max()),
+               std::invalid_argument);
+  CHECK_THROWS(layout_of("spectrum_moments", std::numeric_limits<int>::max()),
+               std::invalid_argument);
+  CHECK_THROWS(tvb::detail::resolve_feature_layout(
+                   "mean", 4, -1, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+                   max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok),
+               std::invalid_argument);
+
+  // 4) 52-spec structural invariants loop
+  const auto all_feats = reg.list_features();
+  CHECK(all_feats.size() == 52u);
+  std::unordered_set<std::string> seen_names;
+  for (const auto &sp : all_feats) {
+    CHECK(!sp.canonical_name.empty());
+    CHECK(seen_names.insert(sp.canonical_name).second);
+    const auto *found = reg.find(sp.canonical_name);
+    CHECK(found != nullptr && found->canonical_name == sp.canonical_name);
+    CHECK(sp.min_space >= 1 && sp.min_space <= 3);
+    CHECK(sp.fixed_n_components >= 0);
+    CHECK(sp.supports_online == sp.supports_pipeline);
+    if (sp.tier == FeatureTier::FitOnly) {
+      CHECK(!sp.supports_online);
+      CHECK(!sp.supports_pipeline);
+    } else {
+      CHECK(sp.supports_online);
+      CHECK(sp.supports_pipeline);
+    }
+    if (sp.is_coherence) {
+      CHECK(sp.requires_fs && sp.scales_with_fs && sp.is_pair_feature);
+      CHECK(sp.tier == FeatureTier::Tier2Coherence ||
+            sp.tier == FeatureTier::FitOnly);
+    }
+    if (sp.requires_fs) {
+      CHECK(sp.scales_with_fs);
+    }
+    if (sp.is_differentiable) {
+      CHECK(sp.supports_fit_target);
+      CHECK(sp.differentiable_alternative.empty());
+    } else {
+      CHECK(!sp.supports_fit_target);
+      CHECK(!sp.differentiable_alternative.empty());
+    }
+    if (!sp.is_multi_component) {
+      CHECK(sp.fixed_n_components == 0 || sp.fixed_n_components == 1);
+    }
+    if (sp.supports_online) {
+      const auto fl = layout_of(sp.canonical_name);
+      CHECK(fl.per_win > 0u);
+      CHECK(fl.is_multi_component == sp.is_multi_component);
+      CHECK(fl.is_pair_feature == sp.is_pair_feature);
+      if (sp.fixed_n_components > 0) {
+        CHECK(fl.n_components == sp.fixed_n_components);
+      }
+    } else if (reg.canonicalize(sp.canonical_name) == sp.canonical_name) {
+      CHECK_THROWS(layout_of(sp.canonical_name), std::invalid_argument);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Batched FeaturePipeline extraction kernel (`extract_pipeline_batch`)
+// ---------------------------------------------------------------------------
+TEST(extract_pipeline_batch_parallel_and_nan_fill) {
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const double inf_d = std::numeric_limits<double>::infinity();
+
+  // Helper to manually transpose row `sim_i` from (n_sims, n_time, n_voi, n_space, n_modes)
+  // with VOI selection into (V_eff, n_space, n_modes, n_time) double for reference check.
+  auto manual_slice_row = [](const auto *buf, int64_t sim_i, int n_time,
+                             int n_voi, int n_space, int n_modes,
+                             const std::vector<int32_t> &vois) {
+    const int V_eff = vois.empty() ? n_voi : static_cast<int>(vois.size());
+    const size_t sm = static_cast<size_t>(n_space) * static_cast<size_t>(n_modes);
+    const size_t vsm = static_cast<size_t>(n_voi) * sm;
+    const size_t row_stride = static_cast<size_t>(n_time) * vsm;
+    std::vector<double> out(static_cast<size_t>(V_eff) * sm *
+                                static_cast<size_t>(n_time),
+                            0.0);
+    for (int vi = 0; vi < V_eff; ++vi) {
+      const int src_v = vois.empty() ? vi : vois[static_cast<size_t>(vi)];
+      for (size_t s = 0; s < sm; ++s) {
+        for (int t = 0; t < n_time; ++t) {
+          const size_t src_idx = static_cast<size_t>(sim_i) * row_stride +
+                                 static_cast<size_t>(t) * vsm +
+                                 static_cast<size_t>(src_v) * sm + s;
+          const size_t dst_idx =
+              (static_cast<size_t>(vi) * sm + s) * static_cast<size_t>(n_time) +
+              static_cast<size_t>(t);
+          out[dst_idx] = static_cast<double>(buf[src_idx]);
+        }
+      }
+    }
+    return out;
+  };
+
+  // 1) Multi-entry heterogeneous monitors (double + float), explicit VOI
+  //    subset/reorder/duplicate, windows_ms + burn_in_ms, RoiSubset, multi-
+  //    component, pair, Welch PSD, psd_raw, and unwindowed stft_tokens,
+  //    checking bit-for-bit n_threads=1 vs n_threads=4 and reference parity.
+  {
+    const int64_t n_sims = 6;
+    const int t0 = 160, v0 = 3, s0 = 4, m0 = 2;
+    std::vector<double> buf0(
+        static_cast<size_t>(n_sims) * t0 * v0 * s0 * m0, 0.0);
+    for (int64_t i = 0; i < n_sims; ++i) {
+      for (int t = 0; t < t0; ++t) {
+        for (int v = 0; v < v0; ++v) {
+          for (int s = 0; s < s0; ++s) {
+            for (int m = 0; m < m0; ++m) {
+              const size_t idx =
+                  (((static_cast<size_t>(i) * t0 + t) * v0 + v) * s0 + s) *
+                      m0 +
+                  m;
+              const double phase = 0.09 * static_cast<double>(t) +
+                                   0.4 * static_cast<double>(i + 1) +
+                                   0.3 * static_cast<double>(s) +
+                                   0.2 * static_cast<double>(v) +
+                                   0.15 * static_cast<double>(m);
+              buf0[idx] = std::sin(phase) + 0.35 * std::cos(2.3 * phase);
+            }
+          }
+        }
+      }
+    }
+    // Contaminate unselected VOI 1 on row 2 with NaN; must NOT taint row 2!
+    {
+      const size_t idx_unsel =
+          (((static_cast<size_t>(2) * t0 + 17) * v0 + 1) * s0 + 2) * m0 + 1;
+      buf0[idx_unsel] = nan_d;
+    }
+
+    const int t1 = 128, v1 = 2, s1 = 2, m1 = 1;
+    std::vector<float> buf1(
+        static_cast<size_t>(n_sims) * t1 * v1 * s1 * m1, 0.0f);
+    for (size_t idx = 0; idx < buf1.size(); ++idx) {
+      buf1[idx] = static_cast<float>(
+          std::sin(0.11 * static_cast<double>(idx)) +
+          0.25 * std::cos(0.05 * static_cast<double>(idx)));
+    }
+
+    tvb::PipelineBatchEntry e0;
+    e0.data_f64 = buf0.data();
+    e0.n_sims = n_sims;
+    e0.n_time = t0;
+    e0.n_voi = v0;
+    e0.n_space = s0;
+    e0.n_modes = m0;
+    e0.voi_indices = {2, 0};
+    e0.feature_names = {"mean",          "temporal_moments", "fc_tril",
+                        "band_coherence", "welch_psd",        "psd_raw"};
+    e0.params.fs = 200.0;
+    e0.params.burn_in_ms = 50.0;
+    e0.params.windows_ms = {{50.0, 450.0}, {400.0, 800.0}};
+    e0.params.spatial_reduction = tvb::SpatialReduction::RoiSubset;
+    e0.params.roi_indices = {3, 1, 0};
+    e0.params.welch_nperseg = 32;
+    e0.params.welch_noverlap = 16;
+    e0.params.has_band = true;
+    e0.params.lo = 5.0;
+    e0.params.hi = 40.0;
+
+    tvb::PipelineBatchEntry e1;
+    e1.data_f32 = buf1.data();
+    e1.n_sims = n_sims;
+    e1.n_time = t1;
+    e1.n_voi = v1;
+    e1.n_space = s1;
+    e1.n_modes = m1;
+    e1.voi_indices = {1, 0, 1};  // duplicate + reorder -> V_eff = 3
+    e1.feature_names = {"stft_tokens"};
+    e1.params.fs = 250.0;
+    e1.params.stft_win_samples = 32;
+    e1.params.stft_hop_samples = 16;
+    e1.params.stft_f_max_hz = 60.0;
+
+    const std::vector<tvb::PipelineBatchEntry> entries = {e0, e1};
+    const auto res1 = tvb::extract_pipeline_batch(entries, n_sims, false, 0.0f, 1);
+    const auto res4 = tvb::extract_pipeline_batch(entries, n_sims, false, 0.0f, 4);
+
+    CHECK(res1.n_sims == n_sims);
+    CHECK(res1.feature_dim > 0);
+    CHECK(res1.entry_offsets.size() == 2u);
+    CHECK(res1.entry_dims.size() == 2u);
+    CHECK(res1.entry_feature_widths.size() == 2u);
+    CHECK(res1.entry_offsets[0] == 0);
+    CHECK(res1.entry_offsets[1] == res1.entry_dims[0]);
+    CHECK(res1.entry_dims[0] + res1.entry_dims[1] == res1.feature_dim);
+    CHECK(res1.feature_names.size() == static_cast<size_t>(res1.feature_dim));
+    CHECK(res1.sim_finite == std::vector<uint8_t>(static_cast<size_t>(n_sims), 1u));
+    CHECK(res1.has_stft_token_shape);
+    CHECK(res1.stft_token_shape.first == 7);  // (128 - 32)/16 + 1
+    CHECK(res1.stft_token_shape.second > 0);
+    CHECK(static_cast<int64_t>(res1.stft_token_shape.first) *
+              static_cast<int64_t>(res1.stft_token_shape.second) ==
+          res1.entry_dims[1]);
+
+    // Bit-for-bit equality between n_threads = 1 and n_threads = 4.
+    CHECK(res4.n_sims == res1.n_sims);
+    CHECK(res4.feature_dim == res1.feature_dim);
+    CHECK(res4.sim_finite == res1.sim_finite);
+    CHECK(res4.entry_offsets == res1.entry_offsets);
+    CHECK(res4.entry_dims == res1.entry_dims);
+    CHECK(res4.entry_feature_widths == res1.entry_feature_widths);
+    CHECK(res4.feature_names == res1.feature_names);
+    CHECK(res4.stft_token_shape == res1.stft_token_shape);
+    CHECK(res4.has_stft_token_shape == res1.has_stft_token_shape);
+    CHECK(res4.features.size() == res1.features.size());
+    for (size_t k = 0; k < res1.features.size(); ++k) {
+      CHECK(float_bit_equal(res1.features[k], res4.features[k]));
+    }
+
+    // Direct row-by-row parity vs compute_batch_features_nd<double>.
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const auto ref0_in =
+          manual_slice_row(buf0.data(), i, t0, v0, s0, m0, e0.voi_indices);
+      const auto ref0 = tvb::compute_batch_features_nd<double>(
+          ref0_in.data(), 2, s0, m0, t0, e0.feature_names, e0.params, nullptr);
+      int64_t col = res1.entry_offsets[0];
+      for (size_t fi = 0; fi < ref0.size(); ++fi) {
+        CHECK(static_cast<int64_t>(ref0[fi].data.size()) ==
+              res1.entry_feature_widths[0][fi]);
+        for (size_t k = 0; k < ref0[fi].data.size(); ++k) {
+          const float got =
+              res1.features[static_cast<size_t>(i) *
+                                static_cast<size_t>(res1.feature_dim) +
+                            static_cast<size_t>(col++)];
+          const float want = static_cast<float>(ref0[fi].data[k]);
+          CHECK(float_bit_equal(got, want));
+        }
+      }
+      CHECK(col == res1.entry_offsets[0] + res1.entry_dims[0]);
+
+      const auto ref1_in =
+          manual_slice_row(buf1.data(), i, t1, v1, s1, m1, e1.voi_indices);
+      const auto ref1 = tvb::compute_batch_features_nd<double>(
+          ref1_in.data(), 3, s1, m1, t1, e1.feature_names, e1.params, nullptr);
+      CHECK(ref1.size() == 1u);
+      CHECK(static_cast<int64_t>(ref1[0].data.size()) == res1.entry_dims[1]);
+      for (size_t k = 0; k < ref1[0].data.size(); ++k) {
+        const float got =
+            res1.features[static_cast<size_t>(i) *
+                              static_cast<size_t>(res1.feature_dim) +
+                          static_cast<size_t>(res1.entry_offsets[1] + k)];
+        const float want = static_cast<float>(ref1[0].data[k]);
+        CHECK(float_bit_equal(got, want));
+      }
+    }
+
+    // Windowed stft_tokens must NOT report unwindowed stft_token_shape.
+    auto e1_win = e1;
+    e1_win.params.windows_ms = {{0.0, 256.0}, {128.0, 512.0}};
+    const auto res_win = tvb::extract_pipeline_batch({e1_win}, n_sims, false, 0.0f, 2);
+    CHECK(!res_win.has_stft_token_shape);
+    CHECK((res_win.stft_token_shape == std::pair<int, int>{0, 0}));
+  }
+
+  // 2) check_only_finiteness + nan_fill_value semantics:
+  //    NaN in entry B forces sim_finite[i] = 0, preventing nan_fill_value on
+  //    entry A's NaN features (e.g., mean_ibi) for row i while finite rows fill.
+  {
+    const int64_t n_sims = 4;
+    const int tA = 32, vA = 1, sA = 2, mA = 1;
+    std::vector<double> bufA(
+        static_cast<size_t>(n_sims) * tA * vA * sA * mA, 0.0);
+    // Row 0: flat 0.0 -> mean=0, mean_ibi=NaN (no peaks)
+    // Row 1: flat 1.0 -> mean=1, mean_ibi=NaN (entry B will poison row 1)
+    for (int t = 0; t < tA; ++t) {
+      for (int s = 0; s < sA; ++s) {
+        bufA[(static_cast<size_t>(1) * tA + t) * sA + s] = 1.0;
+      }
+    }
+    // Row 2: +Inf at sample 3 -> entry A itself non-finite
+    bufA[(static_cast<size_t>(2) * tA + 3) * sA + 0] = inf_d;
+    // Row 3: flat 2.0 -> mean=2, mean_ibi=NaN (entry B has NaN only in unselected VOI 1)
+    for (int t = 0; t < tA; ++t) {
+      for (int s = 0; s < sA; ++s) {
+        bufA[(static_cast<size_t>(3) * tA + t) * sA + s] = 2.0;
+      }
+    }
+
+    const int tB = 16, vB = 2, sB = 2, mB = 1;
+    std::vector<float> bufB(
+        static_cast<size_t>(n_sims) * tB * vB * sB * mB, 0.5f);
+    // Row 1: NaN in selected VOI 0
+    bufB[((static_cast<size_t>(1) * tB + 4) * vB + 0) * sB + 1] = nan_f;
+    // Row 3: NaN only in unselected VOI 1 -> row 3 remains sim_finite=1
+    bufB[((static_cast<size_t>(3) * tB + 4) * vB + 1) * sB + 0] = nan_f;
+
+    tvb::PipelineBatchEntry eA;
+    eA.data_f64 = bufA.data();
+    eA.n_sims = n_sims;
+    eA.n_time = tA;
+    eA.n_voi = vA;
+    eA.n_space = sA;
+    eA.n_modes = mA;
+    eA.feature_names = {"mean", "mean_ibi"};
+    eA.params.fs = 1000.0;
+    eA.params.peak_threshold = 50.0;
+
+    tvb::PipelineBatchEntry eB;
+    eB.data_f32 = bufB.data();
+    eB.n_sims = n_sims;
+    eB.n_time = tB;
+    eB.n_voi = vB;
+    eB.n_space = sB;
+    eB.n_modes = mB;
+    eB.voi_indices = {0};
+    eB.check_only_finiteness = true;
+
+    const auto res_fill =
+        tvb::extract_pipeline_batch({eA, eB}, n_sims, true, -77.5f, 2);
+    CHECK(res_fill.feature_dim == 4);
+    CHECK((res_fill.entry_offsets == std::vector<int64_t>{0, 4}));
+    CHECK((res_fill.entry_dims == std::vector<int64_t>{4, 0}));
+    CHECK(res_fill.entry_feature_widths[0] == (std::vector<int64_t>{2, 2}));
+    CHECK(res_fill.entry_feature_widths[1].empty());
+    CHECK((res_fill.sim_finite == std::vector<uint8_t>{1u, 0u, 0u, 1u}));
+
+    // Row 0 (sim_finite=1): mean=[0,0], mean_ibi filled to [-77.5, -77.5]
+    CHECK(res_fill.features[0 * 4 + 0] == 0.0f);
+    CHECK(res_fill.features[0 * 4 + 1] == 0.0f);
+    CHECK(res_fill.features[0 * 4 + 2] == -77.5f);
+    CHECK(res_fill.features[0 * 4 + 3] == -77.5f);
+    // Row 1 (sim_finite=0 from check_only_finiteness entry B): mean=[1,1], mean_ibi stays NaN
+    CHECK(res_fill.features[1 * 4 + 0] == 1.0f);
+    CHECK(res_fill.features[1 * 4 + 1] == 1.0f);
+    CHECK(std::isnan(res_fill.features[1 * 4 + 2]));
+    CHECK(std::isnan(res_fill.features[1 * 4 + 3]));
+    // Row 2 (sim_finite=0 from entry A): non-finite values stay NaN
+    CHECK(std::isnan(res_fill.features[2 * 4 + 0]));
+    CHECK(res_fill.features[2 * 4 + 1] == 0.0f);
+    CHECK(std::isnan(res_fill.features[2 * 4 + 2]));
+    CHECK(std::isnan(res_fill.features[2 * 4 + 3]));
+    // Row 3 (sim_finite=1, unselected VOI NaN ignored): mean=[2,2], mean_ibi filled
+    CHECK(res_fill.features[3 * 4 + 0] == 2.0f);
+    CHECK(res_fill.features[3 * 4 + 1] == 2.0f);
+    CHECK(res_fill.features[3 * 4 + 2] == -77.5f);
+    CHECK(res_fill.features[3 * 4 + 3] == -77.5f);
+
+    // Without nan_fill: rows 0 & 3 still sim_finite=1, but mean_ibi remains NaN.
+    const auto res_nofill =
+        tvb::extract_pipeline_batch({eA, eB}, n_sims, false, -77.5f, 2);
+    CHECK((res_nofill.sim_finite == std::vector<uint8_t>{1u, 0u, 0u, 1u}));
+    CHECK(std::isnan(res_nofill.features[0 * 4 + 2]));
+    CHECK(std::isnan(res_nofill.features[3 * 4 + 2]));
+  }
+
+  // 3) times_shared = false per-row times_ms vs times_shared = true
+  {
+    const int64_t n_sims = 4;
+    const int n_t = 30;
+    std::vector<double> buf(static_cast<size_t>(n_sims) * n_t, 0.0);
+    std::vector<double> times(static_cast<size_t>(n_sims) * n_t, 0.0);
+    for (int64_t i = 0; i < n_sims; ++i) {
+      // Peaks at sample 5 and sample 20
+      buf[static_cast<size_t>(i) * n_t + 5] = 3.0;
+      buf[static_cast<size_t>(i) * n_t + 20] = 4.0;
+      const double t0_ms = 10.0 * static_cast<double>(i);
+      const double dt_ms = 1.0 + 0.5 * static_cast<double>(i);
+      for (int t = 0; t < n_t; ++t) {
+        times[static_cast<size_t>(i) * n_t + t] =
+            t0_ms + static_cast<double>(t) * dt_ms;
+      }
+    }
+
+    tvb::PipelineBatchEntry e;
+    e.data_f64 = buf.data();
+    e.n_sims = n_sims;
+    e.n_time = n_t;
+    e.n_voi = 1;
+    e.n_space = 1;
+    e.n_modes = 1;
+    e.feature_names = {"first_peak_time", "mean_ibi", "mean"};
+    e.params.fs = 1000.0;
+    e.params.peak_threshold = 1.0;
+    e.params.peak_min_distance_ms = 5.0;
+    e.params.burn_in_ms = 12.0;  // drops peak@5 for row 0 (5ms), keeps for rows >= 1 (17.5ms+)
+    e.times_ms = times.data();
+    e.times_shared = false;
+
+    const auto res_t1 = tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 1);
+    const auto res_t4 = tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 4);
+    CHECK(res_t1.feature_dim == 3);
+    for (size_t k = 0; k < res_t1.features.size(); ++k) {
+      CHECK(float_bit_equal(res_t1.features[k], res_t4.features[k]));
+    }
+
+    for (int64_t i = 0; i < n_sims; ++i) {
+      auto e_single = e;
+      e_single.n_sims = 1;
+      e_single.data_f64 = buf.data() + static_cast<size_t>(i) * n_t;
+      e_single.times_ms = times.data() + static_cast<size_t>(i) * n_t;
+      e_single.times_shared = true;
+      const auto r_single =
+          tvb::extract_pipeline_batch({e_single}, 1, false, 0.0f, 1);
+      CHECK(r_single.feature_dim == 3);
+      for (int c = 0; c < 3; ++c) {
+        CHECK(float_bit_equal(
+            res_t1.features[static_cast<size_t>(i) * 3u + static_cast<size_t>(c)],
+            r_single.features[static_cast<size_t>(c)]));
+      }
+    }
+    // Row 0 had peak@5ms cut off by burn_in_ms=12 => first_peak=20ms, mean_ibi=NaN
+    CHECK_NEAR(res_t1.features[0], 20.0f, 1e-5);
+    CHECK(std::isnan(res_t1.features[1]));
+    // Row 2: t0=20ms, dt=2.0ms => peaks at 30ms & 60ms => ibi=30ms
+    CHECK_NEAR(res_t1.features[2 * 3 + 0], 30.0f, 1e-5);
+    CHECK_NEAR(res_t1.features[2 * 3 + 1], 30.0f, 1e-5);
+  }
+
+  // 4) n_sims == 0 & upfront validation / cross-row consistency guards
+  {
+    tvb::PipelineBatchEntry e;
+    e.n_sims = 0;
+    e.n_time = 16;
+    e.n_voi = 2;
+    e.n_space = 2;
+    e.n_modes = 1;
+    e.feature_names = {"mean", "stft_tokens"};
+    e.params.fs = 100.0;
+    const auto r0 = tvb::extract_pipeline_batch({e}, 0);
+    CHECK(r0.n_sims == 0);
+    CHECK(r0.feature_dim == 0);
+    CHECK(r0.features.empty());
+    CHECK(r0.sim_finite.empty());
+    CHECK((r0.entry_offsets == std::vector<int64_t>{0}));
+    CHECK((r0.entry_dims == std::vector<int64_t>{0}));
+    CHECK(!r0.has_stft_token_shape);
+
+    CHECK_THROWS(tvb::extract_pipeline_batch({e}, -1), std::invalid_argument);
+    CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0, false, 0.0f, -1),
+                 std::invalid_argument);
+
+    auto e_bad_sims = e;
+    e_bad_sims.n_sims = 1;
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_bad_sims}, 0),
+                 std::invalid_argument);
+
+    auto e_bad_feat = e;
+    e_bad_feat.feature_names = {"unknown_feat"};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_bad_feat}, 0),
+                 std::invalid_argument);
+
+    auto e_empty_feat = e;
+    e_empty_feat.feature_names.clear();
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_empty_feat}, 0),
+                 std::invalid_argument);
+
+    auto e_bad_voi = e;
+    e_bad_voi.voi_indices = {0, 2};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_bad_voi}, 0),
+                 std::out_of_range);
+
+    double dummy_d[4] = {};
+    float dummy_f[4] = {};
+    tvb::PipelineBatchEntry e_both;
+    e_both.data_f64 = dummy_d;
+    e_both.data_f32 = dummy_f;
+    e_both.n_sims = 1;
+    e_both.n_time = 2;
+    e_both.n_voi = 1;
+    e_both.n_space = 2;
+    e_both.feature_names = {"mean"};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_both}, 1),
+                 std::invalid_argument);
+
+    tvb::PipelineBatchEntry e_none;
+    e_none.n_sims = 1;
+    e_none.n_time = 2;
+    e_none.n_voi = 1;
+    e_none.n_space = 2;
+    e_none.feature_names = {"mean"};
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_none}, 1),
+                 std::invalid_argument);
+
+    // Variable window sample counts with welch_psd across rows throws
+    const int n_t_var = 16;
+    std::vector<double> b_var(2 * n_t_var, 1.0);
+    std::vector<double> t_var(2 * n_t_var, 0.0);
+    for (int t = 0; t < n_t_var; ++t) {
+      t_var[0 * n_t_var + t] = static_cast<double>(t) * 1.0;   // 16 samples in [0, 20)
+      t_var[1 * n_t_var + t] = static_cast<double>(t) * 3.0;   // 7 samples in [0, 20)
+    }
+    tvb::PipelineBatchEntry e_var;
+    e_var.data_f64 = b_var.data();
+    e_var.n_sims = 2;
+    e_var.n_time = n_t_var;
+    e_var.n_voi = 1;
+    e_var.n_space = 1;
+    e_var.feature_names = {"welch_psd"};
+    e_var.params.fs = 1000.0;
+    e_var.params.windows_ms = {{0.0, 20.0}};
+    e_var.params.welch_nperseg = 16;
+    e_var.times_ms = t_var.data();
+    e_var.times_shared = false;
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_var}, 2, false, 0.0f, 1),
+                 std::invalid_argument);
+  }
+}
+
+TEST(extract_pipeline_batch_edge_cases_and_validation) {
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const double inf_d = std::numeric_limits<double>::infinity();
+
+  // 1) Worker-thread exception propagation under n_threads = 4
+  //    (cross-row width mismatch triggered on a worker row > 0).
+  {
+    const int64_t n_sims = 8;
+    const int n_t = 16;
+    std::vector<double> buf(static_cast<size_t>(n_sims) * n_t, 1.0);
+    std::vector<double> times(static_cast<size_t>(n_sims) * n_t, 0.0);
+    for (int64_t i = 0; i < n_sims; ++i) {
+      const double step = (i == 5) ? 3.0 : 1.0;  // row 5 has 7 samples in [0,20) vs 16
+      for (int t = 0; t < n_t; ++t) {
+        times[static_cast<size_t>(i) * n_t + t] = static_cast<double>(t) * step;
+      }
+    }
+    tvb::PipelineBatchEntry e_var;
+    e_var.data_f64 = buf.data();
+    e_var.n_sims = n_sims;
+    e_var.n_time = n_t;
+    e_var.n_voi = 1;
+    e_var.n_space = 1;
+    e_var.n_modes = 1;
+    e_var.feature_names = {"welch_psd"};
+    e_var.params.fs = 1000.0;
+    e_var.params.windows_ms = {{0.0, 20.0}};
+    e_var.params.welch_nperseg = 16;
+    e_var.times_ms = times.data();
+    e_var.times_shared = false;
+    CHECK_THROWS(tvb::extract_pipeline_batch({e_var}, n_sims, false, 0.0f, 4),
+                 std::invalid_argument);
+  }
+
+  // 2) Zero-size inputs with n_sims > 0:
+  //    entries.empty(), n_time == 0, n_space == 0, n_voi == 0.
+  {
+    const int64_t n_sims = 3;
+    const auto r_empty = tvb::extract_pipeline_batch({}, n_sims, true, -1.0f, 2);
+    CHECK(r_empty.n_sims == n_sims);
+    CHECK(r_empty.feature_dim == 0);
+    CHECK(r_empty.features.empty());
+    CHECK(r_empty.entry_offsets.empty());
+    CHECK(r_empty.entry_dims.empty());
+    CHECK(r_empty.feature_names.empty());
+    CHECK((r_empty.sim_finite == std::vector<uint8_t>{1u, 1u, 1u}));
+
+    tvb::PipelineBatchEntry e_t0;
+    e_t0.n_sims = n_sims;
+    e_t0.n_time = 0;
+    e_t0.n_voi = 1;
+    e_t0.n_space = 2;
+    e_t0.n_modes = 1;
+    e_t0.feature_names = {"mean"};
+    const auto r_t0 = tvb::extract_pipeline_batch({e_t0}, n_sims, false, 0.0f, 2);
+    CHECK(r_t0.n_sims == n_sims);
+    CHECK(r_t0.feature_dim == 2);
+    CHECK(r_t0.features.size() == static_cast<size_t>(n_sims) * 2u);
+    CHECK((r_t0.sim_finite == std::vector<uint8_t>{1u, 1u, 1u}));
+    for (float v : r_t0.features) CHECK(std::isnan(v));
+
+    const auto r_t0_fill =
+        tvb::extract_pipeline_batch({e_t0}, n_sims, true, -5.0f, 2);
+    for (float v : r_t0_fill.features) CHECK(v == -5.0f);
+
+    tvb::PipelineBatchEntry e_s0;
+    e_s0.n_sims = n_sims;
+    e_s0.n_time = 8;
+    e_s0.n_voi = 1;
+    e_s0.n_space = 0;
+    e_s0.n_modes = 1;
+    e_s0.feature_names = {"mean"};
+    const auto r_s0 = tvb::extract_pipeline_batch({e_s0}, n_sims, false, 0.0f, 2);
+    CHECK(r_s0.n_sims == n_sims);
+    CHECK(r_s0.feature_dim == 0);
+    CHECK(r_s0.features.empty());
+    CHECK((r_s0.sim_finite == std::vector<uint8_t>{1u, 1u, 1u}));
+
+    tvb::PipelineBatchEntry e_v0;
+    e_v0.n_sims = n_sims;
+    e_v0.n_time = 8;
+    e_v0.n_voi = 0;
+    e_v0.n_space = 2;
+    e_v0.n_modes = 1;
+    e_v0.feature_names = {"mean"};
+    const auto r_v0 = tvb::extract_pipeline_batch({e_v0}, n_sims, false, 0.0f, 2);
+    CHECK(r_v0.n_sims == n_sims);
+    CHECK(r_v0.feature_dim == 0);
+    CHECK(r_v0.features.empty());
+    CHECK((r_v0.sim_finite == std::vector<uint8_t>{1u, 1u, 1u}));
+  }
+
+  // 3) Thread-count edge cases: n_threads == 0, n_threads = 10000 clamped,
+  //    and n_sims == 1 with has_nan_fill = true & n_threads = 4.
+  {
+#ifdef __EMSCRIPTEN__
+    CHECK(tvb::detail::resolve_pipeline_threads(0) == 1);
+    CHECK(tvb::detail::resolve_pipeline_threads(10000) == 1);
+#else
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int hw = (hc > 0u) ? static_cast<int>(hc) : 1;
+    CHECK(tvb::detail::resolve_pipeline_threads(0) == hw);
+    CHECK(tvb::detail::resolve_pipeline_threads(10000) == hw);
+    CHECK(tvb::detail::resolve_pipeline_threads(1) == 1);
+#endif
+
+    const int64_t n_sims = 6;
+    const int n_t = 24, n_v = 1, n_s = 2, n_m = 1;
+    std::vector<double> buf(static_cast<size_t>(n_sims) * n_t * n_v * n_s * n_m);
+    for (size_t k = 0; k < buf.size(); ++k) {
+      buf[k] = std::sin(0.17 * static_cast<double>(k)) + 0.5;
+    }
+    tvb::PipelineBatchEntry e;
+    e.data_f64 = buf.data();
+    e.n_sims = n_sims;
+    e.n_time = n_t;
+    e.n_voi = n_v;
+    e.n_space = n_s;
+    e.n_modes = n_m;
+    e.feature_names = {"mean", "std"};
+
+    const auto r1 = tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 1);
+    const auto r0 = tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 0);
+    const auto r_big =
+        tvb::extract_pipeline_batch({e}, n_sims, false, 0.0f, 10000);
+    CHECK(r0.features.size() == r1.features.size());
+    CHECK(r_big.features.size() == r1.features.size());
+    for (size_t k = 0; k < r1.features.size(); ++k) {
+      CHECK(float_bit_equal(r0.features[k], r1.features[k]));
+      CHECK(float_bit_equal(r_big.features[k], r1.features[k]));
+    }
+
+    // n_sims == 1 with has_nan_fill = true & n_threads = 4
+    std::vector<double> b1(static_cast<size_t>(n_t) * n_s, 1.5);
+    tvb::PipelineBatchEntry e1;
+    e1.data_f64 = b1.data();
+    e1.n_sims = 1;
+    e1.n_time = n_t;
+    e1.n_voi = 1;
+    e1.n_space = n_s;
+    e1.n_modes = 1;
+    e1.feature_names = {"mean", "mean_ibi"};
+    e1.params.fs = 1000.0;
+    e1.params.peak_threshold = 50.0;
+    const auto r_s1 = tvb::extract_pipeline_batch({e1}, 1, true, -33.25f, 4);
+    CHECK(r_s1.n_sims == 1);
+    CHECK(r_s1.feature_dim == 4);
+    CHECK((r_s1.sim_finite == std::vector<uint8_t>{1u}));
+    CHECK(r_s1.features[0] == 1.5f);
+    CHECK(r_s1.features[1] == 1.5f);
+    CHECK(r_s1.features[2] == -33.25f);
+    CHECK(r_s1.features[3] == -33.25f);
+  }
+
+  // 4) All-check_only_finiteness batch (feature_dim == 0, n_sims > 0)
+  //    AND check_row_finiteness_typed empty-voi_indices fast path (double & float).
+  {
+    const int64_t n_sims = 5;
+    const int n_t = 8, n_v = 2, n_s = 2, n_m = 2;
+    const size_t row_sz = static_cast<size_t>(n_t) * n_v * n_s * n_m;
+    std::vector<double> buf_d(static_cast<size_t>(n_sims) * row_sz, 0.25);
+    std::vector<float> buf_f(static_cast<size_t>(n_sims) * row_sz, -0.5f);
+
+    // Row 0: both finite
+    // Row 1: NaN in buf_d VOI 1
+    buf_d[1 * row_sz + (3 * n_v + 1) * n_s * n_m + 1] = nan_d;
+    // Row 2: -Inf in buf_f VOI 0
+    buf_f[2 * row_sz + (5 * n_v + 0) * n_s * n_m + 2] =
+        -std::numeric_limits<float>::infinity();
+    // Row 3: NaN in buf_f VOI 1
+    buf_f[3 * row_sz + (6 * n_v + 1) * n_s * n_m + 0] = nan_f;
+    // Row 4: both finite
+
+    tvb::PipelineBatchEntry ed;
+    ed.data_f64 = buf_d.data();
+    ed.n_sims = n_sims;
+    ed.n_time = n_t;
+    ed.n_voi = n_v;
+    ed.n_space = n_s;
+    ed.n_modes = n_m;
+    ed.check_only_finiteness = true;  // voi_indices empty -> fast path
+
+    tvb::PipelineBatchEntry ef;
+    ef.data_f32 = buf_f.data();
+    ef.n_sims = n_sims;
+    ef.n_time = n_t;
+    ef.n_voi = n_v;
+    ef.n_space = n_s;
+    ef.n_modes = n_m;
+    ef.check_only_finiteness = true;  // voi_indices empty -> fast path
+
+    // Direct check_row_finiteness_typed empty-voi_indices fast path checks
+    const auto meta_d = tvb::detail::validate_pipeline_entry(ed, n_sims);
+    const auto meta_f = tvb::detail::validate_pipeline_entry(ef, n_sims);
+    CHECK(tvb::detail::check_row_finiteness_typed<double>(buf_d.data(), ed, meta_d));
+    CHECK(!tvb::detail::check_row_finiteness_typed<double>(buf_d.data() + row_sz, ed, meta_d));
+    CHECK(tvb::detail::check_row_finiteness_typed<float>(buf_f.data(), ef, meta_f));
+    CHECK(!tvb::detail::check_row_finiteness_typed<float>(buf_f.data() + 2 * row_sz, ef, meta_f));
+    CHECK(!tvb::detail::check_row_finiteness_typed<float>(buf_f.data() + 3 * row_sz, ef, meta_f));
+
+    for (int nt : {1, 4}) {
+      const auto r_cof =
+          tvb::extract_pipeline_batch({ed, ef}, n_sims, true, -9.0f, nt);
+      CHECK(r_cof.n_sims == n_sims);
+      CHECK(r_cof.feature_dim == 0);
+      CHECK(r_cof.features.empty());
+      CHECK(r_cof.feature_names.empty());
+      CHECK((r_cof.entry_offsets == std::vector<int64_t>{0, 0}));
+      CHECK((r_cof.entry_dims == std::vector<int64_t>{0, 0}));
+      CHECK((r_cof.sim_finite == std::vector<uint8_t>{1u, 0u, 0u, 0u, 1u}));
+    }
+  }
+
+  // 5) Row-0 non-finite + has_nan_fill = true: row 0 must NOT be nan-filled,
+  //    while finite row 1 IS nan-filled.
+  {
+    const int64_t n_sims = 2;
+    const int n_t = 16, n_s = 2;
+    std::vector<double> buf(static_cast<size_t>(n_sims) * n_t * n_s, 1.0);
+    // Poison row 0 channel 0 with +Inf; channel 1 remains finite 1.0, mean_ibi is NaN on both.
+    buf[0 * n_t * n_s + 2 * n_s + 0] = inf_d;
+
+    tvb::PipelineBatchEntry e;
+    e.data_f64 = buf.data();
+    e.n_sims = n_sims;
+    e.n_time = n_t;
+    e.n_voi = 1;
+    e.n_space = n_s;
+    e.n_modes = 1;
+    e.feature_names = {"mean", "mean_ibi"};
+    e.params.fs = 1000.0;
+    e.params.peak_threshold = 50.0;
+
+    const auto res = tvb::extract_pipeline_batch({e}, n_sims, true, -42.0f, 2);
+    CHECK(res.feature_dim == 4);
+    CHECK((res.sim_finite == std::vector<uint8_t>{0u, 1u}));
+    // Row 0 (non-finite): mean[0] is non-finite (not replaced), mean_ibi stays NaN!
+    CHECK(!std::isfinite(res.features[0 * 4 + 0]));
+    CHECK(res.features[0 * 4 + 1] == 1.0f);
+    CHECK(std::isnan(res.features[0 * 4 + 2]));
+    CHECK(std::isnan(res.features[0 * 4 + 3]));
+    // Row 1 (finite): mean=[1, 1], mean_ibi filled to [-42, -42]
+    CHECK(res.features[1 * 4 + 0] == 1.0f);
+    CHECK(res.features[1 * 4 + 1] == 1.0f);
+    CHECK(res.features[1 * 4 + 2] == -42.0f);
+    CHECK(res.features[1 * 4 + 3] == -42.0f);
+
+    // Safe double->float narrowing for out-of-FLT_MAX finite doubles
+    CHECK(std::isinf(tvb::detail::narrow_double_to_float(1e300)) &&
+          tvb::detail::narrow_double_to_float(1e300) > 0.0f);
+    CHECK(std::isinf(tvb::detail::narrow_double_to_float(-1e300)) &&
+          tvb::detail::narrow_double_to_float(-1e300) < 0.0f);
+    CHECK(std::isnan(tvb::detail::narrow_double_to_float(nan_d)));
+  }
+
+  // 6) Entry validation errors
+  {
+    tvb::PipelineBatchEntry base;
+    base.n_sims = 0;
+    base.n_time = 16;
+    base.n_voi = 2;
+    base.n_space = 3;
+    base.n_modes = 1;
+    base.feature_names = {"mean"};
+    base.params.fs = 100.0;
+
+    // voi_indices = {-1}
+    {
+      auto e = base;
+      e.voi_indices = {-1};
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::out_of_range);
+    }
+    // negative dims
+    {
+      auto e = base;
+      e.n_time = -1;
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+    {
+      auto e = base;
+      e.n_voi = -1;
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+    {
+      auto e = base;
+      e.n_space = -1;
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+    // n_modes == 0
+    {
+      auto e = base;
+      e.n_modes = 0;
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+    // fs <= 0 / NaN for spectral and STFT features
+    for (const char *feat : {"welch_psd", "band_coherence", "stft_tokens"}) {
+      for (double bad_fs : {0.0, -50.0, nan_d}) {
+        auto e = base;
+        e.feature_names = {feat};
+        e.params.fs = bad_fs;
+        CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+      }
+    }
+    // moments order > 4
+    {
+      auto e = base;
+      e.feature_names = {"moments"};
+      e.params.order = 5;
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+    // entropy bins <= 0
+    for (int bad_bins : {0, -4}) {
+      auto e = base;
+      e.feature_names = {"entropy"};
+      e.params.bins = bad_bins;
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+    // mismatched sc_tril for fc_sc_corr (n_space=3 -> n_pairs=3, pass 2)
+    {
+      auto e = base;
+      e.feature_names = {"fc_sc_corr"};
+      e.params.sc_tril = {0.5, 0.25};
+      CHECK_THROWS(tvb::extract_pipeline_batch({e}, 0), std::invalid_argument);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10. ProductPrior::log_prob_batch hoisted constants bit-exact parity
+// ---------------------------------------------------------------------------
+TEST(product_prior_log_prob_batch_bit_exact_parity) {
+  using tvb::infer::PriorKind;
+  using tvb::infer::PriorSpec1D;
+  using tvb::infer::ProductPrior;
+
+  const double nan_d = std::numeric_limits<double>::quiet_NaN();
+  const double inf_d = std::numeric_limits<double>::infinity();
+
+  ProductPrior prior;
+  prior.dims.push_back(PriorSpec1D::gamma(2.5, 1.7, "g"));
+  prior.dims.push_back(PriorSpec1D::truncated_normal(0.3, 0.8, -1.2, 2.4, "tn"));
+  prior.dims.push_back(PriorSpec1D::box_uniform(-3.0, 5.5, "bu"));
+  prior.dims.push_back(PriorSpec1D::normal(-0.7, 1.9, "n"));
+  prior.dims.push_back(PriorSpec1D::log_normal(0.2, 0.6, "ln"));
+  // Extreme-tail TruncatedNormal exercising Mills-ratio fallback
+  prior.dims.push_back(
+      PriorSpec1D::truncated_normal(0.0, 1.0, 15.0, 16.0, "tn_tail"));
+
+  const size_t D = prior.dims.size();
+  const std::vector<std::vector<double>> rows = {
+      {1.2, 0.1, 0.0, -0.7, 1.5, 15.25},             // interior
+      {0.05, -1.19, -2.99, 4.2, 0.2, 15.99},          // near lower/upper bounds
+      {3.7, 2.4, 5.5, -12.3, 8.1, 15.0},              // on closed bounds
+      {1e-6, -1.2, -3.0, 0.0, 1.0, 16.0},             // Gamma small, LogNormal=1.0
+      {-0.1, 0.3, 1.0, 0.0, 1.0, 15.5},               // Gamma out-of-support
+      {1.0, -2.0, 1.0, 0.0, 1.0, 15.5},               // TruncatedNormal < low
+      {1.0, 0.3, 6.0, 0.0, 1.0, 15.5},                // BoxUniform > high
+      {1.0, 0.3, 1.0, 0.0, 0.0, 15.5},                // LogNormal at 0 (out-of-support)
+      {1.0, 0.3, 1.0, nan_d, 1.0, 15.5},              // NaN in Normal
+      {nan_d, nan_d, nan_d, nan_d, nan_d, nan_d},     // all NaN
+      {inf_d, 0.3, 1.0, -inf_d, 1.0, 15.5},           // infinities
+  };
+
+  const int64_t n_sims = static_cast<int64_t>(rows.size());
+  std::vector<double> theta_f64(static_cast<size_t>(n_sims) * D);
+  std::vector<float> theta_f32(static_cast<size_t>(n_sims) * D);
+  for (int64_t i = 0; i < n_sims; ++i) {
+    for (size_t j = 0; j < D; ++j) {
+      theta_f64[static_cast<size_t>(i) * D + j] = rows[static_cast<size_t>(i)][j];
+      theta_f32[static_cast<size_t>(i) * D + j] =
+          static_cast<float>(rows[static_cast<size_t>(i)][j]);
+    }
+  }
+
+  std::vector<double> lp_f64(static_cast<size_t>(n_sims), 0.0);
+  std::vector<double> lp_f32(static_cast<size_t>(n_sims), 0.0);
+  prior.log_prob_batch(n_sims, theta_f64.data(), lp_f64.data());
+  prior.log_prob_batch(n_sims, theta_f32.data(), lp_f32.data());
+
+  for (int64_t i = 0; i < n_sims; ++i) {
+    double ref64 = 0.0;
+    double ref32 = 0.0;
+    for (size_t j = 0; j < D; ++j) {
+      ref64 += prior.dims[j].log_prob(theta_f64[static_cast<size_t>(i) * D + j]);
+      ref32 += prior.dims[j].log_prob(
+          static_cast<double>(theta_f32[static_cast<size_t>(i) * D + j]));
+    }
+    if (std::isnan(ref64)) {
+      CHECK(std::isnan(lp_f64[static_cast<size_t>(i)]));
+    } else {
+      CHECK(double_bit_equal(lp_f64[static_cast<size_t>(i)], ref64));
+    }
+    if (std::isnan(ref32)) {
+      CHECK(std::isnan(lp_f32[static_cast<size_t>(i)]));
+    } else {
+      CHECK(double_bit_equal(lp_f32[static_cast<size_t>(i)], ref32));
+    }
+  }
+
+  // Unvalidated / invalid spec dims must fall back to PriorSpec1D::log_prob identically.
+  {
+    ProductPrior bad_prior;
+    PriorSpec1D bad_norm;
+    bad_norm.kind = PriorKind::Normal;
+    bad_norm.param_a = 0.0;
+    bad_norm.param_b = -1.0;  // invalid sigma <= 0
+    bad_prior.dims.push_back(bad_norm);
+
+    PriorSpec1D bad_unif;
+    bad_unif.kind = PriorKind::BoxUniform;
+    bad_unif.low = 2.0;
+    bad_unif.high = 1.0;  // invalid low > high
+    bad_prior.dims.push_back(bad_unif);
+
+    PriorSpec1D bad_gamma;
+    bad_gamma.kind = PriorKind::Gamma;
+    bad_gamma.param_a = -0.5;
+    bad_gamma.param_b = 1.0;
+    bad_prior.dims.push_back(bad_gamma);
+
+    const std::vector<double> th = {0.5, 1.5, 1.0,  -2.0, 2.5, -1.0};
+    std::vector<double> out_lp(2, 0.0);
+    bad_prior.log_prob_batch(2, th.data(), out_lp.data());
+    for (int i = 0; i < 2; ++i) {
+      double ref = 0.0;
+      for (size_t j = 0; j < bad_prior.dims.size(); ++j) {
+        ref += bad_prior.dims[j].log_prob(th[static_cast<size_t>(i) * 3u + j]);
+      }
+      if (std::isnan(ref)) {
+        CHECK(std::isnan(out_lp[static_cast<size_t>(i)]));
+      } else {
+        CHECK(double_bit_equal(out_lp[static_cast<size_t>(i)], ref));
+      }
+    }
   }
 }
 

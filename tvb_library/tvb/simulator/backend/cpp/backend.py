@@ -1,4 +1,29 @@
 # -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
 """C++ backend for the Mosaic Simulator.
 
 Lowers the Python/NumPy mosaic implementation into tight, SIMD-enabled C++
@@ -4001,6 +4026,13 @@ class CppBackend:
             if "." not in key:
                 continue
             parts = key.split(".")
+            if parts[0] in subnet_by_name and (
+                (len(parts) == 2 and (parts[1] == "noise_scale" or parts[1].split("[", 1)[0] == "nsig"))
+                or (len(parts) == 3 and parts[1] == "nsig")
+            ):
+                continue
+            if len(parts) >= 2 and parts[-1] == "obsnoise_scale":
+                continue
             if (
                 parts[-1] == "scale"
                 and (
@@ -4159,11 +4191,27 @@ class CppBackend:
     # sweeps: multithreaded SIMD batches (lanes = sweep members)
     # ------------------------------------------------------------------
 
-    _ONLINE_FEATURE_NAMES = frozenset({
-        "mean", "var", "std", "min", "max", "rms", "abs_energy",
-        "average_power", "auc", "auc_trapz", "zero_crossing",
-        "burstiness", "moments", "skewness", "kurtosis", "centroid",
-    })
+    _ONLINE_FEATURE_NAMES = (
+        frozenset(
+            sp.canonical_name
+            for sp in _cpp.ir.list_features()
+            if sp.supports_online
+        )
+        if hasattr(_cpp, "ir") and hasattr(_cpp.ir, "list_features")
+        else frozenset({
+            "mean", "var", "std", "min", "max", "rms", "abs_energy", "log_power",
+            "average_power", "auc", "auc_trapz", "zero_crossing",
+            "burstiness", "moments", "temporal_moments", "skewness", "kurtosis",
+            "centroid", "temporal_centroid",
+            "n_peaks", "first_peak_time", "mean_ibi",
+            "fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr",
+            "fc_eigenspectrum", "fcd_summary", "kuramoto_sync", "stft_tokens",
+            "psd_raw", "spectrum_stats", "spectrum_auc", "spectrum_moments",
+            "welch_psd", "spectral_centroid", "soft_peak_freq",
+            "spectral_coherence", "band_coherence",
+            "median", "mad", "median_abs_dev", "iqr", "entropy",
+        })
+    )
 
     def _sweep_v2(
         self,
@@ -4188,6 +4236,7 @@ class CppBackend:
         bw: Optional[dict],
         retain_traces: bool,
         n_sweep: Optional[int] = None,
+        feature_params: Optional[dict] = None,
     ) -> "SweepResult":
         """Execute ``sweep(...)`` via Layer 4 ``ir_adapters.run_ir_sweep_result``."""
         from . import ir_adapters as _ir_adapters
@@ -4340,10 +4389,12 @@ class CppBackend:
             dt_samp = dt0
         else:
             dt_samp = dt0 * cs
-        feat_params = (
-            {"fs": (1.0 / dt_samp) if dt_samp > 0.0 else 1.0}
-            if str_feats else None
-        )
+        if str_feats:
+            feat_params = dict(feature_params) if feature_params is not None else {}
+            if "fs" not in feat_params:
+                feat_params["fs"] = (1.0 / dt_samp) if dt_samp > 0.0 else 1.0
+        else:
+            feat_params = None
         want_ctavg = bool(want_traces) and monitor in ("tavg", "raw", "subsample")
 
         res = _ir_adapters.run_ir_sweep_result(
@@ -4453,6 +4504,7 @@ class CppBackend:
         retain_traces: bool = True,
         n_steps: Optional[int] = None,
         simulation_length: Optional[float] = None,
+        feature_params: Optional[dict] = None,
     ) -> "SweepResult":
         """Run a parameter sweep as multithreaded SIMD batches.
 
@@ -4571,10 +4623,10 @@ class CppBackend:
             from . import features as _feat_mod
             for f in features:
                 if isinstance(f, str):
-                    if f not in self._ONLINE_FEATURE_NAMES and f not in _feat_mod.FEATURES:
+                    if f not in self._ONLINE_FEATURE_NAMES and f not in _feat_mod.ALL_FEATURES:
                         raise KeyError(
                             f"unknown feature {f!r}; choices: "
-                            f"{sorted(_feat_mod.FEATURES)}"
+                            f"{sorted(_feat_mod.ALL_FEATURES)}"
                         )
                 elif not callable(f):
                     raise TypeError(
@@ -4622,6 +4674,7 @@ class CppBackend:
             seed=seed,
             bw=bw,
             retain_traces=bool(retain_traces),
+            feature_params=feature_params,
         )
 
     def run_sweep(
@@ -4747,10 +4800,21 @@ class CppBackend:
                 target_key = f"{sname}.stim.{stim_idx}.scale"
             elif dtype == "model":
                 target_key = f"{desc['subnet']}.{desc['param']}"
+            elif dtype == "noise_scale":
+                target_key = f"{desc['subnet']}.noise_scale"
+            elif dtype == "nsig":
+                sname = str(desc["subnet"])
+                svar = desc.get("svar")
+                nidx = int(desc.get("node_idx", -1))
+                suffix = f"[{nidx}]" if nidx != -1 else ""
+                target_key = f"{sname}.nsig.{svar}{suffix}" if svar else f"{sname}.nsig{suffix}"
+            elif dtype == "obsnoise_scale":
+                target_key = f"{desc['monitor']}.obsnoise_scale"
             else:
                 raise ValueError(
                     f"Unsupported sweep_descriptor type {dtype!r}; expected one of "
-                    "'cfun', 'proj_scale', 'stim_scale', or 'model'."
+                    "'cfun', 'proj_scale', 'stim_scale', 'model', 'noise_scale', "
+                    "'nsig', or 'obsnoise_scale'."
                 )
             if target_key in param_grid:
                 raise ValueError(

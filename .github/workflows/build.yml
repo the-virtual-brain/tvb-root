@@ -76,9 +76,10 @@ jobs:
       # the library tests run against the checkout (pytest from the repo
       # root shadows site-packages), so the compiled extension must live in
       # the source tree: overlay the script's plain install with an editable
-      # one (on Python < 3.12 CMake skips the extension and this degrades to
-      # a pure-Python editable install; the C++ backend tests are
-      # collection-ignored there)
+      # one (Python >= 3.11 builds `_cpp` — non-SABI on 3.11, `abi3` on
+      # >= 3.12; on Python < 3.11 CMake skips the extension and this degrades
+      # to a pure-Python editable install where C++ backend tests are
+      # collection-ignored)
       - name: editable tvb_library (compiles the extension into the checkout)
         # --no-build-isolation: with isolation, build.ninja records the
         # TEMPORARY build env's cmake binary, which pip deletes afterwards -

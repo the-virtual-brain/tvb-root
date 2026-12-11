@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <vector>
 
 namespace tvb::ir {
 
@@ -47,6 +49,69 @@ struct EquationSpec {
     return !(*this == other);
   }
 };
+
+struct EquationInfo {
+  EquationKind kind = EquationKind::Linear;
+  std::string name;
+  std::vector<std::string> param_names;
+  std::vector<double> param_defaults;
+};
+
+inline const std::vector<EquationInfo> &list_equations() {
+  static const std::vector<EquationInfo> kEquations = {
+      {EquationKind::Linear, "Linear", {"a", "b"}, {1.0, 0.0}},
+      {EquationKind::RescaleInterval,
+       "RescaleInterval",
+       {"newMin", "newMax", "oldMin", "oldMax"},
+       {0.0, 1.0, 0.0, 1.0}},
+      {EquationKind::Absolute, "Absolute", {}, {}},
+      {EquationKind::Identity, "Identity", {}, {}},
+      {EquationKind::Logarithm, "Logarithm", {}, {}},
+      {EquationKind::Gaussian,
+       "Gaussian",
+       {"amp", "sigma", "midpoint", "offset"},
+       {1.0, 1.0, 0.0, 0.0}},
+      {EquationKind::DoubleGaussian,
+       "DoubleGaussian",
+       {"amp_1", "sigma_1", "midpoint_1", "amp_2", "sigma_2", "midpoint_2"},
+       {0.5, 20.0, 0.0, 1.0, 10.0, 0.0}},
+      {EquationKind::Sigmoid,
+       "Sigmoid",
+       {"amp", "radius", "sigma", "offset"},
+       {1.0, 5.0, 1.0, 0.0}},
+      {EquationKind::GeneralizedSigmoid,
+       "GeneralizedSigmoid",
+       {"low", "high", "midpoint", "sigma"},
+       {0.0, 1.0, 1.0, 0.3}},
+      {EquationKind::Sinusoid, "Sinusoid", {"amp", "frequency"}, {1.0, 0.01}},
+      {EquationKind::Cosine, "Cosine", {"amp", "frequency"}, {1.0, 0.01}},
+      {EquationKind::Alpha,
+       "Alpha",
+       {"onset", "alpha", "beta"},
+       {0.5, 13.0, 42.0}},
+      {EquationKind::PulseTrain,
+       "PulseTrain",
+       {"T", "tau", "amp", "onset"},
+       {42.0, 13.0, 1.0, 30.0}},
+      {EquationKind::Gamma,
+       "Gamma",
+       {"tau", "n", "factorial", "a"},
+       {1.08, 3.0, 2.0, 0.1}},
+      {EquationKind::DoubleExponential,
+       "DoubleExponential",
+       {"tau_1", "f_1", "amp_1", "tau_2", "f_2", "amp_2", "a", "pi"},
+       {7.22, 0.03, 0.1, 7.4, 0.12, 0.1, 0.1, 3.141592653589793}},
+      {EquationKind::FirstOrderVolterra,
+       "FirstOrderVolterra",
+       {"tau_s", "tau_f", "k_1", "V_0"},
+       {0.8, 0.4, 5.6, 0.02}},
+      {EquationKind::MixtureOfGammas,
+       "MixtureOfGammas",
+       {"a_1", "a_2", "l", "c", "gamma_a_1", "gamma_a_2"},
+       {6.0, 13.0, 1.0, 0.4, 1.0, 1.0}},
+  };
+  return kEquations;
+}
 
 // ============================================================================
 // Exact Parameter Slot Mapping (`EquationSpec::params[0..7]`)

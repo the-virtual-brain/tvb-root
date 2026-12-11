@@ -719,7 +719,8 @@ def test_mosaic_projection_consumes_native_complete_windows(cpp, monkeypatch, pe
     nstep = 2 * period + 1
     mon = _proj_projection(period, modality, reference)
     sim = Simulator(nets=_proj_network(), backend="cpp", monitors=[mon], simulation_length=nstep * _PROJ_DT)
-    assert mon.voi == slice(None)  # lowering must use the ordered variables_of_interest instead
+    assert np.array_equal(mon.voi, np.array([1, 0]))
+    mon.voi = slice(None)  # lowering must still use the ordered variables_of_interest instead
     [public] = sim.run(initial_conditions=[_PROJ_INITIAL])
     assert [name for name, _ in events] == ["plan", "run", "drain"]
     [spec] = events[0][1]["ir_specs"]

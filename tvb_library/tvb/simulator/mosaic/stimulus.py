@@ -32,16 +32,15 @@ and injects it into a target :class:`~tvb.simulator.mosaic.subnetwork.Subnetwork
 simulation step via the same coupling interface used by projections.
 """
 
+import copy
+
 import numpy as np
+from .base_projection import _deepcopy_mosaic_hastraits
 from scipy import sparse as sp
 import tvb.basic.neotraits.api as t
 from tvb.datatypes.patterns import SpatioTemporalPattern
 
 from .cvar_utils import resolve_target_cvar
-from .projection_utils import create_all_to_all_weights
-
-# Import here to avoid circular dependency
-import tvb.simulator.mosaic.subnetwork as sn_module
 
 
 class Stim(t.HasTraits):
@@ -77,13 +76,20 @@ class Stim(t.HasTraits):
     stimulus_utils.create_stimulus : Convenience factory for building a :class:`Stim`.
     """
 
-    stimulus = t.Attr(field_type=SpatioTemporalPattern)
-    target = t.Attr(field_type=sn_module.Subnetwork)
-    target_cvar = t.NArray(dtype=np.int_, required=False)
+    stimulus = t.Attr(field_type=SpatioTemporalPattern, required=False, default=None)
+    target = t.Attr(field_type=t.HasTraits, required=False, default=None)
+    target_cvar = t.NArray(dtype=np.int_, required=False, default=None)
     projection_scale = t.Float(default=1.0)
-    weights = t.Attr(field_type=sp.csr_matrix, required=False)
+    weights = t.Attr(field_type=sp.csr_matrix, required=False, default=None)
     dt = t.Float(required=False, default=None)
     time = t.NArray(required=False, default=None)
+
+    def __deepcopy__(self, memodict=None):
+        copied = _deepcopy_mosaic_hastraits(self, memodict)
+        memo = {} if memodict is None else memodict
+        if hasattr(self, "_target_cvar_unresolved"):
+            copied._target_cvar_unresolved = copy.deepcopy(self._target_cvar_unresolved, memo)
+        return copied
 
     def __init__(self, **kwargs):
         # Resolve cvar names to indices BEFORE calling super().__init__()
@@ -113,8 +119,17 @@ class Stim(t.HasTraits):
 
         super().__init__(**kwargs)
 
-        # Ensure target_cvar is an array
-        self.target_cvar = np.atleast_1d(self.target_cvar)
+        if self.target is not None:
+            from .subnetwork import Subnetwork
+
+            if not isinstance(self.target, Subnetwork):
+                raise TypeError(
+                    f"Stim.target must be a Subnetwork, got {type(self.target)}"
+                )
+
+        # Ensure target_cvar is an array when set
+        if self.target_cvar is not None:
+            self.target_cvar = np.atleast_1d(self.target_cvar)
 
         # Validate weights is CSR and correct shape
         if self.weights is not None:
@@ -122,21 +137,14 @@ class Stim(t.HasTraits):
                 raise TypeError(
                     f"Weights must be provided as a scipy.sparse.csr_matrix, got {type(self.weights)}"
                 )
-            if self.weights.shape != (self.target.nnodes, self.target.nnodes):
+            if self.target is not None and self.weights.shape != (
+                self.target.nnodes,
+                self.target.nnodes,
+            ):
                 raise ValueError(
                     f"Weights shape {self.weights.shape} must match target nodes "
                     f"({self.target.nnodes}, {self.target.nnodes})"
                 )
-
-        # Validate weights shape
-        if self.weights is not None and self.weights.shape != (
-            self.target.nnodes,
-            self.target.nnodes,
-        ):
-            raise ValueError(
-                f"Weights shape {self.weights.shape} must match target nodes "
-                f"({self.target.nnodes}, {self.target.nnodes})"
-            )
 
     def configure(self, simulation_length: float):
         """Configure the time vector and spatial pattern for the given simulation length.
@@ -151,6 +159,25 @@ class Stim(t.HasTraits):
         simulation_length : float
             Total simulation duration in milliseconds.
         """
+        from .subnetwork import Subnetwork
+
+        if self.target is None:
+            raise ValueError("Stim.target must be set before configure().")
+        if not isinstance(self.target, Subnetwork):
+            raise TypeError(
+                f"Stim.target must be a Subnetwork, got {type(self.target)}"
+            )
+        if self.stimulus is None:
+            raise ValueError("Stim.stimulus must be set before configure().")
+        if self.weights is not None and self.weights.shape != (
+            self.target.nnodes,
+            self.target.nnodes,
+        ):
+            raise ValueError(
+                f"Weights shape {self.weights.shape} must match target nodes "
+                f"({self.target.nnodes}, {self.target.nnodes})"
+            )
+
         # Set dt from target's scheme
         self.dt = self.target.scheme.dt
 

@@ -1446,8 +1446,10 @@ def test_fresh_review_regressions():
     for fname, tgt_val, opt_d in [
         ("fc", np.zeros((3, 3)), {}),
         ("psd", np.zeros((17, 3)), {"dt": 1.0}),
-        ("psd_raw", np.zeros((17, 3)), {"dt": 1.0, "normalize": True}),
-        ("centroid", np.zeros(3), {"dt": 1.0}),
+        ("psd_raw", np.zeros((17, 3)), {"dt": 1.0}),
+        ("periodogram_psd", np.zeros((17, 3)), {"dt": 1.0, "normalize": True}),
+        ("centroid", np.zeros(3), {}),
+        ("spectral_centroid", np.zeros(3), {"dt": 1.0}),
         ("iqr", np.zeros(3), {}),
         ("median_abs_dev", np.zeros(3), {}),
     ]:

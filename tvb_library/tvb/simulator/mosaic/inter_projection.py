@@ -51,6 +51,19 @@ from .cvar_utils import (
 )
 
 
+def _is_str_cvar_spec(val) -> bool:
+    if isinstance(val, (str, np.str_)):
+        return True
+    if isinstance(val, (list, tuple, np.ndarray)) and not isinstance(val, (str, bytes)):
+        seq = (
+            list(np.asarray(val, dtype=object).ravel())
+            if isinstance(val, np.ndarray)
+            else list(val)
+        )
+        return len(seq) > 0 and any(isinstance(x, (str, np.str_)) for x in seq)
+    return False
+
+
 class InterProjection(BaseProjection):
     """Inter-subnetwork projection: delayed sparse coupling across subnetworks.
 
@@ -90,22 +103,23 @@ class InterProjection(BaseProjection):
     IntraProjection : Coupling within a single subnetwork (identity mode map).
     """
 
-    source: Subnetwork = t.Attr(Subnetwork)
-    target: Subnetwork = t.Attr(Subnetwork)
+    source: Subnetwork = t.Attr(Subnetwork, required=False, default=None)
+    target: Subnetwork = t.Attr(Subnetwork, required=False, default=None)
     mode_map = t.NArray(dtype=np.int_, required=False, default=None)
 
     def __init__(self, **kwargs):
-        """Resolve cvar names eagerly and validate the mode map.
+        """Resolve cvar names eagerly or defer until :meth:`configure`.
 
-        Cvar name resolution is performed *before* the ``BaseProjection``
-        constructor so that integer arrays (not strings) reach the trait
-        validation machinery.
+        Supports zero-argument construction and post-init assignment: when
+        ``source`` or ``target`` (or their models) are not yet attached,
+        string ``source_cvar``/``target_cvar`` resolution and ``mode_map``
+        initialization are deferred until :meth:`configure`.
 
         Parameters
         ----------
         **kwargs
-            Must include ``source``, ``target``, ``weights``,
-            ``source_cvar``, and ``target_cvar``.  Optionally ``lengths``,
+            Normally includes ``source``, ``target``, ``weights``,
+            ``source_cvar``, and ``target_cvar``, plus optionally ``lengths``,
             ``cv``, ``dt``, ``scale``, ``cfun``, and ``mode_map``.
 
         Raises
@@ -114,38 +128,106 @@ class InterProjection(BaseProjection):
             If ``mode_map`` is provided but its shape does not equal
             ``(source.model.number_of_modes, target.model.number_of_modes)``.
         """
-        # Resolve cvar names to indices BEFORE calling super().__init__()
-        # to avoid trait validation errors with string cvar specs
+        object.__setattr__(self, "_pending_source_cvar", None)
+        object.__setattr__(self, "_pending_target_cvar", None)
+
         source_cvar = kwargs.pop('source_cvar', None)
         target_cvar = kwargs.pop('target_cvar', None)
 
-        # Resolve source cvar names if source model is available
-        if source_cvar is not None and 'source' in kwargs and hasattr(kwargs['source'], 'model'):
-            source_cvar = resolve_source_cvar(kwargs['source'].model, source_cvar)
-            validate_cvar_indices(kwargs['source'].model, source_cvar)
+        src = kwargs.get('source')
+        tgt = kwargs.get('target')
 
-        # Resolve target cvar names if target model is available
-        if target_cvar is not None and 'target' in kwargs and hasattr(kwargs['target'], 'model'):
-            target_cvar = resolve_target_cvar(kwargs['target'].model, target_cvar)
+        pending_src = None
+        pending_tgt = None
 
-        # Pass resolved cvars to parent
+        # Resolve source cvar names if source model is available, else defer string specs
         if source_cvar is not None:
-            kwargs['source_cvar'] = source_cvar
+            if src is not None and getattr(src, 'model', None) is not None:
+                source_cvar = resolve_source_cvar(src.model, source_cvar)
+                validate_cvar_indices(src.model, source_cvar)
+                kwargs['source_cvar'] = source_cvar
+            elif _is_str_cvar_spec(source_cvar):
+                pending_src = source_cvar
+            else:
+                kwargs['source_cvar'] = source_cvar
+
+        # Resolve target cvar names if target model is available, else defer string specs
         if target_cvar is not None:
-            kwargs['target_cvar'] = target_cvar
+            if tgt is not None and getattr(tgt, 'model', None) is not None:
+                target_cvar = resolve_target_cvar(tgt.model, target_cvar)
+                kwargs['target_cvar'] = target_cvar
+            elif _is_str_cvar_spec(target_cvar):
+                pending_tgt = target_cvar
+            else:
+                kwargs['target_cvar'] = target_cvar
 
         super().__init__(**kwargs)
+        object.__setattr__(self, "_pending_source_cvar", pending_src)
+        object.__setattr__(self, "_pending_target_cvar", pending_tgt)
 
-        # Default mode map if not provided
-        if self.mode_map is None:
-            self.mode_map = np.ones(
-                (self.source.model.number_of_modes, self.target.model.number_of_modes),
-                dtype=np.int_,
+        # Defer default mode_map creation/validation when source or target are missing
+        if (
+            self.source is not None
+            and self.target is not None
+            and getattr(self.source, 'model', None) is not None
+            and getattr(self.target, 'model', None) is not None
+        ):
+            self._ensure_mode_map()
+
+    def __setattr__(self, name, value):
+        if name == "source_cvar":
+            if value is not None and _is_str_cvar_spec(value):
+                src = getattr(self, "source", None)
+                if src is not None and getattr(src, "model", None) is not None:
+                    resolved = resolve_source_cvar(src.model, value)
+                    validate_cvar_indices(src.model, resolved)
+                    object.__setattr__(self, "_pending_source_cvar", None)
+                    return super().__setattr__(name, resolved)
+                object.__setattr__(self, "_pending_source_cvar", value)
+                return super().__setattr__(name, None)
+            object.__setattr__(self, "_pending_source_cvar", None)
+        elif name == "target_cvar":
+            if value is not None and _is_str_cvar_spec(value):
+                tgt = getattr(self, "target", None)
+                if tgt is not None and getattr(tgt, "model", None) is not None:
+                    resolved = resolve_target_cvar(tgt.model, value)
+                    object.__setattr__(self, "_pending_target_cvar", None)
+                    return super().__setattr__(name, resolved)
+                object.__setattr__(self, "_pending_target_cvar", value)
+                return super().__setattr__(name, None)
+            object.__setattr__(self, "_pending_target_cvar", None)
+        return super().__setattr__(name, value)
+
+    def _resolve_pending_cvars(self):
+        pending_src = getattr(self, "_pending_source_cvar", None)
+        if pending_src is not None:
+            resolved_src = resolve_source_cvar(self.source.model, pending_src)
+            validate_cvar_indices(self.source.model, resolved_src)
+            object.__setattr__(self, "_pending_source_cvar", None)
+            super().__setattr__("source_cvar", resolved_src)
+        pending_tgt = getattr(self, "_pending_target_cvar", None)
+        if pending_tgt is not None:
+            resolved_tgt = resolve_target_cvar(self.target.model, pending_tgt)
+            object.__setattr__(self, "_pending_target_cvar", None)
+            super().__setattr__("target_cvar", resolved_tgt)
+
+    def _ensure_mode_map(self):
+        """Populate default mode_map if None and validate its shape against source/target models."""
+        if self.source is None or getattr(self.source, 'model', None) is None:
+            raise ValueError(
+                "Source subnetwork and its model must be set before configuring InterProjection."
             )
-        elif self.mode_map.shape != (
+        if self.target is None or getattr(self.target, 'model', None) is None:
+            raise ValueError(
+                "Target subnetwork and its model must be set before configuring InterProjection."
+            )
+        expected_shape = (
             self.source.model.number_of_modes,
             self.target.model.number_of_modes,
-        ):
+        )
+        if self.mode_map is None:
+            self.mode_map = np.ones(expected_shape, dtype=np.int_)
+        elif self.mode_map.shape != expected_shape:
             raise ValueError(
                 f"Provided mode_map shape {self.mode_map.shape} does not match "
                 f"source modes ({self.source.model.number_of_modes}) x "
@@ -153,11 +235,12 @@ class InterProjection(BaseProjection):
             )
 
     def configure(self):
-        """Allocate the history buffer from the source subnetwork's dimensions.
+        """Finalize weights/delays/mode_map and allocate the history buffer.
 
         Reads ``nvar``, ``nnodes``, and ``number_of_modes`` from the source
-        subnetwork and its model, then delegates to
-        ``BaseProjection.configure_buffer()``.
+        subnetwork and its model, finalizes any deferred CSR/delay/cvar setup via
+        ``BaseProjection.configure()``, populates/validates ``mode_map``, and
+        delegates to ``BaseProjection.configure_buffer()``.
 
         Returns
         -------
@@ -167,17 +250,12 @@ class InterProjection(BaseProjection):
         Raises
         ------
         ValueError
-            If ``source`` or ``source.model`` is not set.
+            If ``source``, ``target``, their models, or required projection
+            arrays are not set, or if ``mode_map`` has an invalid shape.
         """
-        if not self.source:
-            raise ValueError(
-                "Source subnetwork must be set before configuring InterProjection."
-            )
-        if not self.source.model:
-            # This check might be redundant if Subnetwork.configure ensures model is configured
-            raise ValueError(
-                "Source subnetwork's model must be configured before configuring InterProjection."
-            )
+        self._ensure_mode_map()
+        self._resolve_pending_cvars()
+        super().configure()
 
         n_vars_src = self.source.model.nvar
         n_nodes_src = self.source.nnodes

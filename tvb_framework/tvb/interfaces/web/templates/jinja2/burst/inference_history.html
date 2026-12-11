@@ -1,0 +1,120 @@
+<div>
+    <h4>History</h4>
+    <button type="button" title="Reset inference wizard state" class="column-control action action-big-new"
+            onclick="TVB_INFERENCE.resetConfiguration();">New</button>
+</div>
+<div class="sbi-section-block">
+
+    <h5 class="sbi-history-heading">Amortized Posteriors ({{ posteriors | length }})</h5>
+    {% if posteriors %}
+        <ul class="sbi-history-list" id="sbi-history-posteriors">
+            {% for post in posteriors %}
+                <li class="sbi-history-item {{ 'is-selected' if state.selected_posterior_gid == post.gid else '' }}"
+                    data-gid="{{ post.gid }}">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectPosterior('{{ post.gid }}');">
+                        {{ post.estimator_kind }} &times;{{ post.ensemble_size }} ({{ post.param_dim }}D)
+                    </button>
+                    <div class="sbi-history-meta">
+                        {{ post.backend_kind }} &middot; {{ post.feature_dim }}F
+                        {% if post.date %} &middot; {{ post.date }}{% endif %}
+                    </div>
+                    <div class="sbi-history-actions">
+                        <button type="button" class="sbi-mini-btn"
+                                onclick="TVB_INFERENCE.quickCalibrate('{{ post.gid }}')">Run Calibration</button>
+                        <button type="button" class="sbi-mini-btn is-accent"
+                                onclick="TVB_INFERENCE.prepareReuse('{{ post.gid }}')">Reuse</button>
+                    </div>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="sbi-history-empty">No trained posteriors yet.</p>
+    {% endif %}
+
+    <h5 class="sbi-history-heading">Calibration Reports ({{ calibrations | length }})</h5>
+    {% if calibrations %}
+        <ul class="sbi-history-list" id="sbi-history-calibrations">
+            {% for cal in calibrations %}
+                <li class="sbi-history-item {{ 'is-selected' if state.selected_calibration_gid == cal.gid else '' }}"
+                    data-gid="{{ cal.gid }}">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectCalibration('{{ cal.gid }}');">
+                        Cal {{ cal.n_calibration }} cases ({{ cal.param_dim }}D)
+                    </button>
+                    <div class="sbi-history-meta">
+                        KS p<sub>min</sub>: {{ '%.3g'|format(cal.min_ks_pvalue) if cal.min_ks_pvalue is not none else 'N/A' }}
+                    </div>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="sbi-history-empty">No calibration reports yet.</p>
+    {% endif %}
+
+    <h5 class="sbi-history-heading">Posterior Results ({{ results | length }})</h5>
+    {% if results %}
+        <ul class="sbi-history-list" id="sbi-history-results">
+            {% for res in results %}
+                <li class="sbi-history-item {{ 'is-selected' if state.selected_result_gid == res.gid else '' }}"
+                    data-gid="{{ res.gid }}">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectResult('{{ res.gid }}');">
+                        {{ res.n_samples }} samples ({{ res.param_dim }}D)
+                    </button>
+                    <div class="sbi-history-meta">
+                        {% if res.has_active_subspace %}Active Subspace &middot; {% endif %}
+                        {{ res.date }}
+                    </div>
+                    <div class="sbi-history-actions">
+                        <button type="button" class="sbi-mini-btn"
+                                onclick="TVB_INFERENCE.selectResult('{{ res.gid }}')">View</button>
+                        {% if state.selected_result_gid == res.gid %}
+                            <button type="button" class="sbi-mini-btn" disabled="disabled"
+                                    title="Currently viewed result">Active</button>
+                        {% elif state.compare_result_gid == res.gid %}
+                            <button type="button" class="sbi-mini-btn is-accent"
+                                    title="Click to clear comparison overlay"
+                                    onclick="TVB_INFERENCE.compareWithResult('{{ res.gid }}', true)">Comparing</button>
+                        {% else %}
+                            <button type="button" class="sbi-mini-btn"
+                                    onclick="TVB_INFERENCE.compareWithResult('{{ res.gid }}')">Compare</button>
+                        {% endif %}
+                    </div>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="sbi-history-empty">No posterior results yet.</p>
+    {% endif %}
+
+    <h5 class="sbi-history-heading">Simulation Banks ({{ banks | length }})</h5>
+    {% if banks %}
+        <ul class="sbi-history-list" id="sbi-history-banks">
+            {% for bank in banks %}
+                <li class="sbi-history-item {{ 'is-selected' if state.selected_bank_gid == bank.gid else '' }}"
+                    data-gid="{{ bank.gid }}">
+                    <button type="button" class="sbi-history-title"
+                            onclick="TVB_INFERENCE.selectBank('{{ bank.gid }}');">
+                        Bank {{ bank.n_valid }}/{{ bank.n_sims }} ({{ bank.param_dim }}D)
+                    </button>
+                    <div class="sbi-history-meta">{{ bank.feature_dim }}F &middot; {{ bank.date }}</div>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="sbi-history-empty">No simulation banks yet (inline mode supported).</p>
+    {% endif %}
+
+    {% if recent_operations %}
+        <h5 class="sbi-history-heading">Recent Jobs</h5>
+        <ul class="sbi-history-list" id="sbi-history-ops">
+            {% for op in recent_operations[:5] %}
+                <li class="sbi-history-item">
+                    <span class="sbi-history-title">{{ op.name }}</span>
+                    <div class="sbi-history-meta">#{{ op.id }} &middot; {{ op.status }}</div>
+                </li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+</div>

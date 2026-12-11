@@ -2484,12 +2484,14 @@ def test_wheel_retains_cmake_extension_and_filters_dirty_source_binaries(tmp_pat
         cpp_dst.mkdir(parents=True, exist_ok=True)
         for rel in (
             Path("tvb/__init__.py"),
+            Path("tvb/inference/__init__.py"),
             Path("tvb/simulator/__init__.py"),
             Path("tvb/simulator/backend/__init__.py"),
             Path("tvb/simulator/backend/cpp/__init__.py"),
             Path("tvb/simulator/backend/cpp/backend.py"),
         ):
             dst_file = pkg_dir / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
             dst_file.write_text("# stub\n", encoding="utf-8")
         for dirty_name in (
             "stale_leak.so",
@@ -2527,6 +2529,7 @@ def test_wheel_retains_cmake_extension_and_filters_dirty_source_binaries(tmp_pat
     with zipfile.ZipFile(pure_whls[0]) as zf:
         names = zf.namelist()
     assert "tvb/simulator/backend/cpp/backend.py" in names
+    assert "tvb/inference/__init__.py" in names
     for forbidden_ext in (".so", ".pyd", ".dylib", ".bak", "parity_audit.md"):
         leaked = [n for n in names if forbidden_ext in n]
         assert not leaked, f"Dirty source files leaked into pure wheel: {leaked}"
@@ -2569,6 +2572,7 @@ def test_wheel_retains_cmake_extension_and_filters_dirty_source_binaries(tmp_pat
         assert expected_member in ext_names, (
             f"CMake-installed {real_ext_path.name} was stripped from the wheel!"
         )
+        assert "tvb/inference/__init__.py" in ext_names
         for dirty_name in (
             "stale_leak.so",
             "stale_leak.pyd",
@@ -2593,7 +2597,11 @@ def test_wheel_retains_cmake_extension_and_filters_dirty_source_binaries(tmp_pat
                 "sys.path.insert(0, sys.argv[2]); "
                 "sys.path.insert(0, sys.argv[1]); "
                 "import tvb.simulator.backend.cpp._cpp as m; "
-                "assert Path(m.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), m.__file__; "
+                "import tvb.inference as inf_pkg; "
+                "root = Path(sys.argv[1]).resolve(); "
+                "assert Path(m.__file__).resolve().is_relative_to(root), m.__file__; "
+                "assert Path(inf_pkg.__file__).resolve().is_relative_to(root), inf_pkg.__file__; "
+                "assert hasattr(m, 'cde') and hasattr(m, 'infer'); "
                 "assert len(m.ir.list_models()) == int(sys.argv[3])"
             ),
             str(site_dir),

@@ -177,6 +177,7 @@ This generates five artifacts inside `tvb_library/generated/`:
 
 `tvb_library/pyproject.toml` configures `scikit-build-core` (`packages = ["tvb"]`, `py-api = "cp312"`):
 
+- **Support matrix & wheel policy:** CPython 3.11 ships version-specific `cp311-cp311` (non-SABI) wheels and CPython >= 3.12 ships `cp312-abi3` stable-ABI wheels (serving 3.12/3.13/3.14+). `pyproject.toml` intentionally keeps `py-api = "cp312"` because nanobind linked-mode (`NB_STATIC`) `STABLE_ABI` strictly requires Python >= 3.12 (`Py_LIMITED_API=0x030C0000`): on CPython 3.11 `scikit-build-core` ignores `py-api = "cp312"` and emits a `cp311-cp311` wheel while `nanobind` compiles without `STABLE_ABI`; on CPython >= 3.12 it emits `cp312-abi3`. Python < 3.11 skips `_cpp` in CMake and installs as a pure-Python package.
 - **SDist packaging:** includes the 5 `generated/models_*` artifacts while excluding `**/backend/cpp/*.{so,pyd,dylib,bak}` and internal development notes so sdists stay clean and self-contained.
 - **Wheel packaging:** CMake installs the compiled `_cpp` extension into the wheel (`[tool.scikit-build.wheel]` does not exclude extension binaries).
 - **Pre-generated builds (recommended for release wheels / CI):** pass `-Ccmake.define.TVB_CPP_USE_PREGENERATED=ON` (and optionally `-DTVB_CPP_PREGENERATED_DIR=<dir>`, `-DTVB_CPP_GENERATE_MODELS=OFF`) to compile directly from `tvb_library/generated/` without re-running Python AST codegen. To force regeneration during a local CMake build, pass `-DTVB_CPP_FORCE_REGENERATE=ON`.

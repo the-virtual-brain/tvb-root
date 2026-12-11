@@ -4,6 +4,7 @@
 <!--! saved there.                                                                -->
 <!--! ============================================================================ -->
 <fieldset class="mosaic-subnetworks-fieldset">
+    <input type="hidden" name="subnetworks_submitted" value="1"/>
     {#- No step title, matching the classic cockpit: each row already names its Subnetwork. -#}
     <table class="mosaic-subnetworks-summary">
         {% for row in renderer.subnetwork_rows %}

@@ -1308,3 +1308,94 @@ class PreSigmoidal(Coupling):
         """
         return x
 
+
+def _to_1d_float_array(value) -> np.ndarray:
+    """Convert scalar or array-like coupling parameter to a writable 1-D+ float64 ndarray."""
+    return np.atleast_1d(np.asarray(value, dtype=np.float64)).copy()
+
+
+def from_classic_coupling(cfun):
+    """Translate a classic TVB coupling function into its Mosaic equivalent.
+
+    Supports all eight classic :mod:`tvb.simulator.coupling` classes
+    (``Linear``, ``Scaling``, ``Sigmoidal``, ``SigmoidalJansenRit``,
+    ``Difference``, ``Kuramoto``, ``HyperbolicTangent``, ``PreSigmoidal``).
+    If *cfun* is already a Mosaic :class:`Coupling` or ``None``, it is
+    returned directly.
+
+    Parameters
+    ----------
+    cfun : tvb.simulator.mosaic.coupling.Coupling or tvb.simulator.coupling.Coupling or None
+        Coupling instance to convert.
+
+    Returns
+    -------
+    Coupling or None
+        Equivalent Mosaic coupling instance (or ``None`` if *cfun* is ``None``).
+
+    Raises
+    ------
+    TypeError
+        If *cfun* is an unsupported classic coupling subclass or not a
+        recognized coupling object.
+    """
+    if cfun is None or isinstance(cfun, Coupling):
+        return cfun
+
+    from tvb.simulator import coupling as classic_coupling
+
+    cfun_type = type(cfun)
+    if cfun_type is classic_coupling.Linear:
+        return Linear(
+            a=_to_1d_float_array(cfun.a),
+            b=_to_1d_float_array(cfun.b),
+        )
+    if cfun_type is classic_coupling.Scaling:
+        return Scaling(a=_to_1d_float_array(cfun.a))
+    if cfun_type is classic_coupling.Sigmoidal:
+        return Sigmoidal(
+            cmin=_to_1d_float_array(cfun.cmin),
+            cmax=_to_1d_float_array(cfun.cmax),
+            midpoint=_to_1d_float_array(cfun.midpoint),
+            a=_to_1d_float_array(cfun.a),
+            sigma=_to_1d_float_array(cfun.sigma),
+        )
+    if cfun_type is classic_coupling.SigmoidalJansenRit:
+        return SigmoidalJansenRit(
+            a=_to_1d_float_array(cfun.a),
+            r=_to_1d_float_array(cfun.r),
+            cmin=_to_1d_float_array(cfun.cmin),
+            cmax=_to_1d_float_array(cfun.cmax),
+            midpoint=_to_1d_float_array(cfun.midpoint),
+            use_classic=1,
+        )
+    if cfun_type is classic_coupling.Difference:
+        return Difference(a=_to_1d_float_array(cfun.a))
+    if cfun_type is classic_coupling.Kuramoto:
+        return Kuramoto(a=_to_1d_float_array(cfun.a))
+    if cfun_type is classic_coupling.HyperbolicTangent:
+        return HyperbolicTangent(
+            a=_to_1d_float_array(cfun.a),
+            b=_to_1d_float_array(cfun.b),
+            midpoint=_to_1d_float_array(cfun.midpoint),
+            sigma=_to_1d_float_array(cfun.sigma),
+        )
+    if cfun_type is classic_coupling.PreSigmoidal:
+        return PreSigmoidal(
+            H=_to_1d_float_array(cfun.H),
+            Q=_to_1d_float_array(cfun.Q),
+            G=_to_1d_float_array(cfun.G),
+            P=_to_1d_float_array(cfun.P),
+            theta=_to_1d_float_array(cfun.theta),
+            dynamic=bool(cfun.dynamic),
+            globalT=bool(cfun.globalT),
+        )
+
+    raise TypeError(
+        f"Unsupported coupling type {cfun_type.__name__!r}. Expected None, a "
+        f"tvb.simulator.mosaic.coupling.Coupling, or one of classic "
+        f"tvb.simulator.coupling.{{Linear, Scaling, Sigmoidal, "
+        f"SigmoidalJansenRit, Difference, Kuramoto, HyperbolicTangent, "
+        f"PreSigmoidal}}."
+    )
+
