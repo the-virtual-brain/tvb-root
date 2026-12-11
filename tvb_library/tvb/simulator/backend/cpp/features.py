@@ -1309,7 +1309,7 @@ def _compute_features_py(ts, features, **params):
                     eff_np, eff_nov = resolve_welch_window(T_w, welch_np, welch_nov)
                     freqs_w, psd_w = _spec(blk, fs, nperseg=eff_np, noverlap=eff_nov)
                     bmask = select_freq_band_mask(freqs_w, lo, hi)
-                    sel = np.where(bmask)[0] if bmask is not None else np.arange(freqs_w.shape[0])
+                    sel = np.nonzero(bmask)[0] if bmask is not None else np.arange(freqs_w.shape[0])
                     if k == "spectrum_stats":
                         val = _spectrum_stats_from_spec(freqs_w, psd_w)
                     elif k == "spectrum_auc":
@@ -1330,7 +1330,8 @@ def _compute_features_py(ts, features, **params):
                             f_s = freqs_w[sel]
                             tot = np.sum(p_s, axis=-1)
                             fsum = np.sum(f_s * p_s, axis=-1)
-                            res_sc = np.where(tot == 0.0, 0.0, fsum / np.where(tot == 0.0, 1.0, tot))
+                            pos_tot = tot > 0.0
+                            res_sc = np.where(pos_tot, fsum / np.where(pos_tot, tot, 1.0), 0.0)
                             val = _mask_nonfinite(res_sc, bad)
                     else:  # soft_peak_freq
                         if sel.size == 0:
@@ -1356,7 +1357,7 @@ def _compute_features_py(ts, features, **params):
                     eff_np, eff_nov = resolve_welch_window(T_w, welch_np, welch_nov)
                     freqs_c = np.arange(eff_np // 2 + 1, dtype=np.float64) * (fs / float(eff_np))
                     bmask = select_freq_band_mask(freqs_c, lo, hi)
-                    sel = np.where(bmask)[0] if bmask is not None else np.arange(freqs_c.shape[0])
+                    sel = np.nonzero(bmask)[0] if bmask is not None else np.arange(freqs_c.shape[0])
                     if k == "spectral_coherence":
                         val = np.full((len(sel), n_o, n_pairs, n_m), np.nan, dtype=np.float64)
                     else:

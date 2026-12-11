@@ -226,7 +226,7 @@ def _sample_truncnorm_1d_numpy(
                     batch = max(64, (n - filled) * 2)
                     u1 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
                     u2 = np.maximum(1e-300, rng.uniform(0.0, 1.0, size=batch))
-                    if e_m_aw == 0.0:
+                    if math.isclose(e_m_aw, 0.0, rel_tol=0.0, abs_tol=0.0):
                         t = u1 * w
                     else:
                         t = np.minimum(w, -np.log1p(u1 * e_m_aw) / a_pos)

@@ -1333,7 +1333,7 @@ class _NumpyNSF:
         disc = np.maximum(b_q * b_q - 4.0 * a * c_q, 0.0)
         denom = -b_q - np.sqrt(disc)
         xi = np.where(
-            dy == 0.0,
+            np.isclose(dy, 0.0, rtol=0.0, atol=0.0),
             0.0,
             np.clip((2.0 * c_q) / np.where(denom < -1e-30, denom, -1e-30), 0.0, 1.0),
         )

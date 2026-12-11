@@ -258,7 +258,9 @@ def _marginal_phys_bounds_and_bijector(marginal: Any) -> Tuple[float, float, Bij
     if math.isfinite(lo_p) and math.isfinite(hi_p):
         return lo_p, hi_p, SigmoidBox(lo_p, hi_p)
     if math.isfinite(lo_p) and not math.isfinite(hi_p):
-        if lo_p == 0.0 and (isinstance(marginal, (Gamma, LogNormal)) or tk == "exp"):
+        if math.isclose(lo_p, 0.0, rel_tol=0.0, abs_tol=0.0) and (
+            isinstance(marginal, (Gamma, LogNormal)) or tk == "exp"
+        ):
             return lo_p, hi_p, Log()
         return lo_p, hi_p, Softplus(lo=lo_p)
     return lo_p, hi_p, Identity()

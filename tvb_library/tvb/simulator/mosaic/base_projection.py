@@ -550,6 +550,8 @@ class BaseProjection(t.HasTraits):
 
         # Validate target_scales length when provided
         if self.target_scales is not None:
+            if self.target_cvar is None:
+                raise ValueError("target_scales requires target_cvar to be set.")
             if len(self.target_scales) != len(self.target_cvar):
                 raise ValueError(
                     f"target_scales length ({len(self.target_scales)}) must equal "
