@@ -445,6 +445,22 @@ struct SurfaceRegionMapSpec {
   std::vector<int32_t> region_mapping;
 };
 
+struct NeuralOdeSpec {
+  int n_svar = 0;
+  int n_cvar = 0;
+  int n_lc = 0;
+  int n_parm = 0;
+  std::vector<int> hidden_dims;
+  NeuralOdeActivation activation = NeuralOdeActivation::SiLU;
+  float leaky_slope = 0.01f;
+  std::vector<float> weights;
+  std::vector<std::string> parm_names;
+  std::vector<float> in_mean;
+  std::vector<float> in_inv_std;
+  std::vector<float> out_scale;
+  std::vector<float> out_bias;
+};
+
 struct SubnetSpec {
   std::string name;
   std::string model_name;
@@ -468,6 +484,7 @@ struct SubnetSpec {
   std::vector<uint8_t> state_variable_mask;  // optional length n_svar; 1 = integrated, 0 = non-integrated
   int min_horizon = 0;                       // optional minimum history horizon (0 = auto from max_idelay)
   std::shared_ptr<const CustomDfunDescriptor> custom_kernel;
+  std::optional<NeuralOdeSpec> neural_ode;
 };
 
 struct ProjectionSpec {
