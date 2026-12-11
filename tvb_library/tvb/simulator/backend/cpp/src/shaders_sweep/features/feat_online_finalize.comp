@@ -1,0 +1,125 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Feature shader 14 (SweepShaderId::FeatOnlineFinalize):
+// Finalizes all 16 Tier-1 online features (`feat_code 0..15`) for slot `pc.idx0`.
+layout(local_size_x = 64) in;
+
+void main() {
+  uint slot = pc.idx0;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_series = fs_desc(slot, 1u);
+  uint n_emit_win = fs_desc(slot, 2u);
+  uint mf_online = fs_desc(slot, 13u);
+  uint ent_base = fs_desc(slot, 20u);
+  uint ent_cnt = fs_desc(slot, 21u);
+  if (n_series == 0u || ent_cnt == 0u) return;
+
+  uint stride_sr = n_series * B_stride;
+  uint nf_base = mf_online + 24u * stride_sr;
+  fp64 inv_n = (n_emit_win > 0u) ? fp64_div(FP64_ONE, fp64_from_int(int(n_emit_win))) : FP64_ZERO;
+  fp64 scipy_res = FP64_CONST(1.0e-15LF, 1.0e-15, 0.0);
+  fp64 nan_v = fp64_nan();
+  uint step_g = gl_NumWorkGroups.x * 64u;
+  uint total = n_series * B_batch;
+
+  for (uint ei = 0u; ei < ent_cnt; ++ei) {
+    uint fc = static_words[ent_base + ei * 4u + 0u];
+    if (fc > 15u) continue;
+    uint out_off = static_words[ent_base + ei * 4u + 1u];
+    uint param0 = static_words[ent_base + ei * 4u + 2u];
+
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint e = tid / B_batch;
+      uint sr_idx = e * B_stride + row;
+      bool bad = (n_emit_win == 0u) || (mf_words[nf_base + sr_idx] != 0u);
+
+      if (fc == 12u) {  // moments (order <= 4)
+        uint ord = min(param0, 4u);
+        uint n_comp = ord + 1u;
+        uint row_base = out_off + (row * n_comp * n_series + e) * 2u;
+        if (bad) {
+          for (uint k = 0u; k < n_comp; ++k) {
+            out_store_fp64(out_off + ((row * n_comp + k) * n_series + e) * 2u, nan_v);
+          }
+          continue;
+        }
+        out_store_fp64(out_off + ((row * n_comp + 0u) * n_series + e) * 2u, FP64_ONE);
+        if (ord >= 1u) out_store_fp64(out_off + ((row * n_comp + 1u) * n_series + e) * 2u, FP64_ZERO);
+        if (ord >= 2u) {
+          fp64 v2 = fp64_mul(mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u), inv_n);
+          out_store_fp64(out_off + ((row * n_comp + 2u) * n_series + e) * 2u, v2);
+        }
+        if (ord >= 3u) {
+          fp64 v3 = fp64_mul(mf_fp64(mf_online + (2u * stride_sr + sr_idx) * 2u), inv_n);
+          out_store_fp64(out_off + ((row * n_comp + 3u) * n_series + e) * 2u, v3);
+        }
+        if (ord >= 4u) {
+          fp64 v4 = fp64_mul(mf_fp64(mf_online + (3u * stride_sr + sr_idx) * 2u), inv_n);
+          out_store_fp64(out_off + ((row * n_comp + 4u) * n_series + e) * 2u, v4);
+        }
+        continue;
+      }
+
+      uint dst = out_off + (row * n_series + e) * 2u;
+      if (bad) {
+        out_store_fp64(dst, nan_v);
+        continue;
+      }
+      fp64 res = nan_v;
+      if (fc == 0u || fc == 8u) {  // mean / auc
+        res = mf_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u);
+      } else if (fc == 1u) {  // var
+        res = fp64_mul(mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u), inv_n);
+      } else if (fc == 2u) {  // std
+        fp64 v = fp64_mul(mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u), inv_n);
+        res = fp64_gt(v, FP64_ZERO) ? fp64_sqrt(v) : FP64_ZERO;
+      } else if (fc == 3u) {  // min
+        res = mf_fp64(mf_online + (4u * stride_sr + sr_idx) * 2u);
+      } else if (fc == 4u) {  // max
+        res = mf_fp64(mf_online + (5u * stride_sr + sr_idx) * 2u);
+      } else if (fc == 5u) {  // rms
+        fp64 ap = fp64_mul(mf_fp64(mf_online + (7u * stride_sr + sr_idx) * 2u), inv_n);
+        res = fp64_sqrt(fp64_gt(ap, FP64_ZERO) ? ap : FP64_ZERO);
+      } else if (fc == 6u) {  // abs_energy
+        res = mf_fp64(mf_online + (7u * stride_sr + sr_idx) * 2u);
+      } else if (fc == 7u) {  // average_power
+        res = fp64_mul(mf_fp64(mf_online + (7u * stride_sr + sr_idx) * 2u), inv_n);
+      } else if (fc == 9u) {  // auc_trapz
+        res = mf_fp64(mf_online + (11u * stride_sr + sr_idx) * 2u);
+      } else if (fc == 10u) {  // zero_crossing
+        res = mf_fp64(mf_online + (10u * stride_sr + sr_idx) * 2u);
+      } else if (fc == 11u) {  // burstiness
+        fp64 mu = mf_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u);
+        fp64 v = fp64_mul(mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u), inv_n);
+        fp64 sig = fp64_gt(v, FP64_ZERO) ? fp64_sqrt(v) : FP64_ZERO;
+        fp64 den = fp64_add(mu, sig);
+        res = fp64_eq(den, FP64_ZERO) ? FP64_ZERO : fp64_div(fp64_sub(sig, mu), den);
+      } else if (fc == 13u) {  // skewness
+        if (n_emit_win > 1u) {
+          fp64 mu = mf_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u);
+          fp64 m2 = fp64_mul(mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u), inv_n);
+          fp64 m3 = fp64_mul(mf_fp64(mf_online + (2u * stride_sr + sr_idx) * 2u), inv_n);
+          fp64 thr = fp64_mul(scipy_res, mu);
+          res = fp64_le(m2, fp64_sq(thr)) ? nan_v : fp64_div(m3, fp64_mul(m2, fp64_sqrt(m2)));
+        }
+      } else if (fc == 14u) {  // kurtosis
+        if (n_emit_win > 1u) {
+          fp64 mu = mf_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u);
+          fp64 m2 = fp64_mul(mf_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u), inv_n);
+          fp64 m4 = fp64_mul(mf_fp64(mf_online + (3u * stride_sr + sr_idx) * 2u), inv_n);
+          fp64 thr = fp64_mul(scipy_res, mu);
+          res = fp64_le(m2, fp64_sq(thr)) ? nan_v : fp64_sub(fp64_div(m4, fp64_sq(m2)), FP64_CONST(3.0LF, 3.0, 0.0));
+        }
+      } else if (fc == 15u) {  // centroid
+        fp64 s = mf_fp64(mf_online + (6u * stride_sr + sr_idx) * 2u);
+        res = fp64_eq(s, FP64_ZERO) ? FP64_ZERO : fp64_div(mf_fp64(mf_online + (8u * stride_sr + sr_idx) * 2u), s);
+      }
+      out_store_fp64(dst, res);
+    }
+  }
+}

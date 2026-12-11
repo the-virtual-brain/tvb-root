@@ -127,15 +127,23 @@ inline double u64_to_uniform01_d(uint64_t x) {
   return (static_cast<double>(x >> 11) + 1.0) * (1.0 / 9007199254740992.0);
 }
 
+// Convert uint32_t -> open-interval (0, 1] float32 using high+low 16-bit split
+// so tail values near 0 keep full 32-bit resolution without overflowing 1.0f.
+inline float u32_to_uniform01_f32_full(uint32_t x) {
+  const float xh = static_cast<float>(x >> 16);
+  const float xl = static_cast<float>(x & 0xFFFFu) + 1.0f;
+  return xh * (1.0f / 65536.0f) + xl * (1.0f / 4294967296.0f);
+}
+
 // Box-Muller transform mapping two uniform uint32_t words to a pair of
 // independent standard normal N(0, 1) float32 values.
 inline void box_muller_pair(uint32_t a, uint32_t b, float &z0, float &z1) {
-  const double u1 = u32_to_uniform01_d(a);
-  const double u2 = u32_to_uniform01_d(b);
-  const double r = std::sqrt(-2.0 * std::log(u1));
-  const double theta = 6.283185307179586476925286766559 * u2;
-  z0 = static_cast<float>(r * std::cos(theta));
-  z1 = static_cast<float>(r * std::sin(theta));
+  const float u1 = u32_to_uniform01_f32_full(a);
+  const float u2 = u32_to_uniform01_f32_full(b);
+  const float r = std::sqrt(-2.0f * std::log(u1));
+  const float theta = 6.283185307179586476925286766559f * u2;
+  z0 = r * std::cos(theta);
+  z1 = r * std::sin(theta);
 }
 
 // Generate 4 independent N(0, 1) float32 draws from one Philox4x32-10 call.

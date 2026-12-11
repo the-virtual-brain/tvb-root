@@ -1945,6 +1945,7 @@ def sample_prior_predictive(
     monitors: Any = None,
     profile: Any = None,
     nan_fill_value: Optional[float] = None,
+    device: Optional[str] = None,
 ) -> SimulationBank:
     """
     Generate a prior-predictive :class:`SimulationBank` from a prior and TVB simulator.
@@ -1961,6 +1962,7 @@ def sample_prior_predictive(
     bounded-chunk Python simulation otherwise.
     """
     eff_backend = _resolve_backend(backend)
+    eff_device = None if device is None else (str(device).strip() or None)
     pnames = list(param_names) if param_names is not None else list(getattr(prior, "names", []))
     if len(pnames) != int(getattr(prior, "dim", len(pnames))):
         raise ValueError(
@@ -1998,6 +2000,7 @@ def sample_prior_predictive(
                 discard_invalid=bool(discard_invalid),
                 state_abs_bound=float(state_abs_bound),
                 initial_states=sim_cfg.get("initial_states"),
+                device=eff_device,
             )
             if eff_fill is not None:
                 cfg.replace_nan_features = True
@@ -2038,6 +2041,14 @@ def sample_prior_predictive(
         except (ImportError, NotImplementedError, TypeError):
             if str(backend).strip().lower() == "cpp":
                 raise
+
+    if eff_device is not None:
+        dev_norm = eff_device.lower()
+        if dev_norm not in ("auto", "cpu", "cpu-openmp"):
+            raise ValueError(
+                f"Requested device={eff_device!r} is only supported with the C++ backend; "
+                f"cannot execute on Python/NumPy fallback (backend={backend!r})."
+            )
 
     return _sample_prior_predictive_python(
         simulator_or_net=simulator_or_net,
@@ -2132,6 +2143,7 @@ def sbi_train_online(
     monitors: Any = None,
     profile: Any = None,
     nan_fill_value: Optional[float] = None,
+    device: Optional[str] = None,
 ) -> Union[AmortizedPosterior, Tuple[AmortizedPosterior, SimulationBank]]:
     """
     End-to-end online Simulation-Based Inference: generate chunked Monte Carlo
@@ -2158,6 +2170,7 @@ def sbi_train_online(
         monitors=monitors,
         profile=profile,
         nan_fill_value=nan_fill_value,
+        device=device,
     )
     if bank.theta.shape[0] == 0:
         raise RuntimeError(

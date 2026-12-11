@@ -1,0 +1,201 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Handwritten Vulkan model_id 0: Legacy MontbrioPazoRoxin
+// Param order: (tau, I, Delta, J, eta, cr[, cv]); n_cvar 1 or 2; float32.
+// Supports both granular stage mode (stage < 10) and fused 1/2-step Heun mode (stage = 10/11).
+layout(local_size_x = 64) in;
+
+void eval_mpr_legacy(float tau, float I, float Delta, float J, float eta, float cr, float cv,
+                     float r, float V, float c_0, float c_1, out float dr, out float dV) {
+  float inv_tau = 1.0 / tau;
+  dr = inv_tau * (Delta / (tau * TVB_PI_F) + 2.0 * r * V);
+  dV = inv_tau * (V * V - (TVB_PI_F * tau * r) * (TVB_PI_F * tau * r)
+                  + eta + J * tau * r + I + cr * c_0 + cv * c_1);
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint n_cvar = sn_desc(s, 1u);
+  uint p_base = sn_desc(s, 55u);
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (stage >= 10u) {
+    uint n_sub = (stage == 11u) ? 2u : 1u;
+    uint ring_slot0 = pc.idx2;
+    uint c0_base = pc.u2;
+    uint c1_base = pc.idx3;
+    bool write_mid_xi = (pc.u3 & 1u) != 0u;
+    bool noise_active = (pc.u3 & 2u) != 0u;
+    float dt = uintBitsToFloat(sn_desc(s, 22u));
+    uint x_base = sn_desc(s, 45u);
+    uint xi_base = sn_desc(s, 46u);
+    uint ring_base = sn_desc(s, 59u);
+    uint H_cap = sn_desc(s, 7u);
+    uint n_hc = sn_desc(s, 8u);
+    uint st_hcv = sn_desc(s, 32u);
+    uint sv_lo_off = sn_desc(s, 34u);
+    uint sv_hi_off = sn_desc(s, 35u);
+    uint n_clamp = sn_desc(s, 20u);
+    uint clamp_idx_off = sn_desc(s, 36u);
+    uint clamp_val_off = sn_desc(s, 37u);
+    uint nf_base = sim_nonfinite_off();
+
+    bool coloured = false;
+    uint nsig_off = 0u;
+    uint eta_base = 0u;
+    uint pkey_base = 0u;
+    float sqrt_dt_f = 0.0;
+    if (noise_active) {
+      coloured = ((sn_desc(s, 23u) | sn_desc(s, 24u) | sn_desc(s, 27u) | sn_desc(s, 28u)) != 0u);
+      sqrt_dt_f = sqrt(dt);
+      nsig_off = sn_desc(s, 43u);
+      eta_base = sn_desc(s, 61u);
+      pkey_base = sn_desc(s, 62u);
+    }
+
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint nm = tid / B_batch;
+      uint row = tid - nm * B_batch;
+      uint node = nm / n_modes;
+      uint pk = p_base + node * n_parm * B_stride + row;
+      float tau   = sim_f32(pk + 0u * B_stride);
+      float I     = sim_f32(pk + 1u * B_stride);
+      float Delta = sim_f32(pk + 2u * B_stride);
+      float J     = sim_f32(pk + 3u * B_stride);
+      float eta   = sim_f32(pk + 4u * B_stride);
+      float cr    = sim_f32(pk + 5u * B_stride);
+      float cv    = (n_parm >= 7u) ? sim_f32(pk + 6u * B_stride) : 0.0;
+
+      uint nb = nm * B_stride + row;
+      uint stride_sv = nm_total * B_stride;
+      float xr = sim_f32(x_base + 0u * stride_sv + nb);
+      float xV = sim_f32(x_base + 1u * stride_sv + nb);
+
+      uvec2 pkey = uvec2(0u, 0u);
+      float g_white_r = 0.0;
+      float g_white_V = 0.0;
+      if (noise_active) {
+        pkey = uvec2(sim_words[pkey_base + 0u * B_stride + row],
+                     sim_words[pkey_base + 1u * B_stride + row]);
+        if (!coloured) {
+          g_white_r = sqrt(2.0 * st_f32(nsig_off + (0u * nm_total + nm))) * sqrt_dt_f;
+          g_white_V = sqrt(2.0 * st_f32(nsig_off + (1u * nm_total + nm))) * sqrt_dt_f;
+        }
+      }
+
+      for (uint sub = 0u; sub < n_sub; ++sub) {
+        uint cb = (sub == 0u) ? c0_base : c1_base;
+        float c_0 = sim_f32(cb + 0u * stride_sv + nb);
+        float c_1 = (n_cvar >= 2u) ? sim_f32(cb + 1u * stride_sv + nb) : 0.0;
+
+        float nzr = 0.0;
+        float nzV = 0.0;
+        if (noise_active) {
+          uint slo = pc.u0 + sub;
+          uint shi = pc.u1 + ((slo < pc.u0) ? 1u : 0u);
+          if (!coloured) {
+            uint e0 = 0u * nm_total + nm;
+            uint e1 = 1u * nm_total + nm;
+            nzr = g_white_r * philox4x32_normal_1_f32(uvec4(slo, shi, e0 >> 2u, s), pkey, e0 & 3u);
+            nzV = g_white_V * philox4x32_normal_1_f32(uvec4(slo, shi, e1 >> 2u, s), pkey, e1 & 3u);
+          } else {
+            nzr = dfun_philox_coloured_additive_noise(s, 0u, nm, nm_total, row, B_stride, slo, shi, pkey,
+                                                      eta_base, nsig_off);
+            nzV = dfun_philox_coloured_additive_noise(s, 1u, nm, nm_total, row, B_stride, slo, shi, pkey,
+                                                      eta_base, nsig_off);
+          }
+        }
+
+        float er = xr;
+        float eV = xV;
+        float d1r = 0.0;
+        float d1V = 0.0;
+        for (uint rk = 0u; rk < 2u; ++rk) {
+          float dr = 0.0;
+          float dV = 0.0;
+          eval_mpr_legacy(tau, I, Delta, J, eta, cr, cv, er, eV, c_0, c_1, dr, dV);
+          if (rk == 0u) {
+            d1r = dr;
+            d1V = dV;
+            er = dfun_apply_bounds(s, 0u, 0u, nm, nm_total, xr + dt * d1r + nzr,
+                                   sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+            eV = dfun_apply_bounds(s, 0u, 1u, nm, nm_total, xV + dt * d1V + nzV,
+                                   sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+          } else {
+            xr = dfun_apply_bounds(s, 0u, 0u, nm, nm_total, xr + dt * 0.5 * (d1r + dr) + nzr,
+                                   sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+            xV = dfun_apply_bounds(s, 0u, 1u, nm, nm_total, xV + dt * 0.5 * (d1V + dV) + nzV,
+                                   sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+          }
+        }
+        if (isnan(xr) || isinf(xr) || isnan(xV) || isinf(xV)) {
+          atomicOr(out_words[nf_base + row], 1u);
+        }
+        if (n_hc > 0u) {
+          uint rslot = (ring_slot0 + sub) & (H_cap - 1u);
+          for (uint hc = 0u; hc < n_hc; ++hc) {
+            uint hsv = static_words[st_hcv + hc];
+            float hv = (hsv == 0u) ? xr : xV;
+            sim_store_f32(ring_base + (((hc * H_cap + rslot) * nm_total) + nm) * B_stride + row, hv);
+          }
+        }
+        if (n_sub == 2u && sub == 0u && write_mid_xi) {
+          sim_store_f32(xi_base + 0u * stride_sv + nb, xr);
+          sim_store_f32(xi_base + 1u * stride_sv + nb, xV);
+        }
+      }
+      sim_store_f32(x_base + 0u * stride_sv + nb, xr);
+      sim_store_f32(x_base + 1u * stride_sv + nb, xV);
+    }
+    return;
+  }
+
+  uint has_lc = sn_desc(s, 15u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint lc_base = sn_desc(s, 58u);
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+
+    uint pk = p_base + node * n_parm * B_stride + row;
+    float tau   = sim_f32(pk + 0u * B_stride);
+    float I     = sim_f32(pk + 1u * B_stride);
+    float Delta = sim_f32(pk + 2u * B_stride);
+    float J     = sim_f32(pk + 3u * B_stride);
+    float eta   = sim_f32(pk + 4u * B_stride);
+    float cr    = sim_f32(pk + 5u * B_stride);
+    float cv    = (n_parm >= 7u) ? sim_f32(pk + 6u * B_stride) : 0.0;
+
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    float r = sim_f32(x_base + 0u * stride_sv + nb);
+    float V = sim_f32(x_base + 1u * stride_sv + nb);
+    float c_0 = sim_f32(c_base + 0u * stride_sv + nb);
+    float c_1 = (n_cvar >= 2u) ? sim_f32(c_base + 1u * stride_sv + nb) : 0.0;
+    if (has_lc != 0u) {
+      float lc0 = sim_f32(lc_base + nb);
+      c_0 += lc0;
+      c_1 += lc0;
+    }
+
+    float dr, dV;
+    eval_mpr_legacy(tau, I, Delta, J, eta, cr, cv, r, V, c_0, c_1, dr, dV);
+
+    sim_store_f32(dx_base + 0u * stride_sv + nb, dr);
+    sim_store_f32(dx_base + 1u * stride_sv + nb, dV);
+  }
+}

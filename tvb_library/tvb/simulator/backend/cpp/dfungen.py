@@ -68,10 +68,9 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 #: Verified Precision Allowlist — models compiled with inner ``double`` math
-#: (load/store ``float``) for numerical stability (stiff HH + Nernst logs).
-_INNER_DOUBLE_MODELS = frozenset((
-    "KIonEx",
-))
+#: (load/store ``float``) for numerical stability. Empty: KIonEx & MPR run in
+#: single-precision float32.
+_INNER_DOUBLE_MODELS = frozenset()
 
 #: Verified Precision Allowlist — models compiled with inner
 #: ``TvbComplex64`` (pure-``<cmath>`` complex double) math (Cardano branch cut).
@@ -685,6 +684,71 @@ template <typename T>
   return tvb_cpow(b, e);
 }
 
+[[maybe_unused]] static inline float tvb_logistic_neg_f(float u) {
+  if (tvb_is_nan_f(u)) return u;
+  const float e = std::exp(-std::fabs(u));
+  const float denom = 1.0f + e;
+  return (u <= 0.0f) ? (1.0f / denom) : (e / denom);
+}
+[[maybe_unused]] static inline double tvb_logistic_neg(double u) {
+  if (tvb_is_nan_d(u)) return u;
+  const double e = std::exp(-std::fabs(u));
+  const double denom = 1.0 + e;
+  return (u <= 0.0) ? (1.0 / denom) : (e / denom);
+}
+[[maybe_unused]] static inline float tvb_div_one_plus_exp_f(float num, float u) {
+  if (tvb_is_nan_f(num) || tvb_is_nan_f(u)) return num + u;
+  const float e = std::exp(-std::fabs(u));
+  const float denom = 1.0f + e;
+  return (u <= 0.0f) ? (num / denom) : ((num * e) / denom);
+}
+[[maybe_unused]] static inline double tvb_div_one_plus_exp(double num, double u) {
+  if (tvb_is_nan_d(num) || tvb_is_nan_d(u)) return num + u;
+  const double e = std::exp(-std::fabs(u));
+  const double denom = 1.0 + e;
+  return (u <= 0.0) ? (num / denom) : ((num * e) / denom);
+}
+[[maybe_unused]] static inline float tvb_log_ratio_f(float a, float b) {
+  if (!(a > 0.0f && b > 0.0f) || !std::isfinite(a) || !std::isfinite(b)) {
+    return std::log(a) - std::log(b);
+  }
+  const float d = a - b;
+  if (std::fabs(d) <= 0.5f * b) return std::log1p(d / b);
+  const float q = a / b;
+  return (std::isfinite(q) && q > 0.0f) ? std::log(q) : (std::log(a) - std::log(b));
+}
+[[maybe_unused]] static inline double tvb_log_ratio(double a, double b) {
+  if (!(a > 0.0 && b > 0.0) || !std::isfinite(a) || !std::isfinite(b)) {
+    return std::log(a) - std::log(b);
+  }
+  const double d = a - b;
+  if (std::fabs(d) <= 0.5 * b) return std::log1p(d / b);
+  const double q = a / b;
+  return (std::isfinite(q) && q > 0.0) ? std::log(q) : (std::log(a) - std::log(b));
+}
+[[maybe_unused]] static inline float tvb_pos_log_ratio_f(float a, float b) {
+  if (!std::isfinite(a) || !std::isfinite(b)) {
+    return std::log(a) - std::log(b);
+  }
+  const float ap = (a > 1.0e-6f) ? a : 1.0e-6f;
+  const float bp = (b > 1.0e-6f) ? b : 1.0e-6f;
+  const float d = ap - bp;
+  if (std::fabs(d) <= 0.5f * bp) return std::log1p(d / bp);
+  const float q = ap / bp;
+  return (std::isfinite(q) && q > 0.0f) ? std::log(q) : (std::log(ap) - std::log(bp));
+}
+[[maybe_unused]] static inline double tvb_pos_log_ratio(double a, double b) {
+  if (!std::isfinite(a) || !std::isfinite(b)) {
+    return std::log(a) - std::log(b);
+  }
+  const double ap = (a > 1.0e-6) ? a : 1.0e-6;
+  const double bp = (b > 1.0e-6) ? b : 1.0e-6;
+  const double d = ap - bp;
+  if (std::fabs(d) <= 0.5 * bp) return std::log1p(d / bp);
+  const double q = ap / bp;
+  return (std::isfinite(q) && q > 0.0) ? std::log(q) : (std::log(ap) - std::log(bp));
+}
+
 [[maybe_unused]] static inline float tvb_py_mod(float a, float b) {
   float r = fmodf(a, b);
   if (r != 0.0f && ((r < 0.0f) != (b < 0.0f))) r += b;
@@ -805,13 +869,147 @@ def _is_const_one(node) -> bool:
 
 def _extract_exp_arg(node):
     """If *node* is ``exp(u)`` / ``math.exp(u)`` / ``np.exp(u)``, return ``u``."""
-    if isinstance(node, ast.Call) and len(node.args) == 1:
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not getattr(node, "keywords", None):
         if isinstance(node.func, ast.Name) and node.func.id == "exp":
             return node.args[0]
         if isinstance(node.func, ast.Attribute) and node.func.attr == "exp":
             base = node.func.value
-            if isinstance(base, ast.Name) and base.id in ("math", "np", "numpy"):
+            if isinstance(base, ast.Name) and base.id in ("math", "np", "numpy", "nb", "numba"):
                 return node.args[0]
+    return None
+
+
+def _extract_log_arg(node):
+    """If *node* is ``log(x)`` / ``math.log(x)`` / ``np.log(x)``, return ``x``."""
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not getattr(node, "keywords", None):
+        if isinstance(node.func, ast.Name) and node.func.id == "log":
+            return node.args[0]
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "log":
+            base = node.func.value
+            if isinstance(base, ast.Name) and base.id in ("math", "np", "numpy", "nb", "numba"):
+                return node.args[0]
+    return None
+
+
+def _extract_one_plus_exp(node):
+    """If *node* is ``1.0 + exp(u)`` or ``exp(u) + 1.0``, return ``u``."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if _is_const_one(node.left):
+            return _extract_exp_arg(node.right)
+        if _is_const_one(node.right):
+            return _extract_exp_arg(node.left)
+    return None
+
+
+_CONST_REAL_FNS = {
+    "log": math.log,
+    "log10": math.log10,
+    "log1p": math.log1p,
+    "exp": math.exp,
+    "expm1": math.expm1,
+    "sqrt": math.sqrt,
+    "float": float,
+    "float32": float,
+    "float64": float,
+}
+
+
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
+def _try_eval_const_real(node, const_map: dict, max_abs=None):
+    """Evaluate a pure-real constant AST subtree to a finite float, or None."""
+    val = _eval_const_real_raw(node, const_map)
+    if val is None:
+        return None
+    if max_abs is not None and abs(val) > max_abs:
+        return None
+    return val
+
+
+def _eval_const_real_raw(node, const_map: dict):
+    """Evaluate a pure-real constant AST subtree to a finite float, or None."""
+    if not const_map:
+        return None
+    if isinstance(node, ast.Constant):
+        v = node.value
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        return None
+    if isinstance(node, ast.Name):
+        v = const_map.get(node.id)
+        if v is not None:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        return None
+    if isinstance(node, ast.Attribute):
+        if (node.attr == "pi" and isinstance(node.value, ast.Name)
+                and node.value.id in ("math", "np", "numpy")):
+            return math.pi
+        return None
+    if isinstance(node, ast.UnaryOp):
+        inner = _eval_const_real_raw(node.operand, const_map)
+        if inner is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -inner
+        if isinstance(node.op, ast.UAdd):
+            return inner
+        return None
+    if isinstance(node, ast.BinOp):
+        l = _eval_const_real_raw(node.left, const_map)
+        r = _eval_const_real_raw(node.right, const_map)
+        if l is None or r is None:
+            return None
+        try:
+            if isinstance(node.op, ast.Add):
+                v = l + r
+            elif isinstance(node.op, ast.Sub):
+                v = l - r
+            elif isinstance(node.op, ast.Mult):
+                v = l * r
+            elif isinstance(node.op, ast.Div):
+                v = l / r
+            elif isinstance(node.op, ast.Pow):
+                if l < 0.0 and not float(r).is_integer():
+                    return None
+                v = l ** r
+            else:
+                return None
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError):
+            return None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        return None
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not getattr(node, "keywords", None):
+        fname = None
+        if isinstance(node.func, ast.Name):
+            fname = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            cur = node.func.value
+            parts = []
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if (isinstance(cur, ast.Name) and cur.id in _ALLOWED_CALL_RECEIVERS
+                    and all(p in _ALLOWED_CALL_RECEIVERS for p in parts)):
+                fname = node.func.attr
+        fn = _CONST_REAL_FNS.get(fname)
+        if fn is None:
+            return None
+        arg = _eval_const_real_raw(node.args[0], const_map)
+        if arg is None:
+            return None
+        try:
+            v = fn(arg)
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError):
+            return None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        return None
     return None
 
 
@@ -887,7 +1085,8 @@ def _extract_u_neg_exp_du(left_node, right_node):
 class Expr2Cpp(ast.NodeVisitor):
     def __init__(self, names, ctx, helpers=(), allow_mode=False,
                  precision="double", helper_map=None, name_subst=None,
-                 ad_mode=False, ad_scalar_ty="Inner"):
+                 ad_mode=False, ad_scalar_ty="Inner",
+                 const_map=None, pos_log_ratio=False):
         self.names = names          # known identifiers
         self.ctx = ctx              # 'complex', 'uses_py_mod', etc.
         self.helpers = set(helpers)
@@ -897,6 +1096,8 @@ class Expr2Cpp(ast.NodeVisitor):
         self.name_subst = dict(name_subst) if name_subst else {}
         self.ad_mode = bool(ad_mode)
         self.ad_scalar_ty = str(ad_scalar_ty)
+        self.const_map = dict(const_map) if const_map else None
+        self.pos_log_ratio = bool(pos_log_ratio)
         if self.ad_mode:
             self.fn_map = (
                 _FN_MAP_AD_COMPLEX if precision == "complex" else _FN_MAP_AD_REAL
@@ -953,7 +1154,16 @@ class Expr2Cpp(ast.NodeVisitor):
             return _fmt_scalar(v, self.precision)
         raise ValueError(f"unsupported constant {v!r}")
 
+    def _const_fold(self, node):
+        if not self.const_map or self.ad_mode or self._is_complex():
+            return None
+        max_abs = _F32_MAX if self.precision == "float" else None
+        return _try_eval_const_real(node, self.const_map, max_abs=max_abs)
+
     def visit_BinOp(self, node):
+        cval = self._const_fold(node)
+        if cval is not None:
+            return _fmt_scalar(cval, self.precision)
         op = type(node.op)
         if op is ast.Pow:
             l = self.visit(node.left)
@@ -986,6 +1196,17 @@ class Expr2Cpp(ast.NodeVisitor):
                     f"{self.visit(u_node)}, {self.visit(d_node)})"
                 )
 
+        if op is ast.Div and not self.ad_mode and not self._is_complex():
+            exp_arg = _extract_one_plus_exp(node.right)
+            if exp_arg is not None:
+                u = self.visit(exp_arg)
+                if _is_const_one(node.left):
+                    fn = "tvb_logistic_neg_f" if self.precision == "float" else "tvb_logistic_neg"
+                    return f"{fn}({u})"
+                num = self.visit(node.left)
+                fn = "tvb_div_one_plus_exp_f" if self.precision == "float" else "tvb_div_one_plus_exp"
+                return f"{fn}({num}, {u})"
+
         if op is ast.Sub and not self._is_complex():
             # Numerically stable 1.0 - exp(u) -> -expm1f(u) / -expm1(u)
             # avoids catastrophic cancellation in RWW / DecoBalancedExcInh
@@ -999,6 +1220,17 @@ class Expr2Cpp(ast.NodeVisitor):
                     if self.precision == "float":
                         return f"(-expm1f({u}))"
                     return f"(-expm1({u}))"
+            if not self.ad_mode:
+                log_a = _extract_log_arg(node.left)
+                log_b = _extract_log_arg(node.right)
+                if log_a is not None and log_b is not None:
+                    a_code = self.visit(log_a)
+                    b_code = self.visit(log_b)
+                    if self.precision == "float":
+                        fn = "tvb_pos_log_ratio_f" if self.pos_log_ratio else "tvb_log_ratio_f"
+                    else:
+                        fn = "tvb_pos_log_ratio" if self.pos_log_ratio else "tvb_log_ratio"
+                    return f"{fn}({a_code}, {b_code})"
 
         if op in (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift):
             raise ValueError(
@@ -1033,6 +1265,9 @@ class Expr2Cpp(ast.NodeVisitor):
         return f"({l} {sym} {r})"
 
     def visit_UnaryOp(self, node):
+        cval = self._const_fold(node)
+        if cval is not None:
+            return _fmt_scalar(cval, self.precision)
         v = self.visit(node.operand)
         if isinstance(node.op, ast.USub):
             return f"(-{v})"
@@ -1070,6 +1305,9 @@ class Expr2Cpp(ast.NodeVisitor):
         return "(" + f" {sym} ".join(parts) + ")"
 
     def visit_Call(self, node):
+        cval = self._const_fold(node)
+        if cval is not None:
+            return _fmt_scalar(cval, self.precision)
         if node.keywords:
             raise ValueError("keyword arguments are not supported in dfun expressions")
         if any(isinstance(a, ast.Starred) for a in node.args):
@@ -1216,13 +1454,15 @@ def tvb_pow(l, r):
 
 def translate(expr, names, ctx, helpers=(), allow_mode=False,
               precision="double", helper_map=None, name_subst=None,
-              ad_mode=False, ad_scalar_ty="Inner"):
+              ad_mode=False, ad_scalar_ty="Inner",
+              const_map=None, pos_log_ratio=False):
     expr = expr.replace("_{m}", "_m")  # reduced-set subscripts
     tree = ast.parse(expr.strip(), mode="eval")
     return Expr2Cpp(
         names, ctx, helpers, allow_mode=allow_mode, precision=precision,
         helper_map=helper_map, name_subst=name_subst,
         ad_mode=ad_mode, ad_scalar_ty=ad_scalar_ty,
+        const_map=const_map, pos_log_ratio=pos_log_ratio,
     )(tree.body)
 
 
@@ -2085,15 +2325,33 @@ def _emit_model_kernel(name: str, model):
     if n_lc >= 2:
         known.add("lc_1")
 
+    base_const_map = {}
+    shadow_base = set(params) | set(svars) | set(cvars) | helper_names | set(dm_names) | set(op_names) | {"lc_0", "lc_1"}
+    if not use_complex:
+        for cname, cval in constants.items():
+            if cname not in shadow_base:
+                arr_c = np.asarray(cval)
+                if arr_c.size == 1:
+                    fc = float(arr_c.ravel()[0])
+                    if math.isfinite(fc):
+                        base_const_map[cname] = fc
+        if "pi" not in shadow_base:
+            base_const_map["pi"] = math.pi
+    pos_log_ratio = (name == "KIonEx")
+
     translated_inter = []
     translated_dx = []
     if not is_hopfield:
+        body_const_map = dict(base_const_map)
         for iname, iexpr in inter:
+            body_const_map.pop(iname, None)
             translated_inter.append((
                 iname,
                 translate(iexpr, known, ctx, helper_names,
                           allow_mode=is_combined, precision=precision,
-                          helper_map=helper_map),
+                          helper_map=helper_map,
+                          const_map=body_const_map,
+                          pos_log_ratio=pos_log_ratio),
             ))
             known.add(iname)
 
@@ -2105,7 +2363,9 @@ def _emit_model_kernel(name: str, model):
                     subst = cand
             code = translate(svd[sv], known, ctx, helper_names,
                              allow_mode=is_combined, precision=precision,
-                             helper_map=helper_map, name_subst=subst)
+                             helper_map=helper_map, name_subst=subst,
+                             const_map=(body_const_map if not subst else None),
+                             pos_log_ratio=pos_log_ratio)
             if sv in lc_post_add_dx:
                 code = f"({code} + {lc_post_add_dx[sv]})"
             translated_dx.append((sv, code))
@@ -2115,9 +2375,22 @@ def _emit_model_kernel(name: str, model):
     helper_T = T if use_complex else R
     for hname, hargs, hexpr in helpers:
         arg_names = [a.strip() for a in hargs.split(",") if a.strip()]
+        h_const_map = {}
+        if not use_complex:
+            arg_set = set(arg_names) | helper_names
+            for cname, cval in constants.items():
+                if cname not in arg_set:
+                    arr_c = np.asarray(cval)
+                    if arr_c.size == 1:
+                        fc = float(arr_c.ravel()[0])
+                        if math.isfinite(fc):
+                            h_const_map[cname] = fc
+            if "pi" not in arg_set:
+                h_const_map["pi"] = math.pi
         body = translate(hexpr, set(arg_names) | set(constants) | {"pi"} | helper_names,
                          ctx, helper_names, allow_mode=is_combined,
-                         precision=precision, helper_map=helper_map)
+                         precision=precision, helper_map=helper_map,
+                         const_map=h_const_map, pos_log_ratio=pos_log_ratio)
         decls = f"  [[maybe_unused]] const {R} pi = {pi_lit};\n" + "".join(
             f"  [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};\n"
             for cname, cval in constants.items())
@@ -3076,6 +3349,1199 @@ extern "C" TVB_GEN_EXPORT const tvb_gen_entry *tvb_builtin_entry(int idx) {{
     return "\n".join(src), meta
 
 
+def _fmt_glsl_float(value) -> str:
+    """Format a Python numeric constant as a GLSL float32 literal."""
+    v = float(value)
+    if math.isnan(v):
+        return "uintBitsToFloat(0x7FC00000u)"
+    if math.isinf(v):
+        return "uintBitsToFloat(0x7F800000u)" if v > 0 else "uintBitsToFloat(0xFF800000u)"
+    f32 = float(np.float32(v))
+    if math.isinf(f32):
+        return "uintBitsToFloat(0x7F800000u)" if f32 > 0 else "uintBitsToFloat(0xFF800000u)"
+    s = repr(f32)
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
+
+
+def _fmt_glsl_fp64(value) -> str:
+    """Format a Python numeric constant as ``FP64_CONST(dLF, hi, lo)``."""
+    v = float(value)
+    if math.isnan(v):
+        return "fp64_nan()"
+    if math.isinf(v):
+        return "fp64_pos_inf()" if v > 0 else "fp64_neg(fp64_pos_inf())"
+    hi_f = float(np.float32(v))
+    lo_f = float(v - hi_f)
+    d_lit = f"{v:.17g}"
+    if "." not in d_lit and "e" not in d_lit and "E" not in d_lit:
+        d_lit += ".0"
+    hi_s = f"{hi_f:.9g}"
+    if "." not in hi_s and "e" not in hi_s and "E" not in hi_s:
+        hi_s += ".0"
+    lo_s = f"{lo_f:.9g}"
+    if "." not in lo_s and "e" not in lo_s and "E" not in lo_s:
+        lo_s += ".0"
+    return f"FP64_CONST({d_lit}LF, {hi_s}, {lo_s})"
+
+
+_GLSL_FN_FLOAT = {
+    "abs": "abs",
+    "acos": "acos",
+    "arccos": "acos",
+    "arcsin": "asin",
+    "arctan": "atan",
+    "arctan2": "atan",
+    "asin": "asin",
+    "atan": "atan",
+    "atan2": "atan",
+    "cbrt": "tvb_cbrt_f",
+    "ceil": "ceil",
+    "cos": "cos",
+    "cosh": "cosh",
+    "erf": "tvb_erf_f",
+    "erfc": "tvb_erfc_f",
+    "exp": "exp",
+    "expm1": "tvb_expm1_f",
+    "fabs": "abs",
+    "floor": "floor",
+    "hypot": "tvb_hypot_f",
+    "imag": "tvb_imag_f",
+    "log": "log",
+    "log10": "tvb_log10_f",
+    "log1p": "tvb_log1p_f",
+    "maximum": "tvb_fmax_f",
+    "minimum": "tvb_fmin_f",
+    "pow": "tvb_pow_f",
+    "real": "tvb_real_f",
+    "sign": "tvb_sign_f",
+    "sin": "sin",
+    "sinh": "sinh",
+    "sqrt": "sqrt",
+    "tan": "tan",
+    "tanh": "tanh",
+}
+
+_GLSL_FN_FP64 = {
+    "abs": "fp64_abs",
+    "acos": "fp64_acos",
+    "arccos": "fp64_acos",
+    "arcsin": "fp64_asin",
+    "arctan": "fp64_atan",
+    "arctan2": "fp64_atan2",
+    "asin": "fp64_asin",
+    "atan": "fp64_atan",
+    "atan2": "fp64_atan2",
+    "cbrt": "fp64_cbrt",
+    "ceil": "fp64_ceil",
+    "cos": "fp64_cos",
+    "cosh": "fp64_cosh",
+    "erf": "fp64_erf",
+    "erfc": "fp64_erfc",
+    "exp": "fp64_exp",
+    "expm1": "fp64_expm1",
+    "fabs": "fp64_abs",
+    "floor": "fp64_floor",
+    "hypot": "fp64_hypot",
+    "imag": "tvb_imag_d",
+    "log": "fp64_log",
+    "log10": "fp64_log10",
+    "log1p": "fp64_log1p",
+    "maximum": "fp64_fmax_nan_safe",
+    "minimum": "fp64_fmin_nan_safe",
+    "pow": "fp64_pow",
+    "real": "tvb_real_d",
+    "sign": "fp64_sign",
+    "sin": "fp64_sin",
+    "sinh": "fp64_sinh",
+    "sqrt": "fp64_sqrt",
+    "tan": "fp64_tan",
+    "tanh": "fp64_tanh",
+}
+
+_GLSL_FN_COMPLEX = {
+    "abs": ("c_abs", "d"),
+    "acos": ("c_acos", "c"),
+    "arccos": ("c_acos", "c"),
+    "arcsin": ("c_asin", "c"),
+    "arctan": ("c_atan", "c"),
+    "arctan2": ("c_atan2", "c"),
+    "asin": ("c_asin", "c"),
+    "atan": ("c_atan", "c"),
+    "atan2": ("c_atan2", "c"),
+    "cbrt": ("c_cbrt", "c"),
+    "ceil": ("c_ceil", "c"),
+    "cos": ("c_cos", "c"),
+    "cosh": ("c_cosh", "c"),
+    "erf": ("c_erf", "c"),
+    "erfc": ("c_erfc", "c"),
+    "exp": ("c_exp", "c"),
+    "expm1": ("c_expm1", "c"),
+    "fabs": ("c_abs", "d"),
+    "floor": ("c_floor", "c"),
+    "hypot": ("c_hypot", "c"),
+    "imag": ("c_imag_val", "d"),
+    "log": ("c_log", "c"),
+    "log10": ("c_log10", "c"),
+    "log1p": ("c_log1p", "c"),
+    "maximum": ("c_fmax", "c"),
+    "minimum": ("c_fmin", "c"),
+    "pow": ("c_pow", "c"),
+    "real": ("c_real_val", "d"),
+    "sign": ("c_sign", "c"),
+    "sin": ("c_sin", "c"),
+    "sinh": ("c_sinh", "c"),
+    "sqrt": ("c_sqrt", "c"),
+    "tan": ("c_tan", "c"),
+    "tanh": ("c_tanh", "c"),
+}
+
+_GLSL_POW_FN = {
+    2: "sq",
+    3: "cb",
+    4: "p4",
+    5: "p5",
+    6: "p6",
+    7: "p7",
+    8: "p8",
+    -1: "inv",
+    -2: "inv_sq",
+}
+
+
+class Expr2Glsl(ast.NodeVisitor):
+    """AST -> GLSL translator matching :class:`Expr2Cpp` for float/fp64/complex."""
+
+    def __init__(self, env: dict, precision: str, helpers=(), subst=None,
+                 const_map=None, pos_log_ratio=False):
+        self.env = env
+        self.precision = precision
+        self.helpers = set(helpers)
+        self.subst = dict(subst or {})
+        self.const_map = dict(const_map) if const_map else None
+        self.pos_log_ratio = bool(pos_log_ratio)
+
+    def _to_type(self, expr_and_tag, target_tag: str) -> str:
+        s, t = expr_and_tag
+        if t == target_tag:
+            return s
+        if self.precision == "float":
+            if target_tag == "b":
+                return f"tvb_bool_f({s})" if t == "f" else s
+            if target_tag == "f":
+                return f"(({s}) ? 1.0 : 0.0)" if t == "b" else s
+            return s
+        if target_tag == "b":
+            if t == "d":
+                return f"tvb_bool_d({s})"
+            if t == "c":
+                return f"c_bool({s})"
+            return s
+        if target_tag == "d":
+            if t == "b":
+                return f"(({s}) ? FP64_ONE : FP64_ZERO)"
+            if t == "c":
+                return f"c_real_val({s})"
+            return s
+        if target_tag == "c":
+            if t == "b":
+                return f"c_real_only(({s}) ? FP64_ONE : FP64_ZERO)"
+            if t == "d":
+                return f"c_real_only({s})"
+            return s
+        raise ValueError(f"Unsupported type conversion {t} -> {target_tag}")
+
+    def _base_tag(self) -> str:
+        if self.precision == "float":
+            return "f"
+        if self.precision == "double":
+            return "d"
+        return "c"
+
+    def visit_Constant(self, node):
+        v = node.value
+        if isinstance(v, bool):
+            return ("true" if v else "false", "b")
+        if self.precision == "float":
+            if isinstance(v, complex):
+                return (_fmt_glsl_float(v.real), "f")
+            return (_fmt_glsl_float(v), "f")
+        if isinstance(v, complex):
+            return (f"c_make({_fmt_glsl_fp64(v.real)}, {_fmt_glsl_fp64(v.imag)})", "c")
+        return (_fmt_glsl_fp64(v), "d")
+
+    def visit_Name(self, node):
+        nid = node.id
+        if nid == "True":
+            return ("true", "b")
+        if nid == "False":
+            return ("false", "b")
+        if nid == "pi":
+            if self.precision == "float":
+                return ("v_pi", "f")
+            return ("v_pi", "d")
+        if nid in self.subst:
+            return self.subst[nid]
+        if nid in self.env:
+            return self.env[nid]
+        raise DfunGenerationError(f"Expr2Glsl: unknown identifier {nid!r}")
+
+    def visit_Attribute(self, node):
+        attr = node.attr
+        if attr == "pi" and isinstance(node.value, ast.Name) and node.value.id in ("math", "np", "numpy"):
+            return ("v_pi", "f" if self.precision == "float" else "d")
+        if attr in ("real", "imag"):
+            inner = self.visit(node.value)
+            if self.precision == "float":
+                return (inner[0] if attr == "real" else "0.0", "f")
+            if self.precision == "double":
+                s = self._to_type(inner, "d")
+                return (s if attr == "real" else "FP64_ZERO", "d")
+            s = inner[0]
+            if inner[1] == "c":
+                fn = "c_real_val" if attr == "real" else "c_imag_val"
+                return (f"{fn}({s})", "d")
+            sd = self._to_type(inner, "d")
+            return (sd if attr == "real" else "FP64_ZERO", "d")
+        raise DfunGenerationError(f"Expr2Glsl: unsupported attribute .{attr}")
+
+    def _const_fold(self, node):
+        if self.precision != "float" or not self.const_map:
+            return None
+        return _try_eval_const_real(node, self.const_map, max_abs=_F32_MAX)
+
+    def visit_UnaryOp(self, node):
+        cval = self._const_fold(node)
+        if cval is not None:
+            return (_fmt_glsl_float(cval), "f")
+        op = self.visit(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return op
+        if isinstance(node.op, ast.Not):
+            return (f"!({self._to_type(op, 'b')})", "b")
+        if isinstance(node.op, ast.USub):
+            s, t = op
+            if t == "b":
+                if self.precision == "float":
+                    return (f"(-(({s}) ? 1.0 : 0.0))", "f")
+                return (f"fp64_neg(({s}) ? FP64_ONE : FP64_ZERO)", "d")
+            if t == "f":
+                return (f"(-({s}))", "f")
+            if t == "d":
+                return (f"fp64_neg({s})", "d")
+            return (f"c_neg({s})", "c")
+        raise DfunGenerationError(f"Expr2Glsl: unsupported unary op {type(node.op).__name__}")
+
+    def _emit_int_pow(self, base_expr, e_int: int):
+        s, t = base_expr
+        if e_int == 0:
+            if t == "f":
+                return ("1.0", "f")
+            if t == "d":
+                return ("FP64_ONE", "d")
+            return ("c_real_only(FP64_ONE)", "c")
+        if e_int == 1:
+            return (s, t)
+        if e_int in _GLSL_POW_FN:
+            stem = _GLSL_POW_FN[e_int]
+            return (f"tvb_{stem}_{t}({s})", t)
+        return None
+
+    def visit_BinOp(self, node):
+        cval = self._const_fold(node)
+        if cval is not None:
+            return (_fmt_glsl_float(cval), "f")
+        if isinstance(node.op, ast.Div) and self.precision == "float":
+            exp_arg = _extract_one_plus_exp(node.right)
+            if exp_arg is not None:
+                earg = self.visit(exp_arg)
+                u_s = self._to_type(earg, "f")
+                if _is_const_one(node.left):
+                    return (f"tvb_logistic_neg_f({u_s})", "f")
+                num_s = self._to_type(self.visit(node.left), "f")
+                return (f"tvb_div_one_plus_exp_f({num_s}, {u_s})", "f")
+
+        if isinstance(node.op, ast.Sub) and _is_const_one(node.left):
+            exp_arg = _extract_exp_arg(node.right)
+            if exp_arg is not None:
+                earg = self.visit(exp_arg)
+                if self.precision == "float":
+                    return (f"(-tvb_expm1_f({self._to_type(earg, 'f')}))", "f")
+                if earg[1] == "c":
+                    return (f"c_neg(c_expm1({earg[0]}))", "c")
+                return (f"fp64_neg(fp64_expm1({self._to_type(earg, 'd')}))", "d")
+
+        if isinstance(node.op, ast.Sub) and self.precision == "float":
+            log_a = _extract_log_arg(node.left)
+            log_b = _extract_log_arg(node.right)
+            if log_a is not None and log_b is not None:
+                a_s = self._to_type(self.visit(log_a), "f")
+                b_s = self._to_type(self.visit(log_b), "f")
+                fn = "tvb_pos_log_ratio_f" if self.pos_log_ratio else "tvb_log_ratio_f"
+                return (f"{fn}({a_s}, {b_s})", "f")
+
+        if isinstance(node.op, ast.Pow):
+            lhs = self.visit(node.left)
+            if lhs[1] == "b":
+                lhs = (self._to_type(lhs, "f" if self.precision == "float" else "d"),
+                       "f" if self.precision == "float" else "d")
+            e_int = _const_int_exponent(node.right)
+            if e_int is not None:
+                fast = self._emit_int_pow(lhs, e_int)
+                if fast is not None:
+                    return fast
+            if (
+                isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, float)
+                and math.isclose(node.right.value, 0.5, rel_tol=0.0, abs_tol=0.0)
+            ):
+                if lhs[1] == "f":
+                    return (f"sqrt({lhs[0]})", "f")
+                if lhs[1] == "d":
+                    return (f"fp64_sqrt({lhs[0]})", "d")
+                return (f"c_sqrt({lhs[0]})", "c")
+            rhs = self.visit(node.right)
+            if self.precision == "float":
+                return (f"tvb_pow_f({lhs[0]}, {self._to_type(rhs, 'f')})", "f")
+            if lhs[1] == "d" and rhs[1] != "c":
+                return (f"fp64_pow({lhs[0]}, {self._to_type(rhs, 'd')})", "d")
+            lhs_c = self._to_type(lhs, "c")
+            if rhs[1] != "c":
+                return (f"c_pow_real({lhs_c}, {self._to_type(rhs, 'd')})", "c")
+            return (f"c_pow({lhs_c}, {rhs[0]})", "c")
+
+        lhs = self.visit(node.left)
+        rhs = self.visit(node.right)
+        if self.precision == "float":
+            ls = self._to_type(lhs, "f")
+            rs = self._to_type(rhs, "f")
+            if isinstance(node.op, ast.Add):
+                return (f"(({ls}) + ({rs}))", "f")
+            if isinstance(node.op, ast.Sub):
+                return (f"(({ls}) - ({rs}))", "f")
+            if isinstance(node.op, ast.Mult):
+                return (f"(({ls}) * ({rs}))", "f")
+            if isinstance(node.op, ast.Div):
+                return (f"(({ls}) / ({rs}))", "f")
+            if isinstance(node.op, ast.Mod):
+                return (f"tvb_py_mod_f({ls}, {rs})", "f")
+            if isinstance(node.op, ast.FloorDiv):
+                return (f"tvb_py_floordiv_f({ls}, {rs})", "f")
+        else:
+            out_t = "c" if ("c" in (lhs[1], rhs[1])) else "d"
+            ls = self._to_type(lhs, out_t)
+            rs = self._to_type(rhs, out_t)
+            prefix = "c_" if out_t == "c" else "fp64_"
+            if isinstance(node.op, ast.Add):
+                return (f"{prefix}add({ls}, {rs})", out_t)
+            if isinstance(node.op, ast.Sub):
+                return (f"{prefix}sub({ls}, {rs})", out_t)
+            if isinstance(node.op, ast.Mult):
+                return (f"{prefix}mul({ls}, {rs})", out_t)
+            if isinstance(node.op, ast.Div):
+                return (f"{prefix}div({ls}, {rs})", out_t)
+            if isinstance(node.op, ast.Mod):
+                fn = "c_py_mod" if out_t == "c" else "tvb_py_mod_d"
+                return (f"{fn}({ls}, {rs})", out_t)
+            if isinstance(node.op, ast.FloorDiv):
+                fn = "c_py_floordiv" if out_t == "c" else "tvb_py_floordiv_d"
+                return (f"{fn}({ls}, {rs})", out_t)
+        raise DfunGenerationError(f"Expr2Glsl: unsupported BinOp {type(node.op).__name__}")
+
+    def visit_Compare(self, node):
+        cur = self.visit(node.left)
+        parts = []
+        rtag = "f" if self.precision == "float" else "d"
+        for op, cmp_node in zip(node.ops, node.comparators):
+            nxt = self.visit(cmp_node)
+            ls = self._to_type(cur, rtag)
+            rs = self._to_type(nxt, rtag)
+            if rtag == "f":
+                sym = {
+                    ast.Lt: "<",
+                    ast.LtE: "<=",
+                    ast.Gt: ">",
+                    ast.GtE: ">=",
+                    ast.Eq: "==",
+                    ast.NotEq: "!=",
+                }.get(type(op))
+                if sym is None:
+                    raise DfunGenerationError(f"Expr2Glsl: unsupported Compare {type(op).__name__}")
+                parts.append(f"(({ls}) {sym} ({rs}))")
+            else:
+                fn = {
+                    ast.Lt: "fp64_lt",
+                    ast.LtE: "fp64_le",
+                    ast.Gt: "fp64_gt",
+                    ast.GtE: "fp64_ge",
+                    ast.Eq: "fp64_eq",
+                    ast.NotEq: "fp64_ne",
+                }.get(type(op))
+                if fn is None:
+                    raise DfunGenerationError(f"Expr2Glsl: unsupported Compare {type(op).__name__}")
+                parts.append(f"{fn}({ls}, {rs})")
+            cur = nxt
+        return (" && ".join(parts), "b")
+
+    def visit_BoolOp(self, node):
+        joiner = " && " if isinstance(node.op, ast.And) else " || "
+        return ("(" + joiner.join(self._to_type(self.visit(v), "b") for v in node.values) + ")", "b")
+
+    def _emit_if(self, cond_e, body_e, orelse_e):
+        cond_b = self._to_type(cond_e, "b")
+        if self.precision == "float":
+            bs = self._to_type(body_e, "f")
+            es = self._to_type(orelse_e, "f")
+            return (f"(({cond_b}) ? ({bs}) : ({es}))", "f")
+        out_t = "c" if ("c" in (body_e[1], orelse_e[1])) else "d"
+        bs = self._to_type(body_e, out_t)
+        es = self._to_type(orelse_e, out_t)
+        return (f"(({cond_b}) ? ({bs}) : ({es}))", out_t)
+
+    def visit_IfExp(self, node):
+        return self._emit_if(self.visit(node.test), self.visit(node.body), self.visit(node.orelse))
+
+    def visit_Call(self, node):
+        cval = self._const_fold(node)
+        if cval is not None:
+            return (_fmt_glsl_float(cval), "f")
+        fn_name = None
+        if isinstance(node.func, ast.Name):
+            fn_name = node.func.id
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in ("self", "math", "np", "numpy", "nb", "numba")
+        ):
+            fn_name = node.func.attr
+        if fn_name is None:
+            raise DfunGenerationError(f"Expr2Glsl: unsupported call {ast.dump(node.func)}")
+        if fn_name in ("float32", "float64", "float", "int") and len(node.args) == 1:
+            return self.visit(node.args[0])
+        if fn_name == "where" and len(node.args) == 3:
+            return self._emit_if(self.visit(node.args[0]), self.visit(node.args[1]), self.visit(node.args[2]))
+        if fn_name in self.helpers:
+            ptag = self._base_tag()
+            args_s = ", ".join(self._to_type(self.visit(a), ptag) for a in node.args)
+            return (f"h_{_safe_ident(fn_name)}({args_s})", ptag)
+
+        args = [self.visit(a) for a in node.args]
+        if self.precision == "float":
+            mapped = _GLSL_FN_FLOAT.get(fn_name)
+            if mapped is None:
+                raise DfunGenerationError(f"Expr2Glsl: unsupported float function {fn_name!r}")
+            args_s = ", ".join(self._to_type(a, "f") for a in args)
+            return (f"{mapped}({args_s})", "f")
+        if self.precision == "double" or (
+            all(a[1] != "c" for a in args) and fn_name not in ("real", "imag", "abs", "fabs")
+        ):
+            mapped = _GLSL_FN_FP64.get(fn_name)
+            if mapped is None:
+                raise DfunGenerationError(f"Expr2Glsl: unsupported fp64 function {fn_name!r}")
+            args_s = ", ".join(self._to_type(a, "d") for a in args)
+            return (f"{mapped}({args_s})", "d")
+        entry = _GLSL_FN_COMPLEX.get(fn_name)
+        if entry is None:
+            raise DfunGenerationError(f"Expr2Glsl: unsupported complex function {fn_name!r}")
+        mapped, ret_tag = entry
+        if fn_name == "pow" and len(args) == 2 and args[1][1] != "c":
+            return (f"c_pow_real({self._to_type(args[0], 'c')}, {self._to_type(args[1], 'd')})", "c")
+        args_s = ", ".join(self._to_type(a, "c") for a in args)
+        return (f"{mapped}({args_s})", ret_tag)
+
+    def generic_visit(self, node):
+        raise DfunGenerationError(f"Expr2Glsl: unsupported AST node {type(node).__name__}")
+
+
+def _translate_glsl(expr_str: str, env: dict, precision: str, helpers=(), subst=None,
+                    const_map=None, pos_log_ratio=False):
+    norm = str(expr_str).replace("_{m}", "")
+    tree = ast.parse(norm, mode="eval")
+    return Expr2Glsl(
+        env, precision=precision, helpers=helpers, subst=subst,
+        const_map=const_map, pos_log_ratio=pos_log_ratio,
+    ).visit(tree.body)
+
+
+_FUSED_HEUN_GLSL_MODELS = frozenset({"MontbrioPazoRoxin", "KIonEx"})
+
+
+def _emit_model_glsl(mid: int, name: str, model):
+    """Emit one Vulkan GLSL 450 compute shader for codegen model *name* (ID *mid*)."""
+    model_cls = type(model)
+    parm_names = _model_parm_list(model)
+    svars = list(_cls_or_inst_attr(model_cls, "state_variables", ()))
+    cvars = list(_cls_or_inst_attr(model_cls, "coupling_terms", ()) or ())
+    svd = dict(_cls_or_inst_attr(model_cls, "state_variable_dfuns", None) or {})
+    is_hopfield = _is_builtin_hopfield(name, svars, parm_names, svd)
+    if is_hopfield:
+        cvars = ["Coupling_Term", "Coupling_Term_theta"]
+        svd = dict(_HOPFIELD_DYNAMIC_DFUNS)
+    inter = list(_cls_or_inst_attr(model_cls, "dfun_intermediates", None) or [])
+    helpers = list(_cls_or_inst_attr(model_cls, "dfun_helpers", None) or [])
+    constants = dict(_cls_or_inst_attr(model_cls, "dfun_constants", None) or {})
+    dfun_mode = str(_cls_or_inst_attr(model_cls, "dfun_mode", "per_mode") or "per_mode")
+    is_combined = (dfun_mode == "combined")
+    dm_ops = list(_cls_or_inst_attr(model_cls, "derived_matrix_ops", ())) if is_combined else []
+    op_mats = {op_mat for _, op_mat, _ in dm_ops}
+    derived_fields, _ = _derived_field_spec(model)
+    default_n_modes = int(getattr(model, "number_of_modes", 1))
+
+    precision = _detect_precision(name, svd, inter, helpers)
+    ty = {"float": "float", "double": "fp64", "complex": "fp64_complex"}[precision]
+    tag = {"float": "f", "double": "d", "complex": "c"}[precision]
+    lc_spec = _local_coupling_spec(name)
+    n_lc = int(lc_spec.get("n_channels", 0))
+    lc_add_cvar = lc_spec.get("add_cvar", {})
+    lc_add_param = lc_spec.get("add_param", {})
+    lc_svar_subst = lc_spec.get("svar_subst", {})
+    lc_post_add_dx = lc_spec.get("post_add_dx", {})
+    lc_post_sin_svar = lc_spec.get("post_add_sin_lc0_svar")
+
+    helper_names = [h[0] for h in helpers]
+    pos_log_ratio = (name == "KIonEx")
+
+    def _build_glsl_const_map(shadow):
+        if precision != "float":
+            return None
+        cm = {}
+        for cname, cval in constants.items():
+            if cname not in shadow:
+                arr_c = np.asarray(cval)
+                if arr_c.size == 1:
+                    fc = float(arr_c.ravel()[0])
+                    if math.isfinite(fc):
+                        cm[cname] = fc
+        if "pi" not in shadow:
+            cm["pi"] = math.pi
+        return cm
+
+    base_shadow = (
+        set(parm_names)
+        | set(svars)
+        | set(cvars)
+        | set(helper_names)
+        | {dn for dn, _, _, _ in derived_fields}
+        | {op[0] for op in dm_ops}
+        | {"lc_0", "lc_1"}
+    )
+
+    def _base_env():
+        e = {"pi": ("v_pi", "f" if precision == "float" else "d")}
+        for cname in constants:
+            e[cname] = (f"v_{_safe_ident(cname)}", tag)
+        return e
+
+    def _from_f32_expr(fexpr: str) -> str:
+        if precision == "float":
+            return fexpr
+        if precision == "double":
+            return f"fp64_from_float({fexpr})"
+        return f"c_real_only(fp64_from_float({fexpr}))"
+
+    def _to_f32_expr(expr_and_t) -> str:
+        s, t = expr_and_t
+        if t == "f":
+            return s
+        if t == "b":
+            return f"(({s}) ? 1.0 : 0.0)"
+        if t == "c":
+            s = f"c_real_val({s})"
+        return f"fp64_to_float({s})"
+
+    def _const_lines():
+        cl = []
+        if precision == "float":
+            cl.append("  const float v_pi = TVB_PI_F;")
+            for cname, cval in constants.items():
+                cl.append(f"  const float v_{_safe_ident(cname)} = {_fmt_glsl_float(cval)};")
+        elif precision == "double":
+            cl.append("  const fp64 v_pi = FP64_PI;")
+            for cname, cval in constants.items():
+                cl.append(f"  const fp64 v_{_safe_ident(cname)} = {_fmt_glsl_fp64(cval)};")
+        else:
+            cl.append("  const fp64 v_pi = FP64_PI;")
+            for cname, cval in constants.items():
+                cl.append(f"  const fp64_complex v_{_safe_ident(cname)} = c_real_only({_fmt_glsl_fp64(cval)});")
+        return cl
+
+    lines = [
+        "#version 450",
+        "#extension GL_GOOGLE_include_directive : require",
+        '#include "common/tvb_dfun_common.glsl"',
+        "",
+        f"// Auto-generated Vulkan GLSL kernel for model_id {mid}: {name} (precision={precision})",
+        "layout(local_size_x = 64) in;",
+        "",
+    ]
+
+    # Emit helpers first
+    for h_idx, h_entry in enumerate(helpers):
+        h_name, h_args_str, h_body = h_entry[0], h_entry[1], h_entry[2]
+        arg_list = [a.strip() for a in str(h_args_str).split(",") if a.strip()]
+        h_env = _base_env()
+        sig_args = []
+        for a in arg_list:
+            va = f"v_{_safe_ident(a)}"
+            sig_args.append(f"{ty} {va}")
+            h_env[a] = (va, tag)
+        # Prior helpers remain callable inside later helpers
+        lines.append(f"{ty} h_{_safe_ident(h_name)}({', '.join(sig_args)}) {{")
+        lines.extend(_const_lines())
+        h_const_map = _build_glsl_const_map(set(arg_list) | set(helper_names))
+        body_res = _translate_glsl(
+            h_body, h_env, precision, helpers=helper_names[:h_idx],
+            const_map=h_const_map, pos_log_ratio=pos_log_ratio,
+        )
+        ret_s = Expr2Glsl(h_env, precision)._to_type(body_res, tag)
+        lines.extend([
+            f"  return {ret_s};",
+            "}",
+            "",
+        ])
+
+    # Emit default derived literals for combined-mode models
+    if is_combined:
+        for dn, _shape, _off, _sz in derived_fields:
+            arr_f = np.asarray(getattr(model, dn), dtype=np.float32).ravel()
+            vals = ", ".join(_fmt_glsl_float(v) for v in arr_f)
+            lines.append(f"const float {dn}_lit[{len(arr_f)}] = float[{len(arr_f)}]({vals});")
+        lines.append("")
+
+    if name in _FUSED_HEUN_GLSL_MODELS and not is_hopfield and not is_combined:
+        n_sv = len(svars)
+        n_cv = len(cvars)
+        n_pm = len(parm_names)
+        lc_arg_decl = f", float lc_arr[{n_lc}]" if n_lc > 0 else ""
+        lines.append(
+            f"void eval_dfun_point(float p_arr[{n_pm}], float x_arr[{n_sv}], "
+            f"float c_arr[{n_cv}]{lc_arg_decl}, out float dx_arr[{n_sv}]) {{"
+        )
+        lines.extend(_const_lines())
+        eval_env = _base_env()
+        for ch in range(n_lc):
+            vname = f"v_lc_{ch}"
+            lines.append(f"  {ty} {vname} = {_from_f32_expr(f'lc_arr[{ch}]')};")
+            eval_env[f"lc_{ch}"] = (vname, tag)
+        for pi_idx, pn in enumerate(parm_names):
+            vpn = f"v_{_safe_ident(pn)}"
+            rhs = _from_f32_expr(f"p_arr[{pi_idx}]")
+            if pn in lc_add_param:
+                lc_expr = _translate_glsl(lc_add_param[pn], eval_env, precision, helpers=helper_names)
+                lc_typed = Expr2Glsl(eval_env, precision)._to_type(lc_expr, tag)
+                if precision == "float":
+                    rhs = f"(({rhs}) + ({lc_typed}))"
+                elif precision == "double":
+                    rhs = f"fp64_add({rhs}, {lc_typed})"
+                else:
+                    rhs = f"c_add({rhs}, {lc_typed})"
+            lines.append(f"  {ty} {vpn} = {rhs};")
+            eval_env[pn] = (vpn, tag)
+        for si_idx, sv in enumerate(svars):
+            vsv = f"v_{_safe_ident(sv)}"
+            lines.append(f"  {ty} {vsv} = {_from_f32_expr(f'x_arr[{si_idx}]')};")
+            eval_env[sv] = (vsv, tag)
+        for ci_idx, cv in enumerate(cvars):
+            vcv = f"v_{_safe_ident(cv)}"
+            rhs = _from_f32_expr(f"c_arr[{ci_idx}]")
+            if ci_idx in lc_add_cvar:
+                lc_res = _translate_glsl(lc_add_cvar[ci_idx], eval_env, precision, helpers=helper_names)
+                lc_s = Expr2Glsl(eval_env, precision)._to_type(lc_res, tag)
+                if precision == "float":
+                    rhs = f"(({rhs}) + ({lc_s}))"
+                elif precision == "double":
+                    rhs = f"fp64_add({rhs}, {lc_s})"
+                else:
+                    rhs = f"c_add({rhs}, {lc_s})"
+            lines.append(f"  {ty} {vcv} = {rhs};")
+            eval_env[cv] = (vcv, tag)
+        eval_const_map = _build_glsl_const_map(base_shadow)
+        for iname, iexpr in inter:
+            if eval_const_map is not None:
+                eval_const_map.pop(iname, None)
+            vi = f"v_{_safe_ident(iname)}"
+            res_s, res_t = _translate_glsl(
+                iexpr, eval_env, precision, helpers=helper_names,
+                const_map=eval_const_map, pos_log_ratio=pos_log_ratio,
+            )
+            val_s = Expr2Glsl(eval_env, precision)._to_type((res_s, res_t), tag)
+            lines.append(f"  {ty} {vi} = {val_s};")
+            eval_env[iname] = (vi, tag)
+        for si_idx, sv in enumerate(svars):
+            subst_map = {}
+            if sv in lc_svar_subst:
+                for orig_id, repl_expr in lc_svar_subst[sv].items():
+                    subst_map[orig_id] = _translate_glsl(
+                        repl_expr, eval_env, precision, helpers=helper_names,
+                        const_map=eval_const_map, pos_log_ratio=pos_log_ratio,
+                    )
+            dx_res = _translate_glsl(
+                svd[sv], eval_env, precision, helpers=helper_names,
+                subst=subst_map,
+                const_map=(eval_const_map if not subst_map else None),
+                pos_log_ratio=pos_log_ratio,
+            )
+            if sv in lc_post_add_dx:
+                add_res = _translate_glsl(lc_post_add_dx[sv], eval_env, precision, helpers=helper_names)
+                if precision == "float":
+                    dx_res = (f"(({Expr2Glsl(eval_env, precision)._to_type(dx_res, 'f')}) + ({Expr2Glsl(eval_env, precision)._to_type(add_res, 'f')}))", "f")
+                elif precision == "double":
+                    dx_res = (f"fp64_add({Expr2Glsl(eval_env, precision)._to_type(dx_res, 'd')}, {Expr2Glsl(eval_env, precision)._to_type(add_res, 'd')})", "d")
+                else:
+                    dx_res = (f"c_add({Expr2Glsl(eval_env, precision)._to_type(dx_res, 'c')}, {Expr2Glsl(eval_env, precision)._to_type(add_res, 'c')})", "c")
+            out_s = _to_f32_expr(dx_res)
+            if lc_post_sin_svar == sv:
+                lines.append(f"  float out_dx_{si_idx} = {out_s};")
+                if precision == "float":
+                    lines.append(f"  out_dx_{si_idx} += sin(v_lc_0);")
+                else:
+                    lines.append(f"  out_dx_{si_idx} += fp64_to_float(fp64_sin(c_real_val(v_lc_0)));")
+                out_s = f"out_dx_{si_idx}"
+            lines.append(f"  dx_arr[{si_idx}] = {out_s};")
+        lines.append("}")
+        lines.append("")
+
+        lc_pass_zero = ", lc_zero" if n_lc > 0 else ""
+        lc_pass_gran = ", lc_vals" if n_lc > 0 else ""
+        lines.extend([
+            "void main() {",
+            "  uint s = pc.idx0;",
+            "  uint stage = pc.idx1;",
+            "  uint B_batch = ubo.dims.x;",
+            "  uint B_stride = ubo.dims.y;",
+            "  uint n_nodes = sn_desc(s, 3u);",
+            "  uint n_modes = sn_desc(s, 4u);",
+            "  uint n_parm = sn_desc(s, 2u);",
+            "  uint p_base = sn_desc(s, 55u);",
+            "  uint nm_total = n_nodes * n_modes;",
+            "  uint total = nm_total * B_batch;",
+            "  uint step_g = gl_NumWorkGroups.x * 64u;",
+            "",
+            "  if (stage >= 10u) {",
+            "    uint n_sub = (stage == 11u) ? 2u : 1u;",
+            "    uint ring_slot0 = pc.idx2;",
+            "    uint c0_base = pc.u2;",
+            "    uint c1_base = pc.idx3;",
+            "    bool write_mid_xi = (pc.u3 & 1u) != 0u;",
+            "    bool noise_active = (pc.u3 & 2u) != 0u;",
+            "    float dt = uintBitsToFloat(sn_desc(s, 22u));",
+            "    uint x_base = sn_desc(s, 45u);",
+            "    uint xi_base = sn_desc(s, 46u);",
+            "    uint ring_base = sn_desc(s, 59u);",
+            "    uint H_cap = sn_desc(s, 7u);",
+            "    uint n_hc = sn_desc(s, 8u);",
+            "    uint st_hcv = sn_desc(s, 32u);",
+            "    uint sv_lo_off = sn_desc(s, 34u);",
+            "    uint sv_hi_off = sn_desc(s, 35u);",
+            "    uint n_clamp = sn_desc(s, 20u);",
+            "    uint clamp_idx_off = sn_desc(s, 36u);",
+            "    uint clamp_val_off = sn_desc(s, 37u);",
+            "    uint nf_base = sim_nonfinite_off();",
+            "    bool coloured = false;",
+            "    uint nsig_off = 0u;",
+            "    uint eta_base = 0u;",
+            "    uint pkey_base = 0u;",
+            "    float sqrt_dt_f = 0.0;",
+            "    if (noise_active) {",
+            "      coloured = ((sn_desc(s, 23u) | sn_desc(s, 24u) | sn_desc(s, 27u) | sn_desc(s, 28u)) != 0u);",
+            "      sqrt_dt_f = sqrt(dt);",
+            "      nsig_off = sn_desc(s, 43u);",
+            "      eta_base = sn_desc(s, 61u);",
+            "      pkey_base = sn_desc(s, 62u);",
+            "    }",
+        ])
+        if n_lc > 0:
+            zeros_lit = ", ".join(["0.0"] * n_lc)
+            lines.append(f"    float lc_zero[{n_lc}] = float[{n_lc}]({zeros_lit});")
+        lines.extend([
+            "    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {",
+            "      uint nm = tid / B_batch;",
+            "      uint row = tid - nm * B_batch;",
+            "      uint node = nm / n_modes;",
+            "      uint nb = nm * B_stride + row;",
+            "      uint stride_sv = nm_total * B_stride;",
+            "      uint pk = p_base + node * n_parm * B_stride + row;",
+            f"      float p_vals[{n_pm}];",
+            f"      for (uint pi = 0u; pi < {n_pm}u; ++pi) p_vals[pi] = sim_f32(pk + pi * B_stride);",
+            f"      float x_cur[{n_sv}];",
+            f"      for (uint sv = 0u; sv < {n_sv}u; ++sv) x_cur[sv] = sim_f32(x_base + sv * stride_sv + nb);",
+            "      uvec2 pkey = uvec2(0u, 0u);",
+            f"      float g_white[{n_sv}];",
+            "      if (noise_active) {",
+            "        pkey = uvec2(sim_words[pkey_base + 0u * B_stride + row], sim_words[pkey_base + 1u * B_stride + row]);",
+            "        if (!coloured) {",
+            f"          for (uint sv = 0u; sv < {n_sv}u; ++sv) {{",
+            "            g_white[sv] = sqrt(2.0 * st_f32(nsig_off + (sv * nm_total + nm))) * sqrt_dt_f;",
+            "          }",
+            "        }",
+            "      }",
+            "      for (uint sub = 0u; sub < n_sub; ++sub) {",
+            "        uint cb = (sub == 0u) ? c0_base : c1_base;",
+            f"        float c_vals[{n_cv}];",
+            f"        for (uint cv = 0u; cv < {n_cv}u; ++cv) c_vals[cv] = sim_f32(cb + cv * stride_sv + nb);",
+            f"        float nz[{n_sv}];",
+            f"        for (uint sv = 0u; sv < {n_sv}u; ++sv) nz[sv] = 0.0;",
+            "        if (noise_active) {",
+            "          uint slo = pc.u0 + sub;",
+            "          uint shi = pc.u1 + ((slo < pc.u0) ? 1u : 0u);",
+            "          if (!coloured) {",
+            f"            for (uint sv = 0u; sv < {n_sv}u; ++sv) {{",
+            "              uint elem_idx = sv * nm_total + nm;",
+            "              nz[sv] = g_white[sv] * philox4x32_normal_1_f32(uvec4(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);",
+            "            }",
+            "          } else {",
+            f"            for (uint sv = 0u; sv < {n_sv}u; ++sv) {{",
+            "              nz[sv] = dfun_philox_coloured_additive_noise(s, sv, nm, nm_total, row, B_stride, slo, shi, pkey, eta_base, nsig_off);",
+            "            }",
+            "          }",
+            "        }",
+            f"        float x_eval[{n_sv}];",
+            f"        float dx1[{n_sv}];",
+            f"        for (uint sv = 0u; sv < {n_sv}u; ++sv) x_eval[sv] = x_cur[sv];",
+            "        for (uint rk = 0u; rk < 2u; ++rk) {",
+            f"          float dx_cur[{n_sv}];",
+            f"          eval_dfun_point(p_vals, x_eval, c_vals{lc_pass_zero}, dx_cur);",
+            "          if (rk == 0u) {",
+            f"            for (uint sv = 0u; sv < {n_sv}u; ++sv) {{",
+            "              dx1[sv] = dx_cur[sv];",
+            "              float v = x_cur[sv] + dt * dx1[sv] + nz[sv];",
+            f"              x_eval[sv] = dfun_apply_bounds(s, {mid}u, sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);",
+            "            }",
+            "          } else {",
+            f"            for (uint sv = 0u; sv < {n_sv}u; ++sv) {{",
+            "              float v = x_cur[sv] + dt * 0.5 * (dx1[sv] + dx_cur[sv]) + nz[sv];",
+            f"              v = dfun_apply_bounds(s, {mid}u, sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);",
+            "              if (isnan(v) || isinf(v)) atomicOr(out_words[nf_base + row], 1u);",
+            "              x_cur[sv] = v;",
+            "            }",
+            "          }",
+            "        }",
+            "        if (n_hc > 0u) {",
+            "          uint rslot = (ring_slot0 + sub) & (H_cap - 1u);",
+            "          for (uint hc = 0u; hc < n_hc; ++hc) {",
+            "            uint hsv = static_words[st_hcv + hc];",
+            "            sim_store_f32(ring_base + (((hc * H_cap + rslot) * nm_total) + nm) * B_stride + row, x_cur[hsv]);",
+            "          }",
+            "        }",
+            "        if (n_sub == 2u && sub == 0u && write_mid_xi) {",
+            f"          for (uint sv = 0u; sv < {n_sv}u; ++sv) sim_store_f32(xi_base + sv * stride_sv + nb, x_cur[sv]);",
+            "        }",
+            "      }",
+            f"      for (uint sv = 0u; sv < {n_sv}u; ++sv) sim_store_f32(x_base + sv * stride_sv + nb, x_cur[sv]);",
+            "    }",
+            "    return;",
+            "  }",
+            "",
+            "  uint has_lc = sn_desc(s, 15u);",
+            "  uint n_lc = sn_desc(s, 14u);",
+            "  uint x_base, dx_base;",
+            "  dfun_stage_offsets(s, stage, x_base, dx_base);",
+            "  uint c_base = sn_desc(s, 52u);",
+            "  uint lc_base = sn_desc(s, 58u);",
+            "  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {",
+            "    uint nm = tid / B_batch;",
+            "    uint row = tid - nm * B_batch;",
+            "    uint node = nm / n_modes;",
+            "    uint nb = nm * B_stride + row;",
+            "    uint stride_sv = nm_total * B_stride;",
+            "    uint pk = p_base + node * n_parm * B_stride + row;",
+            f"    float p_vals[{n_pm}];",
+            f"    for (uint pi = 0u; pi < {n_pm}u; ++pi) p_vals[pi] = sim_f32(pk + pi * B_stride);",
+            f"    float x_vals[{n_sv}];",
+            f"    for (uint sv = 0u; sv < {n_sv}u; ++sv) x_vals[sv] = sim_f32(x_base + sv * stride_sv + nb);",
+            f"    float c_vals[{n_cv}];",
+            f"    for (uint cv = 0u; cv < {n_cv}u; ++cv) c_vals[cv] = sim_f32(c_base + cv * stride_sv + nb);",
+        ])
+        if n_lc > 0:
+            lines.append(f"    float lc_vals[{n_lc}];")
+            for ch in range(n_lc):
+                lines.append(
+                    f"    lc_vals[{ch}] = (has_lc != 0u && n_lc > {ch}u) "
+                    f"? sim_f32(lc_base + {ch}u * stride_sv + nb) : 0.0;"
+                )
+        lines.extend([
+            f"    float dx_vals[{n_sv}];",
+            f"    eval_dfun_point(p_vals, x_vals, c_vals{lc_pass_gran}, dx_vals);",
+            f"    for (uint sv = 0u; sv < {n_sv}u; ++sv) sim_store_f32(dx_base + sv * stride_sv + nb, dx_vals[sv]);",
+            "  }",
+            "}",
+            "",
+        ])
+        return "\n".join(lines)
+
+    lines.extend([
+        "void main() {",
+        "  uint s = pc.idx0;",
+        "  uint stage = pc.idx1;",
+        "  uint B_batch = ubo.dims.x;",
+        "  uint B_stride = ubo.dims.y;",
+        "  uint n_nodes = sn_desc(s, 3u);",
+        "  uint n_modes = sn_desc(s, 4u);",
+        "  uint n_parm = sn_desc(s, 2u);",
+        "  uint has_lc = sn_desc(s, 15u);",
+        "  uint n_lc = sn_desc(s, 14u);",
+    ])
+    if is_combined:
+        lines.extend([
+            "  uint derived_sz = sn_desc(s, 13u);",
+            "  uint derived_base = sn_desc(s, 56u);",
+        ])
+    lines.extend([
+        "  uint x_base, dx_base;",
+        "  dfun_stage_offsets(s, stage, x_base, dx_base);",
+        "  uint c_base = sn_desc(s, 52u);",
+        "  uint p_base = sn_desc(s, 55u);",
+        "  uint lc_base = sn_desc(s, 58u);",
+    ])
+
+    if is_combined:
+        lines.extend([
+            "  uint dm_mat_sz = n_modes * n_modes;",
+            "  uint dm_vec_sz = n_modes;",
+        ])
+        prev_off = "0u"
+        for dn, _shape, _off, sz in derived_fields:
+            if dn in op_mats:
+                cur_sz = "dm_mat_sz"
+            elif sz == default_n_modes or sz > 1:
+                cur_sz = "dm_vec_sz"
+            else:
+                cur_sz = "1u"
+            lines.append(f"  uint off_{dn} = {prev_off};")
+            prev_off = f"off_{dn} + {cur_sz}"
+
+    lines.extend([
+        "  uint nm_total = n_nodes * n_modes;",
+        "  uint total = nm_total * B_batch;",
+        "  uint step_g = gl_NumWorkGroups.x * 64u;",
+        "  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {",
+        "    uint nm = tid / B_batch;",
+        "    uint row = tid - nm * B_batch;",
+        "    uint node = nm / n_modes;",
+    ])
+    if is_combined:
+        lines.extend([
+            "    uint mode = nm - node * n_modes;",
+            "    uint nb0 = node * n_modes * B_stride + row;",
+        ])
+    lines.extend([
+        "    uint nb = nm * B_stride + row;",
+        "    uint stride_sv = nm_total * B_stride;",
+        "    uint pk = p_base + node * n_parm * B_stride + row;",
+    ])
+
+    for line in _const_lines():
+        lines.append("  " + line)
+
+    env = _base_env()
+    for ch in range(n_lc):
+        vname = f"v_lc_{ch}"
+        lines.append(
+            f"    {ty} {vname} = (has_lc != 0u && n_lc > {ch}u) "
+            f"? {_from_f32_expr(f'sim_f32(lc_base + {ch}u * stride_sv + nb)')} "
+            f": {_from_f32_expr('0.0')};"
+        )
+        env[f"lc_{ch}"] = (vname, tag)
+
+    for pi_idx, pn in enumerate(parm_names):
+        vpn = f"v_{_safe_ident(pn)}"
+        p_load = f"sim_f32(pk + {pi_idx}u * B_stride)"
+        rhs = _from_f32_expr(p_load)
+        if pn in lc_add_param:
+            lc_expr = _translate_glsl(lc_add_param[pn], env, precision, helpers=helper_names)
+            lc_typed = Expr2Glsl(env, precision)._to_type(lc_expr, tag)
+            if precision == "float":
+                rhs = f"(({rhs}) + ({lc_typed}))"
+            elif precision == "double":
+                rhs = f"fp64_add({rhs}, {lc_typed})"
+            else:
+                rhs = f"c_add({rhs}, {lc_typed})"
+        lines.append(f"    {ty} {vpn} = {rhs};")
+        env[pn] = (vpn, tag)
+
+    for si_idx, sv in enumerate(svars):
+        vsv = f"v_{_safe_ident(sv)}"
+        lines.append(
+            f"    {ty} {vsv} = {_from_f32_expr(f'sim_f32(x_base + {si_idx}u * stride_sv + nb)')};"
+        )
+        env[sv] = (vsv, tag)
+
+    if is_hopfield:
+        lines.extend([
+            f"    {ty} v_c_0 = {_from_f32_expr('sim_f32(c_base + 0u * stride_sv + nb)')};",
+            f"    bool hop_dyn = ({'v_dynamic > 0.5' if precision == 'float' else 'fp64_gt(v_dynamic, FP64_HALF)'});",
+            f"    {ty} v_c_1 = hop_dyn ? {_from_f32_expr('sim_f32(c_base + 1u * stride_sv + nb)')} "
+            f": {_from_f32_expr('0.0')};",
+        ])
+        dx0 = "((-v_x + v_c_0) / v_taux)" if precision == "float" else "fp64_div(fp64_add(fp64_neg(v_x), v_c_0), v_taux)"
+        dx1 = "((-v_theta + v_c_1) / v_tauT)" if precision == "float" else "fp64_div(fp64_add(fp64_neg(v_theta), v_c_1), v_tauT)"
+        lines.extend([
+            f"    {ty} hop_dx0 = {dx0};",
+            f"    {ty} hop_dx1 = hop_dyn ? {dx1} : hop_dx0;",
+            f"    sim_store_f32(dx_base + 0u * stride_sv + nb, {_to_f32_expr(('hop_dx0', tag))});",
+            f"    sim_store_f32(dx_base + 1u * stride_sv + nb, {_to_f32_expr(('hop_dx1', tag))});",
+        ])
+    elif is_combined:
+        for dn, _shape, _off, sz in derived_fields:
+            if dn in op_mats:
+                continue
+            vdn = f"v_{_safe_ident(dn)}"
+            if sz == default_n_modes or sz > 1:
+                lines.append(
+                    f"    float {vdn}_f = (derived_base != 0xFFFFFFFFu) "
+                    f"? sim_f32(derived_base + (off_{dn} + mode) * B_stride + row) "
+                    f": ((n_modes == {default_n_modes}u && mode < {default_n_modes}u) ? {dn}_lit[mode] : 0.0);"
+                )
+            else:
+                lines.append(
+                    f"    float {vdn}_f = (derived_base != 0xFFFFFFFFu) "
+                    f"? sim_f32(derived_base + off_{dn} * B_stride + row) "
+                    f": {dn}_lit[0];"
+                )
+            lines.append(f"    {ty} {vdn} = {_from_f32_expr(f'{vdn}_f')};")
+            env[dn] = (vdn, tag)
+
+        for ci_idx, cv in enumerate(cvars):
+            vcv = f"v_{_safe_ident(cv)}"
+            lines.extend([
+                f"    float {vcv}_sum = 0.0;",
+                "    for (uint jj = 0u; jj < n_modes; ++jj) {",
+                f"      {vcv}_sum += sim_f32(c_base + {ci_idx}u * stride_sv + nb0 + jj * B_stride);",
+                "    }",
+                f"    {ty} {vcv} = {_from_f32_expr(f'{vcv}_sum')};",
+            ])
+            if ci_idx in lc_add_cvar:
+                lc_res = _translate_glsl(lc_add_cvar[ci_idx], env, precision, helpers=helper_names)
+                lc_s = Expr2Glsl(env, precision)._to_type(lc_res, tag)
+                if precision == "float":
+                    lines.append(f"    {vcv} = ({vcv} + ({lc_s}));")
+                elif precision == "double":
+                    lines.append(f"    {vcv} = fp64_add({vcv}, {lc_s});")
+                else:
+                    lines.append(f"    {vcv} = c_add({vcv}, {lc_s});")
+            env[cv] = (vcv, tag)
+
+        for op_name, op_mat, op_svar in dm_ops:
+            sv_idx = svars.index(op_svar)
+            vop = f"v_{_safe_ident(op_name)}"
+            lines.extend([
+                f"    float {vop}_sum = 0.0;",
+                "    for (uint jj = 0u; jj < n_modes; ++jj) {",
+                f"      float _mval = (derived_base != 0xFFFFFFFFu) "
+                f"? sim_f32(derived_base + (off_{op_mat} + jj * n_modes + mode) * B_stride + row) "
+                f": ((n_modes == {default_n_modes}u && jj < {default_n_modes}u && mode < {default_n_modes}u) "
+                f"? {op_mat}_lit[jj * {default_n_modes}u + mode] : 0.0);",
+                f"      {vop}_sum += _mval * sim_f32(x_base + {sv_idx}u * stride_sv + nb0 + jj * B_stride);",
+                "    }",
+                f"    {ty} {vop} = {_from_f32_expr(f'{vop}_sum')};",
+            ])
+            env[op_name] = (vop, tag)
+    else:
+        for ci_idx, cv in enumerate(cvars):
+            vcv = f"v_{_safe_ident(cv)}"
+            rhs = _from_f32_expr(f"sim_f32(c_base + {ci_idx}u * stride_sv + nb)")
+            if ci_idx in lc_add_cvar:
+                lc_res = _translate_glsl(lc_add_cvar[ci_idx], env, precision, helpers=helper_names)
+                lc_s = Expr2Glsl(env, precision)._to_type(lc_res, tag)
+                if precision == "float":
+                    rhs = f"(({rhs}) + ({lc_s}))"
+                elif precision == "double":
+                    rhs = f"fp64_add({rhs}, {lc_s})"
+                else:
+                    rhs = f"c_add({rhs}, {lc_s})"
+            lines.append(f"    {ty} {vcv} = {rhs};")
+            env[cv] = (vcv, tag)
+
+    if not is_hopfield:
+        body_const_map = _build_glsl_const_map(base_shadow)
+        for iname, iexpr in inter:
+            if body_const_map is not None:
+                body_const_map.pop(iname, None)
+            vi = f"v_{_safe_ident(iname)}"
+            res_s, res_t = _translate_glsl(
+                iexpr, env, precision, helpers=helper_names,
+                const_map=body_const_map, pos_log_ratio=pos_log_ratio,
+            )
+            val_s = Expr2Glsl(env, precision)._to_type((res_s, res_t), tag)
+            lines.append(f"    {ty} {vi} = {val_s};")
+            env[iname] = (vi, tag)
+
+        for si_idx, sv in enumerate(svars):
+            subst_map = {}
+            if sv in lc_svar_subst:
+                for orig_id, repl_expr in lc_svar_subst[sv].items():
+                    subst_map[orig_id] = _translate_glsl(
+                        repl_expr, env, precision, helpers=helper_names,
+                        const_map=body_const_map, pos_log_ratio=pos_log_ratio,
+                    )
+            dx_res = _translate_glsl(
+                svd[sv], env, precision, helpers=helper_names, subst=subst_map,
+                const_map=(body_const_map if not subst_map else None),
+                pos_log_ratio=pos_log_ratio,
+            )
+            if sv in lc_post_add_dx:
+                add_res = _translate_glsl(lc_post_add_dx[sv], env, precision, helpers=helper_names)
+                if precision == "float":
+                    dx_res = (f"(({Expr2Glsl(env, precision)._to_type(dx_res, 'f')}) + ({Expr2Glsl(env, precision)._to_type(add_res, 'f')}))", "f")
+                elif precision == "double":
+                    dx_res = (f"fp64_add({Expr2Glsl(env, precision)._to_type(dx_res, 'd')}, {Expr2Glsl(env, precision)._to_type(add_res, 'd')})", "d")
+                else:
+                    dx_res = (f"c_add({Expr2Glsl(env, precision)._to_type(dx_res, 'c')}, {Expr2Glsl(env, precision)._to_type(add_res, 'c')})", "c")
+            out_s = _to_f32_expr(dx_res)
+            if lc_post_sin_svar == sv:
+                lines.append(f"    float out_dx_{si_idx} = {out_s};")
+                lines.append("    if (has_lc != 0u && n_lc >= 1u) {")
+                if precision == "float":
+                    lines.append(f"      out_dx_{si_idx} += sin(v_lc_0);")
+                else:
+                    lines.append(f"      out_dx_{si_idx} += fp64_to_float(fp64_sin(c_real_val(v_lc_0)));")
+                lines.append("    }")
+                out_s = f"out_dx_{si_idx}"
+            lines.append(f"    sim_store_f32(dx_base + {si_idx}u * stride_sv + nb, {out_s});")
+
+    lines.extend([
+        "  }",
+        "}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def emit_glsl_shaders(out_dir=None, models: dict = None,
+                      start_id: int = _FIRST_MODEL_ID,
+                      strict: bool = False, only_supported: bool = True):
+    """Generate per-model Vulkan GLSL compute shaders (IDs ``start_id..``).
+
+    Returns ``dict[filename, source_text]`` and, if *out_dir* is given,
+    atomically writes each ``model_<id>_<safe_name>.comp`` inside *out_dir*.
+    """
+    if start_id < _FIRST_MODEL_ID:
+        raise ValueError(f"start_id {start_id} < {_FIRST_MODEL_ID}")
+    if models is None:
+        models, failures = _collect_models(only_supported=only_supported)
+        if strict and failures:
+            raise DfunGenerationError(_failure_report(failures))
+    else:
+        failures = []
+
+    files = {}
+    mid = start_id
+    for name in sorted(models.keys()):
+        model = models[name]
+        safe_name = _safe_ident(name)
+        fname = f"model_{mid:03d}_{safe_name}.comp"
+        files[fname] = _emit_model_glsl(mid, name, model)
+        mid += 1
+
+    if out_dir is not None:
+        dest = Path(out_dir)
+        dest.mkdir(parents=True, exist_ok=True)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
+        for fname, src_text in files.items():
+            _write_text_atomic(dest / fname, src_text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
+    return files
+
+
 def _compiler_supports_flag(cxx_cmd: list, flag: str, cache_dir: Path) -> bool:
     """Return True if *cxx_cmd* accepts *flag* when compiling a trivial C++ unit."""
     pid = os.getpid()
@@ -3298,6 +4764,8 @@ def _main(argv=None) -> int:
                              "dfungen._SUPPORTED_MODEL_CLASSES); "
                              "unsupported model modules are neither imported "
                              "nor emitted (the build-time mode)")
+    parser.add_argument("--emit-glsl-dir", metavar="DIR",
+                        help="write per-model Vulkan GLSL compute shaders to DIR")
     parser.add_argument("--hermetic", action="store_true",
                         help="force controlled pure-NumPy/stdlib shims for "
                              "optional deps (scipy/numba/six) so generated C++ "
@@ -3315,9 +4783,10 @@ def _main(argv=None) -> int:
             args.meta = str(out_dir / "models_gen.json")
         if not args.manifest:
             args.manifest = str(out_dir / "models_manifest.json")
-    if not (args.emit or args.emit_kernels or args.emit_meta_cpp):
+    if not (args.emit or args.emit_kernels or args.emit_meta_cpp
+            or args.emit_glsl_dir):
         parser.error("at least one of --out-dir, --emit, --emit-kernels, "
-                     "--emit-meta-cpp is required")
+                     "--emit-meta-cpp, --emit-glsl-dir is required")
     _hermetic_shim_keys = (
         "six",
         "numba",
@@ -3367,7 +4836,7 @@ def _main(argv=None) -> int:
         outputs = []
         artifact_hashes = {}
         meta = None
-        if args.emit and not (args.emit_kernels or args.emit_meta_cpp):
+        if args.emit and not (args.emit_kernels or args.emit_meta_cpp or args.emit_glsl_dir):
             # Legacy CLI path: preserve exact emit_sources(...) call signature
             src, meta = emit_sources(strict=args.strict,
                                      entry_name=args.entry_name,
@@ -3408,6 +4877,16 @@ def _main(argv=None) -> int:
                 _write_text_atomic(mcpp_path, mcpp)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
                 artifact_hashes[mcpp_path.name] = hashlib.sha256(mcpp.encode("utf-8")).hexdigest()
                 outputs.append(mcpp_path)
+
+        if args.emit_glsl_dir:
+            glsl_dir = Path(args.emit_glsl_dir)
+            glsl_files = emit_glsl_shaders(
+                out_dir=glsl_dir, models=models,
+                start_id=_FIRST_MODEL_ID, strict=args.strict,
+                only_supported=bool(args.only_supported),
+            )
+            for gname in sorted(glsl_files):
+                outputs.append(glsl_dir / gname)
 
         if args.meta:
             meta_path = Path(args.meta)
@@ -3476,8 +4955,9 @@ def _main(argv=None) -> int:
             sys.path[:] = _saved_sys_path
     suffix = " from the supported set" if args.only_supported else ""
     out_str = ", ".join(str(p) for p in outputs)
-    print(f"dfungen: emitted {len(meta)} dfun(s){suffix}, "
-          f"ids {_FIRST_MODEL_ID}..{_FIRST_MODEL_ID + len(meta) - 1} "
+    n_emitted = len(meta) if meta is not None else len(outputs)
+    print(f"dfungen: emitted {n_emitted} dfun(s){suffix}, "
+          f"ids {_FIRST_MODEL_ID}..{_FIRST_MODEL_ID + n_emitted - 1} "
           f"-> {out_str}")
     return 0
 

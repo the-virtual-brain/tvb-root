@@ -76,7 +76,9 @@ template <int W>
 TVB_NOINLINE static void clamp_mpr(float *x, int node, int mode, int n_node,
                              int n_modes) {
   float *r = x + XOFF(0);
-  for (int i = 0; i < W; i++) r[i] = r[i] * (r[i] > 0.f);
+  for (int i = 0; i < W; i++) {
+    if (r[i] < 0.f) r[i] = 0.f;
+  }
 }
 #undef XOFF
 

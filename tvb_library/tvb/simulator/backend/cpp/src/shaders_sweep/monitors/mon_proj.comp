@@ -1,0 +1,209 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_rng.glsl"
+#include "common/tvb_equations.glsl"
+#include "common/tvb_monitor_common.glsl"
+
+// Monitor shader 12 (SweepShaderId::MonProj):
+// Handles Projection (7), EEG (8), MEG (9), iEEG (10):
+// `roi_aux_off` (46): [ref_vec_off, finite_mask_off, obs_nsig_off, obs_nsig_mode, obs_mul_eq_off]
+// `mf_state_off` (42) layout:
+//   - accum: `n_voi * n_sensors * B_stride * 2u` fp64 words (unused if istep == 1? still uniformly used)
+//   - ou_eta: `n_sensors * n_voi * B_stride * 2u` fp64 words (`[idx_sv * B_stride + row]`)
+//   - obs_philox_key: `2 * B_stride` uints
+//   - obs_mt_state: `628 * B_stride` uints
+//   - sample_tmp: `n_voi * n_sensors * B_stride * 2u` fp64 words (holds averaged/noised before EEG ref)
+// Dispatches:
+//   pc.u0 == 0: accumulate `gain @ x` into `accum`;
+//   pc.u0 == 1: finish averaging (+ additive/OU obsnoise if enabled) into `sample_tmp` (uses `pc.idx2/pc.idx3 = philox_step` lo/hi);
+//   pc.u0 == 2: apply EEG `ref_vec` subtraction (if EEG && has_ref_vec) and call `mon_emit_elem` (`pc.idx1 = emit_idx`)!
+layout(local_size_x = 64) in;
+
+void main() {
+  uint mi = pc.idx0;
+  uint emit_idx = pc.idx1;
+  uint op = pc.u0;
+  uint kind = mn_desc(mi, 0u);
+  uint istep = mn_desc(mi, 2u);
+  uint n_voi = mn_desc(mi, 6u);
+  uint src_nodes = mn_desc(mi, 8u);
+  uint n_sensors = mn_desc(mi, 18u);
+  bool has_ref = (kind == 8u && mn_desc(mi, 19u) != 0u);
+  bool has_obs = (mn_desc(mi, 20u) != 0u);
+  uint obs_rng = mn_desc(mi, 21u);    // 0=None, 1=MT, 2=Philox
+  uint obs_nkind = mn_desc(mi, 22u);  // 0=None, 1=Add, 2=Mul
+  uint gain_off = mn_desc(mi, 41u);
+  uint mf_off = mn_desc(mi, 42u);
+  uint aux_off = mn_desc(mi, 46u);
+
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_vs = n_voi * n_sensors;
+  uint accum_off = mf_off;
+  uint eta_off = accum_off + n_vs * B_stride * 2u;
+  uint pkey_off = eta_off + n_vs * B_stride * 2u;
+  uint mt_off = pkey_off + 2u * B_stride;
+  uint stmp_off = mt_off + 628u * B_stride;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (op == 0u) {
+    // Accumulate gain @ sum_modes(x) into fp64 accum (1 thread per (v, s, row))
+    uint total = n_vs * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint vs = tid / B_batch;
+      uint s = vs % n_sensors;
+      uint v = vs / n_sensors;
+      uint go = gain_off + s * src_nodes;
+      fp64 dot = FP64_ZERO;
+      for (uint j = 0u; j < src_nodes; ++j) {
+        float g = st_f32(go + j);
+        if (g == 0.0) continue;
+        // mon_read_src_node_mode already sums over src_modes because Projection monitors force ModeReduction::Sum
+        fp64 xs = fp64_from_float(mon_read_src_node_mode(mi, v, j, 0u, row, B_stride));
+        dot = fp64_fma(fp64_from_float(g), xs, dot);
+      }
+      uint ao = accum_off + (vs * B_stride + row) * 2u;
+      mf_store_fp64(ao, fp64_add(mf_fp64(ao), dot));
+    }
+    return;
+  }
+
+  if (op == 1u) {
+    // Average accum -> stmp_off (pc.u1 > 0 overrides istep for partial-tail flush)
+    uint eff_den = (pc.u1 > 0u) ? pc.u1 : istep;
+    fp64 inv_is = fp64_div(FP64_ONE, fp64_from_int(int(eff_den)));
+    uint total = n_vs * B_batch;
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint row = tid % B_batch;
+      uint vs = tid / B_batch;
+      uint ao = accum_off + (vs * B_stride + row) * 2u;
+      fp64 avg = fp64_mul(mf_fp64(ao), inv_is);
+      mf_store_fp64(ao, FP64_ZERO);
+      mf_store_fp64(stmp_off + (vs * B_stride + row) * 2u, avg);
+    }
+    // Wait: if op == 1u adds obsnoise in-shader when MT19937 needs serial draws across (s, v),
+    // put obsnoise in op == 3u (dispatched right after barrier after op == 1u) so MT19937 AND Philox
+    // see completed `stmp_off`! Keep op == 1u strictly averaging!
+    return;
+  }
+
+  if (op == 3u) {
+    if (!has_obs || obs_nkind == 0u || obs_rng == 0u || n_vs == 0u) return;
+    fp64 ou_E = f64_bits_to_fp64(uvec2(mn_desc(mi, 31u), mn_desc(mi, 32u)));
+    fp64 ou_s1e2 = f64_bits_to_fp64(uvec2(mn_desc(mi, 33u), mn_desc(mi, 34u)));
+    fp64 dt_sl = f64_bits_to_fp64(uvec2(mn_desc(mi, 35u), mn_desc(mi, 36u)));
+    fp64 sqdt = f64_bits_to_fp64(uvec2(mn_desc(mi, 37u), mn_desc(mi, 38u)));
+    bool coloured = fp64_gt(ou_s1e2, FP64_ZERO) || fp64_gt(dt_sl, FP64_ZERO);
+    bool is_mul = (obs_nkind == 2u);
+    uint nsig_off = static_words[aux_off + 2u];
+    uint nsig_mode = static_words[aux_off + 3u];
+    uint mul_eq_off = static_words[aux_off + 4u];
+    uint mul_kind = (is_mul && mul_eq_off != 0xFFFFFFFFu) ? static_words[mul_eq_off] : 0u;
+    uint mul_par = (is_mul && mul_eq_off != 0xFFFFFFFFu) ? (mul_eq_off + 2u) : 0u;
+    uint stream_id = 0x80000000u | mi;
+
+    if (obs_rng == 1u) {
+      // MT19937: 1 thread per row, strict (s, v) order
+      for (uint row = gl_GlobalInvocationID.x; row < B_batch; row += step_g) {
+        for (uint s = 0u; s < n_sensors; ++s) {
+          for (uint v = 0u; v < n_voi; ++v) {
+            uint idx_sv = s * n_voi + v;
+            uint idx_vs = v * n_sensors + s;
+            fp64 z = mt_next_gauss_mf(mt_off, row, B_stride);
+            fp64 rnz;
+            if (coloured) {
+              uint eo = eta_off + (idx_sv * B_stride + row) * 2u;
+              fp64 eta = fp64_fma(mf_fp64(eo), ou_E, fp64_mul(ou_s1e2, z));
+              mf_store_fp64(eo, eta);
+              rnz = fp64_mul(dt_sl, eta);
+            } else {
+              rnz = fp64_mul(sqdt, z);
+            }
+            float ns_v = 0.0;
+            if (nsig_mode == 1u) ns_v = st_f32(nsig_off + s);
+            else if (nsig_mode == 2u) ns_v = st_f32(nsig_off + v);
+            else if (nsig_mode == 3u) ns_v = st_f32(nsig_off + idx_vs);
+            else if (nsig_mode == 4u) ns_v = st_f32(nsig_off);
+            fp64 g = (nsig_mode == 0u) ? FP64_ONE : fp64_sqrt(fp64_mul(FP64_TWO, fp64_from_float(ns_v)));
+            if (pc.u2 != 0xFFFFFFFFu) {
+              g = fp64_mul(g, fp64_from_float(mf_f32(pc.u2 + row)));
+            }
+            uint so = stmp_off + (idx_vs * B_stride + row) * 2u;
+            fp64 smp = mf_fp64(so);
+            if (is_mul && mul_eq_off != 0xFFFFFFFFu) {
+              g = fp64_mul(g, eval_equation_static(mul_kind, mul_par, smp));
+            }
+            mf_store_fp64(so, fp64_fma(g, rnz, smp));
+          }
+        }
+      }
+    } else {
+      // Philox: parallel over (idx_sv, row)
+      uint total = n_vs * B_batch;
+      for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+        uint row = tid % B_batch;
+        uint idx_sv = tid / B_batch;
+        uint s = idx_sv / n_voi;
+        uint v = idx_sv - s * n_voi;
+        uint idx_vs = v * n_sensors + s;
+        uvec2 key = uvec2(mf_words[pkey_off + 0u * B_stride + row],
+                          mf_words[pkey_off + 1u * B_stride + row]);
+        uvec4 ctr = uvec4(pc.idx2, pc.idx3, idx_sv >> 2u, stream_id);
+        vec4 quad = philox4x32_normals_f32(ctr, key);
+        fp64 z = fp64_from_float(quad[idx_sv & 3u]);
+        fp64 rnz;
+        if (coloured) {
+          uint eo = eta_off + (idx_sv * B_stride + row) * 2u;
+          fp64 eta = fp64_fma(mf_fp64(eo), ou_E, fp64_mul(ou_s1e2, z));
+          mf_store_fp64(eo, eta);
+          rnz = fp64_mul(dt_sl, eta);
+        } else {
+          rnz = fp64_mul(sqdt, z);
+        }
+        float ns_v = 0.0;
+        if (nsig_mode == 1u) ns_v = st_f32(nsig_off + s);
+        else if (nsig_mode == 2u) ns_v = st_f32(nsig_off + v);
+        else if (nsig_mode == 3u) ns_v = st_f32(nsig_off + idx_vs);
+        else if (nsig_mode == 4u) ns_v = st_f32(nsig_off);
+        fp64 g = (nsig_mode == 0u) ? FP64_ONE : fp64_sqrt(fp64_mul(FP64_TWO, fp64_from_float(ns_v)));
+        if (pc.u2 != 0xFFFFFFFFu) {
+          g = fp64_mul(g, fp64_from_float(mf_f32(pc.u2 + row)));
+        }
+        uint so = stmp_off + (idx_vs * B_stride + row) * 2u;
+        fp64 smp = mf_fp64(so);
+        if (is_mul && mul_eq_off != 0xFFFFFFFFu) {
+          g = fp64_mul(g, eval_equation_static(mul_kind, mul_par, smp));
+        }
+        mf_store_fp64(so, fp64_fma(g, rnz, smp));
+      }
+    }
+    return;
+  }
+
+  // op == 2u: optional EEG reference subtraction + emit
+  uint ref_vec_off = has_ref ? static_words[aux_off + 0u] : 0u;
+  uint fin_mask_off = has_ref ? static_words[aux_off + 1u] : 0u;
+  uint total = n_vs * B_batch;
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint vs = tid / B_batch;
+    uint s = vs % n_sensors;
+    uint v = vs / n_sensors;
+    fp64 val = mf_fp64(stmp_off + (vs * B_stride + row) * 2u);
+    if (has_ref) {
+      fp64 ref_val = FP64_ZERO;
+      for (uint k = 0u; k < n_sensors; ++k) {
+        if (static_words[fin_mask_off + k] != 0u) {
+          float rv = st_f32(ref_vec_off + k);
+          fp64 sv = mf_fp64(stmp_off + ((v * n_sensors + k) * B_stride + row) * 2u);
+          ref_val = fp64_fma(fp64_from_float(rv), sv, ref_val);
+        }
+      }
+      val = fp64_sub(val, ref_val);
+    }
+    mon_emit_elem(mi, emit_idx, vs, n_vs, row, B_stride, fp64_to_float(val));
+  }
+}

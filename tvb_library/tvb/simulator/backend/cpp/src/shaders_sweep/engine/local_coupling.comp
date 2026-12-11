@@ -1,0 +1,87 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+
+// Engine shader 4 (SweepShaderId::LocalCoupling):
+// Evaluates surface local coupling CSR matrices `st_lc_off` against `x_in`
+// (`pc.u0 == 0 ? x_off : xi_off`) for subnet `s = pc.idx0`.
+layout(local_size_x = 64) in;
+
+float eval_lc_source(uint kind, uint sv_a, uint sv_b, uint v, uint m,
+                     uint x_base, uint p_base, uint n_parm,
+                     uint nm_node, uint row, uint B_stride) {
+  if (kind == 0u) {  // StateVar
+    return sim_f32(x_base + (sv_a * nm_node + v * sn_desc(pc.idx0, 4u) + m) * B_stride + row);
+  }
+  uint n_modes = sn_desc(pc.idx0, 4u);
+  if (kind == 1u) {  // StateDiff
+    float a = sim_f32(x_base + (sv_a * nm_node + v * n_modes + m) * B_stride + row);
+    float b = sim_f32(x_base + (sv_b * nm_node + v * n_modes + m) * B_stride + row);
+    return a - b;
+  }
+  // LarterBreakspearQV (2): 0.5 * QV_max * (1 + tanh((V - VT) / d_V))
+  // LarterBreakspear canonical params: 25: VT, 26: d_V, 29: QV_max
+  float V = sim_f32(x_base + (sv_a * nm_node + v * n_modes + m) * B_stride + row);
+  uint pk = p_base + v * n_parm * B_stride + row;
+  fp64 VT = fp64_from_float(sim_f32(pk + 25u * B_stride));
+  fp64 d_V = fp64_from_float(sim_f32(pk + 26u * B_stride));
+  fp64 QV_max = fp64_from_float(sim_f32(pk + 29u * B_stride));
+  fp64 th = fp64_tanh(fp64_div(fp64_sub(fp64_from_float(V), VT), d_V));
+  return fp64_to_float(fp64_mul(fp64_mul(FP64_HALF, QV_max), fp64_add(FP64_ONE, th)));
+}
+
+void main() {
+  uint s = pc.idx0;
+  if (sn_desc(s, 15u) == 0u) return;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint st_lc = sn_desc(s, 42u);
+  uint n_src = static_words[st_lc + 0u];
+  uint n_lc_ch = static_words[st_lc + 1u];
+  uint n_rows = static_words[st_lc + 2u];
+  uint indptr_off = static_words[st_lc + 3u];
+  uint indices_off = static_words[st_lc + 4u];
+  uint weights_off = static_words[st_lc + 5u];
+  uint src_terms_off = static_words[st_lc + 6u];
+
+  uint n_ch = (n_src > 0u) ? n_src : n_lc_ch;
+  if (n_ch == 0u || n_rows == 0u) return;
+
+  uint x_base = (pc.u0 == 0u) ? sn_desc(s, 45u) : sn_desc(s, 46u);
+  uint p_base = sn_desc(s, 55u);
+  uint lc_base = sn_desc(s, 58u);
+  uint nm_node = n_nodes * n_modes;
+  uint total = n_ch * n_rows * n_modes * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint rem = tid / B_batch;
+    uint m = rem % n_modes;
+    uint rem2 = rem / n_modes;
+    uint i = rem2 % n_rows;
+    uint ch = rem2 / n_rows;
+
+    uint t_off = src_terms_off + ch * 3u;
+    uint kind = static_words[t_off + 0u];
+    uint sv_a = static_words[t_off + 1u];
+    uint sv_b = static_words[t_off + 2u];
+
+    uint e_beg = static_words[indptr_off + i];
+    uint e_end = static_words[indptr_off + i + 1u];
+    fp64 acc = FP64_ZERO;
+    for (uint nz = e_beg; nz < e_end; ++nz) {
+      uint col = static_words[indices_off + nz];
+      float w = st_f32(weights_off + nz);
+      float src_v = eval_lc_source(kind, sv_a, sv_b, col, m, x_base, p_base,
+                                   n_parm, nm_node, row, B_stride);
+      acc = fp64_add(acc, fp64_mul(fp64_from_float(w), fp64_from_float(src_v)));
+    }
+    sim_store_f32(lc_base + (ch * nm_node + i * n_modes + m) * B_stride + row,
+                  fp64_to_float(acc));
+  }
+}

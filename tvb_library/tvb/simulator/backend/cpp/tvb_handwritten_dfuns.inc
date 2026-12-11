@@ -606,6 +606,229 @@ static inline void dfun_mpr_legacy(float *dx, const float *x, int node,
     dx[(size_t)1 * (size_t)n_node * sw + nb + i] = dx_tmp[1 * W + i];
   }
 }
+
+// Fused per-node 1-step / 2-step Heun + bounds + non-finite check + ring push
+// specialized per model_id and fixed kMaxSv so loops unroll into registers.
+template <int W, int kModelId, int kMaxSv>
+static inline void heun_fused_model_loop(
+    int n_node, int n_parm, int n_cvar, float dt, int n_sub, uint32_t H_cap,
+    uint32_t ring_slot0, int n_hc, const int *hist_cvars, int store_mid_xi,
+    const float *sv_lo, const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *__restrict x, float *__restrict xi_mid,
+    const float *__restrict c0, const float *__restrict c1,
+    const float *__restrict p, const float *__restrict nz0,
+    const float *__restrict nz1, float *__restrict ring,
+    uint8_t *__restrict lane_nonfinite) {
+  bool has_lo[kMaxSv]{};
+  bool has_hi[kMaxSv]{};
+  float lo_v[kMaxSv]{};
+  float hi_v[kMaxSv]{};
+  if (sv_lo != nullptr && sv_hi != nullptr) {
+    for (int sv = 0; sv < kMaxSv; ++sv) {
+      lo_v[sv] = sv_lo[sv];
+      hi_v[sv] = sv_hi[sv];
+      has_lo[sv] = std::isfinite(lo_v[sv]);
+      has_hi[sv] = std::isfinite(hi_v[sv]);
+    }
+  }
+  const float dt_half = dt * 0.5f;
+  const uint32_t Hm1 = H_cap - 1u;
+
+  auto apply_loc_bounds = [&](float *__restrict st, int j) {
+    if constexpr (kModelId == 0) {
+      for (int l = 0; l < W; ++l) {
+        if (st[l] < 0.0f) st[l] = 0.0f;
+      }
+    }
+    if (sv_lo != nullptr && sv_hi != nullptr) {
+      for (int sv = 0; sv < kMaxSv; ++sv) {
+        const bool hl = has_lo[sv];
+        const bool hh = has_hi[sv];
+        if (!hl && !hh) continue;
+        const float lv = lo_v[sv];
+        const float hv = hi_v[sv];
+        float *base = st + (size_t)sv * (size_t)W;
+        for (int l = 0; l < W; ++l) {
+          float v = base[l];
+          if (hl && v < lv) v = lv;
+          if (hh && v > hv) v = hv;
+          base[l] = v;
+        }
+      }
+    }
+    for (int ci = 0; ci < n_clamp; ++ci) {
+      const int sv = clamp_idx[ci];
+      const float cv = clamp_val[(size_t)ci * (size_t)n_node + (size_t)j];
+      float *base = st + (size_t)sv * (size_t)W;
+      for (int l = 0; l < W; ++l) base[l] = cv;
+    }
+  };
+
+  auto eval_loc_dfun = [&](float *__restrict dx_loc,
+                           const float *__restrict x_loc,
+                           const float *__restrict c_loc,
+                           const float *__restrict p_node) {
+    if constexpr (kModelId == 0) {
+      dfun_mpr_legacy<W>(dx_loc, x_loc, 0, 0, 1, 1, c_loc, p_node, n_parm,
+                         n_cvar, nullptr);
+    } else if constexpr (kModelId == 115) {
+      tvb::gen::dfun_KIonEx_w<W>(dx_loc, x_loc, 0, 0, 1, 1, c_loc, p_node,
+                                 n_parm, nullptr, nullptr);
+    } else {
+      tvb::gen::dfun_MontbrioPazoRoxin_w<W>(dx_loc, x_loc, 0, 0, 1, 1, c_loc,
+                                            p_node, n_parm, nullptr, nullptr);
+    }
+  };
+
+  for (int j = 0; j < n_node; ++j) {
+    float x_loc[kMaxSv * W];
+    float xi_loc[kMaxSv * W];
+    float dx1_loc[kMaxSv * W];
+    float dx2_loc[kMaxSv * W];
+    float c_loc[2 * W];
+    const float *p_node = p + (size_t)j * (size_t)n_parm * (size_t)W;
+
+    for (int sv = 0; sv < kMaxSv; ++sv) {
+      const float *src_x =
+          x + ((size_t)sv * (size_t)n_node + (size_t)j) * (size_t)W;
+      float *dst_x = x_loc + (size_t)sv * (size_t)W;
+#pragma omp simd
+      for (int l = 0; l < W; ++l) dst_x[l] = src_x[l];
+    }
+
+    for (int sub = 0; sub < n_sub; ++sub) {
+      const float *c_cur = (sub == 0) ? c0 : c1;
+      for (int cv = 0; cv < n_cvar; ++cv) {
+        const float *src_c =
+            c_cur + ((size_t)cv * (size_t)n_node + (size_t)j) * (size_t)W;
+        float *dst_c = c_loc + (size_t)cv * (size_t)W;
+#pragma omp simd
+        for (int l = 0; l < W; ++l) dst_c[l] = src_c[l];
+      }
+
+      const float *nz_cur = (sub == 0) ? nz0 : nz1;
+      eval_loc_dfun(dx1_loc, x_loc, c_loc, p_node);
+
+      if (nz_cur != nullptr) {
+        for (int sv = 0; sv < kMaxSv; ++sv) {
+          const size_t off = (size_t)sv * (size_t)W;
+          const float *nzw =
+              nz_cur + ((size_t)sv * (size_t)n_node + (size_t)j) * (size_t)W;
+#pragma omp simd
+          for (int l = 0; l < W; ++l) {
+            xi_loc[off + (size_t)l] =
+                x_loc[off + (size_t)l] + dt * dx1_loc[off + (size_t)l] + nzw[l];
+          }
+        }
+      } else {
+        constexpr size_t nw = (size_t)kMaxSv * (size_t)W;
+#pragma omp simd
+        for (size_t k = 0; k < nw; ++k) {
+          xi_loc[k] = x_loc[k] + dt * dx1_loc[k];
+        }
+      }
+      apply_loc_bounds(xi_loc, j);
+
+      eval_loc_dfun(dx2_loc, xi_loc, c_loc, p_node);
+
+      if (nz_cur != nullptr) {
+        for (int sv = 0; sv < kMaxSv; ++sv) {
+          const size_t off = (size_t)sv * (size_t)W;
+          const float *nzw =
+              nz_cur + ((size_t)sv * (size_t)n_node + (size_t)j) * (size_t)W;
+#pragma omp simd
+          for (int l = 0; l < W; ++l) {
+            x_loc[off + (size_t)l] +=
+                dt_half * (dx1_loc[off + (size_t)l] + dx2_loc[off + (size_t)l]) +
+                nzw[l];
+          }
+        }
+      } else {
+        constexpr size_t nw = (size_t)kMaxSv * (size_t)W;
+#pragma omp simd
+        for (size_t k = 0; k < nw; ++k) {
+          x_loc[k] += dt_half * (dx1_loc[k] + dx2_loc[k]);
+        }
+      }
+      apply_loc_bounds(x_loc, j);
+
+      for (int sv = 0; sv < kMaxSv; ++sv) {
+        const float *xv = x_loc + (size_t)sv * (size_t)W;
+        for (int l = 0; l < W; ++l) {
+          if (!std::isfinite(xv[l])) lane_nonfinite[l] = 1u;
+        }
+      }
+
+      if (n_hc > 0) {
+        const uint32_t slot = (ring_slot0 + static_cast<uint32_t>(sub)) & Hm1;
+        for (int hc = 0; hc < n_hc; ++hc) {
+          const int sv = hist_cvars[hc];
+          const float *src_r = x_loc + (size_t)sv * (size_t)W;
+          float *dst_r =
+              ring + (((size_t)hc * (size_t)n_node + (size_t)j) *
+                          (size_t)H_cap +
+                      (size_t)slot) *
+                         (size_t)W;
+#pragma omp simd
+          for (int l = 0; l < W; ++l) dst_r[l] = src_r[l];
+        }
+      }
+
+      if (n_sub == 2 && sub == 0 && store_mid_xi != 0 && xi_mid != nullptr) {
+        for (int sv = 0; sv < kMaxSv; ++sv) {
+          const float *src_m = x_loc + (size_t)sv * (size_t)W;
+          float *dst_m =
+              xi_mid + ((size_t)sv * (size_t)n_node + (size_t)j) * (size_t)W;
+#pragma omp simd
+          for (int l = 0; l < W; ++l) dst_m[l] = src_m[l];
+        }
+      }
+    }
+
+    for (int sv = 0; sv < kMaxSv; ++sv) {
+      const float *src_x = x_loc + (size_t)sv * (size_t)W;
+      float *dst_x = x + ((size_t)sv * (size_t)n_node + (size_t)j) * (size_t)W;
+#pragma omp simd
+      for (int l = 0; l < W; ++l) dst_x[l] = src_x[l];
+    }
+  }
+}
+
+template <int W>
+static inline int heun_fused_mpr_kionex(
+    int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
+    int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
+    const int *hist_cvars, int store_mid_xi, const float *sv_lo,
+    const float *sv_hi, int n_clamp, const int *clamp_idx,
+    const float *clamp_val, float *__restrict x, float *__restrict xi_mid,
+    const float *__restrict c0, const float *__restrict c1,
+    const float *__restrict p, const float *__restrict nz0,
+    const float *__restrict nz1, float *__restrict ring,
+    uint8_t *__restrict lane_nonfinite) {
+  if (n_cvar <= 0 || n_cvar > 2 || (n_sub != 1 && n_sub != 2)) return 0;
+  if (model_id == 0 && n_svar == 2) {
+    heun_fused_model_loop<W, 0, 2>(
+        n_node, n_parm, n_cvar, dt, n_sub, H_cap, ring_slot0, n_hc, hist_cvars,
+        store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx, clamp_val, x, xi_mid,
+        c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+    return 1;
+  }
+  if (model_id == 119 && n_svar == 2) {
+    heun_fused_model_loop<W, 119, 2>(
+        n_node, n_parm, n_cvar, dt, n_sub, H_cap, ring_slot0, n_hc, hist_cvars,
+        store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx, clamp_val, x, xi_mid,
+        c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+    return 1;
+  }
+  if (model_id == 115 && n_svar == 5) {
+    heun_fused_model_loop<W, 115, 5>(
+        n_node, n_parm, n_cvar, dt, n_sub, H_cap, ring_slot0, n_hc, hist_cvars,
+        store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx, clamp_val, x, xi_mid,
+        c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+    return 1;
+  }
+  return 0;
+}
 #endif
 
 // ---------------------------------------------------------------------------

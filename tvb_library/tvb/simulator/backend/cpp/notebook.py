@@ -154,6 +154,7 @@ def sweep(
     n_steps: Optional[int] = None,
     simulation_length: Optional[float] = None,
     feature_params: dict = None,
+    device: Optional[str] = None,
     **sweeps,
 ) -> SweepResult:
     """Run a multithreaded SIMD parameter sweep on *network_set*.
@@ -307,6 +308,7 @@ def sweep(
                 rng_mode=eff_rng_mode,
                 node_indices=node_indices,
                 progress=progress,
+                device=device,
             )
         except ValueError as e:
             err_l = str(e).lower()
@@ -359,6 +361,8 @@ def sweep(
         sweep_kwargs["seed"] = int(seed)
     if noise_seeds is not None:
         sweep_kwargs["noise_seeds"] = noise_seeds
+    if device is not None:
+        sweep_kwargs["device"] = device
 
     try:
         return CppBackend().sweep(

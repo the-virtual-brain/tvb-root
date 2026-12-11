@@ -1,0 +1,429 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_dfun_common.glsl"
+
+// Auto-generated Vulkan GLSL kernel for model_id 115: KIonEx (precision=float)
+layout(local_size_x = 64) in;
+
+float h_m_inf(float v_V) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return tvb_logistic_neg_f(((((v_Cmna) - (v_V))) / (v_DCmna)));
+}
+
+float h_n_inf(float v_V) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return tvb_logistic_neg_f(((((v_Cnk) - (v_V))) / (v_DCnk)));
+}
+
+float h_h_gate(float v_n) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return ((1.100000023841858) - (tvb_logistic_neg_f(((-8.0) * (((v_n) - (0.4000000059604645)))))));
+}
+
+float h_I_K_form(float v_V, float v_n, float v_K_o, float v_K_i) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return ((((v_g_Kl) + (((v_g_K) * (v_n))))) * (((v_V) - (((26.639999389648438) * (tvb_pos_log_ratio_f(v_K_o, v_K_i)))))));
+}
+
+float h_I_Na_form(float v_V, float v_Na_o, float v_Na_i, float v_n) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return ((((v_g_Nal) + (((((v_g_Na) * (h_m_inf(v_V)))) * (h_h_gate(v_n)))))) * (((v_V) - (((26.639999389648438) * (tvb_pos_log_ratio_f(v_Na_o, v_Na_i)))))));
+}
+
+float h_I_Cl_form(float v_V) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return ((v_g_Cl) * (((v_V) + (82.82538604736328))));
+}
+
+float h_I_pump_form(float v_Na_i, float v_K_o) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  return ((v_rho) * (((tvb_logistic_neg_f(((((v_Cnap) - (v_Na_i))) / (v_DCnap)))) * (tvb_logistic_neg_f(((((v_Ckp) - (v_K_o))) / (v_DCkp)))))));
+}
+
+void eval_dfun_point(float p_arr[14], float x_arr[5], float c_arr[1], float lc_arr[1], out float dx_arr[5]) {
+  const float v_pi = TVB_PI_F;
+  const float v_Cnap = 21.0;
+  const float v_DCnap = 2.0;
+  const float v_Ckp = 5.5;
+  const float v_DCkp = 1.0;
+  const float v_Cmna = -24.0;
+  const float v_DCmna = 12.0;
+  const float v_Chn = 0.4000000059604645;
+  const float v_DChn = -8.0;
+  const float v_Cnk = -19.0;
+  const float v_DCnk = 18.0;
+  const float v_g_Cl = 7.5;
+  const float v_g_Na = 40.0;
+  const float v_g_K = 22.0;
+  const float v_g_Nal = 0.019999999552965164;
+  const float v_g_Kl = 0.11999999731779099;
+  const float v_rho = 250.0;
+  const float v_w_i = 2160.0;
+  const float v_w_o = 720.0;
+  const float v_Na_i0 = 16.0;
+  const float v_Na_o0 = 138.0;
+  const float v_K_i0 = 130.0;
+  const float v_K_o0 = 4.800000190734863;
+  const float v_Cl_i0 = 5.0;
+  const float v_Cl_o0 = 112.0;
+  float v_lc_0 = lc_arr[0];
+  float v_E = p_arr[0];
+  float v_K_bath = p_arr[1];
+  float v_J = p_arr[2];
+  float v_eta = p_arr[3];
+  float v_Delta = p_arr[4];
+  float v_c_minus = p_arr[5];
+  float v_R_minus = p_arr[6];
+  float v_c_plus = p_arr[7];
+  float v_R_plus = p_arr[8];
+  float v_Vstar = p_arr[9];
+  float v_Cm = p_arr[10];
+  float v_tau_n = p_arr[11];
+  float v_gamma = p_arr[12];
+  float v_epsilon = p_arr[13];
+  float v_x = x_arr[0];
+  float v_V = x_arr[1];
+  float v_n = x_arr[2];
+  float v_DKi = x_arr[3];
+  float v_Kg = x_arr[4];
+  float v_Coupling_Term = ((c_arr[0]) + (v_lc_0));
+  float v_beta = 3.0;
+  float v_DNa_i = (-(v_DKi));
+  float v_DNa_o = (((-(v_beta))) * (v_DNa_i));
+  float v_DK_o = (((-(v_beta))) * (v_DKi));
+  float v_K_i = ((v_K_i0) + (v_DKi));
+  float v_Na_i = ((v_Na_i0) + (v_DNa_i));
+  float v_Na_o = ((v_Na_o0) + (v_DNa_o));
+  float v_K_o = ((((v_K_o0) + (v_DK_o))) + (v_Kg));
+  float v_ninf = h_n_inf(v_V);
+  float v_I_K = h_I_K_form(v_V, v_n, v_K_o, v_K_i);
+  float v_I_Na = h_I_Na_form(v_V, v_Na_o, v_Na_i, v_n);
+  float v_I_Cl = h_I_Cl_form(v_V);
+  float v_I_pump = h_I_pump_form(v_Na_i, v_K_o);
+  float v_r = ((((v_R_minus) * (v_x))) / (v_pi));
+  float v_Vdot = ((((-1.0) / (v_Cm))) * (((((((v_I_Na) + (v_I_K))) + (v_I_Cl))) + (v_I_pump))));
+  dx_arr[0] = ((((v_V) <= (v_Vstar))) ? (((((v_Delta) + (((((((2.0) * (v_R_minus))) * (((v_V) - (v_c_minus))))) * (v_x))))) - (((((v_J) * (v_r))) * (v_x))))) : (((((v_Delta) + (((((((2.0) * (v_R_plus))) * (((v_V) - (v_c_plus))))) * (v_x))))) - (((((v_J) * (v_r))) * (v_x))))));
+  dx_arr[1] = ((((v_V) <= (v_Vstar))) ? (((((((((v_Vdot) - (((v_R_minus) * (tvb_sq_f(v_x)))))) + (v_eta))) + (((((v_J) * (v_r))) * (((v_E) - (v_V))))))) + (((((((v_R_minus) / (v_pi))) * (v_Coupling_Term))) * (((v_E) - (v_V))))))) : (((((((((v_Vdot) - (((v_R_plus) * (tvb_sq_f(v_x)))))) + (v_eta))) + (((((v_J) * (v_r))) * (((v_E) - (v_V))))))) + (((((((v_R_minus) / (v_pi))) * (v_Coupling_Term))) * (((v_E) - (v_V))))))));
+  dx_arr[2] = ((((v_ninf) - (v_n))) / (v_tau_n));
+  dx_arr[3] = (((-(((v_gamma) / (v_w_i))))) * (((v_I_K) - (((2.0) * (v_I_pump))))));
+  dx_arr[4] = ((v_epsilon) * (((v_K_bath) - (v_K_o))));
+}
+
+void main() {
+  uint s = pc.idx0;
+  uint stage = pc.idx1;
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_nodes = sn_desc(s, 3u);
+  uint n_modes = sn_desc(s, 4u);
+  uint n_parm = sn_desc(s, 2u);
+  uint p_base = sn_desc(s, 55u);
+  uint nm_total = n_nodes * n_modes;
+  uint total = nm_total * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  if (stage >= 10u) {
+    uint n_sub = (stage == 11u) ? 2u : 1u;
+    uint ring_slot0 = pc.idx2;
+    uint c0_base = pc.u2;
+    uint c1_base = pc.idx3;
+    bool write_mid_xi = (pc.u3 & 1u) != 0u;
+    bool noise_active = (pc.u3 & 2u) != 0u;
+    float dt = uintBitsToFloat(sn_desc(s, 22u));
+    uint x_base = sn_desc(s, 45u);
+    uint xi_base = sn_desc(s, 46u);
+    uint ring_base = sn_desc(s, 59u);
+    uint H_cap = sn_desc(s, 7u);
+    uint n_hc = sn_desc(s, 8u);
+    uint st_hcv = sn_desc(s, 32u);
+    uint sv_lo_off = sn_desc(s, 34u);
+    uint sv_hi_off = sn_desc(s, 35u);
+    uint n_clamp = sn_desc(s, 20u);
+    uint clamp_idx_off = sn_desc(s, 36u);
+    uint clamp_val_off = sn_desc(s, 37u);
+    uint nf_base = sim_nonfinite_off();
+    bool coloured = false;
+    uint nsig_off = 0u;
+    uint eta_base = 0u;
+    uint pkey_base = 0u;
+    float sqrt_dt_f = 0.0;
+    if (noise_active) {
+      coloured = ((sn_desc(s, 23u) | sn_desc(s, 24u) | sn_desc(s, 27u) | sn_desc(s, 28u)) != 0u);
+      sqrt_dt_f = sqrt(dt);
+      nsig_off = sn_desc(s, 43u);
+      eta_base = sn_desc(s, 61u);
+      pkey_base = sn_desc(s, 62u);
+    }
+    float lc_zero[1] = float[1](0.0);
+    for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+      uint nm = tid / B_batch;
+      uint row = tid - nm * B_batch;
+      uint node = nm / n_modes;
+      uint nb = nm * B_stride + row;
+      uint stride_sv = nm_total * B_stride;
+      uint pk = p_base + node * n_parm * B_stride + row;
+      float p_vals[14];
+      for (uint pi = 0u; pi < 14u; ++pi) p_vals[pi] = sim_f32(pk + pi * B_stride);
+      float x_cur[5];
+      for (uint sv = 0u; sv < 5u; ++sv) x_cur[sv] = sim_f32(x_base + sv * stride_sv + nb);
+      uvec2 pkey = uvec2(0u, 0u);
+      float g_white[5];
+      if (noise_active) {
+        pkey = uvec2(sim_words[pkey_base + 0u * B_stride + row], sim_words[pkey_base + 1u * B_stride + row]);
+        if (!coloured) {
+          for (uint sv = 0u; sv < 5u; ++sv) {
+            g_white[sv] = sqrt(2.0 * st_f32(nsig_off + (sv * nm_total + nm))) * sqrt_dt_f;
+          }
+        }
+      }
+      for (uint sub = 0u; sub < n_sub; ++sub) {
+        uint cb = (sub == 0u) ? c0_base : c1_base;
+        float c_vals[1];
+        for (uint cv = 0u; cv < 1u; ++cv) c_vals[cv] = sim_f32(cb + cv * stride_sv + nb);
+        float nz[5];
+        for (uint sv = 0u; sv < 5u; ++sv) nz[sv] = 0.0;
+        if (noise_active) {
+          uint slo = pc.u0 + sub;
+          uint shi = pc.u1 + ((slo < pc.u0) ? 1u : 0u);
+          if (!coloured) {
+            for (uint sv = 0u; sv < 5u; ++sv) {
+              uint elem_idx = sv * nm_total + nm;
+              nz[sv] = g_white[sv] * philox4x32_normal_1_f32(uvec4(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);
+            }
+          } else {
+            for (uint sv = 0u; sv < 5u; ++sv) {
+              nz[sv] = dfun_philox_coloured_additive_noise(s, sv, nm, nm_total, row, B_stride, slo, shi, pkey, eta_base, nsig_off);
+            }
+          }
+        }
+        float x_eval[5];
+        float dx1[5];
+        for (uint sv = 0u; sv < 5u; ++sv) x_eval[sv] = x_cur[sv];
+        for (uint rk = 0u; rk < 2u; ++rk) {
+          float dx_cur[5];
+          eval_dfun_point(p_vals, x_eval, c_vals, lc_zero, dx_cur);
+          if (rk == 0u) {
+            for (uint sv = 0u; sv < 5u; ++sv) {
+              dx1[sv] = dx_cur[sv];
+              float v = x_cur[sv] + dt * dx1[sv] + nz[sv];
+              x_eval[sv] = dfun_apply_bounds(s, 115u, sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+            }
+          } else {
+            for (uint sv = 0u; sv < 5u; ++sv) {
+              float v = x_cur[sv] + dt * 0.5 * (dx1[sv] + dx_cur[sv]) + nz[sv];
+              v = dfun_apply_bounds(s, 115u, sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);
+              if (isnan(v) || isinf(v)) atomicOr(out_words[nf_base + row], 1u);
+              x_cur[sv] = v;
+            }
+          }
+        }
+        if (n_hc > 0u) {
+          uint rslot = (ring_slot0 + sub) & (H_cap - 1u);
+          for (uint hc = 0u; hc < n_hc; ++hc) {
+            uint hsv = static_words[st_hcv + hc];
+            sim_store_f32(ring_base + (((hc * H_cap + rslot) * nm_total) + nm) * B_stride + row, x_cur[hsv]);
+          }
+        }
+        if (n_sub == 2u && sub == 0u && write_mid_xi) {
+          for (uint sv = 0u; sv < 5u; ++sv) sim_store_f32(xi_base + sv * stride_sv + nb, x_cur[sv]);
+        }
+      }
+      for (uint sv = 0u; sv < 5u; ++sv) sim_store_f32(x_base + sv * stride_sv + nb, x_cur[sv]);
+    }
+    return;
+  }
+
+  uint has_lc = sn_desc(s, 15u);
+  uint n_lc = sn_desc(s, 14u);
+  uint x_base, dx_base;
+  dfun_stage_offsets(s, stage, x_base, dx_base);
+  uint c_base = sn_desc(s, 52u);
+  uint lc_base = sn_desc(s, 58u);
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint nm = tid / B_batch;
+    uint row = tid - nm * B_batch;
+    uint node = nm / n_modes;
+    uint nb = nm * B_stride + row;
+    uint stride_sv = nm_total * B_stride;
+    uint pk = p_base + node * n_parm * B_stride + row;
+    float p_vals[14];
+    for (uint pi = 0u; pi < 14u; ++pi) p_vals[pi] = sim_f32(pk + pi * B_stride);
+    float x_vals[5];
+    for (uint sv = 0u; sv < 5u; ++sv) x_vals[sv] = sim_f32(x_base + sv * stride_sv + nb);
+    float c_vals[1];
+    for (uint cv = 0u; cv < 1u; ++cv) c_vals[cv] = sim_f32(c_base + cv * stride_sv + nb);
+    float lc_vals[1];
+    lc_vals[0] = (has_lc != 0u && n_lc > 0u) ? sim_f32(lc_base + 0u * stride_sv + nb) : 0.0;
+    float dx_vals[5];
+    eval_dfun_point(p_vals, x_vals, c_vals, lc_vals, dx_vals);
+    for (uint sv = 0u; sv < 5u; ++sv) sim_store_f32(dx_base + sv * stride_sv + nb, dx_vals[sv]);
+  }
+}

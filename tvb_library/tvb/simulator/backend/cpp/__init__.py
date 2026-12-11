@@ -54,9 +54,19 @@ try:
         generic_model_table,
         ir,
     )
+    from ._cpp.ir import (  # noqa: F401
+        TvbGpuAvailableWarning,
+        available_sweep_devices,
+        has_hardware_gpu_device,
+        has_metal_device,
+        has_vulkan_device,
+    )
     _HAS_EXTENSION = True
 except ImportError:
     _HAS_EXTENSION = False
+
+    class TvbGpuAvailableWarning(UserWarning):
+        """Warning raised when running CPU sweeps while a hardware GPU is available."""
 
 
 def __getattr__(name: str):
@@ -89,6 +99,7 @@ def __getattr__(name: str):
 
 __all__ = [
     "SweepResult",
+    "TvbGpuAvailableWarning",
     "features",
 ] + (
     [
@@ -96,11 +107,15 @@ __all__ = [
         "CompiledCppSim",
         "OnlineFeatureAccum",
         "active_isa",
+        "available_sweep_devices",
         "balloon_windkessel_nominal_params",
         "compute_features",
         "cpp_executor_supported",
         "eval_model_dfun",
         "generic_model_table",
+        "has_hardware_gpu_device",
+        "has_metal_device",
+        "has_vulkan_device",
         "ir",
         "notebook",
     ]

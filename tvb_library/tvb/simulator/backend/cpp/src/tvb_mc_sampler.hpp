@@ -10,12 +10,17 @@
 // deterministically on the global sample index i.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #ifndef __EMSCRIPTEN__
@@ -67,6 +72,8 @@ struct MonteCarloConfig {
   size_t worker_scratch_budget_bytes = 64ull * 1024ull * 1024ull;
   bool replace_nan_features = false;
   float nan_fill_value = 0.0f;
+  std::string device;
+  bool device_explicit = false;
 };
 
 struct MonteCarloResult {
@@ -80,6 +87,11 @@ struct MonteCarloResult {
   int64_t param_dim = 0;
   int64_t feature_dim = 0;
   int32_t n_chunks = 0;
+  std::string device_used = "cpu-openmp";
+  std::string device_name = "CPU OpenMP";
+  int gpu_batch_size = 0;
+  bool warn_gpu_available = false;
+  std::string available_gpu_name;
 };
 
 namespace mc_detail {
@@ -105,7 +117,43 @@ inline bool feature_params_equal(const tvb::FeatureParams &a,
          a.roi_indices == b.roi_indices;
 }
 
-inline int64_t resolve_chunk_size(const MonteCarloConfig &cfg) {
+inline bool will_use_vulkan_device(
+    const tvb::ir::CompiledNetwork &net, const MonteCarloConfig &cfg) {
+#ifdef __EMSCRIPTEN__
+  (void)net;
+  (void)cfg;
+  return false;
+#else
+  std::string norm = tvb::ir::gpu_detail::trim_lower_ascii(cfg.device);
+  if (norm.empty() && !cfg.device_explicit) {
+    if (const char *env = std::getenv("TVB_SWEEP_DEVICE")) {
+      norm = tvb::ir::gpu_detail::trim_lower_ascii(env);
+    }
+  }
+  if (norm.empty() || norm == "cpu" || norm == "cpu-openmp") {
+    return false;
+  }
+  if (norm != "auto" && norm.rfind("vulkan", 0) != 0) {
+    return false;
+  }
+  std::string vk_reason;
+  const bool vk_ok = tvb::ir::vulkan_supports_network(net, &vk_reason);
+  if (!vk_ok) return false;
+  try {
+    const auto &probe = tvb::ir::gpu_detail::cached_vulkan_probe();
+    const auto res = tvb::ir::resolve_sweep_device_from_list(
+        tvb::ir::available_sweep_devices(), cfg.device, cfg.device_explicit,
+        vk_ok, vk_reason, probe.diagnostic);
+    return res.device.kind == tvb::ir::SweepDeviceKind::Vulkan;
+  } catch (...) {
+    return false;
+  }
+#endif
+}
+
+inline int64_t resolve_chunk_size(
+    const MonteCarloConfig &cfg,
+    const tvb::ir::CompiledNetwork *net = nullptr) {
   constexpr int64_t kMaxInt =
       static_cast<int64_t>(std::numeric_limits<int>::max());
   if (cfg.chunk_size < 0) {
@@ -113,6 +161,15 @@ inline int64_t resolve_chunk_size(const MonteCarloConfig &cfg) {
         "MonteCarloSweepRunner::run: chunk_size must be >= 0");
   }
   if (cfg.chunk_size > 0) return std::min<int64_t>(cfg.chunk_size, kMaxInt);
+  if (net != nullptr && will_use_vulkan_device(*net, cfg)) {
+    // Saturate GPU lanes and amortize Vulkan setup across larger chunks;
+    // VulkanSweepExecutor's auto-batcher shrinks B_batch if VRAM is tight.
+    constexpr int64_t kGpuDefaultChunk = 2048;
+    const int64_t eff =
+        (cfg.n_sims > 0) ? std::min<int64_t>(cfg.n_sims, kGpuDefaultChunk)
+                         : kGpuDefaultChunk;
+    return std::min<int64_t>(std::max<int64_t>(eff, 1), kMaxInt);
+  }
   int eff_threads = cfg.n_threads;
   if (eff_threads <= 0) {
 #ifdef __EMSCRIPTEN__
@@ -399,11 +456,122 @@ class MonteCarloSweepRunner {
       }
     }
 
-    const int64_t chunk_sz = mc_detail::resolve_chunk_size(cfg);
+    const int64_t chunk_sz = mc_detail::resolve_chunk_size(cfg, net.get());
+    const int64_t max_chunk_n = std::min<int64_t>(chunk_sz, cfg.n_sims);
+
+    // Precompute single-row retained-trace bytes so multi-SpecBatch pipelines
+    // can run ONE simulation per chunk and evaluate all SpecBatches on host
+    // whenever traces fit within a bounded per-chunk budget.
+    size_t single_row_trace_bytes = 0u;
+    bool trace_bytes_overflow = false;
+    if (batches.size() > 1u && cfg.n_steps >= 0) {
+      for (size_t mi = 0; mi < plan->monitors.size(); ++mi) {
+        const tvb::ir::CompiledMonitor &cm = plan->monitors[mi];
+        std::vector<double> tmp_times;
+        const int n_em = tvb::ir::sweep_detail::precompute_monitor_schedule(
+            cm, cfg.n_steps, tmp_times);
+        if (n_em <= 0) continue;
+        const size_t nv = static_cast<size_t>(std::max(0, cm.n_voi));
+        const size_t ns = static_cast<size_t>(std::max(0, cm.n_space));
+        const size_t nm = static_cast<size_t>(std::max(0, cm.n_out_modes));
+        if (nv == 0u || ns == 0u || nm == 0u) continue;
+        const size_t lim = std::numeric_limits<size_t>::max() / sizeof(float);
+        if (nv > lim / ns || (nv * ns) > lim / nm) {
+          trace_bytes_overflow = true;
+          break;
+        }
+        const size_t n_ser = nv * ns * nm;
+        if (static_cast<size_t>(n_em) > lim / n_ser) {
+          trace_bytes_overflow = true;
+          break;
+        }
+        const size_t mon_b =
+            static_cast<size_t>(n_em) * n_ser * sizeof(float);
+        if (mon_b > std::numeric_limits<size_t>::max() - single_row_trace_bytes) {
+          trace_bytes_overflow = true;
+          break;
+        }
+        single_row_trace_bytes += mon_b;
+      }
+      // Validate all SpecBatches up front so single-pass fails identically to multi-pass.
+      for (const SpecBatch &b : batches) {
+        for (const std::string &fn : b.feat_names) {
+          const auto *sp_reg = tvb::detail::find_online_feature_spec(fn);
+          if (sp_reg == nullptr) {
+            throw std::invalid_argument(
+                "MonteCarloSweepRunner::run: unknown feature '" + fn + "'");
+          }
+          const std::string &canon = sp_reg->canonical_name;
+          if (canon == "moments" &&
+              (b.feature_params.order < 0 || b.feature_params.order > 4)) {
+            throw std::invalid_argument(
+                "MonteCarloSweepRunner::run: moments requires 0 <= order <= 4");
+          }
+          if (canon == "spectrum_moments" &&
+              (b.feature_params.order < 0 || b.feature_params.order > 64)) {
+            throw std::invalid_argument(
+                "MonteCarloSweepRunner::run: spectrum_moments requires 0 <= order <= 64");
+          }
+          if (canon == "entropy" && b.feature_params.bins <= 0) {
+            throw std::invalid_argument(
+                "MonteCarloSweepRunner::run: entropy requires bins > 0");
+          }
+          if ((sp_reg->tier == tvb::ir::FeatureTier::Tier2Welch ||
+               canon == "stft_tokens") &&
+              (!std::isfinite(b.feature_params.fs) ||
+               b.feature_params.fs <= 0.0)) {
+            throw std::invalid_argument(
+                "MonteCarloSweepRunner::run: spectral/STFT features require finite fs > 0");
+          }
+        }
+        for (int fmi : b.mon_indices) {
+          const tvb::ir::CompiledMonitor &fm =
+              plan->monitors[static_cast<size_t>(fmi)];
+          tvb::validate_feature_params(b.feature_params, fm.n_space);
+          const int n_sp_eff =
+              tvb::effective_spatial_count(b.feature_params, fm.n_space);
+          const size_t n_pairs_eff =
+              (n_sp_eff >= 2)
+                  ? (tvb::ir::detail::checked_mul(
+                         static_cast<size_t>(n_sp_eff),
+                         static_cast<size_t>(n_sp_eff - 1),
+                         "MonteCarloSweepRunner: n_pairs_eff") /
+                     2u)
+                  : 0u;
+          if (!b.feature_params.sc_tril.empty() && n_pairs_eff > 0u &&
+              b.feature_params.sc_tril.size() != n_pairs_eff &&
+              std::find(b.feat_names.begin(), b.feat_names.end(),
+                        "fc_sc_corr") != b.feat_names.end()) {
+            throw std::invalid_argument(
+                "MonteCarloSweepRunner: sc_tril size does not match "
+                "n_space * (n_space - 1) / 2");
+          }
+        }
+      }
+    }
+#ifdef __EMSCRIPTEN__
+    const size_t single_pass_trace_budget = std::min<size_t>(
+        cfg.worker_scratch_budget_bytes, size_t{32ull * 1024ull * 1024ull});
+#else
+    constexpr size_t kDefaultScratchBudget = size_t{64ull * 1024ull * 1024ull};
+    constexpr size_t kMaxDefaultTraceBudget = size_t{256ull * 1024ull * 1024ull};
+    const size_t single_pass_trace_budget =
+        (cfg.worker_scratch_budget_bytes < kDefaultScratchBudget)
+            ? cfg.worker_scratch_budget_bytes
+            : std::max<size_t>(cfg.worker_scratch_budget_bytes,
+                               kMaxDefaultTraceBudget);
+#endif
+    const bool use_single_pass_multi =
+        (batches.size() > 1u) && !trace_bytes_overflow &&
+        (single_row_trace_bytes == 0u ||
+         static_cast<size_t>(max_chunk_n) <=
+             single_pass_trace_budget / single_row_trace_bytes);
+
     MonteCarloResult out;
     out.param_dim = D;
     out.n_attempted = cfg.n_sims;
     out.valid_mask.assign(static_cast<size_t>(cfg.n_sims), uint8_t{0});
+    bool recorded_device_info = false;
 
     std::vector<double> theta_row_f64(static_cast<size_t>(D), 0.0);
     std::vector<float> chunk_theta;
@@ -433,6 +601,8 @@ class MonteCarloSweepRunner {
       base_sc.has_seed = true;
       base_sc.initial_states = cfg.initial_states;
       base_sc.worker_scratch_budget_bytes = cfg.worker_scratch_budget_bytes;
+      base_sc.device = cfg.device;
+      base_sc.device_explicit = cfg.device_explicit;
 
       base_sc.row_seeds.resize(static_cast<size_t>(cur_n));
       for (int64_t l = 0; l < cur_n; ++l) {
@@ -623,25 +793,205 @@ class MonteCarloSweepRunner {
         }
       }
 
+      auto record_device_meta = [&](const tvb::ir::SweepResult &sr) {
+        if (!recorded_device_info) {
+          out.device_used = sr.device_used;
+          out.device_name = sr.device_name;
+          out.gpu_batch_size = sr.gpu_batch_size;
+          out.warn_gpu_available = sr.warn_gpu_available;
+          out.available_gpu_name = sr.available_gpu_name;
+          recorded_device_info = true;
+        } else if (sr.gpu_batch_size > out.gpu_batch_size) {
+          out.gpu_batch_size = sr.gpu_batch_size;
+        }
+      };
+
       std::vector<tvb::ir::SweepResult> batch_results;
       batch_results.reserve(batches.size());
-      for (size_t bi = 0; bi < batches.size(); ++bi) {
-        const SpecBatch &b = batches[bi];
-        tvb::ir::SweepConfig sc_b =
-            (bi + 1u == batches.size()) ? std::move(base_sc) : base_sc;
-        sc_b.feature_monitor_indices = b.mon_indices;
-        sc_b.feature_monitor_idx = b.mon_indices[0];
-        sc_b.feature_names = b.feat_names;
-        sc_b.feature_params = b.feature_params;
-        tvb::ir::SweepRunner runner(net, plan, std::move(sc_b));
-        tvb::ir::SweepResult sr = runner.run();
-        if (sr.had_non_finite.size() == static_cast<size_t>(cur_n)) {
+      if (use_single_pass_multi) {
+        // Single simulation pass per chunk with retain_traces=true, then
+        // evaluate all SpecBatches on host without repeating ODE/SDE integration.
+        tvb::ir::SweepConfig sc_sim = std::move(base_sc);
+        sc_sim.retain_traces = true;
+        sc_sim.feature_names.clear();
+        sc_sim.feature_monitor_indices.clear();
+        tvb::ir::SweepRunner runner(net, plan, std::move(sc_sim));
+        tvb::ir::SweepResult sim_sr = runner.run();
+        record_device_meta(sim_sr);
+        if (sim_sr.had_non_finite.size() == static_cast<size_t>(cur_n)) {
           for (int64_t l = 0; l < cur_n; ++l) {
             sim_nonfinite[static_cast<size_t>(l)] |=
-                sr.had_non_finite[static_cast<size_t>(l)];
+                sim_sr.had_non_finite[static_cast<size_t>(l)];
           }
         }
-        batch_results.push_back(std::move(sr));
+
+        batch_results.resize(batches.size());
+        for (size_t bi = 0; bi < batches.size(); ++bi) {
+          batch_results[bi].n_sweep = static_cast<int>(cur_n);
+          batch_results[bi].n_completed = static_cast<int>(cur_n);
+          batch_results[bi].monitor_features.resize(batches[bi].mon_indices.size());
+        }
+
+        // Map each referenced monitor -> list of (batch_idx, slot_in_batch)
+        // so each (monitor, row) trace is transposed at most ONCE.
+        std::vector<std::vector<std::pair<size_t, size_t>>> mon_to_batch_slots(
+            plan->monitors.size());
+        for (size_t bi = 0; bi < batches.size(); ++bi) {
+          for (size_t slot = 0; slot < batches[bi].mon_indices.size(); ++slot) {
+            const size_t mi = static_cast<size_t>(batches[bi].mon_indices[slot]);
+            mon_to_batch_slots[mi].push_back({bi, slot});
+          }
+        }
+
+        int eff_feat_threads = cfg.n_threads;
+        if (eff_feat_threads <= 0) {
+#ifdef __EMSCRIPTEN__
+          eff_feat_threads = 1;
+#else
+          const unsigned hc = std::thread::hardware_concurrency();
+          eff_feat_threads = (hc > 0u) ? static_cast<int>(hc) : 1;
+#endif
+        }
+
+        for (size_t mi = 0; mi < plan->monitors.size(); ++mi) {
+          if (mon_to_batch_slots[mi].empty()) continue;
+          const tvb::ir::CompiledMonitor &fm = plan->monitors[mi];
+          const tvb::ir::SweepMonitorOutput &mo = sim_sr.monitor_outputs[mi];
+          const int n_emit = mo.n_emit;
+          const size_t n_emit_sz = static_cast<size_t>(std::max(0, n_emit));
+          const size_t n_series_raw =
+              static_cast<size_t>(std::max(0, fm.n_voi)) *
+              static_cast<size_t>(std::max(0, fm.n_space)) *
+              static_cast<size_t>(std::max(0, fm.n_out_modes));
+          const double *times_ptr =
+              mo.times.empty() ? nullptr : mo.times.data();
+
+          auto process_row = [&](int64_t l, std::vector<float> &row_ts,
+                                 bool init_meta) {
+            if (n_emit > 0 && n_series_raw > 0u) {
+              row_ts.resize(n_series_raw * n_emit_sz);
+              const float *src_row =
+                  mo.data.data() +
+                  static_cast<size_t>(l) * n_emit_sz * n_series_raw;
+              for (size_t t = 0; t < n_emit_sz; ++t) {
+                const float *src_t = src_row + t * n_series_raw;
+                for (size_t s_idx = 0; s_idx < n_series_raw; ++s_idx) {
+                  row_ts[s_idx * n_emit_sz + t] = src_t[s_idx];
+                }
+              }
+            }
+            const float *ts_ptr =
+                (n_emit > 0 && n_series_raw > 0u) ? row_ts.data() : nullptr;
+
+            for (const auto &bs : mon_to_batch_slots[mi]) {
+              const size_t bi = bs.first;
+              const size_t slot = bs.second;
+              const SpecBatch &b = batches[bi];
+              const auto b_out = tvb::compute_batch_features_nd<float>(
+                  ts_ptr, fm.n_voi, fm.n_space, fm.n_out_modes, n_emit,
+                  b.feat_names, b.feature_params, times_ptr);
+              auto &slot_feats = batch_results[bi].monitor_features[slot];
+              if (init_meta) {
+                slot_feats.resize(b_out.size());
+                const int n_sp_eff =
+                    tvb::effective_spatial_count(b.feature_params, fm.n_space);
+                for (size_t fi = 0; fi < b_out.size(); ++fi) {
+                  const tvb::BatchFeatureOutput &bo = b_out[fi];
+                  tvb::ir::SweepFeatureOutput &fo = slot_feats[fi];
+                  fo.name = bo.name;
+                  fo.n_sweep = static_cast<int>(cur_n);
+                  fo.n_voi = fm.n_voi;
+                  fo.n_space = (bo.n_space_out >= 0) ? bo.n_space_out : n_sp_eff;
+                  fo.n_modes = fm.n_out_modes;
+                  fo.n_components = bo.n_components;
+                  fo.n_freq = bo.n_freq;
+                  fo.n_windows = bo.n_windows;
+                  fo.has_windows = bo.has_windows;
+                  fo.n_tokens = bo.n_tokens;
+                  fo.d_tok = bo.d_tok;
+                  fo.is_multi_component = bo.is_multi_component;
+                  fo.is_stft_tokens = bo.is_stft_tokens;
+                  fo.is_psd_raw = (bo.name == "psd_raw");
+                  fo.data.assign(
+                      tvb::ir::detail::checked_mul(
+                          static_cast<size_t>(cur_n), bo.data.size(),
+                          "MonteCarloSweepRunner: single-pass feat data"),
+                      0.0);
+                }
+              }
+              for (size_t fi = 0; fi < b_out.size(); ++fi) {
+                const tvb::BatchFeatureOutput &bo = b_out[fi];
+                if (bo.data.empty()) continue;
+                const size_t row_elems = bo.data.size();
+                std::memcpy(
+                    slot_feats[fi].data.data() +
+                        static_cast<size_t>(l) * row_elems,
+                    bo.data.data(), row_elems * sizeof(double));
+              }
+            }
+          };
+
+          // Row 0 initializes all output metadata and allocates flat arrays.
+          std::vector<float> row_ts0;
+          process_row(0, row_ts0, /*init_meta=*/true);
+
+#ifndef __EMSCRIPTEN__
+          const int n_workers =
+              (cur_n >= 8 && eff_feat_threads > 1)
+                  ? static_cast<int>(std::min<int64_t>(eff_feat_threads, cur_n - 1))
+                  : 1;
+          if (n_workers > 1) {
+            std::atomic<int64_t> next_row{1};
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(n_workers));
+            for (int w = 0; w < n_workers; ++w) {
+              threads.emplace_back([&]() {
+                std::vector<float> local_ts;
+                try {
+                  while (true) {
+                    const int64_t l =
+                        next_row.fetch_add(1, std::memory_order_relaxed);
+                    if (l >= cur_n) break;
+                    process_row(l, local_ts, /*init_meta=*/false);
+                  }
+                } catch (...) {
+                  std::lock_guard<std::mutex> lk(err_mu);
+                  if (!first_err) first_err = std::current_exception();
+                }
+              });
+            }
+            for (auto &th : threads) th.join();
+            if (first_err) std::rethrow_exception(first_err);
+          } else
+#endif
+          {
+            for (int64_t l = 1; l < cur_n; ++l) {
+              process_row(l, row_ts0, /*init_meta=*/false);
+            }
+          }
+        }
+      } else {
+        for (size_t bi = 0; bi < batches.size(); ++bi) {
+          const SpecBatch &b = batches[bi];
+          tvb::ir::SweepConfig sc_b =
+              (bi + 1u == batches.size()) ? std::move(base_sc) : base_sc;
+          sc_b.feature_monitor_indices = b.mon_indices;
+          sc_b.feature_monitor_idx = b.mon_indices[0];
+          sc_b.feature_names = b.feat_names;
+          sc_b.feature_params = b.feature_params;
+          tvb::ir::SweepRunner runner(net, plan, std::move(sc_b));
+          tvb::ir::SweepResult sr = runner.run();
+          record_device_meta(sr);
+          if (sr.had_non_finite.size() == static_cast<size_t>(cur_n)) {
+            for (int64_t l = 0; l < cur_n; ++l) {
+              sim_nonfinite[static_cast<size_t>(l)] |=
+                  sr.had_non_finite[static_cast<size_t>(l)];
+            }
+          }
+          batch_results.push_back(std::move(sr));
+        }
       }
 
       // Compute F, feature column names, and stft_token_shape on chunk 0.

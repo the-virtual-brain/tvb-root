@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common/tvb_fp64.glsl"
+#include "common/tvb_arena.glsl"
+#include "common/tvb_equations.glsl"
+
+// Engine shader 5 (SweepShaderId::StimApply):
+// Applies stimulus descriptor `st_i = pc.idx0`:
+//   pc.idx0 = global stimulus index `st_i`
+//   pc.u0   = eval idx low 32 bits
+//   pc.u1   = eval idx high 32 bits
+layout(local_size_x = 64) in;
+
+void main() {
+  uint st_i = pc.idx0;
+  uint s = st_desc(st_i, 0u);
+  uint tgt_kind = st_desc(st_i, 1u);  // 0 = CouplingSlot, 1 = StateDerivative
+  uint eq_kind = st_desc(st_i, 2u);
+  uint use_analytic = st_desc(st_i, 4u);
+  uint n_targets = st_desc(st_i, 5u);
+  uint n_temporal = st_desc(st_i, 6u);
+  uint n_nodes = st_desc(st_i, 7u);
+  fp64 stim_t0 = f64_bits_to_fp64(uvec2(st_desc(st_i, 8u), st_desc(st_i, 9u)));
+  fp64 stim_dt = f64_bits_to_fp64(uvec2(st_desc(st_i, 10u), st_desc(st_i, 11u)));
+  uint disc_lo = st_desc(st_i, 12u);
+  uint disc_hi = st_desc(st_i, 13u);
+  uint targets_off = st_desc(st_i, 14u);
+  uint spatial_off = st_desc(st_i, 15u);
+  uint temporal_off = st_desc(st_i, 16u);
+  uint eq_params_off = st_desc(st_i, 17u);
+  uint stim_local_idx = st_desc(st_i, 18u);
+
+  if (n_targets == 0u || n_nodes == 0u) return;
+
+  fp64 amp = FP64_ZERO;
+  if (use_analytic != 0u) {
+    fp64 idx_lo_f = fp64_add(fp64_from_float(float(pc.u0 & 0xFFFFu)),
+                             fp64_ldexp(fp64_from_float(float(pc.u0 >> 16u)), 16));
+    fp64 idx_hi_f = fp64_add(fp64_ldexp(fp64_from_float(float(pc.u1 & 0xFFFFu)), 32),
+                             fp64_ldexp(fp64_from_float(float(pc.u1 >> 16u)), 48));
+    fp64 step_f = fp64_add(idx_lo_f, idx_hi_f);
+    fp64 eval_t = fp64_fma(step_f, stim_dt, stim_t0);
+    amp = eval_equation_static(eq_kind, eq_params_off, eval_t);
+  } else {
+    if (pc.u1 < disc_hi || (pc.u1 == disc_hi && pc.u0 < disc_lo)) return;
+    uint borrow = (pc.u0 < disc_lo) ? 1u : 0u;
+    uint rel_lo = pc.u0 - disc_lo;
+    uint rel_hi = pc.u1 - disc_hi - borrow;
+    if (rel_hi != 0u || rel_lo >= n_temporal) return;
+    amp = fp64_from_float(st_f32(temporal_off + rel_lo));
+  }
+  float amp_f = fp64_to_float(amp);
+  if (amp_f == 0.0) return;
+
+  uint B_batch = ubo.dims.x;
+  uint B_stride = ubo.dims.y;
+  uint n_modes = sn_desc(s, 4u);
+  uint scale_base = sn_desc(s, 57u);
+  uint dst_base = (tgt_kind == 0u) ? sn_desc(s, 52u) : sn_desc(s, 51u);
+  uint nm_node = n_nodes * n_modes;
+  uint total = nm_node * B_batch;
+  uint step_g = gl_NumWorkGroups.x * 64u;
+
+  for (uint tid = gl_GlobalInvocationID.x; tid < total; tid += step_g) {
+    uint row = tid % B_batch;
+    uint nm = tid / B_batch;
+    uint node = nm / n_modes;
+    float sp_w = st_f32(spatial_off + node);
+    float sc = sim_f32(scale_base + stim_local_idx * B_stride + row);
+    float delta = (sp_w * amp_f) * sc;
+    for (uint ti = 0u; ti < n_targets; ++ti) {
+      uint tgt_idx = static_words[targets_off + ti];
+      uint dst = dst_base + (tgt_idx * nm_node + nm) * B_stride + row;
+      sim_store_f32(dst, sim_f32(dst) + delta);
+    }
+  }
+}
