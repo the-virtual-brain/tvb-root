@@ -127,8 +127,8 @@ jobs:
 
       # The dedicated complete-window and Balloon-Windkessel suites. The broad
       # "Test Py" workflow (build.yml) also runs them: it collects the whole
-      # tvb_library tree on 3.11/3.12/3.13, and the cpp modules are
-      # collection-ignored below 3.12. That coverage is
+      # tvb_library tree on 3.11/3.12/3.13 (all three build the C++ extension,
+      # with cpp modules collection-ignored only below 3.11). That coverage is
       # incidental to a full-tree sweep, so name the modules explicitly here
       # where the C++ monitor surfaces are gated.
       - name: Run the complete-window and Balloon-Windkessel suites
@@ -911,7 +911,7 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install tvb_library on Python 3.10 (auto-skips cp312 extension)
+      - name: Install tvb_library on Python 3.10 (auto-skips C++ extension below 3.11)
         run: |
           python -m venv "${{ runner.temp }}/py310-venv"
           "${{ runner.temp }}/py310-venv/bin/pip" install scikit-build-core cmake ninja
@@ -1119,30 +1119,29 @@ jobs:
         with:
           package-dir: _sdist_pkg
         env:
-          # Wheel support matrix & decision (recorded 2026-09, handoff item 7):
-          # keep the cp312 stable-ABI pin; intentionally do NOT widen to
-          # cp310/cp311. Rationale is recorded in
+          # Wheel support matrix: build version-specific cp311-cp311 wheels for
+          # CPython 3.11 alongside cp312-abi3 stable-ABI wheels serving CPython
+          # >= 3.12 (3.12/3.13/3.14+). See
           # tvb_library/tvb/simulator/backend/cpp/README.md
           # ("Support matrix & wheel policy"):
-          #   - the extension is built against the CPython 3.12 stable ABI
-          #     (pyproject.toml [tool.scikit-build.wheel] py-api = cp312), so
-          #     one cp312-abi3 wheel serves CPython >= 3.12 (3.12/3.13/3.14+);
-          #     it cannot load on <3.12 by construction;
-          #   - mosaic Python code needs >= 3.10 (PEP 604), but CPython 3.10
-          #     reaches EOL Oct 2026 and 3.11 Oct 2027. With the static cp312
-          #     py-api, cibuildwheel cp310/cp311 builds would still emit
-          #     cp312-abi3 wheels (the tag follows the ABI compile target, not
-          #     the build interpreter), so widening needs per-version py-api
-          #     config plus two extra C++ compiles x 3 OSes - not warranted
-          #     on this dev branch (wheels go to artifacts, not PyPI).
+          #   - pyproject.toml keeps [tool.scikit-build.wheel] py-api = "cp312"
+          #     because nanobind linked-mode (NB_STATIC) STABLE_ABI strictly
+          #     requires Python >= 3.12 (Py_LIMITED_API=0x030C0000);
+          #   - on CPython 3.11, scikit-build-core ignores py-api = "cp312"
+          #     (setting SKBUILD_SABI_VERSION="") and emits a non-SABI
+          #     cp311-cp311 wheel while nanobind compiles without STABLE_ABI;
+          #   - on CPython 3.12, scikit-build-core emits one cp312-abi3 wheel
+          #     serving CPython >= 3.12 (3.12/3.13/3.14+);
+          #   - on Python < 3.11, CMake skips the extension and installs the
+          #     pure-Python package (verified by pure-python-py310 above);
           #   - OS/arch matrix: ubuntu x86_64 / macos-15 arm64 / windows
           #     x86_64 (below).
           # Portability: wheel builds default TVB_CPP_NATIVE_ARCH=OFF (gated on
           # SKBUILD_STATE=editable), compiling baseline TUs at universal x86-64
           # SSE2 with runtime-dispatched SSE4.2 + AVX2 kernel TUs on x86_64 and
           # baseline NEON on arm64.
-          CIBW_BUILD: 'cp312-*'
-          CIBW_SKIP: '*i686 *win32 *musl* *universal2 cp39-* cp310-* cp311-*'
+          CIBW_BUILD: 'cp311-* cp312-*'
+          CIBW_SKIP: '*i686 *win32 *musl* *universal2 cp39-* cp310-*'
           # Force consuming bundled pre-generated sources inside _sdist_pkg
           CIBW_CONFIG_SETTINGS: 'cmake.define.TVB_CPP_USE_PREGENERATED=ON'
           CIBW_TEST_REQUIRES: numpy

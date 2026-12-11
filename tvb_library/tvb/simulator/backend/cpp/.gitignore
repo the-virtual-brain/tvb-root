@@ -11,6 +11,7 @@ build.ninja
 compile_commands.json
 .skbuild-info.json
 editable_rebuild.lock
+libnanobind-static.a
 libnanobind-static-abi3.a
 libnanobind-stat.a
 

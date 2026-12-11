@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.19...3.26)
 
 # LANGUAGES NONE: no compiler is needed to decide whether this interpreter
-# gets the extension at all (the cp312 stable-ABI guard below may skip it),
+# gets the extension at all (the Python < 3.11 guard below may skip it),
 # and source installs on older interpreters must not fail for lack of a
 # C++ toolchain.  CXX is enabled after the guard, right before nanobind.
 project(tvb_library LANGUAGES NONE)
@@ -97,7 +97,7 @@ endif()
 
 if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   # WebAssembly/Emscripten (e.g. emscripten-forge): do not run the host-Python
-  # < 3.12 guard here; nanobind needs Python::Interpreter and Python::Module,
+  # < 3.11 guard here; nanobind needs Python::Interpreter and Python::Module,
   # while target Python in emscripten-forge is 3.13 (whose wasm binary cannot be
   # executed directly by CMake's FindPython Interpreter probe on the build host).
   enable_language(CXX)
@@ -143,6 +143,7 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     _cpp
     NB_STATIC NOMINSIZE
     tvb/simulator/backend/cpp/src/nb_ir.cpp
+    tvb/simulator/backend/cpp/src/nb_cde.cpp
   )
 
   target_compile_options(_cpp PRIVATE
@@ -159,15 +160,19 @@ else()
   # needs development headers or a compiler
   find_package(Python 3.8 REQUIRED COMPONENTS Interpreter)
 
-  # The extension targets the cp312 stable ABI (pyproject py-api = cp312);
-  # nanobind cannot build it against an older interpreter's headers.  On
-  # Python < 3.12 install the pure-Python package without the extension: the
-  # backend test surface is collection-ignored there (backend conftest.py),
-  # and the cp312-abi3 wheels serve the compiled surface (support matrix in
+  # The extension builds on Python >= 3.11:
+  #   - CPython 3.11: version-specific cp311 non-SABI build (scikit-build-core
+  #     ignores py-api = "cp312" on 3.11 and nanobind disables STABLE_ABI when
+  #     Python_VERSION < 3.12).
+  #   - CPython >= 3.12: cp312-abi3 stable-ABI build (Py_LIMITED_API=0x030C0000).
+  # On Python < 3.11 install the pure-Python package without the extension:
+  # the backend test surface is collection-ignored there (backend conftest.py),
+  # and the cp311 / cp312-abi3 wheels serve the compiled surface (see
   # tvb/simulator/backend/cpp/README.md).
-  if(Python_VERSION VERSION_LESS 3.12)
-    message(STATUS "Python ${Python_VERSION} < 3.12: skipping the C++ "
-        "extension (cp312 stable ABI); building the pure-Python package only")
+  if(Python_VERSION VERSION_LESS 3.11)
+    message(STATUS "Python ${Python_VERSION} < 3.11: skipping the C++ "
+        "extension (requires Python >= 3.11: cp311 non-SABI or cp312+ stable ABI); "
+        "building the pure-Python package only")
     set(_tvb_skip_extension ON)
   else()
     # From here on the extension is built: compiler and development headers
@@ -190,6 +195,7 @@ else()
       _cpp
       STABLE_ABI NB_STATIC LTO NOMINSIZE
       tvb/simulator/backend/cpp/src/nb_ir.cpp
+      tvb/simulator/backend/cpp/src/nb_cde.cpp
     )
     target_link_libraries(_cpp PRIVATE Threads::Threads)
 
@@ -640,6 +646,7 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_dual.hpp
   tvb/simulator/backend/cpp/src/tvb_equations.hpp
   tvb/simulator/backend/cpp/src/tvb_isa_dispatch.hpp
+  tvb/simulator/backend/cpp/src/tvb_feature_registry.hpp
   tvb/simulator/backend/cpp/src/tvb_model_registry.hpp
   tvb/simulator/backend/cpp/src/tvb_model_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_ir_specs.hpp
@@ -651,7 +658,13 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_monitor_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_adjoint.hpp
   tvb/simulator/backend/cpp/src/tvb_features_ad.hpp
+  tvb/simulator/backend/cpp/src/tvb_fit_targets.hpp
   tvb/simulator/backend/cpp/src/tvb_optim.hpp
+  tvb/simulator/backend/cpp/src/tvb_priors.hpp
+  tvb/simulator/backend/cpp/src/tvb_mc_sampler.hpp
+  tvb/simulator/backend/cpp/src/tvb_linalg.hpp
+  tvb/simulator/backend/cpp/src/tvb_cde.hpp
+  tvb/simulator/backend/cpp/src/tvb_infer.hpp
 )
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
     list(APPEND _tvb_cpp_headers "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
@@ -661,6 +674,7 @@ if(_tvb_cpp_headers)
   target_sources(_cpp PRIVATE ${_tvb_cpp_headers})
   set_source_files_properties(
     tvb/simulator/backend/cpp/src/nb_ir.cpp
+    tvb/simulator/backend/cpp/src/nb_cde.cpp
     PROPERTIES OBJECT_DEPENDS "${_tvb_cpp_headers}"
   )
   if(_tvb_use_multi_isa_x86)
@@ -686,6 +700,7 @@ if(_tvb_have_gen_models)
   set_property(
     SOURCE
       tvb/simulator/backend/cpp/src/nb_ir.cpp
+      tvb/simulator/backend/cpp/src/nb_cde.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
   )
   if(_tvb_use_multi_isa_x86)
@@ -797,6 +812,10 @@ if(TVB_CPP_BUILD_TESTS)
     endif()
   endif()
 
+  if(TARGET Threads::Threads)
+    target_link_libraries(tvb_unit_tests PRIVATE Threads::Threads)
+  endif()
+
   add_test(NAME tvb_unit_tests COMMAND tvb_unit_tests)
 
   set(_tvb_ir_test_sources
@@ -895,4 +914,42 @@ if(TVB_CPP_BUILD_TESTS)
     endif()
   endif()
   add_test(NAME tvb_ir_unit_tests COMMAND tvb_ir_unit_tests)
+
+  add_executable(tvb_cde_unit_tests
+    tvb/simulator/backend/cpp/tests/test_tvb_cde_unit.cpp
+  )
+  set_target_properties(tvb_cde_unit_tests PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+  )
+  target_include_directories(tvb_cde_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
+  )
+  if(TARGET Threads::Threads)
+    target_link_libraries(tvb_cde_unit_tests PRIVATE Threads::Threads)
+  endif()
+  if(MSVC)
+    target_compile_options(tvb_cde_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
+  else()
+    target_compile_options(tvb_cde_unit_tests PRIVATE
+      -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+      target_compile_options(tvb_cde_unit_tests PRIVATE -Werror=c++20-extensions)
+    endif()
+    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+      target_compile_options(tvb_cde_unit_tests PRIVATE -msimd128 -fexceptions)
+      target_link_options(tvb_cde_unit_tests PRIVATE -fexceptions)
+    endif()
+    if(TVB_CPP_SANITIZERS)
+      target_compile_options(tvb_cde_unit_tests PRIVATE
+        -fsanitize=address,undefined -fno-omit-frame-pointer
+      )
+      target_link_options(tvb_cde_unit_tests PRIVATE
+        -fsanitize=address,undefined
+      )
+    endif()
+  endif()
+  add_test(NAME tvb_cde_unit_tests COMMAND tvb_cde_unit_tests)
 endif()

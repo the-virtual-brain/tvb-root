@@ -5,12 +5,15 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +37,7 @@
 #include "tvb_dual.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_equations.hpp"
+#include "tvb_feature_registry.hpp"
 #include "tvb_ir_specs.hpp"
 #include "tvb_isa_dispatch.hpp"
 #include "tvb_model_ad.hpp"
@@ -553,12 +557,13 @@ std::vector<std::string> to_str_vec(nb::handle h) {
   return out;
 }
 
-std::vector<std::vector<float>> to_float_vec_list(nb::handle h) {
+std::vector<std::vector<float>> to_float_vec_list(
+    nb::handle h, const char *desc = "initial-state arrays") {
   std::vector<std::vector<float>> out;
   if (h.is_none()) return out;
   if (!is_non_string_sequence(h)) {
-    throw std::invalid_argument(
-        "expected a sequence of initial-state arrays or None");
+    throw std::invalid_argument(std::string("expected a sequence of ") + desc +
+                                " or None");
   }
   nb::sequence seq = nb::borrow<nb::sequence>(h);
   out.reserve(nb::len(seq));
@@ -585,6 +590,322 @@ nb::list drain_to_py(std::vector<DrainOutput> &&outs) {
     res.append(nb::make_tuple(t_arr, d_arr));
   }
   return res;
+}
+
+inline bool is_0d_ndarray(nb::handle h) {
+  if (!nb::ndarray_check(h)) return false;
+  nb::ndarray<> arr;
+  if (nb::try_cast(h, arr)) return arr.ndim() == 0;
+  if (PyObject *raw_ndim = PyObject_GetAttrString(h.ptr(), "ndim")) {
+    nb::object ndim_obj = nb::steal<nb::object>(raw_ndim);
+    size_t nd = 1u;
+    return nb::try_cast<size_t>(ndim_obj, nd) && nd == 0u;
+  }
+  PyErr_Clear();
+  return false;
+}
+
+inline double parse_window_endpoint(nb::handle v) {
+  if (nb::isinstance<nb::bool_>(v)) {
+    throw std::invalid_argument(
+        "windows_ms endpoints must be numeric, not bool");
+  }
+  if (nb::ndarray_check(v)) {
+    nb::ndarray<> arr;
+    if (!nb::try_cast(v, arr) || arr.ndim() != 0) {
+      throw std::invalid_argument(
+          "windows_ms endpoints must be scalar numbers");
+    }
+  }
+  if (PyObject *raw_dt = PyObject_GetAttrString(v.ptr(), "dtype")) {
+    nb::object dt = nb::steal<nb::object>(raw_dt);
+    if (PyObject *raw_kind = PyObject_GetAttrString(dt.ptr(), "kind")) {
+      nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+      std::string kind;
+      if (nb::try_cast<std::string>(kind_obj, kind) && kind == "b") {
+        throw std::invalid_argument(
+            "windows_ms endpoints must be numeric, not bool");
+      }
+    } else {
+      PyErr_Clear();
+    }
+  } else {
+    PyErr_Clear();
+  }
+  if (nb::isinstance<nb::str>(v) || nb::isinstance<nb::bytes>(v) ||
+      nb::isinstance<nb::bytearray>(v)) {
+    throw std::invalid_argument("windows_ms endpoints must be numeric");
+  }
+  double out = 0.0;
+  if (nb::try_cast<double>(v, out)) {
+    return out;
+  }
+  PyObject *flt = PyNumber_Float(v.ptr());
+  if (flt == nullptr) {
+    PyErr_Clear();
+    throw std::invalid_argument("windows_ms endpoints must be numeric");
+  }
+  nb::object flt_obj = nb::steal<nb::object>(flt);
+  return nb::cast<double>(flt_obj);
+}
+
+bool py_to_bool_safe(nb::handle h, const char *ctx) {
+  bool v = false;
+  if (nb::try_cast<bool>(h, v)) return v;
+  if (nb::isinstance<nb::str>(h) || nb::isinstance<nb::bytes>(h) ||
+      nb::isinstance<nb::bytearray>(h) || nb::ndarray_check(h)) {
+    throw std::invalid_argument(std::string(ctx) + ": expected bool");
+  }
+  const int rc = PyObject_IsTrue(h.ptr());
+  if (rc < 0) {
+    PyErr_Clear();
+    throw std::invalid_argument(std::string(ctx) + ": expected bool");
+  }
+  return rc != 0;
+}
+
+int64_t py_to_i64_scalar(nb::handle h, const char *ctx) {
+  if (nb::isinstance<nb::bool_>(h)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected integer, not bool");
+  }
+  int64_t iv = 0;
+  if (nb::try_cast<int64_t>(h, iv)) return iv;
+  if (PyIndex_Check(h.ptr())) {
+    PyObject *idx_raw = PyNumber_Index(h.ptr());
+    if (idx_raw != nullptr) {
+      nb::object idx_obj = nb::steal<nb::object>(idx_raw);
+      if (nb::try_cast<int64_t>(idx_obj, iv)) return iv;
+      throw std::out_of_range(std::string(ctx) +
+                              ": integer out of int64 range");
+    }
+    PyErr_Clear();
+  }
+  throw std::invalid_argument(std::string(ctx) + ": expected integer");
+}
+
+double py_to_f64_scalar(nb::handle h, const char *ctx) {
+  if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+      nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument(std::string(ctx) + ": expected numeric value");
+  }
+  if (nb::ndarray_check(h)) {
+    nb::ndarray<> arr;
+    if (!nb::try_cast(h, arr) || arr.ndim() != 0) {
+      throw std::invalid_argument(std::string(ctx) +
+                                  ": expected scalar numeric value");
+    }
+  }
+  if (PyObject *raw_dt = PyObject_GetAttrString(h.ptr(), "dtype")) {
+    nb::object dt = nb::steal<nb::object>(raw_dt);
+    if (PyObject *raw_kind = PyObject_GetAttrString(dt.ptr(), "kind")) {
+      nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+      std::string kind;
+      if (nb::try_cast<std::string>(kind_obj, kind) && kind == "b") {
+        throw std::invalid_argument(std::string(ctx) +
+                                    ": expected numeric value, not bool");
+      }
+    } else {
+      PyErr_Clear();
+    }
+  } else {
+    PyErr_Clear();
+  }
+  double val = 0.0;
+  if (nb::try_cast<double>(h, val)) return val;
+  PyObject *flt = PyNumber_Float(h.ptr());
+  if (flt != nullptr) {
+    nb::object flt_obj = nb::steal<nb::object>(flt);
+    return nb::cast<double>(flt_obj);
+  }
+  PyErr_Clear();
+  throw std::invalid_argument(std::string(ctx) + ": expected numeric value");
+}
+
+std::vector<size_t> to_size_vec(nb::handle h) {
+  if (h.is_none()) return {};
+  auto u = to_u64_vec(h);
+  std::vector<size_t> out;
+  out.reserve(u.size());
+  for (uint64_t v : u) {
+    out.push_back(checked_int_cast<size_t>(v));
+  }
+  return out;
+}
+
+template <typename Cls, typename T, typename NbCls>
+void def_opt_rw(NbCls &cls, const char *name, std::optional<T> Cls::*member) {
+  cls.def_prop_rw(
+      name,
+      [member](const Cls &obj) -> std::optional<T> { return obj.*member; },
+      [member, name](Cls &obj, nb::handle v) {
+        if (v.is_none()) {
+          obj.*member = std::nullopt;
+          return;
+        }
+        if constexpr (std::is_same_v<T, bool>) {
+          obj.*member = py_to_bool_safe(v, name);
+        } else if constexpr (std::is_integral_v<T>) {
+          obj.*member = checked_int_cast<T>(py_to_i64_scalar(v, name));
+        } else if constexpr (std::is_floating_point_v<T>) {
+          obj.*member = static_cast<T>(py_to_f64_scalar(v, name));
+        } else {
+          obj.*member = nb::cast<T>(v);
+        }
+      });
+}
+
+struct ContigFpView {
+  nb::object owner;
+  nb::ndarray<nb::numpy, const float, nb::c_contig, nb::device::cpu> arr32;
+  nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
+  const float *f32 = nullptr;
+  const double *f64 = nullptr;
+  bool is_f32 = false;
+  std::vector<size_t> shape;
+  size_t total_elems = 0u;
+};
+
+ContigFpView extract_contig_fp_view(nb::handle h, const char *ctx) {
+  if (h.is_none() || nb::isinstance<nb::bool_>(h) ||
+      nb::isinstance<nb::str>(h) || nb::isinstance<nb::bytes>(h) ||
+      nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected numeric array or sequence");
+  }
+  ContigFpView out;
+  {
+    nb::ndarray<nb::numpy, const float, nb::c_contig, nb::device::cpu> arr32;
+    if (nb::try_cast(h, arr32, /*convert=*/false)) {
+      out.owner = nb::borrow<nb::object>(h);
+      out.arr32 = std::move(arr32);
+      out.f32 = out.arr32.data();
+      out.is_f32 = true;
+      out.shape.resize(out.arr32.ndim());
+      for (size_t d = 0u; d < out.arr32.ndim(); ++d) {
+        out.shape[d] = out.arr32.shape(d);
+      }
+      out.total_elems = out.arr32.size();
+      return out;
+    }
+  }
+  {
+    nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
+    if (nb::try_cast(h, arr64, /*convert=*/false)) {
+      out.owner = nb::borrow<nb::object>(h);
+      out.arr64 = std::move(arr64);
+      out.f64 = out.arr64.data();
+      out.is_f32 = false;
+      out.shape.resize(out.arr64.ndim());
+      for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+        out.shape[d] = out.arr64.shape(d);
+      }
+      out.total_elems = out.arr64.size();
+      return out;
+    }
+  }
+  auto np = nb::module_::import_("numpy");
+  nb::object raw = np.attr("asarray")(h);
+  nb::object dt_obj = raw.attr("dtype");
+  const std::string kind = nb::cast<std::string>(dt_obj.attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  const bool preserve_f32 =
+      (kind == "f" && nb::cast<size_t>(dt_obj.attr("itemsize")) == 4u);
+  if (preserve_f32) {
+    nb::object c_arr = np.attr("asarray")(
+        raw, nb::arg("dtype") = "float32", nb::arg("order") = "C");
+    nb::ndarray<nb::numpy, const float, nb::c_contig, nb::device::cpu> arr32;
+    if (!nb::try_cast(c_arr, arr32, /*convert=*/false)) {
+      throw std::invalid_argument(std::string(ctx) +
+                                  ": expected CPU numeric array or sequence");
+    }
+    out.owner = std::move(c_arr);
+    out.arr32 = std::move(arr32);
+    out.f32 = out.arr32.data();
+    out.is_f32 = true;
+    out.shape.resize(out.arr32.ndim());
+    for (size_t d = 0u; d < out.arr32.ndim(); ++d) {
+      out.shape[d] = out.arr32.shape(d);
+    }
+    out.total_elems = out.arr32.size();
+    return out;
+  }
+  nb::object c_arr = np.attr("asarray")(
+      raw, nb::arg("dtype") = "float64", nb::arg("order") = "C");
+  nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
+  if (!nb::try_cast(c_arr, arr64, /*convert=*/false)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected CPU numeric array or sequence");
+  }
+  out.owner = std::move(c_arr);
+  out.arr64 = std::move(arr64);
+  out.f64 = out.arr64.data();
+  out.is_f32 = false;
+  out.shape.resize(out.arr64.ndim());
+  for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+    out.shape[d] = out.arr64.shape(d);
+  }
+  out.total_elems = out.arr64.size();
+  return out;
+}
+
+struct ContigF64View {
+  nb::object owner;
+  nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
+  const double *ptr = nullptr;
+  std::vector<size_t> shape;
+  size_t total_elems = 0u;
+};
+
+ContigF64View extract_contig_f64_view(nb::handle h, const char *ctx) {
+  ContigF64View out;
+  if (h.is_none()) return out;
+  if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+      nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected float64 array or sequence");
+  }
+  {
+    nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
+    if (nb::try_cast(h, arr64, /*convert=*/false)) {
+      out.owner = nb::borrow<nb::object>(h);
+      out.arr64 = std::move(arr64);
+      out.ptr = out.arr64.data();
+      out.shape.resize(out.arr64.ndim());
+      for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+        out.shape[d] = out.arr64.shape(d);
+      }
+      out.total_elems = out.arr64.size();
+      return out;
+    }
+  }
+  auto np = nb::module_::import_("numpy");
+  nb::object raw = np.attr("asarray")(h);
+  const std::string kind =
+      nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  nb::object c_arr = np.attr("asarray")(
+      raw, nb::arg("dtype") = "float64", nb::arg("order") = "C");
+  nb::ndarray<nb::numpy, const double, nb::c_contig, nb::device::cpu> arr64;
+  if (!nb::try_cast(c_arr, arr64, /*convert=*/false)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected CPU float64 array or sequence");
+  }
+  out.owner = std::move(c_arr);
+  out.arr64 = std::move(arr64);
+  out.ptr = out.arr64.data();
+  out.shape.resize(out.arr64.ndim());
+  for (size_t d = 0u; d < out.arr64.ndim(); ++d) {
+    out.shape[d] = out.arr64.shape(d);
+  }
+  out.total_elems = out.arr64.size();
+  return out;
 }
 
 }  // namespace
@@ -871,6 +1192,14 @@ void bind_ir_module(nb::module_ &parent) {
   // -------------------------------------------------------------------------
   // Layer 1: Declarative IR Specs
   // -------------------------------------------------------------------------
+
+  nb::class_<EquationInfo>(m, "EquationInfo")
+      .def_ro("kind", &EquationInfo::kind)
+      .def_ro("name", &EquationInfo::name)
+      .def_ro("param_names", &EquationInfo::param_names)
+      .def_ro("param_defaults", &EquationInfo::param_defaults);
+
+  m.def("list_equations", []() { return list_equations(); });
 
   nb::class_<EquationSpec>(m, "EquationSpec")
       .def(
@@ -2248,6 +2577,9 @@ void bind_ir_module(nb::module_ &parent) {
       .value("CouplingScale", OverrideTarget::CouplingScale)
       .value("StimScale", OverrideTarget::StimScale)
       .value("DerivedData", OverrideTarget::DerivedData)
+      .value("SubnetNsig", OverrideTarget::SubnetNsig)
+      .value("SubnetNoiseScale", OverrideTarget::SubnetNoiseScale)
+      .value("MonitorObsNoiseScale", OverrideTarget::MonitorObsNoiseScale)
       .value("ProjectionCv", OverrideTarget::ProjectionCv);
 
   nb::class_<SweepOverrideSpec>(m, "SweepOverrideSpec")
@@ -2278,11 +2610,191 @@ void bind_ir_module(nb::module_ &parent) {
             ov.values = to_float_vec(v);
           });
 
+  nb::enum_<FeatureTier>(m, "FeatureTier")
+      .value("Tier1Scalar", FeatureTier::Tier1Scalar)
+      .value("Tier1Moments", FeatureTier::Tier1Moments)
+      .value("Tier1Peak", FeatureTier::Tier1Peak)
+      .value("Tier1Fc", FeatureTier::Tier1Fc)
+      .value("Tier2Order", FeatureTier::Tier2Order)
+      .value("Tier2Welch", FeatureTier::Tier2Welch)
+      .value("Tier2Coherence", FeatureTier::Tier2Coherence)
+      .value("Tier2Sbi", FeatureTier::Tier2Sbi)
+      .value("FitOnly", FeatureTier::FitOnly);
+
+  nb::class_<FeatureSpec>(m, "FeatureSpec")
+      .def_ro("canonical_name", &FeatureSpec::canonical_name)
+      .def_prop_ro("name",
+                   [](const FeatureSpec &s) { return s.canonical_name; })
+      .def_ro("aliases", &FeatureSpec::aliases)
+      .def_ro("tier", &FeatureSpec::tier)
+      .def_ro("min_space", &FeatureSpec::min_space)
+      .def_ro("requires_fs", &FeatureSpec::requires_fs)
+      .def_ro("scales_with_fs", &FeatureSpec::scales_with_fs)
+      .def_ro("is_welch", &FeatureSpec::is_welch)
+      .def_ro("is_coherence", &FeatureSpec::is_coherence)
+      .def_ro("is_pair_feature", &FeatureSpec::is_pair_feature)
+      .def_ro("is_multi_component", &FeatureSpec::is_multi_component)
+      .def_ro("fixed_n_components", &FeatureSpec::fixed_n_components)
+      .def_ro("supports_online", &FeatureSpec::supports_online)
+      .def_ro("supports_pipeline", &FeatureSpec::supports_pipeline)
+      .def_ro("supports_fit_target", &FeatureSpec::supports_fit_target)
+      .def_ro("is_differentiable", &FeatureSpec::is_differentiable)
+      .def_prop_ro("differentiable_alternative",
+                   [](const FeatureSpec &s) -> std::optional<std::string> {
+                     if (s.differentiable_alternative.empty()) {
+                       return std::nullopt;
+                     }
+                     return s.differentiable_alternative;
+                   });
+
+  nb::class_<tvb::detail::FeatureLayout>(m, "FeatureLayout")
+      .def_ro("n_components", &tvb::detail::FeatureLayout::n_components)
+      .def_ro("n_freq", &tvb::detail::FeatureLayout::n_freq)
+      .def_ro("n_space_out", &tvb::detail::FeatureLayout::n_space_out)
+      .def_ro("n_tokens", &tvb::detail::FeatureLayout::n_tokens)
+      .def_ro("d_tok", &tvb::detail::FeatureLayout::d_tok)
+      .def_ro("is_multi_component",
+              &tvb::detail::FeatureLayout::is_multi_component)
+      .def_ro("is_psd_raw", &tvb::detail::FeatureLayout::is_psd_raw)
+      .def_ro("is_stft_tokens", &tvb::detail::FeatureLayout::is_stft_tokens)
+      .def_ro("is_pair_feature", &tvb::detail::FeatureLayout::is_pair_feature)
+      .def_ro("per_win", &tvb::detail::FeatureLayout::per_win);
+
+  m.def("list_features", []() { return FeatureRegistry::instance().list_features(); });
+  m.def(
+      "get_feature_spec",
+      [](const std::string &name) -> std::optional<FeatureSpec> {
+        const FeatureSpec *sp = FeatureRegistry::instance().find(name);
+        if (sp == nullptr) return std::nullopt;
+        return *sp;
+      },
+      nb::arg("name"));
+  m.def(
+      "canonicalize_feature_name",
+      [](const std::string &name) {
+        return FeatureRegistry::instance().canonicalize(name);
+      },
+      nb::arg("name"));
+  m.def("feature_aliases", []() {
+    nb::dict out;
+    for (const auto &kv : FeatureRegistry::instance().aliases_map()) {
+      out[nb::str(kv.first.c_str())] = nb::str(kv.second.c_str());
+    }
+    return out;
+  });
+  m.def(
+      "resolve_welch_window",
+      [](int n_samples, int nperseg, int noverlap) {
+        return tvb::detail::resolve_welch_window(n_samples, nperseg, noverlap);
+      },
+      nb::arg("n_samples"), nb::arg("nperseg") = kDefaultWelchNperseg,
+      nb::arg("noverlap") = kDefaultWelchNoverlap);
+  m.def(
+      "resolve_feature_layout",
+      [](const std::string &name, int order, int n_sp_eff, size_t n_pairs_eff,
+         size_t ns_eff, size_t ng, int max_welch_nfreq, int max_welch_nsel,
+         int stft_n_f_tok, int max_stft_tokens, int d_tok) {
+        if (order < 0 || order >= std::numeric_limits<int>::max() ||
+            n_sp_eff < 0 || max_welch_nfreq < 0 ||
+            max_welch_nsel < 0 || stft_n_f_tok < 0 || max_stft_tokens < 0 ||
+            d_tok < 0) {
+          throw std::invalid_argument(
+              "resolve_feature_layout: integer dimensions must be >= 0 and "
+              "order < INT_MAX");
+        }
+        return tvb::detail::resolve_feature_layout(
+            name, order, n_sp_eff, n_pairs_eff, ns_eff, ng, max_welch_nfreq,
+            max_welch_nsel, stft_n_f_tok, max_stft_tokens, d_tok);
+      },
+      nb::arg("name"), nb::arg("order") = 4, nb::arg("n_sp_eff") = 1,
+      nb::arg("n_pairs_eff") = size_t{0}, nb::arg("ns_eff") = size_t{1},
+      nb::arg("ng") = size_t{1}, nb::arg("max_welch_nfreq") = 0,
+      nb::arg("max_welch_nsel") = 0, nb::arg("stft_n_f_tok") = 0,
+      nb::arg("max_stft_tokens") = 0, nb::arg("d_tok") = 0);
+
+  nb::enum_<tvb::SpatialReduction>(m, "SpatialReduction")
+      .value("None", tvb::SpatialReduction::None)
+      .value("Mean", tvb::SpatialReduction::Mean)
+      .value("MeanStd", tvb::SpatialReduction::MeanStd)
+      .value("RoiSubset", tvb::SpatialReduction::RoiSubset);
+
+  auto parse_spatial_reduction = [](nb::handle h) -> tvb::SpatialReduction {
+    if (h.is_none()) return tvb::SpatialReduction::None;
+    tvb::SpatialReduction sr{};
+    if (nb::try_cast(h, sr)) return sr;
+    if (nb::isinstance<nb::str>(h)) {
+      std::string s = nb::cast<std::string>(h);
+      size_t start = 0u;
+      while (start < s.size() &&
+             std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+      }
+      size_t end = s.size();
+      while (end > start &&
+             std::isspace(static_cast<unsigned char>(s[end - 1u]))) {
+        --end;
+      }
+      s = s.substr(start, end - start);
+      for (char &ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (s.empty() || s == "none" || s == "0" ||
+          s == "spatialreduction.none") {
+        return tvb::SpatialReduction::None;
+      }
+      if (s == "mean" || s == "region_mean" || s == "regionmean" || s == "1" ||
+          s == "spatialreduction.mean") {
+        return tvb::SpatialReduction::Mean;
+      }
+      if (s == "mean_std" || s == "region_mean_std" || s == "regionmeanstd" ||
+          s == "2" || s == "spatialreduction.meanstd") {
+        return tvb::SpatialReduction::MeanStd;
+      }
+      if (s == "roi_subset" || s == "roisubset" || s == "3" ||
+          s == "spatialreduction.roisubset") {
+        return tvb::SpatialReduction::RoiSubset;
+      }
+    }
+    throw std::invalid_argument(
+        "spatial_reduction must be None, 'mean', 'mean_std', 'roi_subset', or "
+        "SpatialReduction enum");
+  };
+
+  auto parse_windows_ms =
+      [](nb::handle h) -> std::vector<std::pair<double, double>> {
+    std::vector<std::pair<double, double>> out;
+    if (h.is_none()) return out;
+    if (is_0d_ndarray(h) || !is_non_string_sequence(h)) {
+      throw std::invalid_argument("windows_ms must be a sequence of (start, end)");
+    }
+    nb::sequence seq = nb::borrow<nb::sequence>(h);
+    out.reserve(nb::len(seq));
+    for (nb::handle item : seq) {
+      if (is_0d_ndarray(item) || !is_non_string_sequence(item) ||
+          nb::len(item) != 2) {
+        throw std::invalid_argument(
+            "each window in windows_ms must be a 2-element (start, end) pair");
+      }
+      nb::sequence pair = nb::borrow<nb::sequence>(item);
+      out.emplace_back(parse_window_endpoint(pair[0]),
+                       parse_window_endpoint(pair[1]));
+    }
+    return out;
+  };
+
   nb::class_<tvb::FeatureParams>(m, "FeatureParams")
       .def(
           "__init__",
-          [](tvb::FeatureParams *self, double fs, int bins, int order,
-             bool has_band, double lo, double hi) {
+          [parse_spatial_reduction, parse_windows_ms](
+              tvb::FeatureParams *self, double fs, int bins, int order,
+              bool has_band, double lo, double hi, double burn_in_ms,
+              nb::object windows_ms, double peak_threshold,
+              double peak_min_distance_ms, nb::object sc_tril,
+              int fcd_win_samples, int fcd_step_samples, int stft_win_samples,
+              int stft_hop_samples, double stft_f_max_hz,
+              double fc_shrinkage, int welch_nperseg, int welch_noverlap,
+              bool welch_log, double soft_peak_temp,
+              nb::object spatial_reduction, nb::object roi_indices) {
             tvb::FeatureParams tmp;
             tmp.fs = fs;
             tmp.bins = bins;
@@ -2290,16 +2802,461 @@ void bind_ir_module(nb::module_ &parent) {
             tmp.has_band = has_band;
             tmp.lo = lo;
             tmp.hi = hi;
-            new (self) tvb::FeatureParams(tmp);
+            tmp.burn_in_ms = burn_in_ms;
+            tmp.windows_ms = parse_windows_ms(windows_ms);
+            tmp.peak_threshold = peak_threshold;
+            tmp.peak_min_distance_ms = peak_min_distance_ms;
+            if (!sc_tril.is_none()) tmp.sc_tril = to_double_vec(sc_tril);
+            tmp.fcd_win_samples = fcd_win_samples;
+            tmp.fcd_step_samples = fcd_step_samples;
+            tmp.stft_win_samples = stft_win_samples;
+            tmp.stft_hop_samples = stft_hop_samples;
+            tmp.stft_f_max_hz = stft_f_max_hz;
+            tmp.fc_shrinkage = fc_shrinkage;
+            tmp.welch_nperseg = welch_nperseg;
+            tmp.welch_noverlap = welch_noverlap;
+            tmp.welch_log = welch_log;
+            tmp.soft_peak_temp = soft_peak_temp;
+            tmp.spatial_reduction = parse_spatial_reduction(spatial_reduction);
+            if (!roi_indices.is_none()) {
+              tmp.roi_indices = to_integer_vec<int32_t>(roi_indices);
+            }
+            tvb::validate_feature_params(tmp);
+            new (self) tvb::FeatureParams(std::move(tmp));
           },
           nb::arg("fs") = 1.0, nb::arg("bins") = 20, nb::arg("order") = 4,
-          nb::arg("has_band") = false, nb::arg("lo") = 0.0, nb::arg("hi") = 0.0)
+          nb::arg("has_band") = false, nb::arg("lo") = 0.0, nb::arg("hi") = 0.0,
+          nb::arg("burn_in_ms") = 0.0, nb::arg("windows_ms") = nb::none(),
+          nb::arg("peak_threshold") = 0.0,
+          nb::arg("peak_min_distance_ms") = 10.0, nb::arg("sc_tril") = nb::none(),
+          nb::arg("fcd_win_samples") = 10, nb::arg("fcd_step_samples") = 2,
+          nb::arg("stft_win_samples") = 64, nb::arg("stft_hop_samples") = 32,
+          nb::arg("stft_f_max_hz") = 60.0,
+          nb::arg("fc_shrinkage") = 0.05,
+          nb::arg("welch_nperseg") = 256,
+          nb::arg("welch_noverlap") = -1,
+          nb::arg("welch_log") = false,
+          nb::arg("soft_peak_temp") = 1.0,
+          nb::arg("spatial_reduction") = nb::none(),
+          nb::arg("roi_indices") = nb::none())
       .def_rw("fs", &tvb::FeatureParams::fs)
       .def_rw("bins", &tvb::FeatureParams::bins)
       .def_rw("order", &tvb::FeatureParams::order)
       .def_rw("has_band", &tvb::FeatureParams::has_band)
       .def_rw("lo", &tvb::FeatureParams::lo)
-      .def_rw("hi", &tvb::FeatureParams::hi);
+      .def_rw("hi", &tvb::FeatureParams::hi)
+      .def_rw("burn_in_ms", &tvb::FeatureParams::burn_in_ms)
+      .def_prop_rw(
+          "windows_ms",
+          [](const tvb::FeatureParams &p) {
+            nb::list lst;
+            for (const auto &w : p.windows_ms) {
+              lst.append(nb::make_tuple(w.first, w.second));
+            }
+            return lst;
+          },
+          [parse_windows_ms](tvb::FeatureParams &p, nb::handle v) {
+            p.windows_ms = parse_windows_ms(v);
+          })
+      .def_rw("peak_threshold", &tvb::FeatureParams::peak_threshold)
+      .def_rw("peak_min_distance_ms",
+              &tvb::FeatureParams::peak_min_distance_ms)
+      .def_prop_rw(
+          "sc_tril", [](const tvb::FeatureParams &p) { return p.sc_tril; },
+          [](tvb::FeatureParams &p, nb::handle v) {
+            p.sc_tril = v.is_none() ? std::vector<double>{} : to_double_vec(v);
+          })
+      .def_rw("fcd_win_samples", &tvb::FeatureParams::fcd_win_samples)
+      .def_rw("fcd_step_samples", &tvb::FeatureParams::fcd_step_samples)
+      .def_rw("stft_win_samples", &tvb::FeatureParams::stft_win_samples)
+      .def_rw("stft_hop_samples", &tvb::FeatureParams::stft_hop_samples)
+      .def_rw("stft_f_max_hz", &tvb::FeatureParams::stft_f_max_hz)
+      .def_rw("fc_shrinkage", &tvb::FeatureParams::fc_shrinkage)
+      .def_rw("welch_nperseg", &tvb::FeatureParams::welch_nperseg)
+      .def_rw("welch_noverlap", &tvb::FeatureParams::welch_noverlap)
+      .def_rw("welch_log", &tvb::FeatureParams::welch_log)
+      .def_rw("soft_peak_temp", &tvb::FeatureParams::soft_peak_temp)
+      .def_prop_rw(
+          "spatial_reduction",
+          [](const tvb::FeatureParams &p) { return p.spatial_reduction; },
+          [parse_spatial_reduction](tvb::FeatureParams &p, nb::handle v) {
+            p.spatial_reduction = parse_spatial_reduction(v);
+          })
+      .def_prop_rw(
+          "roi_indices",
+          [](const tvb::FeatureParams &p) { return p.roi_indices; },
+          [](tvb::FeatureParams &p, nb::handle v) {
+            p.roi_indices =
+                v.is_none() ? std::vector<int32_t>{} : to_integer_vec<int32_t>(v);
+          })
+      .def_static(
+          "from_options",
+          [parse_spatial_reduction, parse_windows_ms](
+              nb::object options, nb::object features) -> tvb::FeatureParams {
+            bool needs_fs = false;
+            std::vector<std::string> feat_strs;
+            bool all_strs = true;
+            if (!features.is_none()) {
+              if (nb::isinstance<nb::str>(features)) {
+                feat_strs.push_back(nb::cast<std::string>(features));
+              } else {
+                for (nb::handle item : features) {
+                  if (nb::isinstance<nb::str>(item)) {
+                    feat_strs.push_back(nb::cast<std::string>(item));
+                  } else {
+                    all_strs = false;
+                  }
+                }
+              }
+              for (const std::string &fn : feat_strs) {
+                const FeatureSpec *sp = FeatureRegistry::instance().find(fn);
+                if (sp != nullptr && sp->requires_fs) {
+                  needs_fs = true;
+                  break;
+                }
+                const std::string canon =
+                    FeatureRegistry::instance().canonicalize(fn);
+                const FeatureSpec *sp_c =
+                    FeatureRegistry::instance().find(canon);
+                if (sp_c != nullptr && sp_c->requires_fs) {
+                  needs_fs = true;
+                  break;
+                }
+              }
+            }
+
+            if (options.is_none()) {
+              tvb::FeatureParams tmp;
+              tvb::validate_feature_params(tmp);
+              return tmp;
+            }
+            if (nb::isinstance<tvb::FeatureParams>(options)) {
+              tvb::FeatureParams tmp = nb::cast<tvb::FeatureParams>(options);
+              if (needs_fs && (!std::isfinite(tmp.fs) || tmp.fs <= 0.0)) {
+                throw std::invalid_argument(
+                    "fs must be finite and > 0 for spectral/coherence features");
+              }
+              tvb::validate_feature_params(tmp);
+              return tmp;
+            }
+
+            auto is_mapping_obj = [](nb::handle h) -> bool {
+              if (nb::isinstance<nb::dict>(h)) return true;
+              nb::object mapping_cls =
+                  nb::module_::import_("collections.abc").attr("Mapping");
+              const int r = PyObject_IsInstance(h.ptr(), mapping_cls.ptr());
+              if (r < 0) throw nb::python_error();
+              return r != 0;
+            };
+            if (!is_mapping_obj(options)) {
+              throw nb::type_error(
+                  "options must be a mapping, FeatureParams, or None");
+            }
+
+            auto get_opt = [&](const char *key) -> nb::object {
+              nb::object py_key = nb::str(key);
+              if (nb::isinstance<nb::dict>(options)) {
+                nb::dict d = nb::borrow<nb::dict>(options);
+                return d.get(py_key, nb::none());
+              }
+              return options.attr("get")(py_key, nb::none());
+            };
+
+            auto py_to_double = [](nb::handle h) -> double {
+              double v = 0.0;
+              if (!nb::isinstance<nb::bool_>(h) && nb::try_cast<double>(h, v)) {
+                return v;
+              }
+              nb::object float_fn = nb::builtins()["float"];
+              return nb::cast<double>(float_fn(h));
+            };
+
+            auto py_to_int = [](nb::handle h) -> int {
+              int v = 0;
+              if (!nb::isinstance<nb::bool_>(h) && nb::try_cast<int>(h, v)) {
+                return v;
+              }
+              nb::object int_fn = nb::builtins()["int"];
+              return nb::cast<int>(int_fn(h));
+            };
+
+            auto py_to_bool = [](nb::handle h) -> bool {
+              bool v = false;
+              if (nb::try_cast<bool>(h, v)) return v;
+              const int r = PyObject_IsTrue(h.ptr());
+              if (r < 0) throw nb::python_error();
+              return r != 0;
+            };
+
+            auto numeric_equal = [](double a, double b) -> bool {
+              if (std::isfinite(a) && std::isfinite(b)) {
+                return std::abs(a - b) <= 1e-12;
+              }
+              return a == b;
+            };
+
+            auto resolve_pair_double = [&](const char *canon_key,
+                                           const char *alias_key,
+                                           double default_val) -> double {
+              nb::object c_raw = get_opt(canon_key);
+              nb::object a_raw = get_opt(alias_key);
+              const bool has_c = !c_raw.is_none();
+              const bool has_a = !a_raw.is_none();
+              if (has_c && has_a) {
+                const double c_val = py_to_double(c_raw);
+                const double a_val = py_to_double(a_raw);
+                if (!numeric_equal(c_val, a_val)) {
+                  throw std::invalid_argument(
+                      std::string("Conflicting feature options: ") + canon_key +
+                      " vs " + alias_key);
+                }
+                return c_val;
+              }
+              if (has_c) return py_to_double(c_raw);
+              if (has_a) return py_to_double(a_raw);
+              return default_val;
+            };
+
+            auto resolve_pair_int = [&](const char *canon_key,
+                                        const char *alias_key,
+                                        int default_val) -> int {
+              nb::object c_raw = get_opt(canon_key);
+              nb::object a_raw = get_opt(alias_key);
+              const bool has_c = !c_raw.is_none();
+              const bool has_a = !a_raw.is_none();
+              if (has_c && has_a) {
+                const int c_val = py_to_int(c_raw);
+                const int a_val = py_to_int(a_raw);
+                if (c_val != a_val) {
+                  throw std::invalid_argument(
+                      std::string("Conflicting feature options: ") + canon_key +
+                      " vs " + alias_key);
+                }
+                return c_val;
+              }
+              if (has_c) return py_to_int(c_raw);
+              if (has_a) return py_to_int(a_raw);
+              return default_val;
+            };
+
+            auto resolve_pair_bool = [&](const char *canon_key,
+                                         const char *alias_key,
+                                         bool default_val) -> bool {
+              nb::object c_raw = get_opt(canon_key);
+              nb::object a_raw = get_opt(alias_key);
+              const bool has_c = !c_raw.is_none();
+              const bool has_a = !a_raw.is_none();
+              if (has_c && has_a) {
+                const bool c_val = py_to_bool(c_raw);
+                const bool a_val = py_to_bool(a_raw);
+                if (c_val != a_val) {
+                  throw std::invalid_argument(
+                      std::string("Conflicting feature options: ") + canon_key +
+                      " vs " + alias_key);
+                }
+                return c_val;
+              }
+              if (has_c) return py_to_bool(c_raw);
+              if (has_a) return py_to_bool(a_raw);
+              return default_val;
+            };
+
+            tvb::FeatureParams tmp;
+
+            // band=(lo, hi) -> lo, hi
+            bool has_lo = false;
+            double lo_val = 0.0;
+            bool has_hi = false;
+            double hi_val = 0.0;
+            nb::object lo_raw = get_opt("lo");
+            if (!lo_raw.is_none()) {
+              lo_val = py_to_double(lo_raw);
+              has_lo = true;
+            }
+            nb::object hi_raw = get_opt("hi");
+            if (!hi_raw.is_none()) {
+              hi_val = py_to_double(hi_raw);
+              has_hi = true;
+            }
+            nb::object band_raw = get_opt("band");
+            if (!band_raw.is_none()) {
+              if (nb::isinstance<nb::str>(band_raw) ||
+                  nb::isinstance<nb::bytes>(band_raw) ||
+                  nb::isinstance<nb::bytearray>(band_raw)) {
+                throw std::invalid_argument(
+                    "band option must be a 2-tuple (lo, hi)");
+              }
+              PyObject *raw_it = PyObject_GetIter(band_raw.ptr());
+              if (raw_it == nullptr) {
+                if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                  PyErr_Clear();
+                  throw std::invalid_argument(
+                      "band option must be a 2-tuple (lo, hi)");
+                }
+                throw nb::python_error();
+              }
+              nb::iterator it = nb::steal<nb::iterator>(raw_it);
+              std::vector<nb::object> band_seq;
+              while (it != nb::iterator::sentinel()) {
+                band_seq.push_back(nb::borrow<nb::object>(*it));
+                ++it;
+                if (band_seq.size() > 2u) break;
+              }
+              if (band_seq.size() != 2u) {
+                throw std::invalid_argument(
+                    "band option must be a 2-tuple (lo, hi)");
+              }
+              const double b_lo = py_to_double(band_seq[0]);
+              const double b_hi = py_to_double(band_seq[1]);
+              if (has_lo) {
+                if (!numeric_equal(lo_val, b_lo)) {
+                  throw std::invalid_argument(
+                      "Conflicting feature options: band[0] vs lo");
+                }
+              } else {
+                lo_val = b_lo;
+                has_lo = true;
+              }
+              if (has_hi) {
+                if (!numeric_equal(hi_val, b_hi)) {
+                  throw std::invalid_argument(
+                      "Conflicting feature options: band[1] vs hi");
+                }
+              } else {
+                hi_val = b_hi;
+                has_hi = true;
+              }
+            }
+            nb::object has_band_raw = get_opt("has_band");
+            if (!has_band_raw.is_none()) {
+              const bool hb = py_to_bool(has_band_raw);
+              if (hb && !(has_lo && has_hi)) {
+                throw std::invalid_argument(
+                    "FeatureParams.from_options: has_band=True requires both "
+                    "lo and hi bounds");
+              }
+              tmp.has_band = hb;
+            } else {
+              tmp.has_band = (has_lo && has_hi);
+            }
+            tmp.lo = has_lo ? lo_val : 0.0;
+            tmp.hi = has_hi ? hi_val : 0.0;
+
+            // Paired aliases
+            tmp.fc_shrinkage = resolve_pair_double(
+                "fc_shrinkage", "shrinkage", kDefaultFcShrinkage);
+            tmp.welch_nperseg = resolve_pair_int(
+                "welch_nperseg", "nperseg", kDefaultWelchNperseg);
+            tmp.welch_noverlap = resolve_pair_int(
+                "welch_noverlap", "noverlap", kDefaultWelchNoverlap);
+            tmp.welch_log = resolve_pair_bool(
+                "welch_log", "log_psd", kDefaultWelchLog);
+
+            bool is_surrogates = false;
+            nb::object feat_opt = get_opt("feature");
+            if (!feat_opt.is_none() && nb::isinstance<nb::str>(feat_opt) &&
+                nb::cast<std::string>(feat_opt) == "surrogates") {
+              is_surrogates = true;
+            }
+            if (!is_surrogates && all_strs && feat_strs.size() == 1u &&
+                feat_strs[0] == "surrogates") {
+              is_surrogates = true;
+            }
+            if (is_surrogates) {
+              nb::object spt_raw = get_opt("soft_peak_temp");
+              tmp.soft_peak_temp = spt_raw.is_none()
+                                       ? kDefaultSoftPeakTemp
+                                       : py_to_double(spt_raw);
+            } else {
+              tmp.soft_peak_temp = resolve_pair_double(
+                  "soft_peak_temp", "temp", kDefaultSoftPeakTemp);
+            }
+
+            tmp.fcd_win_samples = resolve_pair_int(
+                "fcd_win_samples", "window_len", kDefaultFcdWinSamples);
+            tmp.fcd_step_samples = resolve_pair_int(
+                "fcd_step_samples", "window_step", kDefaultFcdStepSamples);
+
+            // Remaining scalar / vector / enum fields
+            nb::object fs_raw = get_opt("fs");
+            if (!fs_raw.is_none()) {
+              if (is_mapping_obj(fs_raw)) {
+                double sole_fs = 1.0;
+                size_t count = 0u;
+                nb::object items = fs_raw.attr("items")();
+                for (nb::handle kv : items) {
+                  nb::sequence pair = nb::borrow<nb::sequence>(kv);
+                  const double fval = py_to_double(pair[1]);
+                  if (needs_fs && (!std::isfinite(fval) || fval <= 0.0)) {
+                    throw std::invalid_argument(
+                        "fs must be finite and > 0 for spectral/coherence "
+                        "features");
+                  }
+                  if (count == 0u) sole_fs = fval;
+                  ++count;
+                }
+                if (count != 1u) {
+                  throw std::invalid_argument(
+                      "FeatureParams.from_options: fs mapping must contain "
+                      "exactly one entry (resolve per-monitor fs before "
+                      "constructing FeatureParams)");
+                }
+                tmp.fs = sole_fs;
+              } else {
+                const double fs_val = py_to_double(fs_raw);
+                if (needs_fs && (!std::isfinite(fs_val) || fs_val <= 0.0)) {
+                  throw std::invalid_argument(
+                      "fs must be finite and > 0 for spectral/coherence "
+                      "features");
+                }
+                tmp.fs = fs_val;
+              }
+            }
+
+            nb::object bins_raw = get_opt("bins");
+            if (!bins_raw.is_none()) tmp.bins = py_to_int(bins_raw);
+
+            nb::object order_raw = get_opt("order");
+            if (!order_raw.is_none()) tmp.order = py_to_int(order_raw);
+
+            nb::object burn_raw = get_opt("burn_in_ms");
+            if (!burn_raw.is_none()) tmp.burn_in_ms = py_to_double(burn_raw);
+
+            nb::object win_raw = get_opt("windows_ms");
+            if (!win_raw.is_none()) tmp.windows_ms = parse_windows_ms(win_raw);
+
+            nb::object pt_raw = get_opt("peak_threshold");
+            if (!pt_raw.is_none()) tmp.peak_threshold = py_to_double(pt_raw);
+
+            nb::object pmd_raw = get_opt("peak_min_distance_ms");
+            if (!pmd_raw.is_none()) {
+              tmp.peak_min_distance_ms = py_to_double(pmd_raw);
+            }
+
+            nb::object sc_raw = get_opt("sc_tril");
+            if (!sc_raw.is_none()) tmp.sc_tril = to_double_vec(sc_raw);
+
+            nb::object sw_raw = get_opt("stft_win_samples");
+            if (!sw_raw.is_none()) tmp.stft_win_samples = py_to_int(sw_raw);
+
+            nb::object sh_raw = get_opt("stft_hop_samples");
+            if (!sh_raw.is_none()) tmp.stft_hop_samples = py_to_int(sh_raw);
+
+            nb::object sfm_raw = get_opt("stft_f_max_hz");
+            if (!sfm_raw.is_none()) tmp.stft_f_max_hz = py_to_double(sfm_raw);
+
+            tmp.spatial_reduction =
+                parse_spatial_reduction(get_opt("spatial_reduction"));
+
+            nb::object roi_raw = get_opt("roi_indices");
+            if (!roi_raw.is_none()) {
+              tmp.roi_indices = to_integer_vec<int32_t>(roi_raw);
+            }
+
+            tvb::validate_feature_params(tmp);
+            return tmp;
+          },
+          nb::arg("options") = nb::none(), nb::arg("features") = nb::none());
 
   nb::class_<SweepConfig>(m, "SweepConfig")
       .def(
@@ -2397,23 +3354,27 @@ void bind_ir_module(nb::module_ &parent) {
     nb::dict out;
     for (const SweepFeatureOutput &fo : fvec) {
       std::vector<size_t> shape;
-      if (fo.is_psd_raw) {
-        shape = {static_cast<size_t>(fo.n_sweep),
-                 static_cast<size_t>(fo.n_voi),
-                 static_cast<size_t>(fo.n_space),
-                 static_cast<size_t>(fo.n_modes),
-                 static_cast<size_t>(fo.n_freq)};
+      shape.push_back(static_cast<size_t>(fo.n_sweep));
+      if (fo.has_windows) {
+        shape.push_back(static_cast<size_t>(fo.n_windows));
+      }
+      if (fo.is_stft_tokens) {
+        shape.push_back(static_cast<size_t>(fo.n_tokens));
+        shape.push_back(static_cast<size_t>(fo.d_tok));
+      } else if (fo.is_psd_raw) {
+        shape.push_back(static_cast<size_t>(fo.n_voi));
+        shape.push_back(static_cast<size_t>(fo.n_space));
+        shape.push_back(static_cast<size_t>(fo.n_modes));
+        shape.push_back(static_cast<size_t>(fo.n_freq));
       } else if (fo.is_multi_component) {
-        shape = {static_cast<size_t>(fo.n_sweep),
-                 static_cast<size_t>(fo.n_components),
-                 static_cast<size_t>(fo.n_voi),
-                 static_cast<size_t>(fo.n_space),
-                 static_cast<size_t>(fo.n_modes)};
+        shape.push_back(static_cast<size_t>(fo.n_components));
+        shape.push_back(static_cast<size_t>(fo.n_voi));
+        shape.push_back(static_cast<size_t>(fo.n_space));
+        shape.push_back(static_cast<size_t>(fo.n_modes));
       } else {
-        shape = {static_cast<size_t>(fo.n_sweep),
-                 static_cast<size_t>(fo.n_voi),
-                 static_cast<size_t>(fo.n_space),
-                 static_cast<size_t>(fo.n_modes)};
+        shape.push_back(static_cast<size_t>(fo.n_voi));
+        shape.push_back(static_cast<size_t>(fo.n_space));
+        shape.push_back(static_cast<size_t>(fo.n_modes));
       }
       auto arr = make_owned_array<double>(shape);
       if (!fo.data.empty()) {
@@ -2492,6 +3453,28 @@ void bind_ir_module(nb::module_ &parent) {
             std::memcpy(arr.data(), ff.data(), ff.size() * sizeof(double));
           }
           res.append(arr);
+        }
+        return res;
+      })
+      .def_prop_ro("had_non_finite",
+                   [](const SweepResult &r) -> nb::object {
+                     auto arr = make_owned_array<bool>(
+                         {r.had_non_finite.size()});
+                     bool *dst = arr.data();
+                     for (size_t i = 0; i < r.had_non_finite.size(); ++i) {
+                       dst[i] = (r.had_non_finite[i] != 0u);
+                     }
+                     return nb::cast(arr, nb::rv_policy::move);
+                   })
+      .def_prop_ro("stft_token_shape",
+                   [](const SweepResult &r) {
+                     return nb::make_tuple(r.stft_token_shape.first,
+                                           r.stft_token_shape.second);
+                   })
+      .def_prop_ro("monitor_stft_token_shapes", [](const SweepResult &r) {
+        nb::list res;
+        for (const auto &sh : r.monitor_stft_token_shapes) {
+          res.append(nb::make_tuple(sh.first, sh.second));
         }
         return res;
       });
@@ -2580,7 +3563,7 @@ void bind_ir_module(nb::module_ &parent) {
   };
 
   auto extract_model_dims =
-      [&resolve_model_info](nb::handle id_or_name, int &model_id_out,
+      [resolve_model_info](nb::handle id_or_name, int &model_id_out,
                             int &n_svar_out, int &n_cvar_out, int &n_parm_out,
                             int &default_modes_out, int &n_lc_out,
                             std::vector<std::string> &parm_names_out) {
@@ -2790,7 +3773,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "is_discrete_param",
-      [&extract_model_dims](nb::handle id_or_name, const std::string &param) {
+      [extract_model_dims](nb::handle id_or_name, const std::string &param) {
         int mid = 0, sv = 0, cv = 0, np = 0, dm = 1, nlc = 0;
         std::vector<std::string> pnames;
         extract_model_dims(id_or_name, mid, sv, cv, np, dm, nlc, pnames);
@@ -2800,7 +3783,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "eval_model_jacobian",
-      [&extract_model_dims, &normalize_dtype_f64, &parse_xcp](
+      [extract_model_dims, normalize_dtype_f64, parse_xcp](
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::object drv_obj, nb::object lc_obj,
           const std::string &wrt, const std::string &dtype,
@@ -2937,7 +3920,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "eval_model_jvp",
-      [&extract_model_dims, &normalize_dtype_f64, &parse_xcp](
+      [extract_model_dims, normalize_dtype_f64, parse_xcp](
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::object tx_obj, nb::object tc_obj,
           nb::object tp_obj, nb::object drv_obj, nb::object t_drv_obj,
@@ -3075,7 +4058,7 @@ void bind_ir_module(nb::module_ &parent) {
 
   m.def(
       "eval_model_vjp",
-      [&extract_model_dims, &parse_xcp](
+      [extract_model_dims, parse_xcp](
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::handle adj_dx_obj, nb::object drv_obj,
           nb::object lc_obj, bool want_x, bool want_c, bool want_p,
@@ -3927,8 +4910,8 @@ void bind_ir_module(nb::module_ &parent) {
                nb::object monitor_cotangents) {
               AdjointBatchTask tmp;
               tmp.config = std::move(config);
-              tmp.final_state_cotangents =
-                  to_float_vec_list(final_state_cotangents);
+              tmp.final_state_cotangents = to_float_vec_list(
+                  final_state_cotangents, "final-state cotangent arrays");
               tmp.monitor_cotangents = to_float_vec_list(monitor_cotangents);
               new (self) AdjointBatchTask(std::move(tmp));
             },
@@ -4651,7 +5634,1033 @@ void bind_ir_module(nb::module_ &parent) {
           }
           return nb::make_tuple(info.first, info.second);
         });
+
+    // -----------------------------------------------------------------------
+    // Tier 2a/2b/2c: Differentiable Targets, Fused Multi-Seed Adjoint & Sweep
+    // -----------------------------------------------------------------------
+    using tvb::fit::feat::FeatureOptions;
+    using tvb::fit::feat::FeatureTargetSpec;
+    using tvb::fit::feat::LossKind;
+    using tvb::fit::feat::TrajectoryTargetSpec;
+    using tvb::fit::optim::FitTargetVariant;
+    using tvb::fit::optim::FusedAdjointEvalResult;
+    using tvb::fit::optim::FusedAdjointSeedTask;
+    using tvb::fit::optim::SweepTargetScoreResult;
+
+    auto parse_loss_kind_obj = [](nb::handle h) -> LossKind {
+      LossKind lk{};
+      if (nb::try_cast(h, lk)) return lk;
+      if (nb::isinstance<nb::str>(h)) {
+        return tvb::fit::feat::parse_loss_kind(nb::cast<std::string>(h));
+      }
+      throw std::invalid_argument("loss must be a LossKind enum or string");
+    };
+
+    auto parse_fit_spatial_reduction =
+        [parse_spatial_reduction](nb::handle h) -> tvb::SpatialReduction {
+      if (h.is_none()) return tvb::SpatialReduction::None;
+      tvb::SpatialReduction sr{};
+      if (nb::try_cast(h, sr)) return sr;
+      if (!nb::isinstance<nb::bool_>(h) && !nb::isinstance<nb::str>(h) &&
+          !nb::ndarray_check(h) && PyIndex_Check(h.ptr())) {
+        const int64_t iv = py_to_i64_scalar(h, "spatial_reduction");
+        switch (iv) {
+          case 0:
+            return tvb::SpatialReduction::None;
+          case 1:
+            return tvb::SpatialReduction::Mean;
+          case 2:
+            return tvb::SpatialReduction::MeanStd;
+          case 3:
+            return tvb::SpatialReduction::RoiSubset;
+          default:
+            throw std::invalid_argument(
+                "Unsupported SpatialReduction integer value");
+        }
+      }
+      return parse_spatial_reduction(h);
+    };
+
+    auto parse_freq_mask_bool =
+        [](nb::handle h) -> std::optional<std::vector<uint8_t>> {
+      if (h.is_none()) return std::nullopt;
+      std::vector<uint8_t> mask = to_u8_vec(h);
+      for (uint8_t b : mask) {
+        if (b > 1u) {
+          throw std::invalid_argument(
+              "freq_mask_bool entries must be bool or 0/1");
+        }
+      }
+      return mask;
+    };
+
+    auto assign_shaped_f64 = [](std::vector<double> &buf,
+                                std::vector<size_t> &shape, nb::handle v,
+                                bool allow_none, const char *ctx) {
+      if (v.is_none()) {
+        if (!allow_none) {
+          throw std::invalid_argument(std::string(ctx) + " must not be None");
+        }
+        buf.clear();
+        shape.clear();
+        return;
+      }
+      if (!nb::ndarray_check(v) && !is_non_string_sequence(v)) {
+        buf = {py_to_f64_scalar(v, ctx)};
+        shape.clear();
+        return;
+      }
+      std::vector<size_t> sh;
+      std::vector<double> data = to_double_vec(v, &sh);
+      buf = std::move(data);
+      shape = std::move(sh);
+    };
+
+    auto vec_to_f64_shaped_checked = [vec_to_f64_shaped](
+                                         const std::vector<double> &v,
+                                         const std::vector<size_t> &shape,
+                                         const char *ctx) {
+      const std::vector<size_t> eff_sh =
+          shape.empty() ? std::vector<size_t>{v.size()} : shape;
+      const size_t expected =
+          tvb::fit::feat::detail::checked_shape_size(eff_sh, ctx);
+      if (v.size() != expected) {
+        throw std::invalid_argument(
+            std::string(ctx) + ": buffer size (" + std::to_string(v.size()) +
+            ") does not match shape product (" + std::to_string(expected) +
+            ")");
+      }
+      return vec_to_f64_shaped(v, eff_sh);
+    };
+
+    auto parse_voi_indices = [](nb::handle v) -> std::vector<int64_t> {
+      if (v.is_none()) return {};
+      if (!nb::ndarray_check(v) && !is_non_string_sequence(v)) {
+        return {py_to_i64_scalar(v, "voi_indices")};
+      }
+      return to_integer_vec<int64_t>(v);
+    };
+
+    nb::enum_<LossKind>(fit, "LossKind")
+        .value("Mse", LossKind::Mse)
+        .value("L1", LossKind::L1)
+        .value("Huber", LossKind::Huber)
+        .value("ZscoreMse", LossKind::ZscoreMse)
+        .value("Pearson", LossKind::Pearson)
+        .value("Cosine", LossKind::Cosine)
+        .value("EnvelopePhase", LossKind::EnvelopePhase);
+
+    fit.def("parse_loss_kind", &tvb::fit::feat::parse_loss_kind,
+            nb::arg("name"));
+
+    auto cls_feat_opt = nb::class_<FeatureOptions>(fit, "FeatureOptions");
+    cls_feat_opt.def(nb::init<>())
+        .def(
+            "__init__",
+            [parse_freq_mask_bool, assign_shaped_f64,
+             parse_fit_spatial_reduction](
+                FeatureOptions *self, std::optional<double> fs,
+                std::optional<double> dt, std::optional<double> t_start,
+                std::optional<double> t_stop, std::optional<double> lo,
+                std::optional<double> hi, nb::object freq_mask_bool,
+                nb::object freq_mask_indices, int nperseg, int noverlap,
+                bool log_psd, double log_eps, double soft_peak_temp,
+                bool detrend_mean, std::optional<std::string> taper,
+                bool normalize, int order, bool fisher, double surrogates_temp,
+                double huber_delta, std::optional<bool> fisher_z,
+                std::optional<double> fc_shrinkage,
+                std::optional<bool> fc_matrix, nb::object sc_tril,
+                std::optional<int> fcd_win_samples,
+                std::optional<int> fcd_step_samples, int fcd_p_order,
+                std::optional<double> eps, double loss_delta,
+                std::optional<double> loss_eps, nb::object loss_weights,
+                nb::object loss_weights_shape, nb::object spatial_reduction,
+                nb::object roi_indices) {
+              FeatureOptions tmp;
+              tmp.fs = fs;
+              tmp.dt = dt;
+              tmp.t_start = t_start;
+              tmp.t_stop = t_stop;
+              tmp.lo = lo;
+              tmp.hi = hi;
+              tmp.freq_mask_bool = parse_freq_mask_bool(freq_mask_bool);
+              if (!freq_mask_indices.is_none()) {
+                tmp.freq_mask_indices =
+                    to_integer_vec<int64_t>(freq_mask_indices);
+              }
+              tmp.nperseg = nperseg;
+              tmp.noverlap = noverlap;
+              tmp.log_psd = log_psd;
+              tmp.log_eps = log_eps;
+              tmp.soft_peak_temp = soft_peak_temp;
+              tmp.detrend_mean = detrend_mean;
+              tmp.taper = std::move(taper);
+              tmp.normalize = normalize;
+              tmp.order = order;
+              tmp.fisher = fisher;
+              tmp.surrogates_temp = surrogates_temp;
+              tmp.huber_delta = huber_delta;
+              tmp.fisher_z = fisher_z;
+              tmp.fc_shrinkage = fc_shrinkage;
+              tmp.fc_matrix = fc_matrix;
+              if (!sc_tril.is_none()) {
+                tmp.sc_tril = to_double_vec(sc_tril);
+              }
+              tmp.fcd_win_samples = fcd_win_samples;
+              tmp.fcd_step_samples = fcd_step_samples;
+              tmp.fcd_p_order = fcd_p_order;
+              tmp.eps = eps;
+              tmp.loss_delta = loss_delta;
+              tmp.loss_eps = loss_eps;
+              if (!loss_weights.is_none()) {
+                assign_shaped_f64(tmp.loss_weights, tmp.loss_weights_shape,
+                                  loss_weights, /*allow_none=*/true,
+                                  "FeatureOptions.loss_weights");
+              }
+              if (!loss_weights_shape.is_none()) {
+                tmp.loss_weights_shape = to_size_vec(loss_weights_shape);
+              }
+              tmp.spatial_reduction =
+                  parse_fit_spatial_reduction(spatial_reduction);
+              if (!roi_indices.is_none()) {
+                tmp.roi_indices = to_integer_vec<int64_t>(roi_indices);
+              }
+              new (self) FeatureOptions(std::move(tmp));
+            },
+            nb::arg("fs") = nb::none(), nb::arg("dt") = nb::none(),
+            nb::arg("t_start") = nb::none(), nb::arg("t_stop") = nb::none(),
+            nb::arg("lo") = nb::none(), nb::arg("hi") = nb::none(),
+            nb::arg("freq_mask_bool") = nb::none(),
+            nb::arg("freq_mask_indices") = nb::none(),
+            nb::arg("nperseg") = kDefaultWelchNperseg,
+            nb::arg("noverlap") = kDefaultWelchNoverlap,
+            nb::arg("log_psd") = kDefaultWelchLog,
+            nb::arg("log_eps") = kDefaultLogEps,
+            nb::arg("soft_peak_temp") = kDefaultSoftPeakTemp,
+            nb::arg("detrend_mean") = true, nb::arg("taper") = nb::none(),
+            nb::arg("normalize") = false, nb::arg("order") = 4,
+            nb::arg("fisher") = true, nb::arg("surrogates_temp") = 0.05,
+            nb::arg("huber_delta") = 1.0, nb::arg("fisher_z") = nb::none(),
+            nb::arg("fc_shrinkage") = nb::none(),
+            nb::arg("fc_matrix") = nb::none(), nb::arg("sc_tril") = nb::none(),
+            nb::arg("fcd_win_samples") = nb::none(),
+            nb::arg("fcd_step_samples") = nb::none(),
+            nb::arg("fcd_p_order") = 2, nb::arg("eps") = nb::none(),
+            nb::arg("loss_delta") = 1.0, nb::arg("loss_eps") = nb::none(),
+            nb::arg("loss_weights") = nb::none(),
+            nb::arg("loss_weights_shape") = nb::none(),
+            nb::arg("spatial_reduction") = nb::none(),
+            nb::arg("roi_indices") = nb::none());
+    def_opt_rw(cls_feat_opt, "fs", &FeatureOptions::fs);
+    def_opt_rw(cls_feat_opt, "dt", &FeatureOptions::dt);
+    def_opt_rw(cls_feat_opt, "t_start", &FeatureOptions::t_start);
+    def_opt_rw(cls_feat_opt, "t_stop", &FeatureOptions::t_stop);
+    def_opt_rw(cls_feat_opt, "lo", &FeatureOptions::lo);
+    def_opt_rw(cls_feat_opt, "hi", &FeatureOptions::hi);
+    cls_feat_opt
+        .def_prop_rw(
+            "freq_mask_bool",
+            [](const FeatureOptions &o) -> nb::object {
+              if (!o.freq_mask_bool.has_value()) return nb::none();
+              const auto &v = *o.freq_mask_bool;
+              auto arr = make_owned_array<bool>({v.size()});
+              bool *dst = arr.data();
+              for (size_t i = 0u; i < v.size(); ++i) {
+                dst[i] = (v[i] != 0u);
+              }
+              return nb::cast(arr, nb::rv_policy::move);
+            },
+            [parse_freq_mask_bool](FeatureOptions &o, nb::handle v) {
+              o.freq_mask_bool = parse_freq_mask_bool(v);
+            })
+        .def_prop_rw(
+            "freq_mask_indices",
+            [](const FeatureOptions &o) { return o.freq_mask_indices; },
+            [](FeatureOptions &o, nb::handle v) {
+              if (v.is_none()) {
+                o.freq_mask_indices = std::nullopt;
+              } else {
+                o.freq_mask_indices = to_integer_vec<int64_t>(v);
+              }
+            })
+        .def_rw("nperseg", &FeatureOptions::nperseg)
+        .def_rw("noverlap", &FeatureOptions::noverlap)
+        .def_rw("log_psd", &FeatureOptions::log_psd)
+        .def_rw("log_eps", &FeatureOptions::log_eps)
+        .def_rw("soft_peak_temp", &FeatureOptions::soft_peak_temp)
+        .def_rw("detrend_mean", &FeatureOptions::detrend_mean);
+    def_opt_rw(cls_feat_opt, "taper", &FeatureOptions::taper);
+    cls_feat_opt
+        .def_rw("normalize", &FeatureOptions::normalize)
+        .def_rw("order", &FeatureOptions::order)
+        .def_rw("fisher", &FeatureOptions::fisher)
+        .def_rw("surrogates_temp", &FeatureOptions::surrogates_temp)
+        .def_rw("huber_delta", &FeatureOptions::huber_delta);
+    def_opt_rw(cls_feat_opt, "fisher_z", &FeatureOptions::fisher_z);
+    def_opt_rw(cls_feat_opt, "fc_shrinkage", &FeatureOptions::fc_shrinkage);
+    def_opt_rw(cls_feat_opt, "fc_matrix", &FeatureOptions::fc_matrix);
+    cls_feat_opt.def_prop_rw(
+        "sc_tril", [](const FeatureOptions &o) { return o.sc_tril; },
+        [](FeatureOptions &o, nb::handle v) {
+          o.sc_tril = v.is_none() ? std::vector<double>{} : to_double_vec(v);
+        });
+    def_opt_rw(cls_feat_opt, "fcd_win_samples",
+               &FeatureOptions::fcd_win_samples);
+    def_opt_rw(cls_feat_opt, "fcd_step_samples",
+               &FeatureOptions::fcd_step_samples);
+    cls_feat_opt.def_rw("fcd_p_order", &FeatureOptions::fcd_p_order);
+    def_opt_rw(cls_feat_opt, "eps", &FeatureOptions::eps);
+    cls_feat_opt.def_rw("loss_delta", &FeatureOptions::loss_delta);
+    def_opt_rw(cls_feat_opt, "loss_eps", &FeatureOptions::loss_eps);
+    cls_feat_opt
+        .def_prop_rw(
+            "loss_weights",
+            [vec_to_f64_shaped_checked](const FeatureOptions &o) -> nb::object {
+              if (o.loss_weights.empty() && o.loss_weights_shape.empty()) {
+                return nb::none();
+              }
+              return vec_to_f64_shaped_checked(o.loss_weights,
+                                               o.loss_weights_shape,
+                                               "FeatureOptions.loss_weights");
+            },
+            [assign_shaped_f64](FeatureOptions &o, nb::handle v) {
+              assign_shaped_f64(o.loss_weights, o.loss_weights_shape, v,
+                                /*allow_none=*/true,
+                                "FeatureOptions.loss_weights");
+            })
+        .def_prop_rw(
+            "loss_weights_shape",
+            [](const FeatureOptions &o) { return o.loss_weights_shape; },
+            [](FeatureOptions &o, nb::handle v) {
+              o.loss_weights_shape = to_size_vec(v);
+            })
+        .def_prop_rw(
+            "spatial_reduction",
+            [](const FeatureOptions &o) { return o.spatial_reduction; },
+            [parse_fit_spatial_reduction](FeatureOptions &o, nb::handle v) {
+              o.spatial_reduction = parse_fit_spatial_reduction(v);
+            })
+        .def_prop_rw(
+            "roi_indices",
+            [](const FeatureOptions &o) { return o.roi_indices; },
+            [](FeatureOptions &o, nb::handle v) {
+              o.roi_indices = v.is_none() ? std::vector<int64_t>{}
+                                          : to_integer_vec<int64_t>(v);
+            });
+
+    auto cls_traj_spec =
+        nb::class_<TrajectoryTargetSpec>(fit, "TrajectoryTargetSpec");
+    cls_traj_spec.def(nb::init<>())
+        .def(
+            "__init__",
+            [assign_shaped_f64, parse_loss_kind_obj](
+                TrajectoryTargetSpec *self, nb::object target_data,
+                nb::object target_shape, int monitor_idx, nb::object loss,
+                double weight, nb::object weights, nb::object weights_shape,
+                double delta, double w_env, double w_phase, double eps,
+                std::optional<int64_t> voi, std::optional<int64_t> mode) {
+              TrajectoryTargetSpec tmp;
+              if (!target_data.is_none()) {
+                assign_shaped_f64(tmp.target_data, tmp.target_shape,
+                                  target_data, /*allow_none=*/false,
+                                  "TrajectoryTargetSpec.target_data");
+              }
+              if (!target_shape.is_none()) {
+                tmp.target_shape = to_size_vec(target_shape);
+              }
+              tmp.monitor_idx = monitor_idx;
+              tmp.loss =
+                  loss.is_none() ? LossKind::Mse : parse_loss_kind_obj(loss);
+              tmp.weight = weight;
+              if (!weights.is_none()) {
+                assign_shaped_f64(tmp.weights, tmp.weights_shape, weights,
+                                  /*allow_none=*/true,
+                                  "TrajectoryTargetSpec.weights");
+              }
+              if (!weights_shape.is_none()) {
+                tmp.weights_shape = to_size_vec(weights_shape);
+              }
+              tmp.delta = delta;
+              tmp.w_env = w_env;
+              tmp.w_phase = w_phase;
+              tmp.eps = eps;
+              tmp.voi = voi;
+              tmp.mode = mode;
+              new (self) TrajectoryTargetSpec(std::move(tmp));
+            },
+            nb::arg("target_data") = nb::none(),
+            nb::arg("target_shape") = nb::none(), nb::arg("monitor_idx") = 0,
+            nb::arg("loss") = LossKind::Mse, nb::arg("weight") = 1.0,
+            nb::arg("weights") = nb::none(),
+            nb::arg("weights_shape") = nb::none(), nb::arg("delta") = 1.0,
+            nb::arg("w_env") = 1.0, nb::arg("w_phase") = 1.0,
+            nb::arg("eps") = 1e-6, nb::arg("voi") = nb::none(),
+            nb::arg("mode") = nb::none())
+        .def_prop_rw(
+            "target_data",
+            [vec_to_f64_shaped_checked](const TrajectoryTargetSpec &s) {
+              return vec_to_f64_shaped_checked(
+                  s.target_data, s.target_shape,
+                  "TrajectoryTargetSpec.target_data");
+            },
+            [assign_shaped_f64](TrajectoryTargetSpec &s, nb::handle v) {
+              assign_shaped_f64(s.target_data, s.target_shape, v,
+                                /*allow_none=*/false,
+                                "TrajectoryTargetSpec.target_data");
+            })
+        .def_prop_rw(
+            "target_shape",
+            [](const TrajectoryTargetSpec &s) { return s.target_shape; },
+            [](TrajectoryTargetSpec &s, nb::handle v) {
+              s.target_shape = to_size_vec(v);
+            })
+        .def_rw("monitor_idx", &TrajectoryTargetSpec::monitor_idx)
+        .def_prop_rw(
+            "loss", [](const TrajectoryTargetSpec &s) { return s.loss; },
+            [parse_loss_kind_obj](TrajectoryTargetSpec &s, nb::handle v) {
+              s.loss = parse_loss_kind_obj(v);
+            })
+        .def_rw("weight", &TrajectoryTargetSpec::weight)
+        .def_prop_rw(
+            "weights",
+            [vec_to_f64_shaped_checked](
+                const TrajectoryTargetSpec &s) -> nb::object {
+              if (s.weights.empty() && s.weights_shape.empty()) {
+                return nb::none();
+              }
+              return vec_to_f64_shaped_checked(
+                  s.weights, s.weights_shape, "TrajectoryTargetSpec.weights");
+            },
+            [assign_shaped_f64](TrajectoryTargetSpec &s, nb::handle v) {
+              assign_shaped_f64(s.weights, s.weights_shape, v,
+                                /*allow_none=*/true,
+                                "TrajectoryTargetSpec.weights");
+            })
+        .def_prop_rw(
+            "weights_shape",
+            [](const TrajectoryTargetSpec &s) { return s.weights_shape; },
+            [](TrajectoryTargetSpec &s, nb::handle v) {
+              s.weights_shape = to_size_vec(v);
+            })
+        .def_rw("delta", &TrajectoryTargetSpec::delta)
+        .def_rw("w_env", &TrajectoryTargetSpec::w_env)
+        .def_rw("w_phase", &TrajectoryTargetSpec::w_phase)
+        .def_rw("eps", &TrajectoryTargetSpec::eps);
+    def_opt_rw(cls_traj_spec, "voi", &TrajectoryTargetSpec::voi);
+    def_opt_rw(cls_traj_spec, "mode", &TrajectoryTargetSpec::mode);
+
+    auto cls_feat_spec =
+        nb::class_<FeatureTargetSpec>(fit, "FeatureTargetSpec");
+    cls_feat_spec.def(nb::init<>())
+        .def(
+            "__init__",
+            [assign_shaped_f64, parse_loss_kind_obj, parse_voi_indices](
+                FeatureTargetSpec *self, std::string feature,
+                nb::object target_value, nb::object target_shape,
+                int monitor_idx, nb::object loss, double weight,
+                nb::object options, nb::object voi_indices,
+                std::optional<int64_t> mode, nb::object voi) {
+              FeatureTargetSpec tmp;
+              tmp.feature = std::move(feature);
+              if (!target_value.is_none()) {
+                assign_shaped_f64(tmp.target_value, tmp.target_shape,
+                                  target_value, /*allow_none=*/false,
+                                  "FeatureTargetSpec.target_value");
+              }
+              if (!target_shape.is_none()) {
+                tmp.target_shape = to_size_vec(target_shape);
+              }
+              tmp.monitor_idx = monitor_idx;
+              tmp.loss =
+                  loss.is_none() ? LossKind::Mse : parse_loss_kind_obj(loss);
+              tmp.weight = weight;
+              if (!options.is_none()) {
+                tmp.options = nb::cast<FeatureOptions>(options);
+              }
+              if (!voi_indices.is_none() && !voi.is_none()) {
+                throw std::invalid_argument(
+                    "FeatureTargetSpec: specify at most one of voi_indices or "
+                    "voi");
+              }
+              if (!voi_indices.is_none()) {
+                tmp.voi_indices = parse_voi_indices(voi_indices);
+              } else if (!voi.is_none()) {
+                tmp.voi_indices = parse_voi_indices(voi);
+              }
+              tmp.mode = mode;
+              new (self) FeatureTargetSpec(std::move(tmp));
+            },
+            nb::arg("feature") = "", nb::arg("target_value") = nb::none(),
+            nb::arg("target_shape") = nb::none(), nb::arg("monitor_idx") = 0,
+            nb::arg("loss") = LossKind::Mse, nb::arg("weight") = 1.0,
+            nb::arg("options") = nb::none(),
+            nb::arg("voi_indices") = nb::none(), nb::arg("mode") = nb::none(),
+            nb::arg("voi") = nb::none())
+        .def_rw("feature", &FeatureTargetSpec::feature)
+        .def_prop_rw(
+            "target_value",
+            [vec_to_f64_shaped_checked](const FeatureTargetSpec &s) {
+              return vec_to_f64_shaped_checked(
+                  s.target_value, s.target_shape,
+                  "FeatureTargetSpec.target_value");
+            },
+            [assign_shaped_f64](FeatureTargetSpec &s, nb::handle v) {
+              assign_shaped_f64(s.target_value, s.target_shape, v,
+                                /*allow_none=*/false,
+                                "FeatureTargetSpec.target_value");
+            })
+        .def_prop_rw(
+            "target_shape",
+            [](const FeatureTargetSpec &s) { return s.target_shape; },
+            [](FeatureTargetSpec &s, nb::handle v) {
+              s.target_shape = to_size_vec(v);
+            })
+        .def_rw("monitor_idx", &FeatureTargetSpec::monitor_idx)
+        .def_prop_rw(
+            "loss", [](const FeatureTargetSpec &s) { return s.loss; },
+            [parse_loss_kind_obj](FeatureTargetSpec &s, nb::handle v) {
+              s.loss = parse_loss_kind_obj(v);
+            })
+        .def_rw("weight", &FeatureTargetSpec::weight)
+        .def_rw("options", &FeatureTargetSpec::options)
+        .def_prop_rw(
+            "voi_indices",
+            [](const FeatureTargetSpec &s) { return s.voi_indices; },
+            [parse_voi_indices](FeatureTargetSpec &s, nb::handle v) {
+              s.voi_indices = parse_voi_indices(v);
+            })
+        .def_prop_rw(
+            "voi",
+            [](const FeatureTargetSpec &s) -> nb::object {
+              if (s.voi_indices.empty()) return nb::none();
+              if (s.voi_indices.size() == 1u) return nb::cast(s.voi_indices[0]);
+              return nb::cast(s.voi_indices);
+            },
+            [parse_voi_indices](FeatureTargetSpec &s, nb::handle v) {
+              s.voi_indices = parse_voi_indices(v);
+            })
+        .def(
+            "set_voi",
+            [parse_voi_indices](FeatureTargetSpec &s, nb::handle v) {
+              s.voi_indices = parse_voi_indices(v);
+            },
+            nb::arg("voi") = nb::none());
+    def_opt_rw(cls_feat_spec, "mode", &FeatureTargetSpec::mode);
+
+    // Standalone Tier-2a & Direct Tier-2b Target Evaluators
+    fit.def(
+        "compute_feature_vjp_2d",
+        [parse_tc, vec_to_f64_shaped](nb::handle y_h,
+                                      const std::string &feature,
+                                      nb::object options_obj,
+                                      nb::object grad_h) {
+          size_t T = 0u, C = 0u;
+          std::vector<size_t> sh;
+          auto y = parse_tc(y_h, T, C, sh);
+          FeatureOptions opt = options_obj.is_none()
+                                   ? FeatureOptions{}
+                                   : nb::cast<FeatureOptions>(options_obj);
+          const bool has_grad = !grad_h.is_none();
+          std::vector<double> gf;
+          if (has_grad) {
+            if (!nb::ndarray_check(grad_h) &&
+                !is_non_string_sequence(grad_h)) {
+              gf = {py_to_f64_scalar(grad_h,
+                                     "compute_feature_vjp_2d grad_feat")};
+            } else {
+              std::vector<size_t> gf_sh;
+              gf = to_double_vec(grad_h, &gf_sh);
+            }
+          }
+          tvb::fit::feat::FeatureVjp2dResult res;
+          {
+            nb::gil_scoped_release nogil;
+            res = tvb::fit::feat::compute_feature_vjp_2d(
+                feature, y.data(), T, C,
+                (has_grad && !gf.empty()) ? gf.data() : nullptr, gf.size(),
+                opt);
+          }
+          if (has_grad && gf.size() != res.features.size()) {
+            throw std::invalid_argument(
+                "compute_feature_vjp_2d: grad_feat length mismatch for '" +
+                feature + "' (" + std::to_string(gf.size()) +
+                " vs expected " + std::to_string(res.features.size()) + ")");
+          }
+          nb::object g_out =
+              has_grad ? vec_to_f64_shaped(res.grad_input, sh) : nb::none();
+          return nb::make_tuple(
+              vec_to_f64_shaped(res.features, res.feat_shape), g_out);
+        },
+        nb::arg("y"), nb::arg("feature"),
+        nb::arg("options") = FeatureOptions{},
+        nb::arg("grad_feat") = nb::none());
+
+    fit.def(
+        "extract_feature_target",
+        [vec_to_f64_shaped](const FeatureTargetSpec &spec, nb::handle data_h,
+                            nb::handle times_h) {
+          ContigFpView dv =
+              extract_contig_fp_view(data_h, "extract_feature_target data");
+          ContigF64View tv =
+              extract_contig_f64_view(times_h, "extract_feature_target times");
+          if (!times_h.is_none() && tv.shape.size() != 1u) {
+            throw std::invalid_argument(
+                "extract_feature_target: times must be 1D float64 array or "
+                "None");
+          }
+          static constexpr double kEmptyTimesDummy = 0.0;
+          const double *t_ptr =
+              times_h.is_none()
+                  ? nullptr
+                  : ((tv.total_elems > 0u) ? tv.ptr : &kEmptyTimesDummy);
+          const size_t n_times = times_h.is_none() ? 0u : tv.total_elems;
+          tvb::fit::feat::FeatureExtractResult res;
+          {
+            nb::gil_scoped_release nogil;
+            if (dv.is_f32) {
+              res = tvb::fit::feat::extract_feature_target(
+                  spec, t_ptr, n_times, dv.f32, dv.shape);
+            } else {
+              res = tvb::fit::feat::extract_feature_target(
+                  spec, t_ptr, n_times, dv.f64, dv.shape);
+            }
+          }
+          return vec_to_f64_shaped(res.features, res.shape);
+        },
+        nb::arg("spec"), nb::arg("data"), nb::arg("times") = nb::none());
+
+    auto eval_with_cotan = [](const ContigFpView &dv, bool compute_grad,
+                              auto &&fn) -> nb::tuple {
+      if (!compute_grad) {
+        double loss = 0.0;
+        {
+          nb::gil_scoped_release nogil;
+          loss = fn(nullptr);
+        }
+        return nb::make_tuple(loss, nb::none());
+      }
+      auto cot_arr = make_owned_array<float>(dv.shape);
+      float *cot_ptr = (dv.total_elems > 0u) ? cot_arr.data() : nullptr;
+      double loss = 0.0;
+      {
+        nb::gil_scoped_release nogil;
+        loss = fn(cot_ptr);
+      }
+      return nb::make_tuple(loss, nb::cast(cot_arr, nb::rv_policy::move));
+    };
+
+    fit.def(
+        "eval_feature_target",
+        [eval_with_cotan](const FeatureTargetSpec &spec, nb::handle times_h,
+                          nb::handle data_h, bool compute_grad) {
+          ContigFpView dv =
+              extract_contig_fp_view(data_h, "eval_feature_target data");
+          ContigF64View tv =
+              extract_contig_f64_view(times_h, "eval_feature_target times");
+          if (!times_h.is_none() && tv.shape.size() != 1u) {
+            throw std::invalid_argument(
+                "eval_feature_target: times must be 1D float64 array or None");
+          }
+          static constexpr double kEmptyTimesDummy = 0.0;
+          const double *t_ptr =
+              times_h.is_none()
+                  ? nullptr
+                  : ((tv.total_elems > 0u) ? tv.ptr : &kEmptyTimesDummy);
+          const size_t n_times = times_h.is_none() ? 0u : tv.total_elems;
+          auto run_eval = [&](float *cot_ptr) -> double {
+            if (dv.is_f32) {
+              return tvb::fit::feat::eval_feature_target(
+                  spec, t_ptr, n_times, dv.f32, dv.shape, cot_ptr);
+            }
+            return tvb::fit::feat::eval_feature_target(
+                spec, t_ptr, n_times, dv.f64, dv.shape, cot_ptr);
+          };
+          return eval_with_cotan(dv, compute_grad, run_eval);
+        },
+        nb::arg("spec"), nb::arg("times").none(), nb::arg("data"),
+        nb::arg("compute_grad") = true);
+
+    fit.def(
+        "eval_trajectory_target",
+        [eval_with_cotan](const TrajectoryTargetSpec &spec, nb::handle data_h,
+                          bool compute_grad) {
+          ContigFpView dv =
+              extract_contig_fp_view(data_h, "eval_trajectory_target data");
+          auto run_eval = [&](float *cot_ptr) -> double {
+            if (dv.is_f32) {
+              return tvb::fit::feat::eval_trajectory_target(spec, dv.f32,
+                                                            dv.shape, cot_ptr);
+            }
+            return tvb::fit::feat::eval_trajectory_target(spec, dv.f64,
+                                                          dv.shape, cot_ptr);
+          };
+          return eval_with_cotan(dv, compute_grad, run_eval);
+        },
+        nb::arg("spec"), nb::arg("data"), nb::arg("compute_grad") = true);
+
+    // Fused Multi-Seed Adjoint & Sweep Target Scoring
+    nb::class_<FusedAdjointSeedTask>(fit, "FusedAdjointSeedTask")
+        .def(nb::init<>())
+        .def(
+            "__init__",
+            [](FusedAdjointSeedTask *self,
+               std::shared_ptr<const CompiledNetwork> net,
+               std::shared_ptr<const MonitorPlan> plan, AdjointConfig config,
+               nb::object final_state_cotangents) {
+              FusedAdjointSeedTask tmp;
+              tmp.net = std::move(net);
+              tmp.plan = std::move(plan);
+              tmp.config = std::move(config);
+              tmp.final_state_cotangents = to_float_vec_list(
+                  final_state_cotangents, "final-state cotangent arrays");
+              new (self) FusedAdjointSeedTask(std::move(tmp));
+            },
+            nb::arg("net") = nb::none(), nb::arg("plan") = nb::none(),
+            nb::arg("config") = AdjointConfig{},
+            nb::arg("final_state_cotangents") = nb::none())
+        .def_prop_rw(
+            "net", [](const FusedAdjointSeedTask &t) { return t.net; },
+            [](FusedAdjointSeedTask &t, nb::handle v) {
+              t.net = v.is_none()
+                          ? std::shared_ptr<const CompiledNetwork>{}
+                          : nb::cast<std::shared_ptr<const CompiledNetwork>>(v);
+            })
+        .def_prop_rw(
+            "plan", [](const FusedAdjointSeedTask &t) { return t.plan; },
+            [](FusedAdjointSeedTask &t, nb::handle v) {
+              t.plan = v.is_none()
+                           ? std::shared_ptr<const MonitorPlan>{}
+                           : nb::cast<std::shared_ptr<const MonitorPlan>>(v);
+            })
+        .def_rw("config", &FusedAdjointSeedTask::config)
+        .def_prop_rw(
+            "final_state_cotangents",
+            [](const FusedAdjointSeedTask &t) {
+              return t.final_state_cotangents;
+            },
+            [](FusedAdjointSeedTask &t, nb::handle v) {
+              t.final_state_cotangents =
+                  to_float_vec_list(v, "final-state cotangent arrays");
+            });
+
+    nb::class_<FusedAdjointEvalResult>(fit, "FusedAdjointEvalResult")
+        .def_ro("data_loss", &FusedAdjointEvalResult::data_loss)
+        .def_prop_ro("target_losses",
+                     [vec_to_f64_shaped](const FusedAdjointEvalResult &r) {
+                       return vec_to_f64_shaped(r.target_losses,
+                                                {r.target_losses.size()});
+                     })
+        .def_prop_ro("per_seed_losses",
+                     [vec_to_f64_shaped](const FusedAdjointEvalResult &r) {
+                       return vec_to_f64_shaped(r.per_seed_losses,
+                                                {r.per_seed_losses.size()});
+                     })
+        .def_ro("seed_results", &FusedAdjointEvalResult::seed_results);
+
+    auto extract_fit_targets =
+        [](nb::handle targets_h) -> std::vector<FitTargetVariant> {
+      std::vector<FitTargetVariant> out;
+      if (targets_h.is_none()) return out;
+      if (!is_non_string_sequence(targets_h)) {
+        throw std::invalid_argument(
+            "targets must be a sequence of TrajectoryTargetSpec or "
+            "FeatureTargetSpec");
+      }
+      nb::sequence seq = nb::borrow<nb::sequence>(targets_h);
+      out.reserve(nb::len(seq));
+      for (nb::handle item : seq) {
+        if (nb::isinstance<TrajectoryTargetSpec>(item)) {
+          out.emplace_back(nb::cast<TrajectoryTargetSpec>(item));
+        } else if (nb::isinstance<FeatureTargetSpec>(item)) {
+          out.emplace_back(nb::cast<FeatureTargetSpec>(item));
+        } else {
+          throw std::invalid_argument(
+              "targets elements must be TrajectoryTargetSpec or "
+              "FeatureTargetSpec");
+        }
+      }
+      return out;
+    };
+
+    fit.def(
+        "run_fused_adjoint_targets",
+        [extract_fit_targets](std::shared_ptr<const CompiledNetwork> net,
+                              std::shared_ptr<const MonitorPlan> plan,
+                              nb::handle tasks_h, nb::handle targets_h,
+                              bool compute_grad,
+                              AdjointBatchConfig batch_cfg) {
+          auto tasks = to_obj_vec<FusedAdjointSeedTask>(tasks_h);
+          auto targets = extract_fit_targets(targets_h);
+          FusedAdjointEvalResult res;
+#ifdef __EMSCRIPTEN__
+          {
+            nb::gil_scoped_release nogil;
+            res = tvb::fit::optim::run_fused_adjoint_targets(
+                std::move(net), std::move(plan), tasks, targets, compute_grad,
+                batch_cfg);
+          }
+#else
+          std::atomic<bool> done{false};
+          std::atomic<bool> cancel{false};
+          std::exception_ptr worker_exc = nullptr;
+          std::thread coord([&]() {
+            try {
+              res = tvb::fit::optim::run_fused_adjoint_targets(
+                  net, plan, tasks, targets, compute_grad, batch_cfg, &cancel);
+            } catch (...) {
+              worker_exc = std::current_exception();
+            }
+            done.store(true, std::memory_order_release);
+          });
+          bool aborted_py = false;
+          while (!done.load(std::memory_order_acquire)) {
+            {
+              nb::gil_scoped_release nogil;
+              std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (PyErr_CheckSignals() != 0) {
+              cancel.store(true, std::memory_order_release);
+              aborted_py = true;
+              break;
+            }
+          }
+          {
+            nb::gil_scoped_release nogil;
+            coord.join();
+          }
+          if (aborted_py) throw nb::python_error();
+          if (worker_exc) std::rethrow_exception(worker_exc);
+#endif
+          return res;
+        },
+        nb::arg("net").none(), nb::arg("plan").none(), nb::arg("tasks"),
+        nb::arg("targets"), nb::arg("compute_grad") = true,
+        nb::arg("batch_cfg") = AdjointBatchConfig{});
+
+    nb::class_<SweepTargetScoreResult>(fit, "SweepTargetScoreResult")
+        .def_ro("n_sweep", &SweepTargetScoreResult::n_sweep)
+        .def_ro("n_targets", &SweepTargetScoreResult::n_targets)
+        .def_prop_ro(
+            "data_losses",
+            [vec_to_f64_shaped_checked](const SweepTargetScoreResult &r) {
+              const size_t ns = static_cast<size_t>(std::max(0, r.n_sweep));
+              return vec_to_f64_shaped_checked(
+                  r.data_losses, {ns}, "SweepTargetScoreResult.data_losses");
+            })
+        .def_prop_ro(
+            "target_losses",
+            [vec_to_f64_shaped_checked](const SweepTargetScoreResult &r) {
+              const size_t ns = static_cast<size_t>(std::max(0, r.n_sweep));
+              const size_t nt = static_cast<size_t>(std::max(0, r.n_targets));
+              return vec_to_f64_shaped_checked(
+                  r.target_losses, {ns, nt},
+                  "SweepTargetScoreResult.target_losses");
+            })
+        .def_prop_ro("ranking",
+                     [](const SweepTargetScoreResult &r) {
+                       auto arr =
+                           make_owned_array<int64_t>({r.ranking.size()});
+                       int64_t *dst = arr.data();
+                       for (size_t i = 0u; i < r.ranking.size(); ++i) {
+                         dst[i] = checked_int_cast<int64_t>(r.ranking[i]);
+                       }
+                       return nb::cast(arr, nb::rv_policy::move);
+                     })
+        .def_ro("best_index", &SweepTargetScoreResult::best_index)
+        .def_ro("best_loss", &SweepTargetScoreResult::best_loss);
+
+    fit.def(
+        "score_targets_on_sweep",
+        [extract_fit_targets](const SweepResult &sweep_result,
+                              nb::handle targets_h,
+                              std::shared_ptr<const MonitorPlan> plan,
+                              int burn_in_steps, int n_steps,
+                              int max_workers) {
+          auto targets = extract_fit_targets(targets_h);
+          SweepTargetScoreResult res;
+          {
+            nb::gil_scoped_release nogil;
+            res = tvb::fit::optim::score_targets_on_sweep(
+                sweep_result, targets, plan.get(), burn_in_steps, n_steps,
+                max_workers);
+          }
+          return res;
+        },
+        nb::arg("sweep_result"), nb::arg("targets"),
+        nb::arg("plan") = nb::none(), nb::arg("burn_in_steps") = 0,
+        nb::arg("n_steps") = 0, nb::arg("max_workers") = 0);
   }
+
+  // -------------------------------------------------------------------------
+  // Tier 2c: Batched FeaturePipeline extraction (_cpp.ir)
+  // -------------------------------------------------------------------------
+  m.def(
+      "extract_pipeline_batch",
+      [](nb::handle entries_h, int64_t n_sims, bool has_nan_fill,
+         float nan_fill_value, int n_threads) -> nb::dict {
+        if (n_sims < 0) {
+          throw std::invalid_argument(
+              "extract_pipeline_batch: n_sims must be >= 0");
+        }
+        const size_t n_sims_u = checked_int_cast<size_t>(n_sims);
+        if (n_threads < 0) {
+          throw std::invalid_argument(
+              "extract_pipeline_batch: n_threads must be >= 0");
+        }
+        if (entries_h.is_none() || !is_non_string_sequence(entries_h)) {
+          throw std::invalid_argument(
+              "extract_pipeline_batch: entries must be a sequence of dicts");
+        }
+
+        nb::sequence seq = nb::borrow<nb::sequence>(entries_h);
+        const size_t n_entries = nb::len(seq);
+        std::vector<ContigFpView> data_views;
+        data_views.reserve(n_entries);
+        std::vector<ContigF64View> time_views;
+        time_views.reserve(n_entries);
+        std::vector<tvb::PipelineBatchEntry> entries;
+        entries.reserve(n_entries);
+
+        for (nb::handle item : seq) {
+          if (!nb::isinstance<nb::dict>(item)) {
+            throw std::invalid_argument(
+                "extract_pipeline_batch: each entry must be a dict");
+          }
+          nb::dict d = nb::borrow<nb::dict>(item);
+          auto get_key = [&d](const char *k) -> nb::object {
+            return d.get(nb::str(k), nb::none());
+          };
+
+          nb::object data_obj = get_key("data");
+          if (data_obj.is_none()) {
+            throw std::invalid_argument(
+                "extract_pipeline_batch: entry missing non-None 'data'");
+          }
+          ContigFpView dv = extract_contig_fp_view(
+              data_obj, "extract_pipeline_batch entry['data']");
+          if (dv.shape.size() != 5u) {
+            throw std::invalid_argument(
+                "extract_pipeline_batch: entry['data'] must be 5D (n_sims, "
+                "n_time, n_voi, n_space, n_modes)");
+          }
+          if (dv.shape[0] != n_sims_u) {
+            throw std::invalid_argument(
+                "extract_pipeline_batch: entry n_sims mismatch");
+          }
+          for (size_t ax = 1u; ax < 5u; ++ax) {
+            if (dv.shape[ax] >
+                static_cast<size_t>(std::numeric_limits<int>::max())) {
+              throw std::overflow_error(
+                  "extract_pipeline_batch: entry dimension exceeds INT_MAX");
+            }
+          }
+
+          tvb::PipelineBatchEntry e;
+          e.n_sims = n_sims;
+          e.n_time = static_cast<int>(dv.shape[1]);
+          e.n_voi = static_cast<int>(dv.shape[2]);
+          e.n_space = static_cast<int>(dv.shape[3]);
+          e.n_modes = static_cast<int>(dv.shape[4]);
+          if (dv.total_elems > 0u) {
+            if (dv.is_f32) {
+              e.data_f32 = dv.f32;
+            } else {
+              e.data_f64 = dv.f64;
+            }
+            data_views.push_back(std::move(dv));
+          }
+
+          nb::object voi_obj = get_key("voi_indices");
+          if (!voi_obj.is_none()) {
+            e.voi_indices = to_i32_vec(voi_obj);
+          }
+
+          nb::object cof_obj = get_key("check_only_finiteness");
+          if (!cof_obj.is_none()) {
+            e.check_only_finiteness =
+                py_to_bool_safe(cof_obj, "check_only_finiteness");
+          }
+
+          nb::object fn_obj = get_key("feature_names");
+          if (!fn_obj.is_none()) {
+            e.feature_names = to_str_vec(fn_obj);
+          }
+
+          nb::object fp_obj = get_key("feature_params");
+          if (!fp_obj.is_none()) {
+            e.params = nb::cast<tvb::FeatureParams>(fp_obj);
+          }
+
+          nb::object ts_obj = get_key("times_shared");
+          if (!ts_obj.is_none()) {
+            e.times_shared = py_to_bool_safe(ts_obj, "times_shared");
+          }
+
+          nb::object tm_obj = get_key("times_ms");
+          if (!tm_obj.is_none()) {
+            ContigF64View tv = extract_contig_f64_view(
+                tm_obj, "extract_pipeline_batch entry['times_ms']");
+            if (e.times_shared) {
+              if (tv.shape.size() != 1u ||
+                  tv.shape[0] != static_cast<size_t>(e.n_time)) {
+                throw std::invalid_argument(
+                    "extract_pipeline_batch: times_ms must be 1D (n_time,) "
+                    "when times_shared=True");
+              }
+            } else {
+              if (tv.shape.size() != 2u || tv.shape[0] != n_sims_u ||
+                  tv.shape[1] != static_cast<size_t>(e.n_time)) {
+                throw std::invalid_argument(
+                    "extract_pipeline_batch: times_ms must be 2D (n_sims, "
+                    "n_time) when times_shared=False");
+              }
+            }
+            if (tv.total_elems > 0u) {
+              e.times_ms = tv.ptr;
+              time_views.push_back(std::move(tv));
+            }
+          }
+
+          entries.push_back(std::move(e));
+        }
+
+        tvb::PipelineBatchResult res;
+        {
+          nb::gil_scoped_release nogil;
+          res = tvb::extract_pipeline_batch(entries, n_sims, has_nan_fill,
+                                            nan_fill_value, n_threads);
+        }
+
+        const size_t out_n_sims_u = checked_int_cast<size_t>(res.n_sims);
+        const size_t fdim_u = checked_int_cast<size_t>(res.feature_dim);
+        auto feat_arr = make_owned_array<float>({out_n_sims_u, fdim_u});
+        if (!res.features.empty()) {
+          std::memcpy(feat_arr.data(), res.features.data(),
+                      res.features.size() * sizeof(float));
+        }
+
+        auto fin_arr = make_owned_array<bool>({out_n_sims_u});
+        bool *fin_dst = fin_arr.data();
+        for (size_t i = 0u; i < res.sim_finite.size(); ++i) {
+          fin_dst[i] = (res.sim_finite[i] != 0u);
+        }
+
+        nb::dict out;
+        out["features"] = nb::cast(feat_arr, nb::rv_policy::move);
+        out["sim_finite"] = nb::cast(fin_arr, nb::rv_policy::move);
+        out["entry_offsets"] = nb::cast(res.entry_offsets);
+        out["entry_dims"] = nb::cast(res.entry_dims);
+        out["entry_feature_widths"] = nb::cast(res.entry_feature_widths);
+        out["feature_names"] = nb::cast(res.feature_names);
+        out["stft_token_shape"] =
+            res.has_stft_token_shape
+                ? nb::object(nb::make_tuple(res.stft_token_shape.first,
+                                            res.stft_token_shape.second))
+                : nb::none();
+        return out;
+      },
+      nb::arg("entries"), nb::arg("n_sims"), nb::arg("has_nan_fill") = false,
+      nb::arg("nan_fill_value") = 0.0f, nb::arg("n_threads") = 0);
 }
 
 }  // namespace tvb::ir
@@ -4715,32 +6724,185 @@ nb::dict compute_features_impl(
     res = compute_batch_features<T>(ptr, n_series, n_time, names, p);
   }
 
+  auto copy_checked = [](double *dst, size_t expected_elems,
+                         const std::vector<double> &src,
+                         const std::string &feat_name,
+                         const char *field_name) {
+    if (src.size() != expected_elems) {
+      throw std::runtime_error(
+          "compute_features: output buffer size mismatch for '" + feat_name +
+          "' (" + field_name + ": got " + std::to_string(src.size()) +
+          ", expected " + std::to_string(expected_elems) + ")");
+    }
+    if (expected_elems > 0u) {
+      std::memcpy(dst, src.data(), expected_elems * sizeof(double));
+    }
+  };
+
   nb::dict out;
   for (const auto &bo : res) {
+    const int n_sp_out = (bo.n_space_out >= 0) ? bo.n_space_out : n_series;
+    if (n_sp_out < 0 || bo.n_freq < 0 || bo.n_components < 0 ||
+        bo.n_tokens < 0 || bo.d_tok < 0) {
+      throw std::runtime_error(
+          "compute_features: negative output dimension for '" + bo.name + "'");
+    }
     if (bo.name == "psd_raw") {
-      auto freqs_arr = make_owned_array<double>({(size_t)bo.n_freq});
-      if (!bo.freqs.empty())
-        std::memcpy(freqs_arr.data(), bo.freqs.data(),
-                    bo.freqs.size() * sizeof(double));
-      auto psd_arr =
-          make_owned_array<double>({(size_t)n_series, (size_t)bo.n_freq});
-      if (!bo.data.empty())
-        std::memcpy(psd_arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
+      auto freqs_arr =
+          make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
+      auto psd_arr = make_owned_array<double>(
+          {static_cast<size_t>(n_sp_out), static_cast<size_t>(bo.n_freq)});
+      copy_checked(psd_arr.data(), static_cast<size_t>(psd_arr.size()),
+                   bo.data, bo.name, "data");
       out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, psd_arr);
-    } else if (bo.name == "moments" || bo.name == "spectrum_stats" ||
+    } else if (bo.is_stft_tokens) {
+      auto freqs_arr =
+          make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
+      auto tok_arr = make_owned_array<double>(
+          {static_cast<size_t>(bo.n_tokens), static_cast<size_t>(bo.d_tok)});
+      copy_checked(tok_arr.data(), static_cast<size_t>(tok_arr.size()),
+                   bo.data, bo.name, "data");
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, tok_arr);
+    } else if (bo.is_multi_component || bo.n_components > 1 ||
+               bo.name == "moments" || bo.name == "spectrum_stats" ||
                bo.name == "spectrum_moments") {
       auto arr = make_owned_array<double>(
-          {(size_t)bo.n_components, (size_t)n_series});
-      if (!bo.data.empty())
-        std::memcpy(arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
+          {static_cast<size_t>(bo.n_components),
+           static_cast<size_t>(n_sp_out)});
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
       out[nb::str(bo.name.c_str())] = arr;
     } else {
-      auto arr = make_owned_array<double>({(size_t)n_series});
-      if (!bo.data.empty())
-        std::memcpy(arr.data(), bo.data.data(),
-                    bo.data.size() * sizeof(double));
+      auto arr = make_owned_array<double>({static_cast<size_t>(n_sp_out)});
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
+      out[nb::str(bo.name.c_str())] = arr;
+    }
+  }
+  return out;
+}
+
+template <typename T>
+nb::dict compute_features_v2_impl(
+    nb::ndarray<nb::numpy, const T, nb::ndim<4>, nb::c_contig> ts,
+    const std::vector<std::string> &names, const FeatureParams &params,
+    nb::object times_ms_obj) {
+  const size_t n_outer_sz = ts.shape(0);
+  const size_t n_space_sz = ts.shape(1);
+  const size_t n_modes_sz = ts.shape(2);
+  const size_t n_time_sz = ts.shape(3);
+  if (n_outer_sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n_space_sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n_modes_sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n_time_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error(
+        "compute_features_v2: input dimension exceeds INT_MAX");
+  }
+  const int n_outer = static_cast<int>(n_outer_sz);
+  const int n_space = static_cast<int>(n_space_sz);
+  const int n_modes = static_cast<int>(n_modes_sz);
+  const int n_time = static_cast<int>(n_time_sz);
+
+  std::vector<double> times_vec;
+  if (!times_ms_obj.is_none()) {
+    nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> t_arr;
+    if (nb::try_cast(times_ms_obj, t_arr)) {
+      times_vec.assign(t_arr.data(), t_arr.data() + t_arr.size());
+    } else {
+      auto np = nb::module_::import_("numpy");
+      nb::object c_arr =
+          np.attr("ascontiguousarray")(times_ms_obj, nb::arg("dtype") = "float64");
+      nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> ca =
+          nb::cast<
+              nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig>>(
+              c_arr);
+      times_vec.assign(ca.data(), ca.data() + ca.size());
+    }
+    if (times_vec.size() != n_time_sz) {
+      throw std::invalid_argument(
+          "compute_features_v2: times_ms length must match time axis");
+    }
+  }
+
+  const T *ptr = ts.data();
+  const double *tptr = times_vec.empty() ? nullptr : times_vec.data();
+  std::vector<BatchFeatureOutput> res;
+  {
+    nb::gil_scoped_release nogil;
+    res = compute_batch_features_nd<T>(ptr, n_outer, n_space, n_modes, n_time,
+                                       names, params, tptr);
+  }
+
+  auto copy_checked = [](double *dst, size_t expected_elems,
+                         const std::vector<double> &src,
+                         const std::string &feat_name,
+                         const char *field_name) {
+    if (src.size() != expected_elems) {
+      throw std::runtime_error(
+          "compute_features_v2: output buffer size mismatch for '" + feat_name +
+          "' (" + field_name + ": got " + std::to_string(src.size()) +
+          ", expected " + std::to_string(expected_elems) + ")");
+    }
+    if (expected_elems > 0u) {
+      std::memcpy(dst, src.data(), expected_elems * sizeof(double));
+    }
+  };
+
+  nb::dict out;
+  for (const auto &bo : res) {
+    const int n_sp_out = (bo.n_space_out >= 0) ? bo.n_space_out : n_space;
+    if (n_sp_out < 0 || bo.n_freq < 0 || bo.n_components < 0 ||
+        bo.n_tokens < 0 || bo.d_tok < 0 || bo.n_windows < 0) {
+      throw std::runtime_error(
+          "compute_features_v2: negative output dimension for '" + bo.name +
+          "'");
+    }
+    std::vector<size_t> shape;
+    if (bo.has_windows) shape.push_back(static_cast<size_t>(bo.n_windows));
+
+    if (bo.name == "psd_raw") {
+      auto freqs_arr = make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
+      shape.push_back(n_outer_sz);
+      shape.push_back(static_cast<size_t>(n_sp_out));
+      shape.push_back(n_modes_sz);
+      shape.push_back(static_cast<size_t>(bo.n_freq));
+      auto psd_arr = make_owned_array<double>(shape);
+      copy_checked(psd_arr.data(), static_cast<size_t>(psd_arr.size()),
+                   bo.data, bo.name, "data");
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, psd_arr);
+    } else if (bo.is_stft_tokens) {
+      auto freqs_arr = make_owned_array<double>({static_cast<size_t>(bo.n_freq)});
+      copy_checked(freqs_arr.data(), static_cast<size_t>(freqs_arr.size()),
+                   bo.freqs, bo.name, "freqs");
+      shape.push_back(static_cast<size_t>(bo.n_tokens));
+      shape.push_back(static_cast<size_t>(bo.d_tok));
+      auto tok_arr = make_owned_array<double>(shape);
+      copy_checked(tok_arr.data(), static_cast<size_t>(tok_arr.size()),
+                   bo.data, bo.name, "data");
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, tok_arr);
+    } else if (bo.is_multi_component || bo.n_components > 1 ||
+               bo.name == "moments" || bo.name == "spectrum_moments") {
+      shape.push_back(static_cast<size_t>(bo.n_components));
+      shape.push_back(n_outer_sz);
+      shape.push_back(static_cast<size_t>(n_sp_out));
+      shape.push_back(n_modes_sz);
+      auto arr = make_owned_array<double>(shape);
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
+      out[nb::str(bo.name.c_str())] = arr;
+    } else {
+      shape.push_back(n_outer_sz);
+      shape.push_back(static_cast<size_t>(n_sp_out));
+      shape.push_back(n_modes_sz);
+      auto arr = make_owned_array<double>(shape);
+      copy_checked(arr.data(), static_cast<size_t>(arr.size()), bo.data,
+                   bo.name, "data");
       out[nb::str(bo.name.c_str())] = arr;
     }
   }
@@ -4806,7 +6968,7 @@ struct py_online_feature_accum {
       for (const auto &name : names) {
         const int n_comp = OnlineFeatureAccum<W>::feature_components(name, order);
         std::vector<size_t> shape;
-        if (name == "moments") {
+        if (name == "moments" || name == "temporal_moments") {
           shape = {(size_t)n_comp, (size_t)a.n_voi, (size_t)a.n_node, (size_t)W};
         } else {
           shape = {(size_t)a.n_voi, (size_t)a.n_node, (size_t)W};
@@ -4852,6 +7014,10 @@ nb::dict generic_model_table() {
 
 }  // namespace tvb
 
+namespace tvb::cde {
+void bind_cde_and_infer_modules(nanobind::module_ &m);
+}  // namespace tvb::cde
+
 NB_MODULE(_cpp, m) {
   m.doc() = "TVB C++ simulator core (typed IR + runtime SIMD kernels)";
   m.def("active_isa", &tvb::active_isa_name);
@@ -4894,4 +7060,15 @@ NB_MODULE(_cpp, m) {
            nb::arg("names"), nb::arg("order") = 4);
 
   tvb::ir::bind_ir_module(m);
+
+  // Registered after `bind_ir_module` so `tvb::FeatureParams` is already in
+  // nanobind's type registry when the default argument is converted.
+  m.def("compute_features_v2", &tvb::compute_features_v2_impl<float>,
+        nb::arg("ts"), nb::arg("names"),
+        nb::arg("params") = tvb::FeatureParams{}, nb::arg("times_ms") = nb::none());
+  m.def("compute_features_v2", &tvb::compute_features_v2_impl<double>,
+        nb::arg("ts"), nb::arg("names"),
+        nb::arg("params") = tvb::FeatureParams{}, nb::arg("times_ms") = nb::none());
+
+  tvb::cde::bind_cde_and_infer_modules(m);
 }

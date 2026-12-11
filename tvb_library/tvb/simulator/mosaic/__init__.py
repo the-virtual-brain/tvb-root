@@ -191,6 +191,7 @@ from .coupling import (
     HyperbolicTangent,
     SigmoidalJansenRit,
     PreSigmoidal,
+    from_classic_coupling,
 )
 
 __all__ = [
@@ -219,4 +220,5 @@ __all__ = [
     "HyperbolicTangent",
     "SigmoidalJansenRit",
     "PreSigmoidal",
+    "from_classic_coupling",
 ]

@@ -53,8 +53,9 @@ description = "A package for performing whole brain simulations"
 readme = "README.rst"
 license = { file = "LICENSE" }
 # Pure-Python parts of tvb-library keep this Python floor; the compiled
-# C++ backend needs >= 3.12 (cp312 stable-ABI wheels) - see the
-# support matrix in tvb/simulator/backend/cpp/README.md.
+# C++ backend needs >= 3.11 (cp311 non-SABI wheels on 3.11 and cp312-abi3
+# stable-ABI wheels on >= 3.12) - see the support matrix in
+# tvb/simulator/backend/cpp/README.md.
 requires-python = ">=3.8"
 authors = [
     { name = "Marmaduke Woodman" },
@@ -86,9 +87,9 @@ classifiers = [
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
+    # The compiled C++ backend ships version-specific cp311-cp311 wheels for
+    # Python 3.11 and cp312-abi3 stable-ABI wheels for Python >= 3.12 (3.12/3.13+).
     "Programming Language :: Python :: 3.11",
-    # The compiled C++ backend ships cp312-abi3 stable-ABI wheels, so
-    # 3.12 (and 3.13+, via the stable ABI) are the versions its wheels serve.
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 ]
@@ -219,15 +220,19 @@ exclude = [
     "tvb/simulator/backend/cpp/AUTODIFF_FIT_SPEC.md",
     "tvb/tests/library/simulator/mosaic/classic_cpp_trajectories_notes.md",
 ]
-# The compiled C++ extension targets the CPython 3.12 stable ABI
-# (nanobind stable ABI): one cp312-abi3 wheel serves CPython >= 3.12
-# (3.12/3.13/3.14+; it cannot load on <3.12). Decision not to widen to
-# cp310/cp311 is recorded in the C++ backend README ("Support matrix & wheel
-# policy") and the CI workflow comments (handoff item 7).
+# Keep py-api = "cp312" (do NOT lower to "cp311"): nanobind linked-mode
+# (NB_STATIC) STABLE_ABI strictly requires Python >= 3.12
+# (Py_LIMITED_API=0x030C0000). Keeping py-api = "cp312" works cleanly for both:
+#   - On CPython 3.11: scikit-build-core ignores py-api = "cp312", sets
+#     SKBUILD_SABI_VERSION="", and emits a version-specific cp311-cp311 wheel
+#     while nanobind compiles without STABLE_ABI.
+#   - On CPython >= 3.12: scikit-build-core emits a cp312-abi3 stable-ABI wheel
+#     serving 3.12/3.13/3.14+ with -DPy_LIMITED_API=0x030C0000.
 py-api = "cp312"
 
 # In-place editable install: the extension is compiled straight into the
-# source tree (`tvb/simulator/backend/cpp/_cpp.abi3.so`).
+# source tree (`tvb/simulator/backend/cpp/_cpp.abi3.so` on Python >= 3.12, or
+# `_cpp.cpython-311-*.so` on Python 3.11).
 # `rebuild = false` by default so isolated `pip install -e .` does not fail on
 # subsequent imports after pip removes the ephemeral build env; opt in with
 # `-Ceditable.rebuild=true` when iterating on C++ with `--no-build-isolation`.

@@ -57,6 +57,8 @@ from tvb.simulator.monitors import (
 )
 
 from .recorder import Recorder
+from .stimulus import Stim
+from .base_projection import _deepcopy_mosaic_hastraits
 from .intra_projection import IntraProjection
 from .local_projection import (
     LocalConnectivityProjection,
@@ -93,7 +95,7 @@ class Subnetwork(t.HasTraits):
     scheme: Integrator = t.Attr(Integrator)
     monitors: List[Recorder] = t.List(of=Recorder)
     projections: List[IntraProjection] = t.List(of=IntraProjection)
-    stimuli: list = t.List()
+    stimuli: List[Stim] = t.List(of=Stim)
     nnodes: int = t.Int()
     node_indices = t.NArray(
         dtype=int,
@@ -136,6 +138,9 @@ class Subnetwork(t.HasTraits):
         trailing ``nnodes - n_vertices`` nodes represent unmapped subcortical
         ROIs padded with zero rows/columns in the local connectivity matrix.""",
     )
+
+    def __deepcopy__(self, memodict=None):
+        return _deepcopy_mosaic_hastraits(self, memodict)
 
     def _is_roi_intra_projection(self, proj: IntraProjection) -> bool:
         """Return True if an IntraProjection operates in macro-scale ROI space."""

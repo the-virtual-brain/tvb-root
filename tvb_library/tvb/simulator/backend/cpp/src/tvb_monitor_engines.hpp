@@ -889,6 +889,7 @@ struct ProjectionMon {
 
   bool has_obsnoise = false;
   RngKind obs_rng_kind = RngKind::None;
+  double obsnoise_scale = 1.0;
   tvb::NumPyMT19937 mt_rng{42u};
   uint64_t philox_key = 42u;
   uint64_t philox_step = 0u;
@@ -1106,7 +1107,7 @@ struct ProjectionMon {
           if (is_mul) {
             g *= eval_equation(cm.obsnoise.mul_equation, sample_buf[idx_vs]);
           }
-          sample_buf[idx_vs] += g * raw_nz;
+          sample_buf[idx_vs] += (obsnoise_scale * g) * raw_nz;
         }
       }
     }
@@ -1209,7 +1210,8 @@ inline BwMon make_bw_mon(const CompiledMonitor &cm) {
   return eng;
 }
 
-inline ProjectionMon make_projection_mon(const CompiledMonitor &cm) {
+inline ProjectionMon make_projection_mon(const CompiledMonitor &cm,
+                                         bool force_obsnoise_rng = false) {
   ProjectionMon eng;
   eng.istep_ = (cm.istep > 0) ? cm.istep : 1;
   eng.sample_mode_ = cm.sample_mode;
@@ -1219,10 +1221,13 @@ inline ProjectionMon make_projection_mon(const CompiledMonitor &cm) {
   eng.sample_buf.resize(out_elems);
   eng.emit_buf.resize(out_elems);
 
-  if (cm.obsnoise.kind != NoiseKind::None &&
-      cm.obsnoise.rng_kind != RngKind::None) {
+  const RngKind eff_rng =
+      (cm.obsnoise.rng_kind == RngKind::None && force_obsnoise_rng)
+          ? RngKind::Philox4x32
+          : cm.obsnoise.rng_kind;
+  if (cm.obsnoise.kind != NoiseKind::None && eff_rng != RngKind::None) {
     eng.has_obsnoise = true;
-    eng.obs_rng_kind = cm.obsnoise.rng_kind;
+    eng.obs_rng_kind = eff_rng;
     eng.noise_z_buf.resize(out_elems);
 
     if (eng.obs_rng_kind == RngKind::NumPyMT19937) {
@@ -1274,7 +1279,8 @@ inline ProjectionMon make_projection_mon(const CompiledMonitor &cm) {
   return eng;
 }
 
-inline MonitorEngine make_monitor_engine(const CompiledMonitor &cm) {
+inline MonitorEngine make_monitor_engine(const CompiledMonitor &cm,
+                                         bool force_obsnoise_rng = false) {
   switch (cm.kind) {
     case MonitorKind::Raw:
     case MonitorKind::SubSample:
@@ -1301,14 +1307,15 @@ inline MonitorEngine make_monitor_engine(const CompiledMonitor &cm) {
     case MonitorKind::EEG:
     case MonitorKind::MEG:
     case MonitorKind::iEEG:
-      return make_projection_mon(cm);
+      return make_projection_mon(cm, force_obsnoise_rng);
   }
   throw std::invalid_argument("make_monitor_engine: invalid MonitorKind");
 }
 
 inline void reset_monitor_engine(MonitorEngine &eng, const CompiledMonitor &cm,
-                                 uint64_t initial_m_step = 0u) {
-  eng = make_monitor_engine(cm);
+                                 uint64_t initial_m_step = 0u,
+                                 bool force_obsnoise_rng = false) {
+  eng = make_monitor_engine(cm, force_obsnoise_rng);
   std::visit(
       [initial_m_step, &cm](auto &m) {
         m.m_step = initial_m_step;
