@@ -632,6 +632,10 @@ class MosaicSimulatorController(BurstBaseController):
                                              if rules.coupling_form is not None else '')
             rules.projection_applied = edit.get('applied', False)
             rules.projection_error = edit.get('error')
+            # the "Add to the simulation" button would post the refused values on screen, so it is disabled
+            rules.projection_refused = bool(rules.projection_error) or any(
+                field.errors for form in (rules.projection_form, rules.coupling_form) if form is not None
+                for field in form.fields)
             rules.projection_row = [row for row in rules.projection_rows if row['key'] == rules.selected_projection][0]
         return rules
 
