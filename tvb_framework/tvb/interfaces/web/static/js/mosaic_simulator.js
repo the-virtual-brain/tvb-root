@@ -947,10 +947,15 @@ function _replaceMosaicProjectionsEditor(response, focusedId, done) {
 
 function _postMosaicProjection(url, data, failure) {
     _queueMosaicRequest(function (done) {
+        const payload = typeof data === "function" ? data() : data;
+        if (payload === null) {
+            done();
+            return;
+        }
         doAjaxCall({
             type: "POST",
             url: url,
-            data: typeof data === "function" ? data() : data,
+            data: payload,
             traditional: true,
             success: function (response) {
                 // read now rather than when the change fired: a change fires before the focus moves on
@@ -994,6 +999,12 @@ function mosaicSelectInterProjection() {
  */
 function mosaicSetProjectionIncluded(projectionKey, included) {
     _postMosaicProjection("/burst/mosaic/set_projection_included/", function () {
+        // Clicking Add takes the focus off the field being edited, so its change is sent first.
+        // If that value was refused, Add is disabled by now and nothing is added.
+        const toggle = document.getElementById("mosaic-projection-toggle");
+        if (included && toggle !== null && toggle.disabled) {
+            return null;
+        }
         const action = $.param({projection_key: projectionKey, included: included});
         const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
         if (!included || editor === null || editor.dataset.projectionKey !== projectionKey) {
