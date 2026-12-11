@@ -26,6 +26,8 @@
 
 import copy
 import json
+import threading
+from datetime import datetime
 
 import cherrypy
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
@@ -35,6 +37,8 @@ from tvb.adapters.forms.mosaic_monitor_forms import MosaicSpatialAverageMonitorF
 from tvb.adapters.forms.mosaic_projection_forms import MosaicCouplingForm, MosaicProjectionForm
 from tvb.adapters.forms.mosaic_simulator_fragments import MosaicConnectivityFragment, \
     MosaicLaunchFragment, MosaicMonitorsFragment, MosaicSubnetworkDynamicsFragment, MosaicSubnetworksFragment
+from tvb.adapters.simulator.mosaic_simulator_adapter import MosaicSimulatorAdapter
+from tvb.config import MOSAIC_SIMULATOR_CLASS, MOSAIC_SIMULATOR_MODULE
 from tvb.adapters.forms.monitor_forms import get_monitor_to_ui_name_dict
 from tvb.adapters.forms.integrator_forms import get_form_for_integrator
 from tvb.adapters.forms.model_forms import get_form_for_model
@@ -73,10 +77,12 @@ class MosaicSimulatorController(BurstBaseController):
         self.simulator_service = SimulatorService()
         self.burst_service = BurstService()
         self.mosaic_simulator_service = MosaicSimulatorService()
+        self.cached_mosaic_algorithm = self.algorithm_service.get_algorithm_by_module_and_class(
+            MOSAIC_SIMULATOR_MODULE, MOSAIC_SIMULATOR_CLASS)
 
     @staticmethod
     def get_available_mosaic_bursts(project_id):
-        return []
+        return BurstService.get_available_mosaic_bursts(project_id)
 
     def _prepare_connectivity_form(self):
         self.context.set_mosaic_simulator()
@@ -1125,8 +1131,11 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_json
     def launch_simulation(self, **data):
         """
-        Check the length and name asked on the last step. Storing and launching the Mosaic simulation is
-        not available yet, so a valid configuration is answered with that.
+        Launch the configured Mosaic simulation.
+
+        The configuration is stored as it is; everything scientific about it is built by the adapter on
+        the operation's own thread, so a failure there is reported through the normal operation
+        mechanism rather than here.
         """
         try:
             mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
@@ -1154,7 +1163,29 @@ class MosaicSimulatorController(BurstBaseController):
         mosaic_simulator.simulation_length = simulation_length
         self.context.set_mosaic_simulator(mosaic_simulator)
 
-        return {'error': 'Launching Mosaic simulations is not available yet.'}
+        if not self.simulator_service.operation_service.fits_max_operation_size(
+                MosaicSimulatorAdapter(), mosaic_simulator, self.context.project.id):
+            return {'error': self.MAX_SIZE_ERROR_MSG}
+
+        burst_config = BurstConfiguration(self.context.project.id)
+        burst_config.name = form.simulation_name.value
+        burst_config.start_time = datetime.now()
+        burst_config = self.burst_service.store_burst(burst_config)
+
+        try:
+            # the same launcher the classic Cockpit uses: nothing in it is particular to that Simulator,
+            # it takes the Algorithm and the view model it is given
+            thread = threading.Thread(target=self.simulator_service.async_launch_and_prepare_simulation,
+                                      kwargs={'burst_config': burst_config,
+                                              'user': self.context.logged_user,
+                                              'project': self.context.project,
+                                              'simulator_algo': self.cached_mosaic_algorithm,
+                                              'simulator': mosaic_simulator})
+            thread.start()
+            return {'id': burst_config.id}
+        except Exception as excep:
+            self.logger.exception("Could not launch the Mosaic simulation")
+            return {'error': str(excep)}
 
     # ---------------------------------------------------------------- Region Model
 
