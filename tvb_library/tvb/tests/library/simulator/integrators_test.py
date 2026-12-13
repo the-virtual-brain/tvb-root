@@ -72,6 +72,16 @@ class TestIntegrators(BaseTestCase):
         with pytest.raises(TypeError):
             integrators.Integrator()
 
+    def test_deterministic_random_state_warning(self, caplog):
+        integrator = integrators.EulerDeterministic()
+        warning = "random_state supplied for non-stochastic integration"
+
+        integrator.set_random_state(None)
+        assert warning not in caplog.messages
+
+        integrator.set_random_state(numpy.random.RandomState(42).get_state())
+        assert warning in caplog.messages
+
     def test_heun(self):
         heun_det = integrators.HeunDeterministic()
         heun_sto = integrators.HeunStochastic()
