@@ -532,8 +532,9 @@ def compute_prc(
     Returns
     -------
     PhaseResponseCurve
-        Adjoint PRC container with ``z_time``, ``z_phase``, MatCont ``dz_dt``,
-        interpolation via ``evaluate()``, and weakly coupled ``interaction_function()``.
+        Adjoint PRC container with ``z_time``, ``z_phase``, derivative PRC ``dz_dt``
+        (``dz_time / dt``), interpolation via ``evaluate()``, and weakly coupled
+        ``interaction_function()``.
     """
     n_eff = _normalize_grid_size(n_grid)
     spec = _extract_model_spec(model, coupling=coupling, local_coupling=local_coupling)

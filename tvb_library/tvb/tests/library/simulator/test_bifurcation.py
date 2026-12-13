@@ -1216,7 +1216,7 @@ def test_compute_prc_suphopf_analytic_and_tuple_orbit():
     assert np.max(np.abs(prc_sp.z_phase - z_exact)) < 1e-5
     assert np.max(np.abs(prc_sp.z_phase - prc_sp.omega * prc_sp.z_time)) < 1e-12
 
-    # MatCont dPRC = dz_time / dt matches spectral derivative of z_time
+    # Derivative PRC dz_dt = dz_time / dt matches spectral derivative of z_time
     dz_dt_analytic = -np.column_stack([prc_sp.u[:, 0], prc_sp.u[:, 1]]) * (
         omega_val / a_val
     )
