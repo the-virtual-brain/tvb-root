@@ -13,17 +13,17 @@
 # ---
 
 # %% [markdown]
-# # Multi-Start Global Basin Search: Coarse SIMD Sweep into Adjoint Refinement
+# # Multi-Start Global Basin Search: Coarse Parameter Sweep into Adjoint Refinement
 #
 # When fitting oscillatory or multistable brain-network models to time-series
 # targets, local gradient methods initialized far from the truth can traverse slow
 # plateaus or settle into off-frequency phase-slipped local minima.
 #
-# Combining TVB's coherent **SIMD Parameter Sweep** and **Reverse-Mode Fit** APIs
+# Combining TVB's coherent **Parameter Sweep** and **Reverse-Mode Fit** APIs
 # solves both global exploration and fast precision convergence:
 #
 # 1. **Stage 1 — Global Exploration (`nb.sweep`)**: Scan a 2-D Cartesian grid
-#    `("model.tau", "coupling_scale")` in parallel across SIMD vector lanes.
+#    `("model.tau", "coupling_scale")` in parallel.
 # 2. **Stage 2 — Unified Objective Bridge (`FitProblem.score_sweep`)**: Score
 #    every sweep row directly under the exact differentiable `FitProblem`
 #    objective and convert the `top_k` candidates into unconstrained `z` vectors.
@@ -40,12 +40,12 @@
 #
 # **Setup**: 3-node coupled `Generic2dOscillator` (`DT = 0.5 ms`, `120` steps =
 # `60 ms`), recovering `(TRUE_TAU = 1.40 ms, TRUE_SCALE = 0.90)` via an `8 x 6 = 48`
-# point coarse SIMD grid before multi-start L-BFGS-B refinement.
+# point coarse sweep grid before multi-start L-BFGS-B refinement.
 
 # %% [markdown]
 # ## 1. Imports and coupled oscillator network definition
 #
-# We import `nb` (high-level SIMD sweeps), `FitParameter`, `FitProblem`,
+# We import `nb` (high-level parameter sweeps), `FitParameter`, `FitProblem`,
 # `ScipyOptimizer`, and `available_fit_params`. Note how `Generic2dOscillator`
 # emits state variable `0` ($V$), modulated globally by time constant `tau`
 # (`model.tau`) and inter-regional linear coupling strength (`coupling_scale`).
@@ -161,11 +161,11 @@ print("Shared sweep coupling aliases:", nb.available_sweep_params(net_true)["cou
 print(available_fit_params(net_true, monitors=[monitors.Raw()]))
 
 # %% [markdown]
-# ## 3. Stage 1 — Coarse 2-D Cartesian SIMD sweep (`grid=True`)
+# ## 3. Stage 1 — Coarse 2-D Cartesian parameter sweep (`grid=True`)
 #
 # Passing `grid=True` to `nb.sweep` expands our `8`-point `tau_grid` and
 # `6`-point `scale_grid` into all `48` parameter combinations (`8 x 6`) and
-# simulates them concurrently in compiled C++ SIMD lanes. Notice `n_steps=N_STEPS`
+# simulates them concurrently. Notice `n_steps=N_STEPS`
 # matches `FitProblem`'s exact duration argument.
 
 # %%
@@ -259,7 +259,7 @@ assert res_best.loss < res_bad.loss * 0.01
 # %% [markdown]
 # ## 6. Loss surface heatmap & three-stage trajectory progression
 #
-# Left: `log10` loss contour across the 2-D SIMD sweep showing the far initial
+# Left: `log10` loss contour across the 2-D parameter sweep showing the far initial
 # guess (square), the top-3 warm-start triangles, the short L-BFGS-B refinement path,
 # and the planted star. Right: comparison of the far guess, best coarse grid point,
 # and final refined trajectory on ROI `0`, saved to `figures/fit_sweep_warmstart_multistart.png`.

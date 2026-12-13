@@ -18,7 +18,7 @@
 # Axonal conduction delays $\tau_{ij} = L_{ij} / v$ play a key role in neural
 # synchronization, yet differentiating through delays requires care:
 #
-# - **Standard Forward / Sweep Mode (`DelayInterp.Nearest`)**: Fast SIMD sweeps
+# - **Standard Forward / Sweep Mode (`DelayInterp.Nearest`)**: Parameter sweeps
 #   lookup history buffers using integer step offsets `round(L / (cv * dt))`.
 #   Because rounding is piecewise constant, the loss landscape forms a staircase
 #   whose analytical gradient with respect to `cv` is zero almost everywhere.

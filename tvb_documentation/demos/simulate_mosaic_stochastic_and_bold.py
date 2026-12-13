@@ -352,5 +352,5 @@ print("Node variability plotted.")
 #
 # - `simulate_mosaic_getting_started.ipynb` — Getting started with subnetworks and projections.
 # - `simulate_mosaic_stimuli_and_advanced.ipynb` — Stimulation, per-subnetwork monitors, connectome-ordered output.
-# - `simulate_mosaic_parameter_sweeps.ipynb` / `cpp_sweep.ipynb` — Multi-core and SIMD parameter sweeps.
+# - `simulate_mosaic_parameter_sweeps.ipynb` / `cpp_sweep.ipynb` — Parameter sweeps.
 # - `simulate_mosaic_multi_dt.ipynb` — Per-subnetwork integration time steps (multi-dt).

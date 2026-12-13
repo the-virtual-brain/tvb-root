@@ -24,8 +24,8 @@
 # every existing HRF `Bold` code path are unchanged by anything shown here.
 #
 # This walkthrough uses a single regional subnetwork (one neural clock and mode,
-# SIMD width 1) with a **global** `BalloonWindkessel` monitor; multi-source
-# global gathers, local `Recorder(monitor=BalloonWindkessel(...))`, and SIMD
+# width 1) with a **global** `BalloonWindkessel` monitor; multi-source
+# global gathers, local `Recorder(monitor=BalloonWindkessel(...))`, and
 # parameter sweeps via `sweep(..., bw=...)` are also supported on
 # `backend="cpp"`. The hemodynamics stay independent per region; the one shared
 # nominal parameter set is applied to every region's own state. `backend="cpp"`
@@ -241,8 +241,8 @@ plt.show()
 #   output period, are dropped instead of being flushed.
 # - This walkthrough shows a global monitor on a single width-one regional
 #   subnetwork. Multi-source global gathers, local
-#   `Recorder(monitor=BalloonWindkessel(...))`, and SIMD `sweep(..., bw=...)`
-#   are supported on the C++ backend (passing `BalloonWindkessel` via
+#   `Recorder(monitor=BalloonWindkessel(...))`, and `sweep(..., bw=...)`
+#   parameter sweeps are supported (passing `BalloonWindkessel` via
 #   `monitor=`/`monitors=` in a sweep is rejected).
 # - Resume is supported only from compatible compiled snapshots that keep the
 #   partial drive and BOLD windows; a failed run is not a whole-simulator

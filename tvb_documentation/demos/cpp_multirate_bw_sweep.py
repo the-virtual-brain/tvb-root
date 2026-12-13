@@ -12,7 +12,7 @@
 # ---
 
 # %% [markdown]
-# # Mixed neural clocks, SIMD sweeps, and Balloon–Windkessel BOLD
+# # Mixed neural clocks, parameter sweeps, and Balloon–Windkessel BOLD
 #
 # This small, deterministic regional example combines two genuinely different
 # neural update rates with five different parameter rows, batched four lanes at
@@ -21,7 +21,7 @@
 # HRF convolution selected by the legacy `monitor="bold"` API.
 #
 # **Setup:** use a compatible development checkout or native wheel containing
-# the C++ BW sweep API. Ordinary released PyPI packages may predate it.
+# the BW sweep API. Ordinary released PyPI packages may predate it.
 # From the root of this `tvbkh` checkout, for example (Python 3.12 or newer):
 #
 # ```bash
@@ -138,7 +138,7 @@ ax.set(xlabel="time (ms)", ylabel="observed x (model units)", title="Different n
 ax.legend(); fig.tight_layout(); plt.show()
 
 # %% [markdown]
-# ## A five-row SIMD sweep
+# ## A five-row parameter sweep
 #
 # `fast.gamma` is a neural parameter; geometry, clocks and BW calibration do
 # not vary. The rows below are paired in the displayed order. For several axes,

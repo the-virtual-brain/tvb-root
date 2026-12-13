@@ -37,6 +37,7 @@ from tvb.simulator.bifurcation.api import (
     find_equilibria,
 )
 from tvb.simulator.bifurcation.plot import plot_diagram
+from tvb.simulator.bifurcation.prc import PhaseResponseCurve, compute_prc
 from tvb.simulator.bifurcation.tikz import export_diagram_tikz
 from tvb.simulator.bifurcation.types import (
     BifurcationBranch,
@@ -51,11 +52,13 @@ __all__ = [
     "SpecialPoint",
     "BifurcationBranch",
     "BifurcationDiagram",
+    "PhaseResponseCurve",
     "find_equilibria",
     "continue_equilibria",
     "continue_limit_cycles",
     "continue_codim2",
     "continue_custom",
+    "compute_prc",
     "plot_diagram",
     "export_diagram_tikz",
 ]

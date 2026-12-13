@@ -29,7 +29,7 @@
 #   `fit_neural_ode_derivatives`, `fit_neural_ode_trajectories`),
 # - standard Mosaic whole-brain networks (`Subnetwork`, `IntraProjection`, `NetworkSet`,
 #   `mosaic.Simulator`) and classic `tvb.simulator.Simulator`,
-# - multithreaded SIMD parameter sweeps (`tvb.simulator.backend.cpp.notebook.sweep`), and
+# - parameter sweeps (`tvb.simulator.backend.cpp.notebook.sweep`), and
 # - whole-brain reverse-mode gradient fine-tuning (`fine_tune_neural_ode_whole_brain`,
 #   `FitProblem`, `ShootingProblem`).
 #
@@ -49,7 +49,7 @@
 #    (`Connectivity.from_file()`, delayed `IntraProjection`, `HeunStochastic` with matched
 #    Philox noise) and compare regional time series and 76×76 empirical functional
 #    connectivity (FC) against ground-truth `MontbrioPazoRoxin`.
-# 5. Run a fast C++ SIMD `(tau, G)` parameter sweep on the learned whole-brain Mosaic
+# 5. Run a `(tau, G)` parameter sweep on the learned whole-brain Mosaic
 #    network via `nb.sweep(..., grid=True)`.
 # 6. **Stage 3** (`fine_tune_neural_ode_whole_brain`): relax the single-node pre-trained
 #    `NeuralODE` (head-only `trainable_layers=(-1,)` + elastic anchor prior + per-group
@@ -415,7 +415,7 @@ assert ts_corr > 0.80
 assert fc_corr > 0.85
 
 # %% [markdown]
-# ## 6. Fast C++ SIMD `(tau, G)` parameter sweep on the learned Mosaic network
+# ## 6. `(tau, G)` parameter sweep on the learned Mosaic network
 #
 # Because `tau` is preserved as an explicit conditioning parameter on `NeuralODE`, we can
 # sweep both regional timescale `cortex.tau` and global coupling `cortex.intra.a` directly
@@ -672,7 +672,7 @@ plt.show()
 #   76-region Mosaic `Subnetwork` / `IntraProjection` / `NetworkSet` / `Simulator` (preserving
 #   `r >= 0` state bounds), matching both whole-brain regional time series and 76×76 empirical
 #   functional connectivity.
-# - **Stage-3 whole-brain fine-tuning & SIMD sweeps**: `nb.sweep(..., grid=True)` sweeps
+# - **Stage-3 whole-brain fine-tuning & parameter sweeps**: `nb.sweep(..., grid=True)` sweeps
 #   `(cortex.tau, cortex.intra.a)` across 16 whole-brain points in seconds, and
 #   `fine_tune_neural_ode_whole_brain(...)` relaxes the pre-trained `NeuralODE` inside the
 #   76-region Mosaic network to empirical/shifted data with macro warm-up, head-only

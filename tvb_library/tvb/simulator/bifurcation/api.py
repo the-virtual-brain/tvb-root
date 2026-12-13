@@ -780,7 +780,7 @@ def _make_python_rhs(
     active_params: Sequence[str] = (),
 ) -> tuple[Any, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]:
     """Build a side-effect-free single-node RHS callable on a deep copy of *model*."""
-    model_copy = copy.deepcopy(spec.model)
+    model_copy = spec.model.clone() if hasattr(spec.model, "clone") else copy.deepcopy(spec.model)
     _ensure_model_configured(model_copy)
     orig_shapes: dict[str, tuple[bool, tuple[int, ...], Any]] = {}
     for pname in active_params:

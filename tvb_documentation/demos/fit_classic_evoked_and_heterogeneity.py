@@ -17,7 +17,7 @@
 #
 # Many existing TVB pipelines are already written around the classic monolithic
 # `tvb.simulator.simulator.Simulator` rather than Mosaic `NetworkSet`. Both
-# `tvb.simulator.fit.FitProblem` and the C++ IR sweep function `run_ir_sweep`
+# `tvb.simulator.fit.FitProblem` and the sweep function `run_ir_sweep`
 # accept configured classic `Simulator` objects **directly** (preserving
 # `ClassicCompat` / `OncePerStep` / NumPy-parity defaults).
 #
@@ -69,9 +69,9 @@ from tvb.simulator.fit import (
 # Next we configure a small 6-region delayed `Connectivity` (`speed = 2.0 mm/ms`).
 # Note an important detail for classic delayed runs: calling `sim.configure()`
 # with `initial_conditions=None` fills `sim.history.buffer` with *random time-varying*
-# samples at negative lags, whereas SIMD `run_ir_sweep` broadcasts a single
-# constant pre-$t_0$ state across lanes. Tiling `IC_CONST` explicitly across
-# `HORIZON = max(idelays) + 1` ensures exact parity between Python and SIMD sweeps.
+# samples at negative lags, whereas `run_ir_sweep` broadcasts a single
+# constant pre-$t_0$ state across sweep members. Tiling `IC_CONST` explicitly across
+# `HORIZON = max(idelays) + 1` ensures exact parity between single-run simulation and parameter sweeps.
 
 # %%
 _FIG_DIR = (pathlib.Path(__file__).resolve().parent / "figures") if "__file__" in globals() else pathlib.Path("figures")
@@ -181,10 +181,10 @@ avail = available_fit_params(sim_true)
 print(avail)
 
 # %% [markdown]
-# ## 4. Stage 1 — 1-D classic SIMD stimulus sweep via `run_ir_sweep`
+# ## 4. Stage 1 — 1-D classic stimulus sweep via `run_ir_sweep`
 #
 # While `nb.sweep` intentionally targets Mosaic networks, **`run_ir_sweep`** executes
-# compiled SIMD sweeps directly on classic `Simulator` instances. We scan `5` values
+# parameter sweeps directly on classic `Simulator` instances. We scan `5` values
 # of `"stimulus.scale"` (`0.5` to `2.5`) while excitability starts uniform (`-0.25`)
 # and score them on `prob_stim_sw` to pick the best starting amplitude (`1.50`).
 
@@ -289,7 +289,7 @@ plt.show()
 # ## Summary & Practical Takeaways
 #
 # - **Zero rewrite needed**: Classic `tvb.simulator.Simulator` workflows can inspect
-#   parameters (`available_fit_params`), run SIMD sweeps (`run_ir_sweep`), and run
+#   parameters (`available_fit_params`), run parameter sweeps (`run_ir_sweep`), and run
 #   reverse-mode optimization (`FitProblem`) natively via `ClassicCompat` lowering.
 # - **Delayed history rule**: Remember that classic `run_ir_sweep` requires
 #   constant pre-$t_0$ history or explicit `initial_states=[x0]`; `FitProblem` can
