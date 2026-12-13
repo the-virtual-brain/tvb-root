@@ -389,9 +389,9 @@ static inline void neural_ode_dfun_w(
 // ---------------------------------------------------------------------------
 // Templated Forward-Mode AD kernel (float, double, Dual<float,K>, Dual<double,K>)
 // ---------------------------------------------------------------------------
-template <typename Scalar>
+template <typename Scalar, typename WeightScalar = Scalar>
 static inline void neural_ode_dfun_ad(
-    const tvb_neural_ode_desc *desc, const Scalar *weights, int n_node,
+    const tvb_neural_ode_desc *desc, const WeightScalar *weights, int n_node,
     int n_modes, const Scalar *x, const Scalar *c, const Scalar *p,
     const Scalar *lc, Scalar *dx) {
   if (desc == nullptr || weights == nullptr || n_node <= 0 || n_modes <= 0) {
@@ -454,16 +454,16 @@ static inline void neural_ode_dfun_ad(
       for (int layer = 0; layer < n_layers; ++layer) {
         const int in_d = desc->dims[layer];
         const int out_d = desc->dims[layer + 1];
-        const Scalar *W_l = weights + desc->w_offsets[layer];
-        const Scalar *b_l = weights + desc->b_offsets[layer];
+        const WeightScalar *W_l = weights + desc->w_offsets[layer];
+        const WeightScalar *b_l = weights + desc->b_offsets[layer];
         const bool is_hidden = (layer + 1 < n_layers);
 
         for (int o = 0; o < out_d; ++o) {
-          const Scalar *w_row =
+          const WeightScalar *w_row =
               W_l + static_cast<size_t>(o) * static_cast<size_t>(in_d);
-          Scalar acc = b_l[o];
+          Scalar acc(b_l[o]);
           for (int k = 0; k < in_d; ++k) {
-            acc = acc + w_row[k] * cur[k];
+            acc = acc + cur[k] * w_row[k];
           }
           nxt[o] = is_hidden ? tvb_node_act_ad<Scalar>(acc, act, leaky_slope) : acc;
         }

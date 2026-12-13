@@ -52,12 +52,13 @@ from tvb.simulator.common import get_logger, log_debug
 
 set_loggers_level(logging.INFO)
 
-from tvb.simulator import (simulator, models, coupling, integrators, monitors, noise)
+from tvb.simulator import (simulator, models, coupling, integrators, monitors, noise, bifurcation)
 from tvb.datatypes import (connectivity, surfaces, equations, patterns, region_mapping, sensors, cortex,
                            local_connectivity, time_series)
 
 from tvb.simulator.plot.tools import (hinton_diagram, plot_3d_centres, plot_connectivity,
                                       plot_fast_kde, plot_local_connectivity, plot_matrix,
                                       plot_pattern, plot_tri_matrix)
+from tvb.simulator.plot.phase_plane import phase_plane, PhasePlaneWidget
 from tvb.simulator.plot.utils import generate_region_demo_data
 

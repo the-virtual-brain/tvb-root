@@ -23,7 +23,7 @@
 # ## What you'll learn
 # - Build a two-subnetwork mosaic model (JansenRit cortex + JansenRit thalamus)
 # - Sweep coupling parameters with named keys (`"coupling_scale"`)
-# - Benchmark sequential vs multi-threaded C++ SIMD sweeps
+# - Benchmark sequential vs multi-threaded parameter sweeps
 # - Verify that multi-threaded results are **bit-exact** with sequential
 # - Visualize the coupling effect on both subnets
 #
@@ -142,7 +142,7 @@ print(f"Inter-projection: {c2t.source.name} → {c2t.target.name}, "
       f"{c2t.weights.shape[0]}×{c2t.weights.shape[1]}")
 
 # %% [markdown]
-# ## 3. Coupling strength parameter sweep (C++)
+# ## 3. Coupling strength parameter sweep
 #
 # We sweep the inter-projection coupling parameter `a` over 20 values
 # from 0.002 to 0.1.  Each value runs an independent simulation of 500 ms
@@ -169,7 +169,7 @@ result = backend.sweep(
 )
 elapsed = time.perf_counter() - t0
 
-print(f"C++ sequential: {elapsed:.2f}s "
+print(f"Sequential sweep: {elapsed:.2f}s "
       f"({len(sweep_vals)} sweeps × {NSTEP} steps)")
 print(f"Backend: {result.backend}")
 print(f"Subnets: {list(result.tavg.keys())}")
@@ -237,16 +237,16 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# ## 6. Multi-core C++ SIMD sweep: sequential vs multi-threaded
+# ## 6. Multi-core parameter sweep: sequential vs multi-threaded
 #
 # The `sweep()` API supports multi-core parallelism via the `n_workers`
-# argument.  Each SIMD lane batch executes inside prebuilt C++ kernels with
-# the Python GIL released, so each worker thread operates on its own slice of
-# the per-sweep arrays with no shared mutable state and no race conditions.
+# argument.  Each batch executes with the Python GIL released, so each worker
+# thread operates on its own slice of the per-sweep arrays with no shared
+# mutable state and no race conditions.
 #
-# By contrast, `n_workers=1` executes the SIMD lane batches sequentially on a
-# single thread.  Comparing `n_workers=1` against `n_workers=4` isolates the
-# multi-threaded C++ scaling across sweeps.
+# By contrast, `n_workers=1` executes batches sequentially on a single
+# thread.  Comparing `n_workers=1` against `n_workers=4` isolates the
+# multi-threaded scaling across sweeps.
 #
 # **Key property:** multi-threaded execution (`n_workers=4`) is **bit-exact**
 # with sequential execution (`n_workers=1`) — every sweep point produces
@@ -273,8 +273,8 @@ print("Warmup done")
 print(f"\nJR+JR two-subnet (68+8=76 nodes), "
       f"{N_SWEEP} sweeps × {BENCH_NSTEP} steps:")
 
-# C++ sequential (n_workers=1)
-print("\n  [A] C++ sequential (n_workers=1)")
+# Sequential (n_workers=1)
+print("\n  [A] Sequential sweep (n_workers=1)")
 t0 = time.perf_counter()
 backend.sweep(ns, params={"coupling_scale": bench_vals},
               nstep=BENCH_NSTEP, backend="cpp", n_workers=1)
@@ -282,8 +282,8 @@ t_loop = time.perf_counter() - t0
 kis_loop = N_SWEEP * BENCH_NSTEP / t_loop / 1000
 print(f"      {t_loop:.2f}s → {kis_loop:.1f} kiter/s")
 
-# C++ multi-threaded (n_workers=4)
-print("\n  [B] C++ multi-threaded (n_workers=4)")
+# Multi-threaded (n_workers=4)
+print("\n  [B] Multi-threaded sweep (n_workers=4)")
 t0 = time.perf_counter()
 result_par = backend.sweep(ns, params={"coupling_scale": bench_vals},
               nstep=BENCH_NSTEP, backend="cpp", n_workers=4)
@@ -325,14 +325,12 @@ print(f"\n✓ Both runs produce bit-exact identical results: {all_exact}")
 #
 # ### Key takeaways
 #
-# 1. **Multi-threaded C++ sweeps are bit-exact** — every sweep point produces
+# 1. **Multi-threaded sweeps are bit-exact** — every sweep point produces
 #    identical floating-point output (`np.array_equal`) regardless of `n_workers`.
-# 2. **SIMD + multi-threading** — `CppBackend.sweep()` packs multiple
-#    sweep points into SIMD lanes and dispatches lane batches across C++ worker
-#    threads with the GIL released.
-# 3. **No JIT warmup or fork-safety issues** — stock model kernels are compiled
-#    into the `_cpp` extension at build time and run on in-process worker
-#    threads without `multiprocessing` fork overhead.
+# 2. **Parallel throughput** — `sweep()` batches sweep members and dispatches
+#    batches across worker threads with the GIL released.
+# 3. **No JIT warmup or fork-safety issues** — model kernels run on
+#    in-process worker threads without `multiprocessing` fork overhead.
 # 4. **Unified API** — `sweep(params=..., backend="cpp", n_workers=4)` uses the
 #    same `SweepResult` container and named parameter keys across models and
 #    monitors.

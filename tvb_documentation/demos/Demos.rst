@@ -145,22 +145,29 @@ examples.
 .. _Simulate Mosaic Stimuli and Advanced: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_stimuli_and_advanced.ipynb
 .. _Simulate Mosaic Stochastic and BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_stochastic_and_bold.ipynb
 .. _Simulate Mosaic Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_parameter_sweeps.ipynb
-.. _C++ SIMD Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_sweep.ipynb
+.. _Multithreaded Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_sweep.ipynb
 .. _Simulate Mosaic Multi-dt: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_multi_dt.ipynb
 .. _C++ Balloon-Windkessel BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_balloon_windkessel.ipynb
-.. _C++ Multi-Rate Balloon-Windkessel Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_multirate_bw_sweep.ipynb
+.. _Multi-Rate Balloon-Windkessel Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_multirate_bw_sweep.ipynb
 .. _Simulate Gast-Solla-Kennedy Resting State: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_gast_solla_kennedy_resting_state.ipynb
 .. _Fit Resting-State FC FCD and PSD via Gradients: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_resting_state_fc_fcd.ipynb
 .. _Fit Conduction Velocity and CubicHermite Delays: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_conduction_velocity_and_delays.ipynb
 .. _Sparse Effective Connectivity with Regularized Horseshoe Prior: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_effective_connectivity_horseshoe.ipynb
 .. _Multimodal Mosaic BOLD EEG and Parallel Multiple Shooting: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_multimodal_mosaic_bold_eeg.ipynb
 .. _Forward-Mode Model Jacobians and Optional JAX Bridge: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_model_jacobians_and_jax_bridge.ipynb
-.. _Multi-Start Global Basin Search from SIMD Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
+.. _Multi-Start Global Basin Search from Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
 .. _Classic Simulator Evoked Stimulus and Excitability Gradient Fit: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_classic_evoked_and_heterogeneity.ipynb
 .. _Hybrid SBI Global Exploration and Gradient MAP Refinement: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sbi_global_to_local_refinement.ipynb
 .. _SBI Evoked Montbrio Ridge Breaking: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_montbrio_evoked.ipynb
 .. _SBI Jansen-Rit CDE Comparison: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_jansen_rit_cde_comparison.ipynb
 .. _SBI Mosaic Whole-Brain BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_mosaic_whole_brain_bold.ipynb
+.. _Phase-Plane Analysis of Classic Neural Mass Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/phase_plane_classic_models.ipynb
+.. _Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_montbrio_pazo_roxin.ipynb
+.. _Bifurcation and Limit-Cycle Analysis of the Jansen-Rit Model: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_jansen_rit_grimbert_faugeras.ipynb
+.. _Wilson-Cowan Phase Response Curve and Delay Synchrony: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_wilson_cowan_prc.ipynb
+.. _Epileptor2D Codimension-2 Bifurcations and Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_epileptor2d_codim2_sweep.ipynb
+.. _Larter-Breakspear 3D Bursting, Period Doubling and Poincare Maps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_larter_breakspear_poincare.ipynb
+.. _NeuralODE Mechanistic Bifurcation Recovery on Gast-Solla-Kennedy: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_neural_ode_gast_solla_kennedy.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -454,9 +461,9 @@ Mosaic Simulation
 .. figure:: figures/integrators.png
       :width: 200px
       :figclass: demo-figure
-      :target: `C++ SIMD Parameter Sweeps`_
+      :target: `Multithreaded Parameter Sweeps`_
 
-      `C++ SIMD Parameter Sweeps`_
+      `Multithreaded Parameter Sweeps`_
 
 
 .. figure:: figures/integrators.png
@@ -478,9 +485,9 @@ Mosaic Simulation
 .. figure:: figures/integrators.png
       :width: 200px
       :figclass: demo-figure
-      :target: `C++ Multi-Rate Balloon-Windkessel Sweeps`_
+      :target: `Multi-Rate Balloon-Windkessel Sweeps`_
 
-      `C++ Multi-Rate Balloon-Windkessel Sweeps`_
+      `Multi-Rate Balloon-Windkessel Sweeps`_
 
 
 .. figure:: figures/Gast_2024_pnas_fig2.jpg
@@ -537,9 +544,9 @@ Parameter Fitting and Autodiff
 .. figure:: figures/fit_sweep_warmstart_multistart.png
       :width: 200px
       :figclass: demo-figure
-      :target: `Multi-Start Global Basin Search from SIMD Sweeps`_
+      :target: `Multi-Start Global Basin Search from Parameter Sweeps`_
 
-      `Multi-Start Global Basin Search from SIMD Sweeps`_
+      `Multi-Start Global Basin Search from Parameter Sweeps`_
 
 
 .. figure:: figures/fit_classic_evoked_and_heterogeneity.png
@@ -583,6 +590,65 @@ Simulation-Based Inference
       :target: `SBI Mosaic Whole-Brain BOLD`_
 
       `SBI Mosaic Whole-Brain BOLD`_
+
+
+Phase-Plane and Bifurcation Analysis
+------------------------------------
+
+.. figure:: figures/phase_plane_classic_models.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Phase-Plane Analysis of Classic Neural Mass Models`_
+
+      `Phase-Plane Analysis of Classic Neural Mass Models`_
+
+
+.. figure:: figures/bifurcation_montbrio_pazo_roxin.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model`_
+
+      `Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model`_
+
+
+.. figure:: figures/bifurcation_jansen_rit_grimbert_faugeras.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Bifurcation and Limit-Cycle Analysis of the Jansen-Rit Model`_
+
+      `Bifurcation and Limit-Cycle Analysis of the Jansen-Rit Model`_
+
+
+.. figure:: figures/bifurcation_wilson_cowan_prc.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Wilson-Cowan Phase Response Curve and Delay Synchrony`_
+
+      `Wilson-Cowan Phase Response Curve and Delay Synchrony`_
+
+
+.. figure:: figures/bifurcation_epileptor2d_codim2_sweep.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Epileptor2D Codimension-2 Bifurcations and Parameter Sweeps`_
+
+      `Epileptor2D Codimension-2 Bifurcations and Parameter Sweeps`_
+
+
+.. figure:: figures/bifurcation_larter_breakspear_poincare.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Larter-Breakspear 3D Bursting, Period Doubling and Poincare Maps`_
+
+      `Larter-Breakspear 3D Bursting, Period Doubling and Poincare Maps`_
+
+
+.. figure:: figures/bifurcation_neural_ode_gast_solla_kennedy.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `NeuralODE Mechanistic Bifurcation Recovery on Gast-Solla-Kennedy`_
+
+      `NeuralODE Mechanistic Bifurcation Recovery on Gast-Solla-Kennedy`_
 
 
 

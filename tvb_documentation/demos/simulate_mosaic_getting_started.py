@@ -402,6 +402,6 @@ assert not np.any(np.isnan(y_cpp)), "NaN in C++ backend output!"
 # - `simulate_mosaic_stochastic_and_bold.ipynb` — Stochastic integration and
 #   the BOLD monitor.
 # - `simulate_mosaic_parameter_sweeps.ipynb` / `cpp_sweep.ipynb` —
-#   Multi-core and SIMD parameter sweeps.
+#   Parameter sweeps.
 # - `simulate_mosaic_multi_dt.ipynb` — Per-subnetwork integration time steps
 #   (multi-dt).

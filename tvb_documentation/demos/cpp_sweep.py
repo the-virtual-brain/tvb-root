@@ -13,15 +13,15 @@
 # ---
 
 # %% [markdown]
-# # Multithreaded SIMD parameter sweeps with the C++ backend
+# # Multithreaded parameter sweeps
 #
-# This notebook shows how to use the SIMD-enabled C++ backend for
-# parameter sweeps on an arbitrarily complex mosaic network (multi-subnet,
-# multi-mode, arbitrary model params, projection scaling), and how to compute
-# data features on the monitor output for each sweep member.
+# This notebook shows how to run parameter sweeps on an arbitrarily complex
+# mosaic network (multi-subnet, multi-mode, arbitrary model params,
+# projection scaling), and how to compute data features on the monitor output
+# for each sweep member.
 #
-# The workhorse is `notebook.sweep` — it batches sweep members into 8-wide SIMD
-# lanes and runs lane-groups in parallel threads (the C++ kernel holds no GIL).
+# The workhorse is `notebook.sweep` — it evaluates sweep members concurrently
+# across worker threads.
 
 # %%
 import numpy as np
@@ -59,7 +59,7 @@ ns = NetworkSet(subnets=[A, B], projections=[proj]); ns.configure()
 nb.available_sweep_params(ns)
 
 # %% [markdown]
-# ## 2. Parameter sweep (SIMD lanes + threads)
+# ## 2. Running a parameter sweep
 # `nstep` steps per member; `progress=True` for a tqdm bar. A parameter is
 # named either by its projection alias (`coupling_scale`) or dotted
 # `{subnet}.{param}`. All named parameter arrays must have the same length
@@ -89,7 +89,7 @@ tavg = res.squeezed(subnet='A')          # (40, 2000, 2, 8)
 plt.figure(figsize=(10, 4))
 plt.plot(res.sweep_values[:, 0], tavg[:, :, 0, :].mean(axis=(1, 2)))
 plt.xlabel('coupling_scale'); plt.ylabel('mean firing rate r');
-plt.title('Sweeping coupling_scale vs A.eta (SIMD-C++)')
+plt.title('Sweeping coupling_scale vs A.eta')
 plt.show()
 
 # %% [markdown]

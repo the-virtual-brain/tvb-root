@@ -20,6 +20,8 @@ editable_rebuild.lock
 libnanobind-static.a
 libnanobind-static-abi3.a
 libnanobind-stat.a
+libtvb_auto2000*
+tvb_auto2000*
 _cpp*.so
 build/
 

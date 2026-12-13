@@ -521,7 +521,7 @@ plt.show()
 # discussed in the Summary.
 
 # %% [markdown]
-# ## 7. Which coupling best reproduces the structure? A sweep on the C++ backend
+# ## 7. Which coupling best reproduces the structure? A coupling parameter sweep
 #
 # The deterministic resting state of sections 3-6 is silent, so its functional
 # connectivity is trivial (section 6): every region simply decays in lockstep.
@@ -531,7 +531,7 @@ plt.show()
 # simulations, one per coupling value.
 #
 # The second part is what TVB's unified **sweep API** is for:
-# `CppBackend.sweep` runs multithreaded SIMD batches in C++ that integrate *all*
+# `CppBackend.sweep` integrates *all*
 # coupling values in one launch and returns a `SweepResult` holding the
 # per-value time series. The network is written in the mosaic API: one
 # `Subnetwork` wrapping the two-population `GastSollaKennedy` with a
@@ -792,7 +792,7 @@ plt.show()
 # * The rate-based functional connectivity of the perturbation transient is
 #   dominated by the common-mode relaxation (near-unity off-diagonals); the
 #   silent resting run has no fluctuations left to correlate.
-# * A sweep over the global coupling with the C++ backend
+# * A parameter sweep over the global coupling
 #   (`CppBackend.sweep`, 76 regions, weak white noise, three independent
 #   noise realisations per value) shows that the SC imprint on the rate-based
 #   FC appears only at moderate coupling and the right noise level - the
