@@ -269,8 +269,11 @@ class ArrayField(TraitField):
         if len(self.unvalidated_data.strip()) == 0:
             self.data = None
         else:
-            data = json.loads(self.unvalidated_data)
-            self.data = numpy.array(data, dtype=self.trait_attribute.dtype)
+            try:
+                data = json.loads(self.unvalidated_data)
+                self.data = numpy.array(data, dtype=self.trait_attribute.dtype)
+            except (ValueError, TypeError):
+                raise ValueError("Expected a number or a list of numbers, e.g. 1.0 or [1.0, 2.0]")
 
     @property
     def value(self):
