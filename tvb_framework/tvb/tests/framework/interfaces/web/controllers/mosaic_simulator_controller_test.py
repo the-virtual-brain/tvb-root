@@ -1570,6 +1570,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         return self.mosaic_controller.set_projection_included(projection_key=projection_key, included='true',
                                                               **dict(self.PROJECTION_FIELDS, **data))
 
+    def _update_projection(self, projection_key, **data):
+        """Press Update on an added Projection's editor, which posts the fields it shows."""
+        cherrypy.request.method = "POST"
+        return self.mosaic_controller.update_projection(projection_key=projection_key,
+                                                        **dict(self.PROJECTION_FIELDS, **data))
+
     def _projections_editor(self):
         """The Projections editor the step declares for the third column."""
         cherrypy.request.method = "GET"
@@ -1622,10 +1628,10 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._add_projection(inter_key)
-            answer = self._post_projection(inter_key, scale='2.5', cv='6.0', a='[0.2]', b='[0.1]')
+            answer = self._update_projection(inter_key, scale='2.5', cv='6.0', a='[0.2]', b='[0.1]')
             projection = self._projection(inter_key)
 
-        assert answer['renderer'].projection_applied
+        assert answer['renderer'].projection_applied and not answer['renderer'].projection_pending
         assert answer['renderer'].is_modified
         assert projection.scale == 2.5
         assert projection.cv == 6.0
@@ -1640,7 +1646,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             inter_key = self._inter_key()
             editor = self.mosaic_controller.select_projection(projection_key=inter_key)['renderer']
             self._add_projection(inter_key)
-            answer = self._post_projection(inter_key, source_cvar='V', target_cvar='V')
+            answer = self._update_projection(inter_key, source_cvar='V', target_cvar='V')
             projection = self._projection(inter_key)
 
         form = editor.projection_form
@@ -1671,9 +1677,9 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             inter_key = self._inter_key()
             self._add_projection(inter_key)
             # the parameters on screen still belong to Linear when Kuramoto is picked
-            answer = self._post_projection(inter_key, coupling='Kuramoto', a='[0.2]')
+            answer = self._update_projection(inter_key, coupling='Kuramoto', a='[0.2]')
             kuramoto = self._projection(inter_key).coupling
-            self._post_projection(inter_key, coupling='Linear', a='[0.7]')
+            self._update_projection(inter_key, coupling='Linear', a='[0.7]', coupling_parameters_for='Kuramoto')
             linear = self._projection(inter_key).coupling
 
         assert answer['renderer'].projection_applied
@@ -1688,14 +1694,16 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._add_projection(inter_key)
-            answers = [self._post_projection(inter_key, cv='0', scale='9.0'),
-                       self._post_projection(inter_key, scale='nine'),
-                       self._post_projection(inter_key, a='not an array', scale='9.0'),
-                       self._post_projection(inter_key, source_cvar='W', scale='9.0')]
+            answers = [self._update_projection(inter_key, cv='0', scale='9.0'),
+                       self._update_projection(inter_key, scale='nine'),
+                       self._update_projection(inter_key, a='not an array', scale='9.0'),
+                       self._update_projection(inter_key, source_cvar='W', scale='9.0')]
             projection = self._projection(inter_key)
 
         for answer in answers:
+            # refused, and still on screen as pending, since the simulation holds something else
             assert not answer['renderer'].projection_applied
+            assert answer['renderer'].projection_pending and not answer['renderer'].is_modified
         assert answers[0]['renderer'].projection_form.cv.errors
         assert answers[1]['renderer'].projection_form.scale.errors
         assert answers[2]['renderer'].coupling_form.a.errors
@@ -1716,6 +1724,50 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert renderer.projection_form.scale.value == 2.5
         assert renderer.projection_row['scale'] == 2.5 and not renderer.projection_row['included']
         assert stored == []
+
+    def test_an_edit_to_an_added_projection_is_pending_until_it_is_updated(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            self._add_projection(inter_key)
+            edited = self._post_projection(inter_key, scale='2.5')
+            stored_after_the_edit = self._stored_summary()
+            # back to what the simulation holds: nothing is pending any more
+            reverted = self._post_projection(inter_key, scale='1.0')
+            self._post_projection(inter_key, scale='2.5')
+            updated = self._update_projection(inter_key, scale='2.5')
+            stored_after_the_update = self._stored_summary()
+            edited_again = self._post_projection(inter_key, scale='4.0')
+            cherrypy.request.method = "POST"
+            discarded = self.mosaic_controller.select_projection(projection_key=inter_key)
+            stored_after_discarding = self._stored_summary()
+
+        # checked and shown as entered, but the simulation keeps the Projection as it was added
+        assert edited['renderer'].projection_applied and edited['renderer'].projection_pending
+        assert not edited['renderer'].is_modified
+        assert edited['renderer'].projection_form.scale.value == 2.5
+        assert edited['renderer'].projection_row['scale'] == 1.0
+        assert stored_after_the_edit == [(inter_key, True, 1.0)]
+        assert not reverted['renderer'].projection_pending
+        # Update stores it, and the list on the step follows
+        assert updated['renderer'].is_modified and not updated['renderer'].projection_pending
+        assert updated['renderer'].projection_row['scale'] == 2.5
+        assert stored_after_the_update == [(inter_key, True, 2.5)]
+        # opening the Projection again discards what was pending, and shows what the simulation holds
+        assert edited_again['renderer'].projection_pending
+        assert not discarded['renderer'].projection_pending
+        assert discarded['renderer'].projection_form.scale.value == 2.5
+        assert stored_after_discarding == [(inter_key, True, 2.5)]
+
+    def test_a_projection_not_added_is_not_updated(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            answer = self._update_projection(inter_key, scale='2.5')
+            stored = self._stored_projections()
+
+        assert stored == [] and not answer['renderer'].is_modified
+        assert not answer['renderer'].projection_row['included']
 
     def test_adding_a_projection_stores_it_with_the_settings_on_screen(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1913,8 +1965,9 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert 'id="mosaic-intra-subnetwork"' in html
         intra_tab = re.search(r'<div role="tab"[^>]*mosaic-intra-tab[^>]*>', html).group(0)
         assert 'is-selected' not in intra_tab
-        # an added target is checked, and counted
-        assert '✓ {}'.format(saved[1].name) in html
+        # an added target is counted, and named in the To picker without a check mark
+        to_picker = re.search(r'<select id="mosaic-inter-target".*?</select>', html, re.S).group(0)
+        assert '>{}</option>'.format(saved[1].name) in to_picker and '✓' not in to_picker
         assert '1 of 2 added' in html
         # and the editor offers to remove it again
         assert 'Remove from the simulation' in html
@@ -1935,14 +1988,14 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.select_projection(projection_key=inter_key)
             with_delays_html = self._projections_editor_html()
             self._add_projection(inter_key)
-            without_delays_html = self._post_projection(inter_key, delays='None')
+            without_delays_html = self._update_projection(inter_key, delays='None')
             stored = self._projection(inter_key).delays
             step_html = self._reach_projections()
             # an editor rendered before the choice existed does not post it, and changes nothing of it
-            self._post_projection(inter_key, scale='2.0')
+            self._update_projection(inter_key, scale='2.0')
             kept = self._projection(inter_key).delays
             # without delays the hidden speed is not used, so it is not refused either
-            zero_speed_html = self._post_projection(inter_key, delays='None', cv='0')
+            zero_speed_html = self._update_projection(inter_key, delays='None', cv='0')
             zero_speed = self._projection(inter_key).cv
 
         # two choices, as radio buttons, the Connectivity's to begin with
@@ -2001,16 +2054,16 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             inter_key = self._inter_key()
             self._add_projection(inter_key)
             # what the drop down posts for its None choice
-            without_html = self._post_projection(inter_key, coupling='explicit-None-value', scale='0.2')
+            without_html = self._update_projection(inter_key, coupling='explicit-None-value', scale='0.2')
             without = self._projection(inter_key)
             without_coupling, without_scale = without.coupling, without.scale
             # a post without the field leaves the Projection without one, as it was, rather than choosing
             cherrypy.request.method = "POST"
             fields = {k: v for k, v in self.PROJECTION_FIELDS.items() if k not in ('coupling', 'a', 'b')}
-            self.mosaic_controller.set_projection(projection_key=inter_key, **dict(fields, scale='0.3'))
+            self.mosaic_controller.update_projection(projection_key=inter_key, **dict(fields, scale='0.3'))
             still_without = self._projection(inter_key)
             still = (still_without.coupling, still_without.scale)
-            back_html = self._post_projection(inter_key, coupling='Linear')
+            back_html = self._update_projection(inter_key, coupling='Linear')
             back = self._projection(inter_key).coupling
 
         # stored without a coupling function, which the editor offers, selected, and has no parameters for
@@ -2037,7 +2090,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._add_projection(inter_key)
-            self._post_projection(inter_key, scale='2.5')
+            self._update_projection(inter_key, scale='2.5')
             reopened = self._reach_projections()
 
         row = [row for row in reopened['renderer'].projection_rows if row['key'] == inter_key][0]

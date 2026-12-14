@@ -120,6 +120,8 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.coupling_parameters_for = None
         self.projection_row = None
         self.projection_applied = False
+        # an added Projection whose editor shows changes not yet updated in the simulation
+        self.projection_pending = False
         self.projection_error = None
         self.projection_refused = False
         # the legend a Monitor parameters step carries, the way the classic Cockpit titles its own

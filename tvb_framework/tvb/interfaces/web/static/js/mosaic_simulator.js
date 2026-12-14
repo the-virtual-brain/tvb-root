@@ -1061,8 +1061,25 @@ function mosaicSetProjectionIncluded(projectionKey, included) {
 }
 
 /**
- * Apply what was just edited in the Projection editor. Its fields are read when the request is sent,
- * not when it is queued, so a queued apply carries the latest values.
+ * Update a Projection already added to the simulation with the settings its editor shows. Its edits are
+ * only checked as they are made; this is what stores them. They are read when the request is sent, so an
+ * edit queued before it is included.
+ */
+function mosaicUpdateProjection(projectionKey) {
+    _postMosaicProjection("/burst/mosaic/update_projection/", function () {
+        const action = $.param({projection_key: projectionKey});
+        const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
+        if (editor === null || editor.dataset.projectionKey !== projectionKey) {
+            return action;
+        }
+        return $(editor).find(":input").serialize() + "&" + action;
+    }, "This Projection could not be updated.");
+}
+
+/**
+ * Check what was just edited in the Projection editor; for an added Projection, it stays pending until it
+ * is updated. Its fields are read when the request is sent, not when it is queued, so a queued check
+ * carries the latest values.
  */
 function _applyMosaicProjection() {
     _postMosaicProjection("/burst/mosaic/set_projection/", function () {
@@ -1074,6 +1091,17 @@ function _applyMosaicProjection() {
             encodeURIComponent(editor.dataset.projectionKey);
     }, "This Projection could not be changed.");
 }
+
+// Pressing one of the editor's buttons would move the focus off a field edited and not left yet, firing its
+// change: the check it posts answers with a new editor - the pending note shifting the buttons down - before
+// the button is released, so the click never reaches it. The field keeps the focus instead: Add and Update
+// read the editor's fields when their request is sent, and Remove and Discard drop what was edited anyway.
+document.addEventListener("mousedown", function (event) {
+    const actions = "#" + MOSAIC_PROJECTION_EDITOR_ID + " .mosaic-projection-actions button";
+    if (event.button === 0 && event.target.closest(actions) !== null) {
+        event.preventDefault();
+    }
+});
 
 // The editor is not a form, so Enter would do nothing; it applies the field, the way a change does.
 document.addEventListener("keydown", function (event) {

@@ -15,8 +15,9 @@
         <p class="mosaic-subnetworks-hint">
             An IntraProjection couples the regions of one Subnetwork to one another; an InterProjection
             carries the activity of one Subnetwork into another.
-            No Projection is part of the simulation until it is added: pick one, set it up and add it. The
-            step lists the ones added, marked here with a check. The weights and tract lengths are the
+            No Projection is part of the simulation until it is added: pick one, set it up and add it. Changes
+            to one already added reach the simulation when it is updated with them. The step lists the ones
+            added. The weights and tract lengths are the
             Connectivity's, between the regions of the Subnetworks.
         </p>
         {% set selected_row = renderer.projection_row %}
@@ -35,7 +36,7 @@
                         <select id="mosaic-intra-subnetwork" tabindex="1" onclick="event.stopPropagation()"
                                 onchange="mosaicSelectProjection(this.value)">
                             {% for option in renderer.intra_options %}
-                                <option value="{{ option.key }}" {{ 'selected' if option.is_selected else '' }}>{{ '✓ ' if option.included else '' }}{{ option.name }}</option>
+                                <option value="{{ option.key }}" {{ 'selected' if option.is_selected else '' }}>{{ option.name }}</option>
                             {% endfor %}
                         </select>
                     </label>
@@ -67,7 +68,7 @@
                                 onchange="mosaicSelectInterProjection()">
                             {% for target in renderer.inter_targets %}
                                 <option value="{{ target.id }}" {{ 'selected' if target.is_selected else '' }}
-                                        {{ '' if target.is_connected else 'disabled' }}>{{ '✓ ' if target.included else '' }}{{ target.name }}{{ '' if target.is_connected else ' (no connections)' }}</option>
+                                        {{ '' if target.is_connected else 'disabled' }}>{{ target.name }}{{ '' if target.is_connected else ' (no connections)' }}</option>
                             {% endfor %}
                         </select>
                     </label>

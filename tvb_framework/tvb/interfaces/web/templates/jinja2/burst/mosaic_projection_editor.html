@@ -1,6 +1,6 @@
 {#- ============================================================================ -#}
 {#- The editor of the selected Projection, framed under its tab in the third     -#}
-{#- column, in the colour of its kind - green for Intra, blue for Inter. Every change is applied as soon as it is  -#}
+{#- column, in the colour of its kind - green for Intra, blue for Inter. Every change is checked as soon as it is  -#}
 {#- made: static/js/mosaic_simulator.js posts the fields of this block, and the  -#}
 {#- answer is the whole Projections editor again.                               -#}
 {#-                                                                             -#}
@@ -8,12 +8,14 @@
 {#- client. They sit in a fieldset, which is what gives the wizard's fields      -#}
 {#- their layout. Only an added Projection is stored in the session: one not    -#}
 {#- added yet is set up here only, and its button adds it with these fields.     -#}
+{#- An edit to an added one is checked but pending until Update stores it.       -#}
 {#- ============================================================================ -#}
 {% set editor = renderer %}
 {% set row = editor.projection_row %}
 <div class="mosaic-projection-block is-{{ row.kind | lower }}" id="mosaic-projection-editor"
      data-projection-key="{{ row.key }}"
-     data-mosaic-applied="{{ 'true' if editor.projection_applied else 'false' }}">
+     data-mosaic-applied="{{ 'true' if editor.projection_applied else 'false' }}"
+     data-mosaic-pending="{{ 'true' if editor.projection_pending else 'false' }}">
     <p class="mosaic-projection-summary">
         {% if row.kind == 'Intra' %}
             Within <strong>{{ row.source }}</strong>: couples its regions to one another
@@ -38,6 +40,10 @@
         {% endif %}
         {% if row.was_reset %}
             <span class="mosaic-projection-reset">coupling variables reset to the defaults: a Model changed</span>
+        {% endif %}
+        {% if editor.projection_pending %}
+            {#- edits to an added Projection reach the simulation only when it is updated with them -#}
+            <span class="mosaic-projection-pending">changes not in the simulation yet: update it to apply them</span>
         {% endif %}
     </p>
 
@@ -84,6 +90,19 @@
 
     <div class="mosaic-projection-actions">
         {% if row.included %}
+            {#- always offered, so a change still being checked when it is pressed is updated too: the fields
+                are read when its request is sent -#}
+            <button type="button" class="btn btn-primary {{ 'btn-next' if editor.projection_pending else '' }}"
+                    tabindex="1" id="mosaic-projection-update"
+                    title="Update this Projection in the simulation with the settings shown here"
+                    onclick="mosaicUpdateProjection('{{ row.key }}')">Update in the simulation
+            </button>
+            {% if editor.projection_pending %}
+                <button type="button" class="btn btn-primary" tabindex="1" id="mosaic-projection-discard"
+                        title="Show this Projection as it is in the simulation again"
+                        onclick="mosaicSelectProjection('{{ row.key }}')">Discard changes
+                </button>
+            {% endif %}
             <button type="button" class="btn btn-primary" tabindex="1" id="mosaic-projection-toggle"
                     title="Leave this Projection out of the simulation"
                     onclick="mosaicSetProjectionIncluded('{{ row.key }}', false)">Remove from the simulation
