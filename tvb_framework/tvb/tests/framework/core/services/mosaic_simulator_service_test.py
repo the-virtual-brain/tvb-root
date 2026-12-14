@@ -30,7 +30,8 @@ import json
 
 import numpy
 
-from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
+from tvb.core.entities.file.simulator.view_model import BoldViewModel, GlobalAverageViewModel, \
+    MosaicSimulatorAdapterModel, SubSampleViewModel, \
     MosaicSubnetworkViewModel, RawViewModel, TemporalAverageViewModel
 from tvb.core.services.mosaic_simulator_service import MosaicSimulatorService, MosaicSubnetworkException
 
@@ -994,3 +995,153 @@ class TestMosaicSimulatorService(object):
         assert rows[2]['coupling'] == 'Linear'
         # 10 mm tracts at 3 mm/ms
         assert abs(rows[2]['max_delay'] - 10.0 / 3.0) < 1e-9
+
+    # ---------------------------------------------------------------- Subnetwork Monitors
+
+    def _watching(self, subnetwork, variables):
+        subnetwork.dynamics.model.variables_of_interest = tuple(variables)
+        return subnetwork.dynamics.model
+
+    def test_a_subnetwork_records_with_no_monitor_of_its_own_by_default(self):
+        assert self.subnetworks[0].monitors == []
+        # and the default is not one list shared by every Subnetwork
+        assert MosaicSubnetworkViewModel().monitors is not MosaicSubnetworkViewModel().monitors
+
+    def test_choosing_every_variable_is_stored_as_all_of_them(self):
+        model = self._watching(self.subnetworks[0], ['V', 'W'])
+        monitor = TemporalAverageViewModel()
+
+        self.service.choose_variables(monitor, ['W', 'V'], model)
+        assert monitor.variables_of_interest is None
+        assert self.service.chosen_variables(monitor, model) == ['V', 'W']
+
+        # positions in what the Model watches, not state variable indices
+        self.service.choose_variables(monitor, ['W'], model)
+        assert list(monitor.variables_of_interest) == [1]
+        assert self.service.chosen_variables(monitor, model) == ['W']
+
+    def test_the_chosen_variables_follow_the_model_by_name(self):
+        previous = self._watching(self.subnetworks[0], ['V', 'W'])
+        monitor = TemporalAverageViewModel()
+        self.service.choose_variables(monitor, ['W'], previous)
+        reordered = MosaicSubnetworkViewModel().dynamics.model
+        reordered.variables_of_interest = ('W', 'V + W', 'V')
+
+        changed = self.service.reconcile_monitor_variables([monitor], previous, reordered)
+
+        # W moved from position 1 to 0, and is still the one recorded
+        assert not changed
+        assert list(monitor.variables_of_interest) == [0]
+
+    def test_a_variable_the_model_no_longer_watches_is_dropped(self):
+        previous = self._watching(self.subnetworks[0], ['V', 'W', 'V + W'])
+        both, only_w, every = TemporalAverageViewModel(), TemporalAverageViewModel(), TemporalAverageViewModel()
+        self.service.choose_variables(both, ['V', 'W'], previous)
+        self.service.choose_variables(only_w, ['W'], previous)
+        changed_model = MosaicSubnetworkViewModel().dynamics.model
+        changed_model.variables_of_interest = ('V', 'V - W')
+
+        changed = self.service.reconcile_monitor_variables([both, only_w, every], previous, changed_model)
+
+        assert changed
+        assert list(both.variables_of_interest) == [0]
+        # left with nothing, it records everything the Model watches
+        assert only_w.variables_of_interest is None
+        # all of them stays all of them, whatever they now are
+        assert every.variables_of_interest is None
+
+    def test_copies_and_regrouping_keep_the_subnetwork_monitors(self):
+        subnetworks = self._two_blocks()
+        subnetworks[0].monitors = [TemporalAverageViewModel()]
+
+        copies = self.service.copy_subnetworks(subnetworks)
+        assert type(copies[0].monitors[0]) is TemporalAverageViewModel
+        assert copies[0].monitors[0] is not subnetworks[0].monitors[0]
+
+        # the board holds an older copy, and a new Subnetwork; the saved Monitors are the ones kept
+        board = self.service.copy_subnetworks(self.subnetworks)
+        board = self.service.add_subnetwork(board)
+        board[0].monitors = []
+        board[1].monitors = [RawViewModel()]
+        self.service.carry_subnetwork_monitors(subnetworks, board)
+
+        assert board[0].monitors == subnetworks[0].monitors
+        assert board[1].monitors == []
+
+    def test_every_monitor_is_checked_the_subnetwork_ones_included(self):
+        mosaic_simulator = MosaicSimulatorAdapterModel()
+        mosaic_simulator.subnetworks = self._two_blocks()
+        local = TemporalAverageViewModel()
+        local.period = 0.01
+        mosaic_simulator.subnetworks[1].monitors = [local]
+
+        assert self.service.all_monitors(mosaic_simulator)[-1] is local
+        with pytest.raises(MosaicSubnetworkException, match='integration step size'):
+            self.service.validate_sampling_periods(self.service.all_monitors(mosaic_simulator), 0.1)
+
+    def test_the_subnetwork_outputs_are_described(self):
+        subnetworks = self._two_blocks()
+        model = self._watching(subnetworks[1], ['V', 'W'])
+        raw = RawViewModel()
+        self.service.choose_variables(raw, ['W'], model)
+        subnetworks[1].monitors = [raw, GlobalAverageViewModel()]
+
+        rows = self.service.subnetwork_outputs(subnetworks)
+
+        assert [(row['subnetwork'], type(row['monitor']).__name__, row['period'], row['variables'], row['shape'])
+                for row in rows] == [
+            ('Subnetwork B', 'RawViewModel', None, ['W'], (1, 4)),
+            ('Subnetwork B', 'GlobalAverageViewModel', GlobalAverageViewModel().period, ['V', 'W'], (2, 1))]
+
+    def test_a_raw_monitor_recording_a_selection_is_built_as_raw_voi(self):
+        model = self._watching(self.subnetworks[0], ['V', 'W'])
+        selective, full = RawViewModel(), RawViewModel()
+        self.service.choose_variables(selective, ['W'], model)
+        self.subnetworks[0].monitors = [selective, full]
+
+        built = self.service.build_subnetwork_monitors(self.subnetworks[0])
+
+        # a plain Raw is given every variable by Subnetwork.add_monitor, whatever it was asked for
+        assert type(built[0]).__name__ == 'RawVoi'
+        assert list(built[0].variables_of_interest) == [1]
+        assert built[1] is not full
+
+    def test_the_library_records_the_subnetwork_monitors_next_to_the_global_ones(self):
+        from tvb.simulator.monitors import TemporalAverage
+        from tvb.simulator.mosaic import NetworkSet, Simulator
+
+        dt = 0.1
+        subnetworks = self._two_blocks()
+        model = self._watching(subnetworks[1], ['V', 'W'])
+        self._watching(subnetworks[0], ['V', 'W'])
+        raw, tavg, bold = RawViewModel(), TemporalAverageViewModel(), BoldViewModel()
+        self.service.choose_variables(raw, ['W'], model)
+        tavg.period = 1.0
+        bold.period = 10.0
+        subnetworks[1].monitors = [raw, tavg, GlobalAverageViewModel(period=1.0), SubSampleViewModel(period=2.0),
+                                   bold]
+
+        library_subnetworks = self.service.build_library_subnetworks(subnetworks, dt)
+        self.service.attach_subnetwork_monitors(library_subnetworks, subnetworks)
+        simulator = Simulator(nets=NetworkSet(subnets=library_subnetworks, projections=[]),
+                              monitors=[TemporalAverage(period=1.0)], simulation_length=20.0)
+        # attached before configure, which is what sizes their Recorders for the simulation length
+        simulator.configure()
+        [(global_times, global_data)] = simulator.run(random_state=42)
+        recorded = [recorder.to_arrays() for recorder in library_subnetworks[1].monitors]
+
+        assert len(library_subnetworks[0].monitors) == 0
+        assert global_data.shape == (20, 2, self.NUMBER_OF_REGIONS, 1)
+        # (samples, variables, the Subnetwork's own regions, modes)
+        shapes = [samples.shape for _, samples in recorded]
+        assert shapes[0] == (200, 1, 4, 1)
+        assert shapes[1] == (20, 2, 4, 1)
+        assert shapes[2] == (20, 2, 1, 1)
+        assert shapes[3] == (10, 2, 4, 1)
+        assert shapes[4][1:] == (2, 4, 1)
+        for _, samples in recorded[:4]:
+            assert numpy.all(numpy.isfinite(samples))
+        # the library configured copies, not the Monitors the configuration holds
+        assert all(recorder.monitor is not configured for recorder, configured
+                   in zip(library_subnetworks[1].monitors, subnetworks[1].monitors))
+        assert tavg.istep is None

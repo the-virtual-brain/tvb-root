@@ -25,6 +25,7 @@
 #
 
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
+from tvb.adapters.forms.mosaic_monitor_forms import get_mosaic_subnetwork_monitor_to_form_dict
 from tvb.adapters.forms.monitor_forms import get_monitor_to_ui_name_dict, get_ui_name_to_monitor_dict
 from tvb.adapters.forms.simulator_fragments import SimulatorFinalFragment
 from tvb.basic.neotraits.api import Attr, List
@@ -93,21 +94,59 @@ class MosaicMonitorsFragment(ABCAdapterForm):
     """
     The wizard step saying what the simulation records.
 
-    The Monitors are global: tvb.simulator.mosaic.Simulator observes every Subnetwork at once and hands
-    one array to each Monitor, so there is one list for the whole configuration rather than one per
-    Subnetwork. How long the simulation runs is asked on the closing step, with its name.
+    Two kinds of Monitors are chosen here. The global ones: tvb.simulator.mosaic.Simulator observes every
+    Subnetwork at once and hands one array to each of them, so there is one list of them for the whole
+    configuration. And, optionally, each Subnetwork's own: tvb.simulator.mosaic.Subnetwork.add_monitor
+    wraps them in a Recorder observing that Subnetwork alone, which records them apart from the global
+    ones. How long the simulation runs is asked on the closing step, with its name.
     """
 
     # The Mosaic Simulator has no surface, so the Monitors are the ones the classic Cockpit offers for a
     # region simulation. That leaves out BOLD Region ROI, which is a surface only Monitor.
     IS_SURFACE_SIMULATION = False
 
-    def __init__(self):
+    SUBNETWORK_FIELD_PREFIX = 'monitors_'
+
+    def __init__(self, subnetworks=()):
+        """
+        :param subnetworks: the saved Subnetworks, one selector each for the Monitors recording it alone
+        """
         super(MosaicMonitorsFragment, self).__init__()
         self.monitor_choices = get_ui_name_to_monitor_dict(self.IS_SURFACE_SIMULATION)
-        self.monitors = MultiSelectField(List(of=str, label='Monitors', choices=tuple(self.monitor_choices.keys())),
-                                         name='monitors')
-        self.ordered_fields = (self.monitors,)
+        self.monitors = MultiSelectField(
+            List(of=str, label='Monitors of the whole network', choices=tuple(self.monitor_choices.keys()),
+                 doc='Monitors observing every Subnetwork at once, each recording a single array over all '
+                     'of them.'),
+            name='monitors')
+
+        # the same names the global selector uses, restricted to what a single Subnetwork can record with
+        subnetwork_classes = get_mosaic_subnetwork_monitor_to_form_dict()
+        self.subnetwork_monitor_choices = {name: monitor_class
+                                           for name, monitor_class in self.monitor_choices.items()
+                                           if monitor_class in subnetwork_classes}
+        self.subnetworks = list(subnetworks or [])
+        self.subnetwork_monitors = {}
+        for subnetwork in self.subnetworks:
+            field = MultiSelectField(
+                List(of=str, label='Monitors of {}'.format(subnetwork.name),
+                     choices=tuple(self.subnetwork_monitor_choices.keys()),
+                     doc='Monitors recording this Subnetwork alone, each from the Model variables chosen '
+                         'on its own step. Optional: they are recorded apart from the global Monitors.'),
+                name=self.subnetwork_field_name(subnetwork))
+            # a List trait is always required, and choosing nothing here is what keeps a Subnetwork out
+            field.required = False
+            self.subnetwork_monitors[subnetwork.id] = field
+            # an attribute, so that Form.fields - which fill_from_post walks - finds it
+            setattr(self, field.name, field)
+
+        self.ordered_fields = (self.monitors,) + tuple(self.subnetwork_monitors[subnetwork.id]
+                                                        for subnetwork in self.subnetworks)
+
+    @classmethod
+    def subnetwork_field_name(cls, subnetwork):
+        # the identifier rather than the name: it is generated, so it is safe in a field name, and it
+        # stays the same across a renaming
+        return cls.SUBNETWORK_FIELD_PREFIX + subnetwork.id
 
     def fill_from_trait(self, trait):
         # type: (MosaicSimulatorAdapterModel) -> None
@@ -115,6 +154,9 @@ class MosaicMonitorsFragment(ABCAdapterForm):
         names = get_monitor_to_ui_name_dict(self.IS_SURFACE_SIMULATION)
         self.monitors.data = [names[type(monitor)] for monitor in trait.monitors or []
                               if type(monitor) in names]
+        for subnetwork in self.subnetworks:
+            self.subnetwork_monitors[subnetwork.id].data = [
+                names[type(monitor)] for monitor in subnetwork.monitors or [] if type(monitor) in names]
 
     def monitors_from_post(self, configured_monitors=()):
         """
@@ -125,9 +167,22 @@ class MosaicMonitorsFragment(ABCAdapterForm):
                  the selector is built on carries no field_name, so fill_trait skips it and the Monitors
                  are built here instead - the same split the classic Cockpit makes.
         """
+        return self._chosen_monitors(self.monitors, self.monitor_choices, configured_monitors)
+
+    def subnetwork_monitors_from_post(self, subnetwork):
+        """
+        :return: the Monitors chosen for the given Subnetwork alone, keeping the ones it already had the
+                 same way ``monitors_from_post`` does; none when nothing was chosen for it
+        """
+        field = self.subnetwork_monitors.get(subnetwork.id)
+        if field is None:
+            return list(subnetwork.monitors or [])
+        return self._chosen_monitors(field, self.subnetwork_monitor_choices, subnetwork.monitors)
+
+    @staticmethod
+    def _chosen_monitors(field, choices, configured_monitors):
         configured = {type(monitor): monitor for monitor in configured_monitors or []}
-        monitor_classes = [self.monitor_choices[name] for name in self.monitors.value or []
-                           if name in self.monitor_choices]
+        monitor_classes = [choices[name] for name in field.value or [] if name in choices]
         return [configured.get(monitor_class) or monitor_class() for monitor_class in monitor_classes]
 
     @staticmethod

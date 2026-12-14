@@ -478,6 +478,16 @@ class MosaicSubnetworkViewModel(ViewModel):
         doc='The Model and the Integrator configured for this Subnetwork'
     )
 
+    monitors = List(
+        of=MonitorViewModel,
+        default=(),
+        label='Monitors',
+        doc='The Monitors recording this Subnetwork alone. Unlike the global ones, each of them watches the '
+            'Model variables chosen for it: tvb.simulator.mosaic.Subnetwork.add_monitor wraps it in a '
+            'Recorder, which observes this Subnetwork only. Kept here rather than on the dynamics, which '
+            'describe a reusable Model configuration rather than what this simulation records.'
+    )
+
     def __init__(self, **kwargs):
         super(MosaicSubnetworkViewModel, self).__init__(**kwargs)
         try:
@@ -488,6 +498,8 @@ class MosaicSubnetworkViewModel(ViewModel):
             self.id = uuid.uuid4().hex
         if self.dynamics is None:
             self.dynamics = MosaicSubnetworkDynamics()
+        # the trait default is a tuple shared by every Subnetwork, and the Monitors are replaced in place
+        self.monitors = list(self.monitors or [])
 
     @property
     def model(self):

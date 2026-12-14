@@ -56,7 +56,7 @@ from tvb.simulator.coupling import Linear as ClassicLinear
 from tvb.simulator.mosaic import coupling as mosaic_coupling
 from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection, \
     extract_connectivity_subset
-from tvb.simulator.monitors import Projection, Raw, SpatialAverage
+from tvb.simulator.monitors import GlobalAverage, Projection, Raw, RawVoi, SpatialAverage
 from tvb.storage.h5.file.exceptions import FileStorageException
 
 
@@ -187,14 +187,30 @@ class MosaicSimulatorService(object):
         configuration must never share them, or editing the draft would also change what the wizard shows.
 
         The identifier is carried over: it is what keeps the configured dynamics attached to the intended
-        Subnetwork across a copy. The dynamics are deep copied for the same reason the grouping is.
+        Subnetwork across a copy. The dynamics and the Monitors are deep copied for the same reason the
+        grouping is.
         """
         copies = []
         for subnetwork in subnetworks or []:
             copies.append(MosaicSubnetworkViewModel(
                 id=subnetwork.id, name=subnetwork.name, node_indices=list(subnetwork.node_indices),
-                dynamics=copy.deepcopy(subnetwork.dynamics)))
+                dynamics=copy.deepcopy(subnetwork.dynamics),
+                monitors=copy.deepcopy(list(subnetwork.monitors or []))))
         return copies
+
+    @staticmethod
+    def carry_subnetwork_monitors(saved_subnetworks, regrouped_subnetworks):
+        """
+        Give a regrouped Subnetwork the Monitors its saved namesake - by identifier - records with. The
+        grouping board edits a copy taken when it was opened, so its Monitors may be older than the saved
+        ones, which the Monitors step changes; the saved ones are therefore the ones kept. A Subnetwork
+        that is new on the board records with none.
+        """
+        saved_by_id = {subnetwork.id: subnetwork for subnetwork in saved_subnetworks or []}
+        for subnetwork in regrouped_subnetworks or []:
+            saved = saved_by_id.get(subnetwork.id)
+            subnetwork.monitors = list(saved.monitors or []) if saved is not None else []
+        return regrouped_subnetworks
 
     @classmethod
     def same_grouping(cls, subnetworks, other_subnetworks):
@@ -1022,6 +1038,127 @@ class MosaicSimulatorService(object):
         :return: the Monitor class name without the view model suffix, for a message or a summary
         """
         return type(monitor).__name__.replace('ViewModel', '')
+
+    # ---------------------------------------------------------------- Subnetwork Monitors
+
+    @staticmethod
+    def all_monitors(mosaic_simulator):
+        """
+        :return: every Monitor of the configuration, the global ones first and then each Subnetwork's own
+                 in Subnetwork order, so that a check made on the Monitors reaches all of them
+        """
+        monitors = list(mosaic_simulator.monitors or [])
+        for subnetwork in mosaic_simulator.subnetworks or []:
+            monitors.extend(subnetwork.monitors or [])
+        return monitors
+
+    @staticmethod
+    def watched_variables(model):
+        """
+        :return: the names of the variables the given Model watches, in order. A Subnetwork Monitor's
+                 ``variables_of_interest`` holds positions in this list rather than state variable indices:
+                 ``Subnetwork.add_monitor`` reads them against ``model.observe``, which yields these only.
+        """
+        return [str(variable) for variable in model.variables_of_interest]
+
+    @classmethod
+    def chosen_variables(cls, monitor, model):
+        """
+        :return: the names of the variables the given Subnetwork Monitor records. None on the Monitor stands
+                 for all of them, and so does an index the Model no longer has, which is dropped.
+        """
+        variables = cls.watched_variables(model)
+        if monitor.variables_of_interest is None:
+            return variables
+        chosen = [variables[index] for index in numpy.atleast_1d(monitor.variables_of_interest)
+                  if 0 <= int(index) < len(variables)]
+        return chosen or variables
+
+    @classmethod
+    def choose_variables(cls, monitor, names, model):
+        """
+        Make the given Subnetwork Monitor record the named variables of the Model. Choosing all of them is
+        stored as None, which keeps meaning all of them when the Model comes to watch others.
+        """
+        variables = cls.watched_variables(model)
+        indices = [variables.index(name) for name in names if name in variables]
+        if not indices or sorted(set(indices)) == list(range(len(variables))):
+            monitor.variables_of_interest = None
+        else:
+            monitor.variables_of_interest = numpy.array(indices, dtype=numpy.int_)
+
+    @classmethod
+    def reconcile_monitor_variables(cls, monitors, previous_model, model):
+        """
+        Carry the variables a Subnetwork's Monitors record over to the Model the Subnetwork now holds. They
+        are matched by name, so a reordered or extended selection keeps them; a variable the Model no longer
+        watches is dropped, and a Monitor left with none records all of them.
+
+        :return: True when a Monitor lost a variable it recorded, so the change can be reported
+        """
+        changed = False
+        for monitor in monitors or []:
+            if monitor.variables_of_interest is None:
+                continue
+            names = cls.chosen_variables(monitor, previous_model)
+            kept = [name for name in names if name in cls.watched_variables(model)]
+            changed = changed or len(kept) != len(names)
+            cls.choose_variables(monitor, kept, model)
+        return changed
+
+    @staticmethod
+    def build_subnetwork_monitors(subnetwork):
+        """
+        Turn the Monitors configured for one Subnetwork into fresh ``tvb.simulator.monitors`` objects, ready
+        for ``tvb.simulator.mosaic.Subnetwork.add_monitor``.
+
+        The Monitor view models subclass the library Monitors, so a deep copy can be handed over directly;
+        a copy, since ``add_monitor`` configures what it is given. A Raw Monitor recording a selection is
+        built as ``RawVoi``: ``add_monitor`` gives a plain Raw every variable, whatever it was asked for.
+        """
+        built = []
+        for monitor in subnetwork.monitors or []:
+            if isinstance(monitor, Raw) and monitor.variables_of_interest is not None:
+                built.append(RawVoi(variables_of_interest=numpy.array(monitor.variables_of_interest,
+                                                                      dtype=numpy.int_)))
+            else:
+                built.append(copy.deepcopy(monitor))
+        return built
+
+    @classmethod
+    def attach_subnetwork_monitors(cls, library_subnetworks, subnetworks):
+        """
+        Attach each Subnetwork's own Monitors to the library Subnetwork built for it. This has to happen
+        before ``tvb.simulator.mosaic.Simulator.configure``, which is what sizes their Recorders for the
+        simulation length.
+
+        :param library_subnetworks: as built by ``build_library_subnetworks``, in configuration order
+        """
+        for library_subnetwork, subnetwork in zip(library_subnetworks, subnetworks or []):
+            for monitor in cls.build_subnetwork_monitors(subnetwork):
+                library_subnetwork.add_monitor(monitor)
+        return library_subnetworks
+
+    @classmethod
+    def subnetwork_outputs(cls, subnetworks):
+        """
+        Describe what each Subnetwork Monitor records, for the closing step: they are recorded apart from
+        the global Monitors, one array each, in the Subnetwork's own region order.
+
+        :return: one row per Subnetwork Monitor, carrying the Monitor itself for its name
+        """
+        rows = []
+        for subnetwork in subnetworks or []:
+            model = subnetwork.dynamics.model
+            for monitor in subnetwork.monitors or []:
+                variables = cls.chosen_variables(monitor, model)
+                nodes = 1 if isinstance(monitor, GlobalAverage) else len(subnetwork.node_indices)
+                rows.append({'subnetwork': subnetwork.name,
+                             'monitor': monitor,
+                             'period': None if isinstance(monitor, Raw) else float(monitor.period),
+                             'variables': variables,
+                             'shape': (len(variables), nodes)})
+        return rows
 
     # ---------------------------------------------------------------- Helpers
 

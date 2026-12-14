@@ -31,7 +31,7 @@ import cherrypy
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.adapters.forms.equation_forms import get_form_for_equation
 from tvb.adapters.forms.mosaic_monitor_forms import MosaicSpatialAverageMonitorForm, \
-    get_form_for_mosaic_monitor
+    get_form_for_mosaic_monitor, get_form_for_mosaic_subnetwork_monitor
 from tvb.adapters.forms.mosaic_projection_forms import CouplingFunctionSelectField, MosaicCouplingForm, \
     MosaicProjectionForm
 from tvb.adapters.forms.mosaic_simulator_fragments import MosaicConnectivityFragment, \
@@ -238,13 +238,15 @@ class MosaicSimulatorController(BurstBaseController):
         keeps the summary showing the saved configuration rather than the one being edited.
         """
         try:
-            mosaic_simulator, region_labels, _, draft = self._load_subnetworks_configuration()
+            mosaic_simulator, region_labels, saved, draft = self._load_subnetworks_configuration()
         except MosaicSubnetworkException as excep:
             return self._back_to_connectivity(str(excep))
 
         # Empty Subnetworks are allowed on the board, as somewhere to drag regions into, but they can not
         # take part in a simulation, so saving is where they are dropped.
         subnetworks = self.mosaic_simulator_service.discard_empty_subnetworks(draft)
+        # the board only regroups regions: what each Subnetwork records is set on the Monitors step
+        self.mosaic_simulator_service.carry_subnetwork_monitors(saved, subnetworks)
         mosaic_simulator.subnetworks = subnetworks
         self.context.set_mosaic_simulator(mosaic_simulator)
         # the board must show what was saved, the discarded Subnetworks included
@@ -503,6 +505,13 @@ class MosaicSimulatorController(BurstBaseController):
             # carried on the answer as well: the client shows it, and does not go on to the Projections
             return self._dynamics_step_rules(form, subnetworks, draft, error_message=str(excep)).to_dict()
 
+        # A Subnetwork's own Monitors record variables of its Model by position, so they follow it onto
+        # the Model being stored. Done before storing, while the Model they were chosen from is at hand.
+        for subnetwork in subnetworks:
+            dynamics = draft.get(subnetwork.id)
+            if dynamics is not None:
+                self.mosaic_simulator_service.reconcile_monitor_variables(
+                    subnetwork.monitors, subnetwork.dynamics.model, dynamics.model)
         self.mosaic_simulator_service.store_dynamics(subnetworks, draft)
         mosaic_simulator.subnetworks = subnetworks
         self.context.set_mosaic_simulator(mosaic_simulator)
@@ -939,26 +948,28 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_fragment('mosaic_simulator_fragment')
     def set_monitors(self, **data):
         """
-        The wizard step saying what the simulation records and for how long.
+        The wizard step saying what the simulation records: the global Monitors, and each Subnetwork's own.
 
         Answers with the parameters of the first Monitor that has any, and with the closing summary when
-        none of them has - a Raw Monitor on its own is the whole of that case.
+        none of them has - a global Raw Monitor on its own is the whole of that case.
         """
         try:
-            mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
+            mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
         except MosaicSubnetworkException as excep:
             return self._back_to_connectivity(str(excep))
 
         if cherrypy.request.method == POST_REQUEST:
-            form = MosaicMonitorsFragment()
+            form = MosaicMonitorsFragment(subnetworks)
             form.fill_from_post(data)
             if not form.validate():
                 return self._monitors_step_rules(form).to_dict()
 
             form.fill_trait(mosaic_simulator)
-            # the Monitor selector is built on an ad hoc List carrying no field_name, so fill_trait
-            # skips it and the Monitors are built here, the way the classic Cockpit builds its own
+            # the Monitor selectors are built on ad hoc Lists carrying no field_name, so fill_trait
+            # skips them and the Monitors are built here, the way the classic Cockpit builds its own
             mosaic_simulator.monitors = form.monitors_from_post(mosaic_simulator.monitors)
+            for subnetwork in subnetworks:
+                subnetwork.monitors = form.subnetwork_monitors_from_post(subnetwork)
             self.context.set_mosaic_simulator(mosaic_simulator)
 
             return self._monitor_chain_step(mosaic_simulator, 0)
@@ -974,19 +985,22 @@ class MosaicSimulatorController(BurstBaseController):
         return self._monitors_step()
 
     @expose_fragment('mosaic_simulator_fragment')
-    def set_monitor_params(self, current_monitor_name, **data):
+    def set_monitor_params(self, current_monitor_name, subnetwork_id=None, **data):
         """
         The parameters of one Monitor. Answers with the next step of the Monitor chain, which is this
         Monitor's Equation for a BOLD one, the next Monitor's parameters, or the closing summary.
+
+        :param subnetwork_id: the Subnetwork the Monitor records alone; None for a global Monitor. Both
+               arrive as path segments of the step's url.
         """
-        return self._handle_monitor_step(current_monitor_name, data, is_equation=False)
+        return self._handle_monitor_step(current_monitor_name, subnetwork_id, data, is_equation=False)
 
     @expose_fragment('mosaic_simulator_fragment')
-    def set_monitor_equation(self, current_monitor_name, **data):
+    def set_monitor_equation(self, current_monitor_name, subnetwork_id=None, **data):
         """
         The parameters of the haemodynamic response Equation of a BOLD Monitor.
         """
-        return self._handle_monitor_step(current_monitor_name, data, is_equation=True)
+        return self._handle_monitor_step(current_monitor_name, subnetwork_id, data, is_equation=True)
 
     @expose_fragment('mosaic_simulator_fragment')
     def set_simulation_summary(self, **data):
@@ -996,21 +1010,21 @@ class MosaicSimulatorController(BurstBaseController):
         """
         return self._simulation_summary_step()
 
-    def _handle_monitor_step(self, current_monitor_name, data, is_equation):
+    def _handle_monitor_step(self, current_monitor_name, subnetwork_id, data, is_equation):
         try:
             mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
         except MosaicSubnetworkException as excep:
             return self._back_to_connectivity(str(excep))
 
-        index = self._monitor_step_index(mosaic_simulator, current_monitor_name, is_equation)
+        index = self._monitor_step_index(mosaic_simulator, current_monitor_name, subnetwork_id, is_equation)
         if index is None:
             # the Monitor selection changed under this step, so start the chain again
             return self._monitors_step()
 
-        _, monitor, _ = self._monitor_chain(mosaic_simulator)[index]
+        _, monitor, _, subnetwork = self._monitor_chain(mosaic_simulator)[index]
 
         if cherrypy.request.method == POST_REQUEST:
-            form = self._monitor_form(mosaic_simulator, monitor, is_equation)
+            form = self._monitor_form(mosaic_simulator, monitor, is_equation, subnetwork)
             form.fill_from_post(data)
             if not form.validate():
                 return self._monitor_chain_step(mosaic_simulator, index, form)
@@ -1019,6 +1033,10 @@ class MosaicSimulatorController(BurstBaseController):
             # must not stay on the configuration the user steps away from
             candidate = copy.deepcopy(monitor)
             form.fill_trait(candidate.hrf_kernel if is_equation else candidate)
+            if subnetwork is not None and not is_equation:
+                # the form deals in names, the Monitor in positions in what the Subnetwork's Model watches
+                self.mosaic_simulator_service.choose_variables(candidate, form.chosen_variables,
+                                                               subnetwork.dynamics.model)
 
             try:
                 # Checked on this Monitor's own step rather than on the closing summary: a refusal has
@@ -1033,8 +1051,12 @@ class MosaicSimulatorController(BurstBaseController):
                 common.set_error_message(str(excep))
                 return self._monitor_chain_step(mosaic_simulator, index, form)
 
-            mosaic_simulator.monitors = [candidate if stored is monitor else stored
-                                         for stored in mosaic_simulator.monitors]
+            if subnetwork is None:
+                mosaic_simulator.monitors = [candidate if stored is monitor else stored
+                                             for stored in mosaic_simulator.monitors]
+            else:
+                subnetwork.monitors = [candidate if stored is monitor else stored
+                                       for stored in subnetwork.monitors]
             self.context.set_mosaic_simulator(mosaic_simulator)
             return self._monitor_chain_step(mosaic_simulator, index + 1)
 
@@ -1043,52 +1065,72 @@ class MosaicSimulatorController(BurstBaseController):
     # ---------------------------------------------------------------- Monitor chain
 
     @staticmethod
-    def _build_monitor_url(url, monitor):
+    def _build_monitor_url(url, monitor, subnetwork=None):
         """
         The action url of one Monitor's step. The class name is a path segment, which is how the exposed
-        method receives it - the same shape the classic Cockpit gives its own Monitor steps.
+        method receives it - the same shape the classic Cockpit gives its own Monitor steps. A Monitor
+        recording a single Subnetwork carries that Subnetwork's identifier as one more segment, so that the
+        same Monitor chosen for two Subnetworks still makes two steps.
         """
-        return '{}/{}'.format(url, type(monitor).__name__)
+        monitor_url = '{}/{}'.format(url, type(monitor).__name__)
+        if subnetwork is None:
+            return monitor_url
+        return '{}/{}'.format(monitor_url, subnetwork.id)
 
     def _monitor_chain(self, mosaic_simulator):
         """
-        The steps configuring the chosen Monitors, in the order they were chosen.
+        The steps configuring the chosen Monitors: the global ones in the order they were chosen, then
+        each Subnetwork's own, Subnetwork after Subnetwork.
 
-        :return: one ``(url, monitor, is_equation)`` per step: the parameters of every Monitor that has
-                 any, each BOLD Monitor followed by its Equation. A Raw Monitor contributes none - it
-                 records every integration step and documents its sampling period as ignored.
+        :return: one ``(url, monitor, is_equation, subnetwork)`` per step, ``subnetwork`` being None for a
+                 global Monitor: the parameters of every Monitor that has any, each BOLD Monitor followed
+                 by its Equation. A global Raw Monitor contributes none - it records every integration
+                 step and documents its sampling period as ignored. A Subnetwork's Raw Monitor does, since
+                 its variables are asked.
         """
         chain = []
-        for monitor in mosaic_simulator.monitors or []:
-            if isinstance(monitor, RawViewModel):
-                continue
-            chain.append((self._build_monitor_url(MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL, monitor),
-                          monitor, False))
-            if isinstance(monitor, BoldViewModel):
-                chain.append((self._build_monitor_url(MosaicSimulatorURLs.SET_MONITOR_EQUATION_URL, monitor),
-                              monitor, True))
+        scopes = [(None, mosaic_simulator.monitors)]
+        scopes.extend((subnetwork, subnetwork.monitors) for subnetwork in mosaic_simulator.subnetworks or [])
+        for subnetwork, monitors in scopes:
+            for monitor in monitors or []:
+                if subnetwork is None and isinstance(monitor, RawViewModel):
+                    continue
+                chain.append((self._build_monitor_url(MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL, monitor,
+                                                      subnetwork), monitor, False, subnetwork))
+                if isinstance(monitor, BoldViewModel):
+                    chain.append((self._build_monitor_url(MosaicSimulatorURLs.SET_MONITOR_EQUATION_URL,
+                                                          monitor, subnetwork), monitor, True, subnetwork))
         return chain
 
-    def _monitor_step_index(self, mosaic_simulator, monitor_name, is_equation):
+    def _monitor_step_index(self, mosaic_simulator, monitor_name, subnetwork_id, is_equation):
         """
         :return: the position of the given Monitor step in the chain, or None when the Monitor selection
                  no longer holds it
         """
-        for index, (_, monitor, step_is_equation) in enumerate(self._monitor_chain(mosaic_simulator)):
-            if type(monitor).__name__ == monitor_name and step_is_equation == is_equation:
+        for index, (_, monitor, step_is_equation, subnetwork) in enumerate(self._monitor_chain(mosaic_simulator)):
+            step_subnetwork_id = subnetwork.id if subnetwork is not None else None
+            if (type(monitor).__name__ == monitor_name and step_is_equation == is_equation
+                    and step_subnetwork_id == subnetwork_id):
                 return index
         return None
 
-    def _monitor_form(self, mosaic_simulator, monitor, is_equation):
+    def _monitor_form(self, mosaic_simulator, monitor, is_equation, subnetwork=None):
         if is_equation:
             return get_form_for_equation(type(monitor.hrf_kernel))()
 
-        form_class = get_form_for_mosaic_monitor(type(monitor))
-        if issubclass(form_class, MosaicSpatialAverageMonitorForm):
-            # which default masks are on offer depends on what this Connectivity carries
-            form = form_class(connectivity_gid=mosaic_simulator.connectivity)
+        if subnetwork is not None:
+            form = get_form_for_mosaic_subnetwork_monitor(type(monitor))()
+            # what is on offer is what this Subnetwork's Model watches, as its dynamics were saved
+            model = subnetwork.dynamics.model
+            form.offer_variables(self.mosaic_simulator_service.watched_variables(model),
+                                 self.mosaic_simulator_service.chosen_variables(monitor, model))
         else:
-            form = form_class()
+            form_class = get_form_for_mosaic_monitor(type(monitor))
+            if issubclass(form_class, MosaicSpatialAverageMonitorForm):
+                # which default masks are on offer depends on what this Connectivity carries
+                form = form_class(connectivity_gid=mosaic_simulator.connectivity)
+            else:
+                form = form_class()
         return self.algorithm_service.prepare_adapter_form(form_instance=form,
                                                            project_id=self.context.project.id)
 
@@ -1101,38 +1143,44 @@ class MosaicSimulatorController(BurstBaseController):
         if index >= len(chain):
             return self._simulation_summary_step()
 
-        url, monitor, is_equation = chain[index]
+        url, monitor, is_equation, subnetwork = chain[index]
         previous_url = chain[index - 1][0] if index > 0 else MosaicSimulatorURLs.SET_MONITORS_URL
 
         if form is None:
-            form = self._monitor_form(mosaic_simulator, monitor, is_equation)
+            form = self._monitor_form(mosaic_simulator, monitor, is_equation, subnetwork)
             form.fill_from_trait(monitor.hrf_kernel if is_equation else monitor)
 
         self.context.add_last_loaded_form_url_to_session(url)
         rules = self._step_rules(form, url, previous_url)
-        rules.monitor_name = self._monitor_legend(monitor, is_equation)
+        rules.monitor_name = self._monitor_legend(monitor, is_equation, subnetwork)
         rules.is_monitor_step = True
         rules.next_step_url = self._monitor_step_after(mosaic_simulator, index)
         return rules.to_dict()
 
     @staticmethod
-    def _monitor_legend(monitor, is_equation):
-        name = get_monitor_to_ui_name_dict(MosaicMonitorsFragment.IS_SURFACE_SIMULATION).get(
+    def _monitor_ui_name(monitor):
+        return get_monitor_to_ui_name_dict(MosaicMonitorsFragment.IS_SURFACE_SIMULATION).get(
             type(monitor), type(monitor).__name__.replace('ViewModel', ''))
+
+    @classmethod
+    def _monitor_legend(cls, monitor, is_equation, subnetwork=None):
+        legend = '{} monitor'.format(cls._monitor_ui_name(monitor))
+        if subnetwork is not None:
+            legend = '{} of {}'.format(legend, subnetwork.name)
         if is_equation:
-            return '{} monitor - haemodynamic response'.format(name)
-        return '{} monitor'.format(name)
+            return '{} - haemodynamic response'.format(legend)
+        return legend
 
     # ---------------------------------------------------------------- Global configuration steps
 
     def _monitors_step(self, form=None):
         try:
-            mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
+            mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
         except MosaicSubnetworkException as excep:
             return self._back_to_connectivity(str(excep))
 
         if form is None:
-            form = MosaicMonitorsFragment()
+            form = MosaicMonitorsFragment(subnetworks)
             form.fill_from_trait(mosaic_simulator)
         return self._monitors_step_rules(form).to_dict()
 
@@ -1156,8 +1204,8 @@ class MosaicSimulatorController(BurstBaseController):
     def _simulation_summary_step(self):
         """
         The closing step: the simulation length and name, asked last, and the Launch button, under a
-        warning when the Monitors will not record in region order. The Monitors are checked against the
-        length when it is launched.
+        warning when the global Monitors will not record in region order, and the list of what each
+        Subnetwork's own Monitors record. The Monitors are checked against the length when it is launched.
         """
         try:
             mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
@@ -1177,7 +1225,17 @@ class MosaicSimulatorController(BurstBaseController):
         rules.is_simulation_summary_fragment = True
         rules.is_launch_fragment = True
         rules.output_layout = self.mosaic_simulator_service.output_layout(subnetworks)
+        rules.subnetwork_outputs = self._subnetwork_outputs(subnetworks)
         return rules.to_dict()
+
+    def _subnetwork_outputs(self, subnetworks):
+        """
+        :return: what each Subnetwork Monitor records, its Monitor named the way the selector names it
+        """
+        rows = self.mosaic_simulator_service.subnetwork_outputs(subnetworks)
+        for row in rows:
+            row['monitor_name'] = self._monitor_ui_name(row.pop('monitor'))
+        return rows
 
     def _default_simulation_name(self):
         """
@@ -1212,8 +1270,9 @@ class MosaicSimulatorController(BurstBaseController):
         try:
             # the step size again too: it is shared through the session, so another tab can change it after
             # the Monitors were checked
-            self.mosaic_simulator_service.validate_sampling_periods(mosaic_simulator.monitors, mosaic_simulator.dt)
-            self.mosaic_simulator_service.validate_recording_within(mosaic_simulator.monitors, simulation_length)
+            monitors = self.mosaic_simulator_service.all_monitors(mosaic_simulator)
+            self.mosaic_simulator_service.validate_sampling_periods(monitors, mosaic_simulator.dt)
+            self.mosaic_simulator_service.validate_recording_within(monitors, simulation_length)
         except MosaicSubnetworkException as excep:
             return {'error': str(excep)}
         mosaic_simulator.simulation_length = simulation_length

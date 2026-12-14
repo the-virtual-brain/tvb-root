@@ -185,7 +185,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         for monitor_url, method in ((MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL, 'set_monitor_params'),
                                     (MosaicSimulatorURLs.SET_MONITOR_EQUATION_URL, 'set_monitor_equation')):
             if url.startswith(monitor_url + '/'):
-                return getattr(self.mosaic_controller, method)(url[len(monitor_url) + 1:])
+                # the Monitor class, and for a Subnetwork's own Monitor that Subnetwork's identifier
+                return getattr(self.mosaic_controller, method)(*url[len(monitor_url) + 1:].split('/'))
         method = {MosaicSimulatorURLs.SET_SUBNETWORKS_URL: 'set_subnetworks',
                   MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL: 'set_subnetwork_dynamics',
                   MosaicSimulatorURLs.SUBNETWORK_EDITOR_URL: 'subnetwork_editor',
@@ -2177,17 +2178,20 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._configured_subnetwork()
             rendering_rules = self._monitors_step()
+            subnetwork = self._saved_subnetworks()[0]
 
         renderer = rendering_rules['renderer']
         assert renderer.form_action_url == MosaicSimulatorURLs.SET_MONITORS_URL
         assert renderer.previous_form_action_url == MosaicSimulatorURLs.SET_PROJECTIONS_URL
         assert renderer.is_monitor_step
-        # what to record: how long for is asked last, on the closing step
+        # what to record, globally and per Subnetwork: how long for is asked last, on the closing step
         names = [field.name for field in renderer.form.ordered_fields]
-        assert names == ['monitors']
+        assert names == ['monitors', 'monitors_' + subnetwork.id]
         # opened, not submitted: the configured Monitors are shown, and nothing is refused
         assert renderer.form.monitors.data == ['Temporal average']
         assert not renderer.form.monitors.errors
+        # a Subnetwork records with no Monitor of its own until one is chosen for it
+        assert renderer.form.ordered_fields[1].data == []
 
     def test_every_region_monitor_is_on_offer(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -2383,6 +2387,261 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         # and nothing else is summarised above the simulation length
         assert 'Samples every' not in html
         assert html.index('different numbers of variables') < html.index('name="simulation_length"')
+
+    # ---------------------------------------------------------------- Subnetwork Monitors
+
+    def _choose_subnetwork_monitors(self, global_names, by_subnetwork, simulation_length='100.0'):
+        """
+        Submit the Monitors step with Monitors chosen for some Subnetworks alone as well.
+
+        :param by_subnetwork: the names chosen for each Subnetwork, by the Subnetwork itself
+        """
+        self.mosaic_controller.context.mosaic_simulator.simulation_length = float(simulation_length)
+        data = {'monitors': global_names}
+        for subnetwork, names in by_subnetwork.items():
+            data['monitors_' + subnetwork.id] = names
+        cherrypy.request.method = "POST"
+        return self.mosaic_controller.set_monitors(**data)
+
+    def _submit_subnetwork_monitor_params(self, monitor_name, subnetwork, **data):
+        cherrypy.request.method = "POST"
+        return self.mosaic_controller.set_monitor_params(monitor_name, subnetwork.id, **data)
+
+    @staticmethod
+    def _subnetwork_url(monitor_name, subnetwork, url=MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL):
+        return '{}/{}/{}'.format(url, monitor_name, subnetwork.id)
+
+    def _two_subnetworks_watching_two_variables(self):
+        """Two saved Subnetworks at the Monitors step, the second one's Model watching V and W."""
+        saved, _ = self._two_saved_subnetworks_at_the_projections()
+        saved[1].dynamics.model.variables_of_interest = ('V', 'W')
+        return saved
+
+    def test_each_subnetwork_gets_a_selector_of_its_own(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            renderer = self._monitors_step()['renderer']
+
+        fields = renderer.form.ordered_fields
+        assert [field.name for field in fields] == ['monitors'] + ['monitors_' + subnetwork.id
+                                                                   for subnetwork in saved]
+        assert [field.label for field in fields] == ['Monitors of the whole network'] + \
+               ['Monitors of {}'.format(subnetwork.name) for subnetwork in saved]
+        # what a single Subnetwork can record with: no sensors, nor a mask, are set up for one
+        choices = fields[1].trait_attribute.element_choices
+        assert set(choices) == {'Raw recording', 'Temporally sub-sample', 'Temporal average', 'Global average',
+                                'BOLD'}
+
+    def test_choosing_monitors_for_a_subnetwork_stores_them_on_it_alone(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Temporal average'], {saved[1]: ['Raw recording', 'Global average']})
+            stored = self._saved_subnetworks()
+            global_monitors = self._configured_monitors()
+
+        assert [type(monitor).__name__ for monitor in global_monitors] == ['TemporalAverageViewModel']
+        assert stored[0].monitors == []
+        assert [type(monitor).__name__ for monitor in stored[1].monitors] == ['RawViewModel',
+                                                                              'GlobalAverageViewModel']
+
+    def test_a_subnetwork_monitor_left_out_is_dropped(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Temporal average'], {saved[0]: ['Temporal average']})
+            self._choose_subnetwork_monitors(['Temporal average'], {})
+            stored = self._saved_subnetworks()
+
+        assert stored[0].monitors == []
+
+    def test_the_chain_visits_the_global_monitors_then_each_subnetwork(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            self._choose_subnetwork_monitors(['Raw recording', 'Temporal average'],
+                                             {saved[0]: ['Temporal average'], saved[1]: ['Raw recording', 'BOLD']},
+                                             simulation_length='6000.0')
+
+            # what the client does after a reload, from the Monitors step on
+            steps = []
+            renderer = self._get_step(MosaicSimulatorURLs.SET_MONITORS_URL)['renderer']
+            while renderer.next_step_url is not None:
+                previous = renderer.form_action_url
+                renderer = self._get_step(renderer.next_step_url)['renderer']
+                assert renderer.previous_form_action_url == previous
+                steps.append(renderer.form_action_url)
+
+        # the global Raw has no step, a Subnetwork's Raw has one for its variables
+        assert steps == [MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL + '/TemporalAverageViewModel',
+                         self._subnetwork_url('TemporalAverageViewModel', saved[0]),
+                         self._subnetwork_url('RawViewModel', saved[1]),
+                         self._subnetwork_url('BoldViewModel', saved[1]),
+                         self._subnetwork_url('BoldViewModel', saved[1],
+                                              MosaicSimulatorURLs.SET_MONITOR_EQUATION_URL),
+                         MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL]
+
+    def test_the_same_monitor_for_two_subnetworks_makes_two_steps(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Temporal average'], {saved[0]: ['Temporal average'],
+                                                                    saved[1]: ['Temporal average']})
+            self._submit_monitor_params('TemporalAverageViewModel', period='1.0')
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[0], period='2.0',
+                                                   variables_of_interest='V')
+            rendering_rules = self._submit_subnetwork_monitor_params(
+                'TemporalAverageViewModel', saved[1], period='4.0', variables_of_interest='V')
+            stored = self._saved_subnetworks()
+            global_monitors = self._configured_monitors()
+
+        assert rendering_rules['renderer'].form_action_url == MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL
+        assert global_monitors[0].period == 1.0
+        assert [subnetwork.monitors[0].period for subnetwork in stored] == [2.0, 4.0]
+
+    def test_a_subnetwork_monitor_step_offers_that_subnetworks_variables(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            rendering_rules = self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average']})
+
+        renderer = rendering_rules['renderer']
+        assert renderer.form_action_url == self._subnetwork_url('TemporalAverageViewModel', saved[1])
+        assert renderer.monitor_name == 'Temporal average monitor of {}'.format(saved[1].name)
+        assert [field.name for field in renderer.form.fields] == ['period', 'variables_of_interest']
+        variables = renderer.form.variables_of_interest
+        assert variables.trait_attribute.element_choices == ('V', 'W')
+        # all of them, until something else is chosen
+        assert variables.data == ['V', 'W']
+
+    def test_the_chosen_variables_are_stored_as_positions_in_what_the_model_watches(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average']})
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1], period='1.0',
+                                                   variables_of_interest='W')
+            monitor = self._saved_subnetworks()[1].monitors[0]
+            # what stepping back to it shows again
+            cherrypy.request.method = "GET"
+            renderer = self.mosaic_controller.set_monitor_params('TemporalAverageViewModel',
+                                                                 saved[1].id)['renderer']
+
+        assert list(monitor.variables_of_interest) == [1]
+        assert renderer.form.variables_of_interest.data == ['W']
+
+    def test_choosing_every_variable_records_all_of_them(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average']})
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1], period='1.0',
+                                                   variables_of_interest=['W', 'V'])
+            monitor = self._saved_subnetworks()[1].monitors[0]
+
+        assert monitor.variables_of_interest is None
+
+    def test_recording_no_variable_is_refused(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average']})
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1], period='1.0',
+                                                   variables_of_interest='W')
+            rendering_rules = self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1],
+                                                                     period='2.0')
+            monitor = self._saved_subnetworks()[1].monitors[0]
+
+        renderer = rendering_rules['renderer']
+        assert renderer.form_action_url == self._subnetwork_url('TemporalAverageViewModel', saved[1])
+        assert renderer.form.variables_of_interest.errors
+        # and nothing of the refused submission is kept
+        assert monitor.period == 1.0
+        assert list(monitor.variables_of_interest) == [1]
+
+    def test_a_subnetwork_raw_monitor_asks_only_for_its_variables(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            rendering_rules = self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Raw recording']})
+            self._submit_subnetwork_monitor_params('RawViewModel', saved[1], variables_of_interest='V')
+            monitor = self._saved_subnetworks()[1].monitors[0]
+
+        assert [field.name for field in rendering_rules['renderer'].form.fields] == ['variables_of_interest']
+        assert list(monitor.variables_of_interest) == [0]
+
+    def test_a_subnetwork_monitor_sampling_below_the_step_size_is_refused(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[0]: ['Temporal average']})
+            rendering_rules = self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[0],
+                                                                     period='0.001', variables_of_interest='V')
+
+        renderer = rendering_rules['renderer']
+        assert renderer.form_action_url == self._subnetwork_url('TemporalAverageViewModel', saved[0])
+        assert 'integration step size' in str(renderer.form.period.errors)
+
+    def test_a_subnetwork_bold_monitor_takes_its_own_equation_step(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[0]: ['BOLD']}, simulation_length='6000.0')
+            rendering_rules = self._submit_subnetwork_monitor_params(
+                'BoldViewModel', saved[0], period='2000.0', hrf_kernel='Hrf Kernel: Mixture Of Gammas',
+                variables_of_interest='V')
+            kernel = type(self._saved_subnetworks()[0].monitors[0].hrf_kernel).__name__
+
+        renderer = rendering_rules['renderer']
+        assert renderer.form_action_url == self._subnetwork_url('BoldViewModel', saved[0],
+                                                                MosaicSimulatorURLs.SET_MONITOR_EQUATION_URL)
+        assert renderer.monitor_name == 'BOLD monitor of {} - haemodynamic response'.format(saved[0].name)
+        assert kernel == 'MixtureOfGammas'
+
+    def test_regrouping_keeps_what_each_subnetwork_records(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Global average']})
+            # back on the board, which was opened before the Monitors were chosen: one more Subnetwork
+            self.mosaic_controller.add_subnetwork()
+            self.mosaic_controller.move_regions(subnetwork_index='2', node_indices=json.dumps([2]))
+            self.mosaic_controller.save_subnetworks()
+            regrouped = self._saved_subnetworks()
+
+        assert [type(monitor).__name__ for monitor in regrouped[1].monitors] == ['GlobalAverageViewModel']
+        assert regrouped[0].monitors == [] and regrouped[2].monitors == []
+
+    def test_saving_dynamics_carries_the_chosen_variables_over_to_the_new_model(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average', 'Raw recording']})
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1], period='1.0',
+                                                   variables_of_interest='W')
+            self._submit_subnetwork_monitor_params('RawViewModel', saved[1], variables_of_interest='V')
+
+            # the Model of that Subnetwork now watches W first, and no longer V
+            self._open_dynamics_step()
+            self._dynamics_draft()[saved[1].id].model.variables_of_interest = ('W', 'V + W')
+            cherrypy.request.method = "POST"
+            self.mosaic_controller.save_subnetwork_dynamics()
+            tavg, raw = self._saved_subnetworks()[1].monitors
+
+        # W is still the one recorded, now at its new position; V is gone, so Raw records all of them
+        assert list(tavg.variables_of_interest) == [0]
+        assert raw.variables_of_interest is None
+
+    def test_the_summary_lists_what_each_subnetwork_records(self):
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._two_subnetworks_watching_two_variables()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Global average']})
+            html = self._submit_subnetwork_monitor_params('GlobalAverageViewModel', saved[1], period='2.0',
+                                                          variables_of_interest='W')
+
+        assert 'mosaic-subnetwork-outputs' in html
+        assert 'Global average' in html and '2 ms' in html
+        # one variable over a single averaged region
+        assert '1 &times; 1' in html
+
+    def test_a_subnetwork_monitor_the_simulation_can_not_fill_is_refused_at_launch(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Raw recording'], {saved[0]: ['Temporal average']})
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[0], period='50.0',
+                                                   variables_of_interest='V')
+            answer = json.loads(self.mosaic_controller.launch_simulation(
+                simulation_length='20.0', input_simulation_name_id='a mosaic run'))
+
+        assert 'TemporalAverage' in answer['error'] and 'record nothing' in answer['error']
 
     # ---------------------------------------------------------------- Launch
 

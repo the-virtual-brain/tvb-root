@@ -131,6 +131,8 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.is_launch_fragment = False
         # how the Monitors will lay out what they record, for the warning when it is not region ordered
         self.output_layout = None
+        # what each Subnetwork's own Monitors record, apart from the global ones
+        self.subnetwork_outputs = []
         # the Region Model panel: the Subnetwork being configured, its regions and the Dynamics on offer
         self.region_model_subnetwork = None
         self.region_model_rows = []
