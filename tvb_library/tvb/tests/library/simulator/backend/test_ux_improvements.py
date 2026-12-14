@@ -390,7 +390,7 @@ class TestStimuliRegionFromWeights(unittest.TestCase):
 
 
 class TestStage1Ergonomics(unittest.TestCase):
-    """Tests for Stage 1 scientific UX ergonomics across mosaic and backend."""
+    """Tests for Stage 1 scientific UX ergonomics across mosaic, numpy_ref, and backend."""
 
     def test_mosaic_import_has_no_experimental_warning(self):
         import importlib
@@ -485,7 +485,7 @@ class TestStage1Ergonomics(unittest.TestCase):
         self.assertIsInstance(p_in, IntraProjection)
         self.assertIsInstance(p_ix, InterProjection)
 
-    def test_stim_ergonomics_and_subnetwork_recorded(self):
+    def test_stim_ergonomics_subnetwork_recorded_and_numpy_ref_backend(self):
         from tvb.simulator.mosaic import constant_stim, pulse_stim, sinusoid_stim
 
         sn = Subnetwork(
@@ -507,7 +507,7 @@ class TestStage1Ergonomics(unittest.TestCase):
 
         ns = NetworkSet(subnets=[sn], projections=[])
         self.assertEqual(tvb_backend.available_sweep_params(ns), ns.available_sweep_params())
-        sim = Simulator(nets=ns, simulation_length=5.0, backend="auto")
+        sim = Simulator(nets=ns, simulation_length=5.0, backend="numpy_ref")
         self.assertEqual(tvb_backend.available_sweep_params(sim), ns.available_sweep_params())
         self.assertIs(sim.configure(), sim)
         ic = [np.array([[[0.1], [0.1], [0.1]], [[-2.0], [-2.0], [-2.0]]])]
@@ -516,6 +516,12 @@ class TestStage1Ergonomics(unittest.TestCase):
         self.assertEqual(len(sn.recorded), 1)
         self.assertIn("ctx", sim.local_results)
         self.assertEqual(sim.local_results["ctx"][0][1].shape[2], 3)
+        script = sim.to_numpy(initial_conditions=ic)
+        self.assertIn("def simulate(", str(script))
+
+        if _has_cpp_backend():
+            rep = sim.compare_cpp(initial_conditions=ic)
+            self.assertTrue(rep.passed)
 
     @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
     def test_classic_sweep_through_unified_backend(self):

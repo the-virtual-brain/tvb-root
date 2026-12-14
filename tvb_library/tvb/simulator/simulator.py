@@ -52,6 +52,23 @@ from .common import psutil
 from .history import SparseHistory
 
 
+if not hasattr(Model, "to_pyrates"):
+    def _model_to_pyrates(self, *, n_nodes=1, dt=0.1, initial_conditions=None, name=None, path=None):
+        """Export this neural mass model to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates as _to_pyrates
+
+        return _to_pyrates(
+            self,
+            n_nodes=n_nodes,
+            dt=dt,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+        )
+
+    Model.to_pyrates = _model_to_pyrates
+
+
 # TODO with refactor, this becomes more of a builder, since iterator will account for
 # most of the runtime associated with a simulation.
 class Simulator(HasTraits):
@@ -1183,3 +1200,27 @@ class Simulator(HasTraits):
             ts[i] = numpy.array(ts[i])
             xs[i] = numpy.array(xs[i])
         return list(zip(ts, xs))
+
+    def to_numpy(self, initial_conditions=None, **kwargs):
+        """Emit a standalone pure-NumPy reference script for this simulator."""
+        from tvb.simulator.backend import numpy_ref
+
+        return numpy_ref.emit(self, initial_conditions=initial_conditions, **kwargs)
+
+    def compare_cpp(self, initial_conditions=None, **kwargs):
+        """Run the standalone NumPy reference against C++ and return a :class:`ParityReport`."""
+        from tvb.simulator.backend import numpy_ref
+
+        return numpy_ref.compare_cpp(self, initial_conditions=initial_conditions, **kwargs)
+
+    def to_pyrates(self, *, initial_conditions=None, name=None, path=None, simulation_length=None):
+        """Export this simulator to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates
+
+        return to_pyrates(
+            self,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+            simulation_length=simulation_length,
+        )

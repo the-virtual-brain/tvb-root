@@ -70,15 +70,16 @@ class Simulator(t.HasTraits):
     backend : str, default="auto"
         Execution backend: ``"auto"`` (selects ``"cpp"`` when ``_cpp`` is
         available and monitors/projections are supported, falling back to
-        ``"python"``), ``"cpp"`` (C++ ``CppBackend``), or ``"python"``
-        (pure Python ``NetworkSet.step``).
+        ``"python"``), ``"cpp"`` (C++ ``CppBackend``), ``"python"``
+        (pure Python ``NetworkSet.step``), or ``"numpy_ref"`` (generated
+        standalone pure-NumPy float64 script).
     rng_mode : str, default="numpy"
         Stochastic noise RNG mode: ``"numpy"`` (parity with NumPy's
         ``RandomState``) or ``"philox"`` (fast C++ Philox4x32-10 PRNG;
-        requires ``backend="cpp"``).
+        requires ``backend="cpp"`` or ``backend="numpy_ref"``).
     """
 
-    _BACKEND_OPTIONS = ("python", "cpp", "auto")
+    _BACKEND_OPTIONS = ("python", "cpp", "auto", "numpy_ref")
     _RNG_MODE_OPTIONS = ("numpy", "philox")
 
     nets: NetworkSet = t.Attr(NetworkSet, required=False, default=None)
@@ -113,7 +114,7 @@ class Simulator(t.HasTraits):
                 f"rng_mode must be one of {self._RNG_MODE_OPTIONS}, got {self.rng_mode!r}"
             )
         if self.rng_mode == "philox" and self.backend == "python":
-            raise ValueError("rng_mode='philox' requires backend='cpp'")
+            raise ValueError("rng_mode='philox' requires backend='cpp' or backend='numpy_ref'")
         cpp_available = False
         if self.backend in ("cpp", "auto"):
             try:
@@ -363,14 +364,14 @@ class Simulator(t.HasTraits):
                 monitor.voi = slice(None)  # all vars
 
     def _validate_monitor_placement(self):
-        if self.backend != "cpp" and any(
+        if self.backend not in ("cpp", "numpy_ref") and any(
                 isinstance(rec.monitor, BalloonWindkessel)
                 for sn in self.nets.subnets for rec in sn.monitors):
             raise NotImplementedError(
                 "BalloonWindkessel local Recorders require the explicit C++ "
                 "backend (backend='cpp')"
             )
-        if self.backend != "cpp" and any(isinstance(m, BalloonWindkessel) for m in self.monitors):
+        if self.backend not in ("cpp", "numpy_ref") and any(isinstance(m, BalloonWindkessel) for m in self.monitors):
             raise NotImplementedError("BalloonWindkessel requires the explicit C++ backend (backend='cpp')")
 
         if self.backend == "cpp" and any(isinstance(rec.monitor, (EEG, MEG, iEEG))
@@ -471,7 +472,114 @@ class Simulator(t.HasTraits):
 
         if self.backend == "cpp":
             return self._run_cpp(initial_conditions, random_state)
+        if self.backend == "numpy_ref":
+            return self._run_numpy_ref(initial_conditions, random_state)
         return self._run_python(initial_conditions, random_state)
+
+    def _empty_numpy_ref_shape(self, mon, default_nv: int, default_nn: int, *, is_local: bool = False, sn=None):
+        """Return 4-D ``(0, V, N, M)`` shape matching backend='cpp'/'python' when T == 0."""
+        from tvb.simulator.monitors import (
+            AfferentCoupling,
+            AfferentCouplingTemporalAverage,
+            GlobalAverage,
+            SpatialAverage,
+        )
+
+        subs = self.nets.subnets
+        any_mm = any(int(getattr(s.model, "number_of_modes", 1)) > 1 for s in subs)
+        if isinstance(mon, (AfferentCoupling, AfferentCouplingTemporalAverage)):
+            if is_local and sn is not None:
+                nv = len(sn.model.cvar)
+                nn = int(sn.nnodes)
+                nm = int(getattr(sn.model, "number_of_modes", 1)) if any_mm else 1
+            else:
+                cvar_counts = {len(s.model.cvar) for s in subs}
+                nv = len(subs[0].model.cvar) if len(cvar_counts) == 1 else sum(len(s.model.cvar) for s in subs)
+                nn = (
+                    (max(int(ix) for s in subs for ix in s.node_indices) + 1)
+                    if self.nets._is_merged_mode()
+                    else sum(int(s.nnodes) for s in subs)
+                )
+                nm = max(int(getattr(s.model, "number_of_modes", 1)) for s in subs) if any_mm else 1
+            return (0, int(nv), int(nn), int(nm))
+
+        nv, nn = int(default_nv), int(default_nn)
+        if is_local and sn is not None and not isinstance(mon, BalloonWindkessel):
+            raw_voi = getattr(mon, "voi", None)
+            if raw_voi is not None and not isinstance(raw_voi, slice) and np.asarray(raw_voi).size > 0:
+                nv = int(np.asarray(raw_voi).size)
+        if isinstance(mon, BalloonWindkessel):
+            nv = 1
+        elif isinstance(mon, GlobalAverage):
+            nn = 1 if (is_local or self.nets._is_merged_mode() or len(subs) == 1) else len(subs)
+        elif isinstance(mon, SpatialAverage):
+            sm = getattr(mon, "spatial_mean", None)
+            if sm is not None:
+                nn = int(np.asarray(sm).shape[0])
+            else:
+                mask = getattr(mon, "spatial_mask", None)
+                if mask is None and (is_local or len(subs) == 1) and sn is not None:
+                    mask = getattr(sn, "surface_region_mapping", None)
+                if mask is not None:
+                    m_arr = np.asarray(mask)
+                    if m_arr.dtype == bool:
+                        nn = 1 if (m_arr.size > 0 and bool(np.all(m_arr))) else int(np.unique(m_arr.astype(int)).max()) + 1
+                    else:
+                        nn = int(np.asarray(m_arr, dtype=int).max()) + 1
+        elif isinstance(mon, Projection):
+            g = getattr(mon, "gain", None)
+            if g is None and getattr(mon, "projection", None) is not None:
+                g = mon.projection.projection_data
+            if g is not None:
+                nn = int(np.asarray(g).shape[0])
+            voi_raw = getattr(mon, "variables_of_interest", None)
+            if voi_raw is not None and not isinstance(voi_raw, slice) and len(np.atleast_1d(voi_raw)) > 0:
+                nv = len(np.atleast_1d(voi_raw))
+        return (0, nv, nn, 1)
+
+    def _run_numpy_ref(self, initial_conditions=None, random_state=None):
+        """Run simulation using the standalone pure-NumPy float64 reference generator."""
+        from tvb.simulator.backend import numpy_ref
+
+        ics = list(self._resolve_ics(initial_conditions, random_state))
+        has_recorders = any(sn.monitors for sn in self.nets.subnets)
+        raw = numpy_ref.run(self, initial_conditions=ics)
+        subs = self.nets.subnets
+        if self.nets._is_merged_mode():
+            g_nv = len(subs[0].model.variables_of_interest)
+            g_nn = max(int(ix) for sn in subs for ix in sn.node_indices) + 1
+        else:
+            voi_lens = {len(sn.model.variables_of_interest) for sn in subs}
+            g_nv = len(subs[0].model.variables_of_interest) if len(voi_lens) == 1 else sum(len(sn.model.variables_of_interest) for sn in subs)
+            g_nn = sum(int(sn.nnodes) for sn in subs)
+
+        def _fmt_out(mon, pair, default_nv, default_nn, *, is_local=False, sn=None):
+            t_arr, d_arr = np.asarray(pair[0], dtype=np.float64), np.asarray(pair[1], dtype=np.float64)
+            if t_arr.shape[0] == 0:
+                sh = self._empty_numpy_ref_shape(mon, default_nv, default_nn, is_local=is_local, sn=sn)
+                return np.zeros((0,), dtype=np.float64), np.zeros(sh, dtype=np.float64)
+            if d_arr.ndim == 3:
+                d_arr = d_arr[..., None]
+            return t_arr, d_arr
+
+        if has_recorders:
+            outs_raw, l_outs_raw = raw
+            outs = [_fmt_out(m, p, g_nv, g_nn) for m, p in zip(self.monitors, outs_raw)]
+            subnet_results = {}
+            idx = 0
+            for sn in subs:
+                if sn.monitors:
+                    n_rec = len(sn.monitors)
+                    sn_nv = len(sn.model.variables_of_interest)
+                    sn_nn = int(sn.nnodes)
+                    subnet_results[sn.name] = [
+                        _fmt_out(rec.monitor, l_outs_raw[idx + k], sn_nv, sn_nn, is_local=True, sn=sn)
+                        for k, rec in enumerate(sn.monitors)
+                    ]
+                    idx += n_rec
+            self._populate_subnet_recorders(subnet_results)
+            return outs
+        return [_fmt_out(m, p, g_nv, g_nn) for m, p in zip(self.monitors, raw)]
 
     def _resolve_ics(self, initial_conditions, random_state):
         """Resolve initial conditions from explicit arrays or random state."""
@@ -681,6 +789,30 @@ class Simulator(t.HasTraits):
     def local_results(self) -> dict:
         """Return ``{subnetwork_name: [(times, data), ...]}`` for all local Recorders."""
         return {sn.name: sn.recorded for sn in self.nets.subnets if sn.monitors}
+
+    def to_numpy(self, initial_conditions=None, **kwargs):
+        """Emit a standalone pure-NumPy reference script for this simulator."""
+        from tvb.simulator.backend import numpy_ref
+
+        return numpy_ref.emit(self, initial_conditions=initial_conditions, **kwargs)
+
+    def compare_cpp(self, initial_conditions=None, **kwargs):
+        """Run the standalone NumPy reference against C++ and return a :class:`ParityReport`."""
+        from tvb.simulator.backend import numpy_ref
+
+        return numpy_ref.compare_cpp(self, initial_conditions=initial_conditions, **kwargs)
+
+    def to_pyrates(self, *, initial_conditions=None, name=None, path=None, simulation_length=None):
+        """Export this Mosaic simulator to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates
+
+        return to_pyrates(
+            self,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+            simulation_length=simulation_length,
+        )
 
 
 MosaicSimulator = Simulator

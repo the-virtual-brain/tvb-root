@@ -170,6 +170,8 @@ examples.
 .. _Larter-Breakspear 3D Bursting, Period Doubling and Poincare Maps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_larter_breakspear_poincare.ipynb
 .. _NeuralODE Mechanistic Bifurcation Recovery on Gast-Solla-Kennedy: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_neural_ode_gast_solla_kennedy.ipynb
 .. _Execution Backends in TVB: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/using_backends.ipynb
+.. _Pure-NumPy Reference Code Generation and C++ Parity: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/numpy_reference_backend.ipynb
+.. _Exporting TVB Models and Networks to PyRates: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/pyrates_export.ipynb
 .. _Next-Generation Theta-Neuron Population Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/theta_neuron_models.ipynb
 .. _Reproduce Gast et al. 2024 PNAS Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Gast_2024_PNAS.ipynb
 .. _Wilson-Cowan Neural Mass Phase-Plane Analysis: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/remake_figure_WilsonCowan.ipynb
@@ -503,12 +505,28 @@ Mosaic Simulation
       `Multi-Rate Balloon-Windkessel Sweeps`_
 
 
-.. figure:: figures/integrators.png
+.. figure:: figures/using_backends.png
       :width: 200px
       :figclass: demo-figure
       :target: `Execution Backends in TVB`_
 
       `Execution Backends in TVB`_
+
+
+.. figure:: figures/numpy_reference_backend.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Pure-NumPy Reference Code Generation and C++ Parity`_
+
+      `Pure-NumPy Reference Code Generation and C++ Parity`_
+
+
+.. figure:: figures/pyrates_export.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Exporting TVB Models and Networks to PyRates`_
+
+      `Exporting TVB Models and Networks to PyRates`_
 
 
 Next-Generation & Mean-Field Models

@@ -25,6 +25,20 @@
 #
 
 from .base import BaseBackend
+from .numpy_ref import (
+    GeneratedScript,
+    MonitorComparison,
+    NumpyRefBackend,
+    ParityReport,
+    PyRatesExport,
+    compare_cpp,
+    emit,
+    emit as emit_numpy,
+    has_pyrates,
+    run,
+    to_pyrates,
+    write,
+)
 from .ref import ReferenceBackend
 
 
@@ -76,8 +90,20 @@ def available_sweep_params(obj, monitors=None, subnet_monitors=None):
 
 __all__ = [
     "BaseBackend",
+    "GeneratedScript",
+    "MonitorComparison",
+    "NumpyRefBackend",
+    "ParityReport",
+    "PyRatesExport",
     "ReferenceBackend",
     "available_sweep_params",
+    "compare_cpp",
+    "emit",
+    "emit_numpy",
     "has_cpp",
+    "has_pyrates",
+    "run",
     "sweep",
+    "to_pyrates",
+    "write",
 ]
