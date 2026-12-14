@@ -26,7 +26,7 @@
             <tr>
                 <th scope="row">{{ row.subnetwork }}</th>
                 <td>{{ row.monitor_name }}</td>
-                <td>{{ 'every step' if row.period is none else '%g ms' | format(row.period) }}</td>
+                <td>{{ 'every step' if row.period is none else '%.10g ms' | format(row.period) }}</td>
                 <td>{{ row.variables | join(', ') }}</td>
                 <td class="mosaic-summary-count">{{ row.shape[0] }} &times; {{ row.shape[1] }}</td>
             </tr>

@@ -38,6 +38,7 @@ workflow.
 import copy
 import json
 import keyword
+import math
 import re
 import numpy
 from scipy import sparse
@@ -1015,6 +1016,43 @@ class MosaicSimulatorService(object):
                 raise MosaicSubnetworkException(
                     "The {} Monitor samples every {} ms, below the {} ms integration step size. Give it "
                     "a sampling period of at least {} ms.".format(cls.monitor_name(monitor), period, dt, dt))
+
+    # how far a period may sit from a whole number of integration steps and still count as one, relative
+    # to the step size: periods are typed in decimal, so they rarely divide dt exactly in binary
+    PERIOD_MULTIPLE_TOLERANCE = 1e-6
+
+    @classmethod
+    def validate_period_multiples(cls, monitors, dt, subnetwork_name=None):
+        """
+        Refuse the Monitors whose sampling period is not a whole number of integration steps.
+
+        The library emits every ``istep = round(period / dt)`` steps, not every ``period`` ms. For a
+        Subnetwork's own Monitor this is more than a rounding: its Recorder sizes its buffer from
+        ``period``, so when ``istep`` rounds down the Monitor emits more samples than the buffer holds
+        and the simulation fails part-way. Requiring a multiple of ``dt`` avoids that
+        and records exactly what was asked for.
+
+        Only meant for the Subnetwork Monitors: a global Monitor only rounds, recording every
+        ``istep * dt`` ms, and refusing it would refuse a 1 ms period at the default step size.
+
+        :param subnetwork_name: named in the message when given, for a check made away from the
+               Monitor's own step
+        :raise MosaicSubnetworkException: naming the Monitor and the nearest periods that are accepted
+        """
+        for monitor in cls._sampling_monitors(monitors):
+            period = float(monitor.period)
+            steps = period / dt
+            if abs(steps - round(steps)) <= cls.PERIOD_MULTIPLE_TOLERANCE and round(steps) >= 1:
+                continue
+            lower = max(math.floor(steps), 1) * dt
+            upper = math.ceil(steps) * dt
+            nearest = '{:.10g} ms'.format(lower) if lower == upper else \
+                '{:.10g} ms or {:.10g} ms'.format(lower, upper)
+            owner = '' if subnetwork_name is None else ' of {}'.format(subnetwork_name)
+            raise MosaicSubnetworkException(
+                "The {} Monitor{} samples every {:.10g} ms, which is not a whole number of {:.10g} ms "
+                "integration steps. Give it a multiple of the step size, such as {}."
+                .format(cls.monitor_name(monitor), owner, period, dt, nearest))
 
     @classmethod
     def validate_recording_within(cls, monitors, simulation_length):

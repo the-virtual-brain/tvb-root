@@ -1145,3 +1145,31 @@ class TestMosaicSimulatorService(object):
         assert all(recorder.monitor is not configured for recorder, configured
                    in zip(library_subnetworks[1].monitors, subnetworks[1].monitors))
         assert tavg.istep is None
+
+    # ---------------------------------------------------------------- Periods as whole numbers of steps
+
+    @staticmethod
+    def _temporal_average(period):
+        monitor = TemporalAverageViewModel()
+        monitor.period = period
+        return monitor
+
+    @pytest.mark.parametrize('period, dt', [(0.9765625, 0.01220703125), (2000.0, 0.01220703125),
+                                            (0.1, 0.1), (5.0, 0.5),
+                                            # decimal periods rarely divide dt exactly in binary
+                                            (0.3, 0.1), (0.7, 0.1)])
+    def test_a_period_of_whole_steps_is_accepted(self, period, dt):
+        self.service.validate_period_multiples([self._temporal_average(period)], dt)
+
+    def test_a_period_between_two_steps_is_refused_with_the_nearest_ones(self):
+        # 81.92 steps of the default step size
+        with pytest.raises(MosaicSubnetworkException) as excep:
+            self.service.validate_period_multiples([self._temporal_average(1.0)], 0.01220703125, 'Cortex')
+
+        message = str(excep.value)
+        assert 'TemporalAverage Monitor of Cortex samples every 1 ms' in message
+        assert 'not a whole number of 0.01220703125 ms' in message
+        assert '0.9887695312 ms or 1.000976562 ms' in message
+
+    def test_the_raw_monitor_is_not_judged_on_its_period_multiple(self):
+        self.service.validate_period_multiples([RawViewModel()], 0.3)

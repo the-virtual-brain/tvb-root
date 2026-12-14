@@ -1043,6 +1043,9 @@ class MosaicSimulatorController(BurstBaseController):
                 # to hand back the step it is about. Only against the integration step size, though: the
                 # simulation length is asked last, on the closing step, and checked against at launch.
                 self.mosaic_simulator_service.validate_sampling_periods([candidate], mosaic_simulator.dt)
+                if subnetwork is not None:
+                    # a Subnetwork's Recorder is sized from the period, so it has to be what is recorded
+                    self.mosaic_simulator_service.validate_period_multiples([candidate], mosaic_simulator.dt)
             except MosaicSubnetworkException as excep:
                 # on the field it is about, since a message set on the session does not reach a fragment
                 period_field = getattr(form, 'period', None)
@@ -1272,6 +1275,9 @@ class MosaicSimulatorController(BurstBaseController):
             # the Monitors were checked
             monitors = self.mosaic_simulator_service.all_monitors(mosaic_simulator)
             self.mosaic_simulator_service.validate_sampling_periods(monitors, mosaic_simulator.dt)
+            for subnetwork in mosaic_simulator.subnetworks or []:
+                self.mosaic_simulator_service.validate_period_multiples(subnetwork.monitors, mosaic_simulator.dt,
+                                                                        subnetwork.name)
             self.mosaic_simulator_service.validate_recording_within(monitors, simulation_length)
         except MosaicSubnetworkException as excep:
             return {'error': str(excep)}
