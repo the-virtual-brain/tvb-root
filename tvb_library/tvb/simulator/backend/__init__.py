@@ -25,6 +25,14 @@
 #
 
 from .base import BaseBackend
+from .matlab_ref import (
+    GeneratedMatlabScript,
+    MatlabParityReport,
+    MatlabRefBackend,
+    emit as emit_matlab,
+    has_matlab,
+    has_octave,
+)
 from .numpy_ref import (
     GeneratedScript,
     MonitorComparison,
@@ -90,7 +98,10 @@ def available_sweep_params(obj, monitors=None, subnet_monitors=None):
 
 __all__ = [
     "BaseBackend",
+    "GeneratedMatlabScript",
     "GeneratedScript",
+    "MatlabParityReport",
+    "MatlabRefBackend",
     "MonitorComparison",
     "NumpyRefBackend",
     "ParityReport",
@@ -99,8 +110,11 @@ __all__ = [
     "available_sweep_params",
     "compare_cpp",
     "emit",
+    "emit_matlab",
     "emit_numpy",
     "has_cpp",
+    "has_matlab",
+    "has_octave",
     "has_pyrates",
     "run",
     "sweep",

@@ -172,6 +172,7 @@ examples.
 .. _Execution Backends in TVB: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/using_backends.ipynb
 .. _Pure-NumPy Reference Code Generation and C++ Parity: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/numpy_reference_backend.ipynb
 .. _Exporting TVB Models and Networks to PyRates: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/pyrates_export.ipynb
+.. _Standalone MATLAB and Octave Reference Code Generation: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/matlab_reference_backend.ipynb
 .. _Next-Generation Theta-Neuron Population Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/theta_neuron_models.ipynb
 .. _Reproduce Gast et al. 2024 PNAS Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Gast_2024_PNAS.ipynb
 .. _Wilson-Cowan Neural Mass Phase-Plane Analysis: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/remake_figure_WilsonCowan.ipynb
@@ -527,6 +528,14 @@ Mosaic Simulation
       :target: `Exporting TVB Models and Networks to PyRates`_
 
       `Exporting TVB Models and Networks to PyRates`_
+
+
+.. figure:: figures/matlab_reference_backend.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Standalone MATLAB and Octave Reference Code Generation`_
+
+      `Standalone MATLAB and Octave Reference Code Generation`_
 
 
 Next-Generation & Mean-Field Models

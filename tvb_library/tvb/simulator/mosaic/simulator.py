@@ -796,6 +796,12 @@ class Simulator(t.HasTraits):
 
         return numpy_ref.emit(self, initial_conditions=initial_conditions, **kwargs)
 
+    def to_matlab(self, initial_conditions=None, **kwargs):
+        """Emit a standalone pure-MATLAB/Octave reference function for this simulator."""
+        from tvb.simulator.backend import matlab_ref
+
+        return matlab_ref.emit(self, initial_conditions=initial_conditions, **kwargs)
+
     def compare_cpp(self, initial_conditions=None, **kwargs):
         """Run the standalone NumPy reference against C++ and return a :class:`ParityReport`."""
         from tvb.simulator.backend import numpy_ref
