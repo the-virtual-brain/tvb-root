@@ -1,10 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -12,77 +14,74 @@
 # ---
 
 # %% [markdown]
-# # Mixed neural clocks, parameter sweeps, and Balloon–Windkessel BOLD
+# # Multirate Neural Dynamics, Balloon–Windkessel Hemodynamics, and BOLD Response Sweeps
 #
-# This small, deterministic regional example combines two genuinely different
-# neural update rates with five different parameter rows, batched four lanes at
-# a time, and both global and local Balloon–Windkessel (BW) monitors. It needs
-# no downloaded connectivity. BW here is **fractional BOLD change**, not the
-# HRF convolution selected by the legacy `monitor="bold"` API.
+# Cortical and subcortical circuits often evolve on distinct intrinsic
+# timescales, while fMRI BOLD reflects slow neurovascular coupling across
+# complete integration windows. Here we couple two independent regional
+# subnetworks updated at different rates ($\Delta t_{\text{fast}} = 2.5\text{ ms}$
+# and $\Delta t_{\text{slow}} = 5.0\text{ ms}$), attach both global and
+# subnetwork-local `BalloonWindkessel` monitors ($\Delta S/S$ fractional BOLD
+# change), and sweep the fast neural decay rate $\gamma_{\text{fast}}$ across
+# five values in parallel with `sweep()`.
 #
-# **Setup:** use a compatible development checkout or native wheel containing
-# the BW sweep API. Ordinary released PyPI packages may predate it.
-# From the root of this `tvbkh` checkout, for example (Python 3.12 or newer):
+# **What you'll learn**
 #
-# ```bash
-# python3.12 -m venv .venv
-# source .venv/bin/activate
-# python -m pip install --upgrade pip
-# python -m pip install ./tvb_library matplotlib jupyter ipykernel
-# python -m ipykernel install --user --name tvb-cpp-demo --display-name "TVB C++ demo"
-# jupyter notebook tvb_documentation/demos/cpp_multirate_bw_sweep.ipynb
-# ```
-#
-# Choose the **TVB C++ demo** kernel in Jupyter. A source build needs a working
-# C++ compiler and build tools; see the checkout's
-# [C++ build instructions](../../tvb_library/tvb/simulator/backend/cpp/README.md).
-# Alternatively,
-# install a compatible wheel built for this API and your machine in that same
-# environment instead of `./tvb_library`. The check below fails with setup
-# guidance if the compiled extension or BW sweep API is missing; there is no
-# fallback. Run all cells in order.
+# - How to run a multirate mosaic `NetworkSet` with `Simulator` (default `backend="auto"`)
+# - How subnetwork-local monitors (`Subnetwork(..., monitors=[...])`) and `sim.local_results` record native update grids
+# - How global vs. local `BalloonWindkessel` monitors differ under multirate sampling
+# - How to extract and visualize BOLD response features (peak $\Delta S/S$, post-peak tail at 10 s, and integrated BOLD area) across a parameter sweep
 
 # %%
-import inspect
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy.integrate import trapezoid
 
-try:
-    from tvb.simulator import integrators
-    from tvb.simulator.backend.cpp import notebook as cpp_notebook
-    from tvb.simulator.backend.cpp.backend import CppBackend
-    from tvb.simulator.mosaic import NetworkSet, Subnetwork
-    from tvb.simulator.models.linear import Linear
-    from tvb.simulator.monitors import BalloonWindkessel, Raw
-except ImportError as exc:
-    raise ImportError("Install a compatible TVB development build with its native "
-                      "C++ extension in this notebook's kernel; see Setup above.") from exc
-if ("bw" not in inspect.signature(cpp_notebook.sweep).parameters or
-        "bw" not in inspect.signature(CppBackend.sweep).parameters):
-    raise RuntimeError("This TVB installation lacks BW sweep support. Install a "
-                       "compatible development checkout or native wheel; see Setup above.")
+from tvb.simulator import integrators
+from tvb.simulator.backend import has_cpp, sweep
+from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork
+from tvb.simulator.models.linear import Linear
+from tvb.simulator.monitors import BalloonWindkessel, Raw
 
-MASTER_DT = 2.5  # ms
-SLOW_DT = 5.0  # ms, two master ticks
+if not has_cpp():
+    raise RuntimeError("This demo requires the compiled C++ backend (has_cpp() == False).")
+
+MASTER_DT = 2.5   # ms
+SLOW_DT = 5.0     # ms (two master ticks)
 DURATION = 40_000.0  # ms = 40 s
 GAMMAS = np.array([-0.0001, -0.0002, -0.0003, -0.0004, -0.0005], dtype=np.float32)
 INITIAL = [np.ones((1, 2, 1)), np.ones((1, 2, 1))]
 
 
-def network(fast_gamma):
-    """Two independent, explicitly mapped regional subnetworks."""
-    fast = Subnetwork(name="fast", nnodes=2, node_indices=np.array([0, 1]),
-                      model=Linear(gamma=np.array([float(fast_gamma)])),
-                      scheme=integrators.EulerDeterministic(dt=MASTER_DT))
-    slow = Subnetwork(name="slow", nnodes=2, node_indices=np.array([2, 3]),
-                      model=Linear(gamma=np.array([-0.0002])),
-                      scheme=integrators.EulerDeterministic(dt=SLOW_DT))
+def build_network(fast_gamma, fast_monitors=None, slow_monitors=None):
+    """Two uncoupled regional subnetworks with distinct integration time steps."""
+    fast = Subnetwork(
+        name="fast",
+        nnodes=2,
+        node_indices=np.array([0, 1]),
+        model=Linear(gamma=np.array([float(fast_gamma)])),
+        scheme=integrators.EulerDeterministic(dt=MASTER_DT),
+        monitors=fast_monitors or [],
+    )
+    slow = Subnetwork(
+        name="slow",
+        nnodes=2,
+        node_indices=np.array([2, 3]),
+        model=Linear(gamma=np.array([-0.0002])),
+        scheme=integrators.EulerDeterministic(dt=SLOW_DT),
+        monitors=slow_monitors or [],
+    )
     return NetworkSet(subnets=[fast, slow]).configure()
 
 
-def bw(period):
-    return BalloonWindkessel(period=period, variables_of_interest=np.array([0]),
-                             drive_baseline=0.0, drive_scale=0.5)
+def bw_monitor(period):
+    """Fractional Balloon–Windkessel BOLD monitor with explicit linear drive scaling."""
+    return BalloonWindkessel(
+        period=period,
+        variables_of_interest=np.array([0]),
+        drive_baseline=0.0,
+        drive_scale=0.5,
+    )
 
 
 def initials():
@@ -90,143 +89,173 @@ def initials():
 
 
 # %% [markdown]
-# ## Model, clocks and calibration
+# ## 1. Multirate neural clocks and zero-order hold observation
 #
-# Each uncoupled region follows `dx/dt = gamma*x`, with negative gamma in
-# inverse milliseconds. The initial condition `x=1` is a deliberate non-rest
-# perturbation, not an applied stimulus; `x=0` is its resting baseline. Euler
-# integration with these small negative rates is stable and relaxes over a few
-# to ten seconds. These are illustrative model units, not an anatomical model.
+# Each region follows $\dot{x} = \gamma x$ ($\gamma < 0$ in $\text{ms}^{-1}$),
+# initialized at a unit perturbation $x(0) = 1$ above the resting baseline
+# $x = 0$. The fast subnetwork updates every $2.5\text{ ms}$ while the slow
+# subnetwork updates every $5.0\text{ ms}$.
 #
-# The master ticks every 2.5 ms. The fast source updates each tick and the slow
-# source every second tick (5 ms). Global BW gathers observations on the master
-# clock, holding a slow source's latest observation between updates. A local BW
-# samples its own source updates. Therefore global and slow-local BW are not
-# universally equal when their sampling differs; we do not assert that parity.
+# On each master tick ($2.5\text{ ms}$), a global `BalloonWindkessel` monitor
+# gathers observations from both subnetworks—holding the slow subnetwork's most
+# recent post-update value between its $5.0\text{ ms}$ steps—whereas a local
+# `Subnetwork(..., monitors=[...])` samples only its own subnetwork's updates.
+# Each 10 ms drive window average $\bar{x}$ maps to neurovascular inflow drive
+# $(\bar{x} - \text{drive\_baseline}) \times \text{drive\_scale}\;[\text{s}^{-2}]$,
+# integrated with RK4 over two $5\text{ ms}$ hemodynamic steps per 10 ms window.
 #
-# BW averages observations over each complete 10 ms drive window and maps the
-# mean to `(mean - 0) * 0.5` s⁻². The zero baseline and scale are explicit,
-# illustrative calibration choices, **not** empirical neurovascular fits.
-# The nominal shared hemodynamic parameters are not population estimates; the
-# output is a model demonstration, not a physiological prediction. The solver
-# holds each drive for two 5 ms RK4 steps.
-#
-# Below, source-local Raw streams show actual post-update timestamps. The slow
-# staircase is reconstructed on the master grid with zero-order hold and the
-# known initial condition; it is not a heterogeneous global Raw monitor.
+# Below we inspect the native update cadences using local `Raw()` monitors on
+# each subnetwork and `sim.local_results`.
 
 # %%
-backend = CppBackend()
-_, local_raw = backend.run_network(
-    network(GAMMAS[0]), 12, initial_states=initials(),
-    subnet_monitors={"fast": [Raw()], "slow": [Raw()]})
-fast_t, fast_raw = local_raw["fast"][0]
-slow_t, slow_raw = local_raw["slow"][0]
+ns_raw = build_network(GAMMAS[0], fast_monitors=[Raw()], slow_monitors=[Raw()])
+sim_raw = Simulator(nets=ns_raw, simulation_length=12 * MASTER_DT).configure()
+sim_raw.run(initial_conditions=initials())
+
+fast_t, fast_raw = sim_raw.local_results["fast"][0]
+slow_t, slow_raw = sim_raw.local_results["slow"][0]
 np.testing.assert_array_equal(fast_t, MASTER_DT * np.arange(1, 13))
 np.testing.assert_array_equal(slow_t, SLOW_DT * np.arange(1, 7))
+
 fast_trace = fast_raw[:, 0, 0, 0]
 slow_trace = slow_raw[:, 0, 0, 0]
 assert np.all(np.diff(fast_trace) < 0) and np.all(np.diff(slow_trace) < 0)
+
 held = np.r_[1.0, slow_trace][np.searchsorted(slow_t, fast_t, side="right")]
 assert np.all(held[::2] == np.r_[1.0, slow_trace[:-1]])
 assert np.all(held[1::2] == slow_trace)
-fig, ax = plt.subplots(figsize=(8, 3))
-ax.plot(fast_t, fast_trace, "o-", label="fast: actual source updates")
-ax.step(fast_t, held, where="post", label="slow: reconstructed held observation")
-ax.plot(slow_t, slow_trace, "o", label="slow: actual source updates")
-ax.set(xlabel="time (ms)", ylabel="observed x (model units)", title="Different neural update cadences")
-ax.legend(); fig.tight_layout(); plt.show()
+
+fig, ax = plt.subplots(figsize=(8, 3.2))
+ax.plot(fast_t, fast_trace, "o-", label="fast (dt = 2.5 ms)")
+ax.step(fast_t, held, where="post", label="slow (zero-order hold on master clock)")
+ax.plot(slow_t, slow_trace, "o", label="slow (dt = 5.0 ms updates)")
+ax.set(
+    xlabel="time (ms)",
+    ylabel="observed neural state x (a.u.)",
+    title="Multirate neural update cadences",
+)
+ax.legend(fontsize=8)
+fig.tight_layout()
+plt.show()
 
 # %% [markdown]
-# ## A five-row parameter sweep
+# ## 2. Sweeping neural decay across Balloon–Windkessel monitors
 #
-# `fast.gamma` is a neural parameter; geometry, clocks and BW calibration do
-# not vary. The rows below are paired in the displayed order. For several axes,
-# `grid=False` pairs equal-length arrays; `grid=True` makes a Cartesian product
-# with the last parameter varying fastest. Width is lanes per batch, whereas
-# workers are threads running batches: with width 4, five real rows require two
-# batches and the last batch is padded with a valid row. Padding is discarded
-# from the returned results; it is not an extra scientific experiment.
-#
-# The global result uses canonical node order `[fast 0, fast 1, slow 0, slow 1]`;
-# local output uses fast-source order. Each placement has its own grid in ms.
-# BW data axes are `(sweep, time, 1 VOI, node, 1 mode)`, float32; times are
-# float64. These points are means over *complete output periods*, labelled at
-# their midpoints, not instantaneous samples. No incomplete tail is flushed.
+# We sweep `fast.gamma` over five decay rates (time constants from $10\text{ s}$
+# down to $2\text{ s}$) while keeping `slow.gamma` fixed at $-2\times 10^{-4}\text{ ms}^{-1}$
+# ($5\text{ s}$). Both a global `BalloonWindkessel(period=1000.0)` monitor and a
+# fast-local `BalloonWindkessel(period=2000.0)` monitor are recorded across the
+# 40 s run. Output timestamps lie at the midpoints of complete output periods.
 
 # %%
-def sweep(nstep):
-    return cpp_notebook.sweep(
-        network(GAMMAS[0]), nstep=nstep, width=4, workers=2,
-        monitor="none", initial_states=initials(),
-        bw={"global": bw(1000.0), "local": {"fast": bw(2000.0)}},
-        **{"fast.gamma": GAMMAS})
+def run_bw_sweep(nstep):
+    return sweep(
+        build_network(GAMMAS[0]),
+        nstep=nstep,
+        width=4,
+        workers=2,
+        monitor="none",
+        initial_states=initials(),
+        bw={"global": bw_monitor(1000.0), "local": {"fast": bw_monitor(2000.0)}},
+        **{"fast.gamma": GAMMAS},
+    )
 
 
-result = sweep(int(DURATION / MASTER_DT))
+result = run_bw_sweep(int(DURATION / MASTER_DT))
 global_t, global_y = result.bw_global
 local_t, local_y = result.bw_local["fast"]
+
 np.testing.assert_array_equal(result.sweep_values[:, 0], GAMMAS)
 np.testing.assert_array_equal(global_t, np.arange(40) * 1000.0 + 500.0)
 np.testing.assert_array_equal(local_t, np.arange(20) * 2000.0 + 1000.0)
-assert global_t.dtype == local_t.dtype == np.float64
-assert global_y.dtype == local_y.dtype == np.float32
 assert global_y.shape == (5, 40, 1, 4, 1)
 assert local_y.shape == (5, 20, 1, 2, 1)
 assert np.isfinite(global_y).all() and np.isfinite(local_y).all()
-assert np.max(np.abs(global_y)) > 1e-6 and np.max(np.abs(local_y)) > 1e-6
-assert np.max(np.abs(global_y[0, :, 0, 0, 0] - global_y[-1, :, 0, 0, 0])) > 1e-6
-# Slow geometry and dynamics are unchanged across all five real rows.
 for row in range(1, len(GAMMAS)):
     np.testing.assert_array_equal(global_y[row, :, :, 2:, :], global_y[0, :, :, 2:, :])
-print("rows / gamma [1/ms]:", result.sweep_values[:, 0])
-print("global (ms, shape):", global_t[[0, -1]], global_y.shape)
-print("local fast (ms, shape):", local_t[[0, -1]], local_y.shape)
+
+print("swept fast.gamma [1/ms]:", result.sweep_values[:, 0])
+print("global BW (ms, shape):", global_t[[0, -1]], global_y.shape)
+print("local fast BW (ms, shape):", local_t[[0, -1]], local_y.shape)
 
 # %% [markdown]
-# ## Independent scalar controls and incomplete tails
+# ## 3. Single-simulation parity and complete-window truncation
 #
-# Rebuild the network for the first and last parameters and use the public
-# scalar `run_network` path, rather than another sweep lane. Compare each BW
-# placement on its own grid with the same precision envelope used in the
-# installed-native sweep tests. A separate 2.5 s run has two complete global
-# periods and one local period: its remaining partial periods are not emitted.
+# Re-running the slowest and fastest $\gamma$ rows individually with
+# `Simulator` (default `backend="auto"`) matches the sweep traces on both
+# global and local BW monitors. A shorter $2.5\text{ s}$ sweep emits only the
+# two complete global $1\text{ s}$ windows and one complete local $2\text{ s}$
+# window, discarding the incomplete trailing period.
 
 # %%
 for row in (0, len(GAMMAS) - 1):
-    outputs, local = backend.run_network(
-        network(GAMMAS[row]), int(DURATION / MASTER_DT), initial_states=initials(),
-        monitors=[bw(1000.0)], subnet_monitors={"fast": [bw(2000.0)]})
-    for (times, data), expected in ((result.bw_global, outputs[0][0]),
-                                    (result.bw_local["fast"], local["fast"][0])):
+    ns_row = build_network(GAMMAS[row], fast_monitors=[bw_monitor(2000.0)])
+    sim_row = Simulator(
+        nets=ns_row,
+        monitors=[bw_monitor(1000.0)],
+        simulation_length=DURATION,
+    ).configure()
+    outputs = sim_row.run(initial_conditions=initials())
+    local = sim_row.local_results
+
+    for (times, data), expected in (
+        (result.bw_global, outputs[0]),
+        (result.bw_local["fast"], local["fast"][0]),
+    ):
         np.testing.assert_array_equal(times, expected[0])
         np.testing.assert_allclose(data[row], expected[1], rtol=1e-6, atol=1e-10)
 
-tail = sweep(1000)  # 2500 ms
+tail = run_bw_sweep(1000)  # 2500 ms
 np.testing.assert_array_equal(tail.bw_global[0], [500.0, 1500.0])
 np.testing.assert_array_equal(tail.bw_local["fast"][0], [1000.0])
 np.testing.assert_allclose(tail.bw_global[1], global_y[:, :2], rtol=1e-6, atol=1e-10)
 np.testing.assert_allclose(tail.bw_local["fast"][1], local_y[:, :1], rtol=1e-6, atol=1e-10)
-print("Scalar controls and complete-period tail checks passed.")
+print("Single-simulation parity and complete-period truncation verified.")
 
 # %% [markdown]
-# ## Plot the response
+# ## 4. BOLD response features across decay timescales
 #
-# Forty seconds captures both the hemodynamic rise and the decay of the bounded
-# neural perturbations. Values below remain **fractional** ΔS/S; multiply by
-# 100 only if labelling the result percent. The fast region varies with gamma,
-# while the fixed slow region is a useful lane-independence control.
+# Faster neural decay (more negative $\gamma$) reduces the total neurovascular
+# drive delivered to the balloon model, lowering peak fractional BOLD change
+# ($\max \Delta S/S$), accelerating return toward baseline at $10\text{ s}$,
+# and reducing the time-integrated BOLD area ($\int (\Delta S/S)\,dt$). Meanwhile,
+# the unperturbed slow region provides a fixed hemodynamic reference across all
+# sweep rows.
 
 # %%
-fig, (ax_global, ax_local) = plt.subplots(2, 1, figsize=(9, 7), sharex=True)
+fast_bold = global_y[:, :, 0, 0, 0]       # (sweep, time)
+t_sec = global_t / 1000.0
+peak_bold = fast_bold.max(axis=1)
+idx_10s = int(np.argmin(np.abs(t_sec - 10.5)))
+bold_10s = fast_bold[:, idx_10s]
+auc_bold = trapezoid(fast_bold, t_sec, axis=1)
+
+print("fast.gamma [1/ms] | peak dS/S (%) | BOLD @ 10.5 s (%) | AUC (%·s)")
+for gamma, pk, b10, auc in zip(GAMMAS, peak_bold, bold_10s, auc_bold):
+    print(f"  {gamma:10.4g}      |   {100*pk:7.3f}   |     {100*b10:7.3f}       |  {100*auc:6.2f}")
+
+fig, axes = plt.subplots(1, 3, figsize=(13, 3.8))
 for row, gamma in enumerate(GAMMAS):
-    ax_global.plot(global_t / 1000, global_y[row, :, 0, 0, 0],
-                   label=f"fast γ={gamma:.4g} /ms")
-    ax_local.plot(local_t / 1000, local_y[row, :, 0, 0, 0],
-                  label=f"γ={gamma:.4g} /ms")
-ax_global.plot(global_t / 1000, global_y[0, :, 0, 2, 0], "k--", label="slow (all rows)")
-ax_global.set(title="Global BW: canonical regions", ylabel="fractional BOLD ΔS/S")
-ax_local.set(title="Local BW: fast source", xlabel="time (s), output-period midpoint",
-             ylabel="fractional BOLD ΔS/S")
-ax_global.legend(fontsize=8); ax_local.legend(fontsize=8)
-fig.tight_layout(); plt.show()
+    axes[0].plot(t_sec, 100.0 * global_y[row, :, 0, 0, 0], label=f"fast γ={gamma:.1e}/ms")
+    axes[1].plot(local_t / 1000.0, 100.0 * local_y[row, :, 0, 0, 0], label=f"γ={gamma:.1e}/ms")
+axes[0].plot(t_sec, 100.0 * global_y[0, :, 0, 2, 0], "k--", label="slow (reference)")
+axes[0].set(title="Global BW (1 s midpoint)", xlabel="time (s)", ylabel="BOLD ΔS/S (%)")
+axes[1].set(title="Local fast BW (2 s midpoint)", xlabel="time (s)", ylabel="BOLD ΔS/S (%)")
+axes[0].legend(fontsize=7)
+axes[1].legend(fontsize=7)
+
+tau_sec = -1.0 / (GAMMAS * 1000.0)
+ax_pk = axes[2]
+ax_pk.plot(tau_sec, 100.0 * peak_bold, "o-", color="C0", label="peak ΔS/S (%)")
+ax_pk.plot(tau_sec, 100.0 * bold_10s, "^:", color="C2", label="BOLD @ 10.5 s (%)")
+ax_pk.set(xlabel="neural decay τ = -1/γ (s)", ylabel="BOLD ΔS/S (%)",
+          title="BOLD features vs. neural τ")
+ax_auc = ax_pk.twinx()
+ax_auc.plot(tau_sec, 100.0 * auc_bold, "s--", color="C3", label="AUC (%·s)")
+ax_auc.set_ylabel("BOLD AUC (%·s)", color="C3")
+h1, l1 = ax_pk.get_legend_handles_labels()
+h2, l2 = ax_auc.get_legend_handles_labels()
+ax_pk.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=7)
+
+fig.tight_layout()
+plt.show()

@@ -160,6 +160,12 @@ class InterProjection(BaseProjection):
                 pending_tgt = target_cvar
             else:
                 kwargs['target_cvar'] = target_cvar
+        if (
+            kwargs.get('dt') is None
+            and src is not None
+            and getattr(src, 'scheme', None) is not None
+        ):
+            kwargs['dt'] = float(src.scheme.dt)
 
         super().__init__(**kwargs)
         object.__setattr__(self, "_pending_source_cvar", pending_src)

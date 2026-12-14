@@ -129,7 +129,10 @@ class TestValidationSingleModel(ValidationTestBase):
         nets = NetworkSet(subnets=[subnet])
         monitor_mosaic = monitors.TemporalAverage(period=1.0)
         sim_mosaic = Simulator(
-            nets=nets, simulation_length=simulation_length, monitors=[monitor_mosaic]
+            nets=nets,
+            simulation_length=simulation_length,
+            monitors=[monitor_mosaic],
+            backend="python",
         )
         sim_mosaic.configure()
 
@@ -214,7 +217,10 @@ class TestValidationSingleModel(ValidationTestBase):
         nets = NetworkSet(subnets=[subnet])
         monitor_mosaic = monitors.TemporalAverage(period=1.0)
         sim_mosaic = Simulator(
-            nets=nets, simulation_length=simulation_length, monitors=[monitor_mosaic]
+            nets=nets,
+            simulation_length=simulation_length,
+            monitors=[monitor_mosaic],
+            backend="python",
         )
         sim_mosaic.configure()
 

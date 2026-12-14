@@ -1,6 +1,7 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
@@ -95,17 +96,28 @@
 #   **adaptive Izhikevich** neurons.
 
 # %%
-from tvb.simulator.lab import *
+import time as time_mod
+
+import matplotlib.lines as mlines
 import matplotlib.pyplot as plt
 import numpy
+
+from tvb.datatypes import connectivity
+from tvb.simulator import coupling, integrators, models, monitors, noise, simulator
+from tvb.simulator.backend import has_cpp, sweep
+from tvb.simulator.mosaic import (
+    Linear as MosaicLinear,
+    NetworkSet,
+    Simulator as MosaicSimulator,
+    Subnetwork,
+    intra,
+)
 
 # %% [markdown]
 # ## 1. Structural connectivity and model
 #
 # We use the default 76-region structural connectome shipped with TVB
-# (weights + conduction delays). Note that this checkout requires an explicit
-# `connectivity.Connectivity.from_file()` (the `load_default=True` form is not
-# valid here) followed by `configure()`.
+# (`connectivity.Connectivity.from_file()`, weights + conduction delays).
 #
 # ### The model in brief
 #
@@ -151,9 +163,9 @@ import numpy
 # | parameter | default | meaning |
 # |---|---|---|
 # | `J_rr` | 16 | RS -> RS (AMPA) synaptic strength |
-# | `J_rf` | 16 | FS -> RS (GABA\ :sub:`A`) synaptic strength |
+# | `J_rf` | 16 | FS -> RS (GABA<sub>A</sub>) synaptic strength |
 # | `J_fr` | 4 | RS -> FS (AMPA) synaptic strength |
-# | `J_ff` | 4 | FS -> FS (GABA\ :sub:`A`) synaptic strength |
+# | `J_ff` | 4 | FS -> FS (GABA<sub>A</sub>) synaptic strength |
 # | `E_AMPA` | 0 mV | excitatory synaptic reversal potential |
 # | `E_GABA` | -65 mV | inhibitory synaptic reversal potential |
 #
@@ -164,7 +176,7 @@ import numpy
 conn = connectivity.Connectivity.from_file()
 conn.configure()
 print("Regions        :", conn.number_of_regions)
-print("Max delay (mm) :", conn.tract_lengths.max())
+print("Max tract length (mm) :", conn.tract_lengths.max())
 
 # Two-population adaptive-Izhikevich mean-field model (Gast, Solla & Kennedy
 # 2024): RS column of Table 1 + FS column of Table 2 + Table 4 coupling.
@@ -333,7 +345,6 @@ fig = plot_state_figure(
     zoom=100.0,
     overlays={0: [region_traces]},
 )
-import matplotlib.lines as mlines
 
 fig.axes[0].legend(
     handles=[
@@ -521,7 +532,7 @@ plt.show()
 # discussed in the Summary.
 
 # %% [markdown]
-# ## 7. Which coupling best reproduces the structure? A coupling parameter sweep
+# ## 7. Which coupling best reproduces the structure? A sweep on the C++ backend
 #
 # The deterministic resting state of sections 3-6 is silent, so its functional
 # connectivity is trivial (section 6): every region simply decays in lockstep.
@@ -530,85 +541,66 @@ plt.show()
 # (i) ongoing fluctuations, i.e. a stochastic integrator, and (ii) many
 # simulations, one per coupling value.
 #
-# The second part is what TVB's unified **sweep API** is for:
-# `CppBackend.sweep` integrates *all*
-# coupling values in one launch and returns a `SweepResult` holding the
-# per-value time series. The network is written in the mosaic API: one
-# `Subnetwork` wrapping the two-population `GastSollaKennedy` with a
-# `HeunStochastic` scheme, and one `IntraProjection` carrying the connectome
-# weights and tract lengths.
+# The second part uses TVB's unified **`sweep()` API** (`tvb.simulator.backend.sweep`),
+# which integrates *all* coupling values
+# in one launch and returns a `SweepResult` holding the per-value time series. The
+# network is built in the mosaic API: one `Subnetwork` wrapping the two-population
+# `GastSollaKennedy` model with a `HeunStochastic` scheme, and one `intra()`
+# projection carrying the connectome weights and tract lengths, wrapped in a
+# `MosaicSimulator` with a 1 ms `TemporalAverage` monitor.
 #
 # Two details of that mapping matter:
 #
-# * `source_cvar=[0]` reads the RS firing rate `r` of the source region, and
-#   the projection deposits the weighted sum into coupling slot 0
-#   (`target_cvar=[0]`), which is the model's `Coupling_Term_r`. The model
+# * `source_cvar="r"` reads the RS firing rate `r` of the source region, and
+#   the projection deposits the weighted sum into coupling slot `0`
+#   (`target_cvar=0`), which is the model's `Coupling_Term_r`. The model
 #   multiplies that slot by `cr = 1` and adds it to the RS membrane-potential
-#   equation - the same input that `coupling.Linear()` produced above.
-# * The swept parameter is `coupling_scale`, which the API resolves to the `a`
+#   equation — the same input that `coupling.Linear()` produced above.
+# * The swept parameter is `coupling_scale`, which resolves to the `a`
 #   attribute (the global coupling) of the projection's `Linear` function.
 #
 # The noise dispersion `nsig` lives on the integrator rather than the coupling,
-# so it is not swept by the API; it is fixed here and probed separately in the
-# last cell of this section.
+# so it is fixed during the coupling sweep and probed separately below.
 
 # %%
-import scipy.sparse as sp
-from tvb.simulator.backend.cpp.backend import CppBackend
-from tvb.simulator.mosaic.coupling import Linear
-from tvb.simulator.mosaic.intra_projection import IntraProjection
-from tvb.simulator.mosaic.network import NetworkSet
-from tvb.simulator.mosaic.subnetwork import Subnetwork
-from tvb.simulator.integrators import HeunStochastic
-from tvb.simulator.noise import Additive
+if not has_cpp():
+    raise RuntimeError("Section 7 requires the compiled C++ backend (has_cpp() == False).")
 
 DT_SWEEP = 0.01        # ms, the integration step used throughout this notebook
-NSTEP_SWEEP = 50000    # 500 ms of simulated time per coupling value
-NSIG = 1e-6            # white-noise dispersion (an analysis parameter, see below)
+SIM_LEN_SWEEP = 220.0  # ms of simulated time per coupling value
+NSIG = 1e-6            # white-noise dispersion
 WARM_MS = 20           # transient discarded before the FC is measured
-BLOCK = 100            # steps averaged into one 1 ms sample
 
 
-def build_sweep_network(nsig=NSIG):
-    """The 76-region connectome as a mosaic network set.
-
-    A single subnetwork holds one two-population ``GastSollaKennedy`` node per
-    region, driven by additive white noise (`nsig`) and coupled through the
-    connectome by an ``IntraProjection`` reading the RS rate and writing to
-    coupling slot 0 (``Coupling_Term_r``).
-    """
+def build_sweep_sim(nsig=NSIG):
+    """The 76-region connectome as a configured MosaicSimulator."""
     model = models.GastSollaKennedy(I=numpy.array([30.0]), I_i=numpy.array([5.0]))
-    model.configure()
-
-    noise = Additive(nsig=numpy.array([nsig]))
-    noise.noise_seed = 42
-    noise.random_stream = numpy.random.RandomState(42)
-    noise.configure_white(DT_SWEEP)
-
-    scheme = HeunStochastic(dt=DT_SWEEP, noise=noise)
-    scheme.configure_boundaries(model)
+    noise_src = noise.Additive(nsig=numpy.array([nsig]), noise_seed=42)
+    scheme = integrators.HeunStochastic(dt=DT_SWEEP, noise=noise_src)
 
     subnet = Subnetwork(name="ctx", model=model, scheme=scheme,
                         nnodes=conn.number_of_regions)
     subnet.projections = [
-        IntraProjection(
-            source_cvar=numpy.array([0], dtype=numpy.int_),  # source: RS rate r
-            target_cvar=numpy.array([0], dtype=numpy.int_),  # slot 0: Coupling_Term_r
-            weights=sp.csr_matrix(conn.weights.astype(numpy.float32)),
-            lengths=sp.csr_matrix(conn.tract_lengths.astype(numpy.float32)),
+        intra(
+            subnet,
+            "r",
+            0,
+            weights=conn.weights,
+            lengths=conn.tract_lengths,
             cv=float(conn.speed[0]),
-            dt=DT_SWEEP,
-            scale=1.0,
-            cfun=Linear(a=numpy.array([1e-2])),   # a = global coupling (swept)
+            coupling=MosaicLinear(a=0.01),
         )
     ]
-    subnet.configure()
     network = NetworkSet(subnets=[subnet], projections=[])
-    network.configure()
-    return network
+    return MosaicSimulator(
+        nets=network,
+        monitors=[monitors.TemporalAverage(period=1.0)],
+        simulation_length=SIM_LEN_SWEEP,
+    ).configure()
 
 
-sweep_network = build_sweep_network()
+sweep_sim = build_sweep_sim()
+sweep_network = sweep_sim.nets
 # the quiescent fixed point of section 3 (end-state, region-averaged) as IC
 rest_end = data[-1, :, :].mean(axis=1)
 sweep_state0 = numpy.tile(
@@ -630,33 +622,27 @@ print("noise sigma    :", NSIG)
 # - SC match rather than a single noisy number.
 
 # %%
-import time
-
-backend = CppBackend()
 grid = numpy.array([5.0, 14.0, 30.0, 50.0, 90.0], dtype=numpy.float32)
 repeats = 3
 couplings = numpy.repeat(grid, repeats)
 
-t0 = time.perf_counter()
-sweep = backend.sweep(
-    sweep_network,
-    params={"coupling_scale": couplings},   # resolves to the cfun's 'a'
-    nstep=NSTEP_SWEEP,
-    backend="cpp",
-    monitor="tavg",
+t0 = time_mod.perf_counter()
+sweep_res = sweep(
+    sweep_sim,
+    coupling_scale=couplings,   # resolves to the coupling's 'a'
     initial_states=[sweep_state0],
+    workers=4,
 )
-print("backend        :", sweep.backend)
-print("wall clock     : %.1f s" % (time.perf_counter() - t0))
-print("tavg shape     :", sweep.merged_tavg.shape, "(sweeps, samples, voi, regions, modes)")
-print("sample step    : %.2f ms" % (sweep.times[1] - sweep.times[0]))
+print("backend        :", sweep_res.backend)
+print("wall clock     : %.1f s" % (time_mod.perf_counter() - t0))
+print("tavg shape     :", sweep_res.merged_tavg.shape, "(sweeps, samples, voi, regions, modes)")
+print("sample step    : %.2f ms" % (sweep_res.times[1] - sweep_res.times[0]))
 
 # %% [markdown]
 # ### Comparing the simulated FC with the structural connectome
 #
-# The `tavg` monitor samples every integration step here, so we first average
-# it into 1 ms bins (matching the sampling used in the lab simulations), drop
-# the first `WARM_MS`, and then take the Pearson correlation across time
+# The `TemporalAverage(period=1.0)` monitor outputs 1 ms bins directly, so we
+# drop the first `WARM_MS` ms and take the Pearson correlation across time
 # between every pair of regions. The agreement with the SC is measured as the
 # Pearson correlation of the off-diagonal entries of the two matrices.
 
@@ -665,11 +651,8 @@ sc_sym = 0.5 * (conn.weights + conn.weights.T)
 sc_norm = sc_sym / sc_sym.max()
 upper = numpy.triu_indices(conn.number_of_regions, 1)
 
-r_series = sweep.merged_tavg[:, :, 0, :, 0]          # (sweeps, samples, regions), RS rate
-n_warm = int(round(WARM_MS / DT_SWEEP))
-n_ms = (r_series.shape[1] - n_warm) // BLOCK
-r_blocked = r_series[:, n_warm:n_warm + n_ms * BLOCK].reshape(
-    len(couplings), n_ms, BLOCK, conn.number_of_regions).mean(axis=2)
+r_series = sweep_res.merged_tavg[:, :, 0, :, 0]       # (sweeps, ms_samples, regions), RS rate
+r_blocked = r_series[:, WARM_MS:, :]
 
 fc_all = numpy.array([numpy.corrcoef(r, rowvar=False) for r in r_blocked])
 match = numpy.array([numpy.corrcoef(fc[upper], sc_sym[upper])[0, 1] for fc in fc_all])
@@ -682,8 +665,7 @@ print("mean rate (Hz) per coupling :", numpy.round(rate_mean, 2))
 print("mean off-diagonal FC        :", numpy.round([fc_off[numpy.isclose(couplings, a)].mean() for a in grid], 3))
 print("corr(FC, SC) per coupling   :", numpy.round(match_mean, 3), "+/-", numpy.round(match_std, 3))
 best = int(numpy.argmax(match_mean))
-print("best coupling a = %.0f (corr(FC, SC) = %.3f +/- %.3f)"
-      % (grid[best], match_mean[best], match_std[best]))
+print(f"best coupling a = {grid[best]:.0f} (corr(FC, SC) = {match_mean[best]:.3f} +/- {match_std[best]:.3f})")
 
 # the realisation closest to the mean match, so the matrix shown is typical
 sel = numpy.isclose(couplings, grid[best])
@@ -723,20 +705,15 @@ plt.show()
 noise_levels = (1e-7, 1e-6, 1e-5)
 noise_match = []
 for nsig in noise_levels:
-    res = backend.sweep(
-        build_sweep_network(nsig),
-        params={"coupling_scale": numpy.array([grid[best]], dtype=numpy.float32)},
-        nstep=NSTEP_SWEEP,
-        backend="cpp",
-        monitor="tavg",
+    res = sweep(
+        build_sweep_sim(nsig),
+        coupling_scale=numpy.array([grid[best]], dtype=numpy.float32),
         initial_states=[sweep_state0],
     )
-    r_n = res.merged_tavg[0, n_warm:n_warm + n_ms * BLOCK, 0, :, 0].reshape(
-        n_ms, BLOCK, conn.number_of_regions).mean(axis=1)
+    r_n = res.merged_tavg[0, WARM_MS:, 0, :, 0]
     fc_n = numpy.corrcoef(r_n, rowvar=False)
     noise_match.append(numpy.corrcoef(fc_n[upper], sc_sym[upper])[0, 1])
-    print("nsig=%.0e  mean rate %.2f Hz  corr(FC, SC) = %.3f"
-          % (nsig, 1e3 * r_n.mean(), noise_match[-1]))
+    print(f"nsig={nsig:.0e}  mean rate {1e3 * r_n.mean():.2f} Hz  corr(FC, SC) = {noise_match[-1]:.3f}")
 
 fig, ax = plt.subplots(figsize=(6, 4))
 ax.semilogx(noise_levels, noise_match, "o-", color="k")
@@ -792,8 +769,8 @@ plt.show()
 # * The rate-based functional connectivity of the perturbation transient is
 #   dominated by the common-mode relaxation (near-unity off-diagonals); the
 #   silent resting run has no fluctuations left to correlate.
-# * A parameter sweep over the global coupling
-#   (`CppBackend.sweep`, 76 regions, weak white noise, three independent
+# * A sweep over the global coupling with the C++ backend
+#   (`tvb.simulator.backend.sweep`, 76 regions, weak white noise, three independent
 #   noise realisations per value) shows that the SC imprint on the rate-based
 #   FC appears only at moderate coupling and the right noise level - the
 #   agreement requires an active, partially synchronized regime.

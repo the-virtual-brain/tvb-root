@@ -5,15 +5,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import math
+import re
 import threading
 import warnings
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
 from ._ext import _cpp
 from tvb.simulator.backend.cpp.ir_adapters import (
-    lower_classic_simulator,
     lower_mosaic_network,
     resolve_classic_coupling_schedule,
     resolve_classic_profile,
@@ -24,13 +24,26 @@ from tvb.simulator.backend.mosaic_common import (
 )
 
 from .inference_bridge import coerce_fit_priors
-from .params import FitParameter, ParamLayout, _CODIM3_ARC_NAMES, _sanitize_gain_base
+from .params import (
+    FitParameter,
+    ParamLayout,
+    _CODIM3_ARC_NAMES,
+    _clamp_theta_for_bijector,
+    _coerce_theta_with_bijector,
+    _lower_classic_sim_compat,
+    _sanitize_gain_base,
+)
 from .priors import BasePrior
 from .result import FitEvalResult
 from .targets import BaseTarget, FeatureTarget, TrajectoryTarget
 
 _ir = _cpp.ir
 _fit = _cpp.fit
+
+if TYPE_CHECKING:
+    from tvb.simulator.backend.cpp._cpp.ir import AdjointConfig
+else:
+    AdjointConfig = Any
 
 
 def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
@@ -150,11 +163,13 @@ class FitProblem:
         seeds: Optional[Sequence[int]] = None,
         default_cv_min: float = 0.05,
         use_simulator_history: Optional[bool] = None,
+        _allow_empty: bool = False,
     ):
-        if not targets:
-            raise ValueError("FitProblem requires at least one target")
-        if not params:
-            raise ValueError("FitProblem requires at least one FitParameter")
+        if not _allow_empty:
+            if not targets:
+                raise ValueError("FitProblem requires at least one target")
+            if not params:
+                raise ValueError("FitProblem requires at least one FitParameter")
 
         if n_steps is not None and nstep is not None and int(n_steps) != int(nstep):
             raise ValueError(
@@ -199,8 +214,9 @@ class FitProblem:
             )
             eff_rng_mode = rng_mode if rng_mode is not None else "numpy"
             subnet_model_meta[0] = _extract_subnet_model_meta(getattr(sim, "model", None))
-            net_spec, mon_specs, resolved_steps = lower_classic_simulator(
+            net_spec, mon_specs, resolved_steps = _lower_classic_sim_compat(
                 sim,
+                monitors=monitors,
                 simulation_length=simulation_length,
                 n_steps=eff_n_steps_arg,
                 profile=prof,
@@ -450,10 +466,7 @@ class FitProblem:
 
     def freeze(self, paths: Sequence[str]) -> List[int]:
         for p in paths:
-            if p not in self.layout.slot_by_path:
-                raise ValueError(f"Unknown parameter path {p!r}")
-            sl = self.layout.slot_by_path[p]
-            self._frozen_indices.update(range(sl.z_start, sl.z_stop))
+            self._frozen_indices.update(self.layout.resolve_z_indices(str(p)))
         return self.frozen_indices
 
     def unfreeze(self, paths: Optional[Sequence[str]] = None) -> List[int]:
@@ -461,10 +474,7 @@ class FitProblem:
             self._frozen_indices.clear()
         else:
             for p in paths:
-                if p not in self.layout.slot_by_path:
-                    raise ValueError(f"Unknown parameter path {p!r}")
-                sl = self.layout.slot_by_path[p]
-                for idx in range(sl.z_start, sl.z_stop):
+                for idx in self.layout.resolve_z_indices(str(p)):
                     self._frozen_indices.discard(idx)
         return self.frozen_indices
 
@@ -542,7 +552,7 @@ class FitProblem:
         *,
         compute_grad: bool,
         override_initial_states: Optional[Sequence[np.ndarray]] = None,
-    ) -> _ir.AdjointConfig:
+    ) -> Any:
         init_states = (
             [np.ascontiguousarray(x, dtype=np.float32) for x in override_initial_states]
             if override_initial_states is not None
@@ -680,10 +690,111 @@ class FitProblem:
                 )
         return specs
 
+    def _coerce_z_arg(self, z: Optional[Union[np.ndarray, Mapping[str, Any]]]) -> np.ndarray:
+        if z is None:
+            return self.initial_z()
+        if isinstance(z, Mapping):
+            return self.z_from_params(z)
+        return np.ascontiguousarray(z, dtype=np.float64).ravel()
+
+    def z_from_params(
+        self,
+        mapping: Mapping[str, Any],
+        *,
+        base_z: Optional[np.ndarray] = None,
+        clamp_bounds: bool = False,
+    ) -> np.ndarray:
+        """Convert a ``{param_name: value}`` mapping (including aliases and arrays) into ``z``."""
+        z = (
+            self.initial_z()
+            if base_z is None
+            else np.ascontiguousarray(base_z, dtype=np.float64).ravel().copy()
+        )
+        if z.size != self.dim:
+            raise ValueError(f"Expected base_z of length {self.dim}, got {z.size}")
+        if not mapping:
+            return z
+
+        valid_paths = [sl.spec.path for sl in self.layout.slots if sl.kind != "horseshoe_aux"]
+        scalar_items: List[Tuple[str, float]] = []
+        vector_items: List[Tuple[str, np.ndarray]] = []
+        for raw_k, raw_v in mapping.items():
+            key = str(raw_k)
+            arr = np.asarray(raw_v, dtype=np.float64)
+            if arr.size == 0:
+                raise ValueError(f"Empty array provided for parameter {key!r}")
+            if arr.ndim >= 1 and arr.size > 1:
+                vector_items.append((key, arr.ravel()))
+            else:
+                scalar_items.append((key, float(arr.ravel()[0])))
+
+        # Strictly verify scalar keys match at least one active slot so typos fail loudly
+        if scalar_items:
+            for key, _ in scalar_items:
+                if key in ("cv", "conduction_speed"):
+                    if not any(sl.kind == "proj_cv" for sl in self.layout.slots):
+                        raise ValueError(
+                            f"Unknown FitProblem parameter {key!r}; valid paths: {valid_paths}"
+                        )
+                    continue
+                canon = self.layout.resolve_key_canon(key)
+                matched = canon is not None and any(
+                    (sl.kind == "proj_cv" and canon[0] == "proj_cv" and (sl.proj_indices or (sl.index,)) == (canon[1],))
+                    or (
+                        (sl.kind, sl.index, sl.sub_idx) == canon[:3]
+                        and (
+                            sl.node_idx == canon[3]
+                            or (sl.kind == "subnet_param" and sl.node_idx == -2)
+                            or (sl.kind == "subnet_param" and sl.node_idx >= 0 and canon[3] == -1)
+                        )
+                    )
+                    for sl in self.layout.slots
+                )
+                if not matched:
+                    raise ValueError(
+                        f"Unknown FitProblem parameter {key!r}; valid paths: {valid_paths}"
+                    )
+            z = self.layout.z_from_param_values(
+                scalar_items, base_z=z, clamp_bounds=clamp_bounds
+            )
+
+        for key, vec in vector_items:
+            slot = self.layout.slot_by_path.get(key)
+            if slot is None:
+                canon = self.layout.resolve_key_canon(key)
+                if canon is not None:
+                    for sl in self.layout.slots:
+                        if (sl.kind, sl.index, sl.sub_idx) != canon[:3]:
+                            continue
+                        if sl.node_idx == canon[3] or (
+                            sl.kind == "subnet_param" and sl.node_idx == -2 and canon[3] in (-1, -2)
+                        ):
+                            slot = sl
+                            break
+            if slot is None or slot.kind == "horseshoe_aux":
+                raise ValueError(
+                    f"Unknown FitProblem parameter {key!r}; valid paths: {valid_paths}"
+                )
+            d = slot.z_stop - slot.z_start
+            if vec.size != d:
+                raise ValueError(
+                    f"Parameter {key!r} expects vector of length {d}, got {vec.size}"
+                )
+            vec_use = vec
+            if clamp_bounds:
+                if not np.all(np.isfinite(vec_use)):
+                    raise ValueError(f"Non-finite value for {slot.spec.path!r}")
+                vec_use, _ = _clamp_theta_for_bijector(slot.bijector, vec_use)
+            coerced = _coerce_theta_with_bijector(
+                slot.spec.path, slot.bijector, vec_use, has_explicit=True
+            )
+            z[slot.z_start : slot.z_stop] = slot.bijector.inverse(coerced)
+        return z
+
     def evaluate(
-        self, z: Optional[np.ndarray] = None, *, compute_grad: bool = True
+        self, z: Optional[Union[np.ndarray, Mapping[str, Any]]] = None, *, compute_grad: bool = True
     ) -> FitEvalResult:
-        z_arr = self.initial_z() if z is None else np.ascontiguousarray(z, dtype=np.float64).ravel()
+        z_arr = self._coerce_z_arg(z)
         unpacked = self.layout.unpack(z_arr)
         theta = unpacked["theta"]
 
@@ -799,13 +910,15 @@ class FitProblem:
             adjoint_result=last_adj,
         )
 
-    def loss_and_grad(self, z: np.ndarray) -> Tuple[float, np.ndarray]:
+    def loss_and_grad(self, z: Union[np.ndarray, Mapping[str, Any]]) -> Tuple[float, np.ndarray]:
         ev = self.evaluate(z, compute_grad=True)
         return ev.loss, ev.grad_z
 
-    def predict(self, z: Optional[np.ndarray] = None) -> List[Tuple[np.ndarray, np.ndarray]]:
+    def predict(
+        self, z: Optional[Union[np.ndarray, Mapping[str, Any]]] = None
+    ) -> List[Tuple[np.ndarray, np.ndarray]]:
         """Run forward simulation only and return monitor outputs without target/prior evaluation."""
-        z_arr = self.initial_z() if z is None else np.ascontiguousarray(z, dtype=np.float64).ravel()
+        z_arr = self._coerce_z_arg(z)
         unpacked = self.layout.unpack(z_arr)
         seed_list = self.seeds if (self.seeds is not None and len(self.seeds) > 0) else [None]
         net_s, plan_s = self._seed_compiled_net(seed_list[-1])
@@ -814,8 +927,8 @@ class FitProblem:
         fwd = runner.forward()
         return list(fwd.outputs)
 
-    def params_dict(self, z: np.ndarray) -> Dict[str, np.ndarray]:
-        unpacked = self.layout.unpack(z)
+    def params_dict(self, z: Union[np.ndarray, Mapping[str, Any]]) -> Dict[str, np.ndarray]:
+        unpacked = self.layout.unpack(self._coerce_z_arg(z))
         return self.layout.params_dict(unpacked["theta"])
 
     def available_params(self, *, for_shooting: bool = False):
@@ -1228,3 +1341,201 @@ class FitProblem:
                 phys_val = np.array([float(th[sl.z_start])], dtype=np.float64)
                 out[r_i, d_i] = float(_invert_prior_transform_1d(tk, phys_val)[0])
         return out[0] if was_1d else out
+
+
+def simulate(
+    model_or_sim: Any,
+    *,
+    monitors: Optional[Sequence[Any]] = None,
+    subnet_monitors: Optional[Mapping[str, Sequence[Any]]] = None,
+    simulation_length: Optional[float] = None,
+    n_steps: Optional[int] = None,
+    nstep: Optional[int] = None,
+    burn_in: float = 0.0,
+    burn_in_steps: Optional[int] = None,
+    initial_states: Optional[Sequence[np.ndarray]] = None,
+    params: Optional[Union[Mapping[str, Any], Sequence[FitParameter]]] = None,
+    seed: Optional[int] = None,
+    seeds: Optional[Sequence[int]] = None,
+    rng_mode: Optional[str] = None,
+    cubic_delays: bool = False,
+    profile: Optional[Any] = None,
+    coupling_schedule: Optional[Any] = None,
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Run a single C++ IR forward pass directly without dummy FitProblem boilerplate."""
+    param_map: Optional[Mapping[str, Any]] = None
+    if params is None:
+        fit_params: List[FitParameter] = []
+    elif isinstance(params, Mapping):
+        param_map = params
+        if _is_classic_simulator(model_or_sim):
+            subnet_names = {"classic"}
+            proj_names = {"connectivity", "coupling"}
+            single_model_parms = set(
+                getattr(model_or_sim.model, "global_parameter_names", ())
+            ) | set(getattr(model_or_sim.model, "spatial_parameter_names", ()))
+        elif _is_mosaic_simulator(model_or_sim) or hasattr(model_or_sim, "subnets"):
+            net_obj = (
+                model_or_sim.nets
+                if _is_mosaic_simulator(model_or_sim)
+                else model_or_sim
+            )
+            subnets = list(getattr(net_obj, "subnets", ()))
+            subnet_names = {sn.name for sn in subnets}
+            proj_names = {"coupling"}
+            for pr in getattr(net_obj, "projections", ()):
+                pname = getattr(pr, "name", None)
+                if (
+                    not pname
+                    and getattr(pr, "source", None) is not None
+                    and getattr(pr, "target", None) is not None
+                ):
+                    pname = f"{pr.source.name}_to_{pr.target.name}"
+                if pname:
+                    proj_names.add(str(pname))
+            for sn in subnets:
+                for pr in getattr(sn, "projections", ()):
+                    pname = getattr(pr, "name", None)
+                    if pname:
+                        proj_names.add(str(pname))
+            single_model_parms = (
+                set(getattr(subnets[0].model, "global_parameter_names", ()))
+                | set(getattr(subnets[0].model, "spatial_parameter_names", ()))
+                if len(subnets) == 1
+                else set()
+            )
+        else:
+            subnet_names = set()
+            proj_names = {"coupling"}
+            single_model_parms = set(
+                getattr(model_or_sim, "global_parameter_names", ())
+            ) | set(getattr(model_or_sim, "spatial_parameter_names", ()))
+
+        fit_params = []
+        for k, v in params.items():
+            key_s = str(k)
+            arr_v = np.asarray(v)
+            is_model_per_node = False
+            if arr_v.ndim == 1 and arr_v.size > 1:
+                if key_s in single_model_parms:
+                    is_model_per_node = True
+                else:
+                    m_key = re.match(r"^([^.\[\]]+)\.([A-Za-z_0-9:]+)$", key_s)
+                    if m_key:
+                        head_k, attr_k = m_key.group(1), m_key.group(2)
+                        if (
+                            (head_k == "model" or head_k in subnet_names)
+                            and head_k not in proj_names
+                            and head_k not in ("x0", "mon")
+                            and attr_k
+                            not in ("weights", "lengths", "cv", "scale", "gain", "hrf", "bw")
+                            and not attr_k.startswith("stim")
+                        ):
+                            is_model_per_node = True
+            fit_params.append(FitParameter(key_s, initial=v, per_node=is_model_per_node))
+    else:
+        fit_params = [FitParameter(str(p)) if isinstance(p, str) else p for p in params]
+
+    prob = FitProblem(
+        model_or_sim,
+        targets=[],
+        params=fit_params,
+        monitors=monitors,
+        subnet_monitors=subnet_monitors,
+        simulation_length=simulation_length,
+        n_steps=n_steps,
+        nstep=nstep,
+        burn_in=burn_in,
+        burn_in_steps=burn_in_steps,
+        initial_states=initial_states,
+        rng_mode=rng_mode,
+        seed=seed,
+        seeds=seeds,
+        profile=profile,
+        coupling_schedule=coupling_schedule,
+        _allow_empty=True,
+    )
+    if cubic_delays:
+        updated_projs = []
+        for pr in prob.net_spec.projections:
+            pr.delay_interp = _ir.DelayInterp.CubicHermite
+            updated_projs.append(pr)
+        prob.net_spec.projections = updated_projs
+        prob.compiled_net = _ir.compile_network(prob.net_spec)
+        prob.monitor_plan = _ir.plan_monitors(prob.compiled_net, prob.mon_specs)
+        prob._base_net_spec = _clone_network_spec(prob.net_spec)
+        prob._seed_cache.clear()
+    return prob.predict(param_map)
+
+
+def make_eeg_monitor(
+    gain: np.ndarray,
+    *,
+    period: float = 1.0,
+    labels: Optional[Sequence[str]] = None,
+    locations: Optional[np.ndarray] = None,
+    reference: Optional[str] = "average",
+    obsnoise: Optional[Any] = None,
+    region_mapping: Optional[Any] = None,
+):
+    """Build a configured :class:`tvb.simulator.monitors.EEG` from a leadfield matrix."""
+    from tvb.datatypes import projections, sensors
+    from tvb.simulator import monitors
+
+    gain_arr = np.asarray(gain, dtype=np.float64)
+    if gain_arr.ndim != 2 or gain_arr.shape[0] <= 0 or gain_arr.shape[1] <= 0:
+        raise ValueError(
+            f"gain must be a non-empty 2D (n_sensors, n_regions) array, got shape {gain_arr.shape}"
+        )
+    if not np.all(np.isfinite(gain_arr)):
+        raise ValueError("gain contains non-finite values")
+    n_sens = int(gain_arr.shape[0])
+    eff_labels = (
+        np.array([f"E{i + 1}" for i in range(n_sens)])
+        if labels is None
+        else np.asarray(labels)
+    )
+    if eff_labels.shape != (n_sens,):
+        raise ValueError(
+            f"labels must have shape ({n_sens},), got {eff_labels.shape}"
+        )
+    if locations is None:
+        idx = np.arange(n_sens, dtype=np.float64) + 0.5
+        phi = np.arccos(1.0 - 2.0 * idx / float(n_sens))
+        theta = np.pi * (1.0 + math.sqrt(5.0)) * idx
+        r_mm = 85.0
+        eff_locs = np.column_stack(
+            [
+                r_mm * np.sin(phi) * np.cos(theta),
+                r_mm * np.sin(phi) * np.sin(theta),
+                r_mm * np.cos(phi),
+            ]
+        )
+    else:
+        eff_locs = np.asarray(locations, dtype=np.float64)
+    if eff_locs.shape != (n_sens, 3) or not np.all(np.isfinite(eff_locs)):
+        raise ValueError(
+            f"locations must be finite with shape ({n_sens}, 3), got shape {eff_locs.shape}"
+        )
+    sens = sensors.SensorsEEG(labels=eff_labels, locations=eff_locs)
+    proj = projections.ProjectionSurfaceEEG(projection_data=gain_arr.copy())
+    mon_kwargs: Dict[str, Any] = dict(
+        period=float(period),
+        sensors=sens,
+        reference=reference,
+        projection=proj,
+        obsnoise=obsnoise,
+    )
+    if region_mapping is None:
+        from tvb.datatypes.region_mapping import RegionMapping
+
+        rm = RegionMapping()
+        rm.array_data = np.arange(gain_arr.shape[1], dtype=np.int32)
+        mon_kwargs["region_mapping"] = rm
+    else:
+        mon_kwargs["region_mapping"] = region_mapping
+    mon = monitors.EEG(**mon_kwargs)
+    mon.gain = gain_arr.copy()
+    mon._preserve_explicit_gain = True
+    mon.configure()
+    return mon

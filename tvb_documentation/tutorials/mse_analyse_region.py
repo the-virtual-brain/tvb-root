@@ -108,7 +108,6 @@ TCi --> inferior temporal cortex
 
 """
 
-from pylab import *
 import numpy
 from tvb.simulator.lab import *
 from matplotlib import pyplot
@@ -308,7 +307,7 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
     fig_size = [fig_height, fig_width]
     params = {'backend': 'ps',
               'axes.labelsize': 26,
-              'text.fontsize': 20,
+              'font.size': 20,
               'legend.fontsize': 30,
               'xtick.labelsize': 24,
               'ytick.labelsize': 24,
@@ -324,22 +323,22 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
     eeg_data = numpy.array(eeg_data)
 
     # subsample the stimulus
-    pattern = pattern[:, ::pattern.shape[1] / eeg_data.shape[0]].T
+    pattern = pattern[:, ::max(1, pattern.shape[1] // eeg_data.shape[0])].T
     pattern = pattern[:-1, :]
 
     plot_ts = True
     if plot_ts:
-        figure(1)
+        pyplot.figure(1)
         # create a nice subplot layout
         gs = gridspec.GridSpec(6, 4)
 
-        ax1 = subplot(gs[:2, :-1])
-        ax1z = subplot(gs[:2, -1])
+        ax1 = pyplot.subplot(gs[:2, :-1])
+        ax1z = pyplot.subplot(gs[:2, -1])
 
-        ax0 = subplot(gs[2, :-1])
-        ax0z = subplot(gs[2, -1])
-        ax2 = subplot(gs[3:5, :-1])
-        ax2z = subplot(gs[3:5, -1])
+        ax0 = pyplot.subplot(gs[2, :-1])
+        ax0z = pyplot.subplot(gs[2, -1])
+        ax2 = pyplot.subplot(gs[3:5, :-1])
+        ax2z = pyplot.subplot(gs[3:5, -1])
 
         # ER raw traces + stimulation pattern
         temp_v2 = tavg_data[start:stop, 0, nodes[1], 0]
@@ -372,7 +371,7 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax1z.set_xlabel("time (ms)")
 
         ax1.axes.get_xaxis().set_visible(False)
-        setp(ax1.get_yticklabels(), visible=False)
+        pyplot.setp(ax1.get_yticklabels(), visible=False)
         ax1.set_ylabel("raw traces")
         ax1.set_xlabel("time (ms)")
         ax1.legend()
@@ -384,7 +383,7 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax0.set_xlim([time[start], time[stop - 1]])
         ax0.axes.get_xaxis().set_visible(False)
         ax0.set_ylim([-0.1, 1.25])
-        setp(ax0.get_yticklabels(), visible=False)
+        pyplot.setp(ax0.get_yticklabels(), visible=False)
         ax0.set_ylabel("stimulus")
 
         ##  Stimulus pattern  - Zoom in 
@@ -408,7 +407,7 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax2.set_xlim([time[start], time[stop - 1]])
         ax2.set_ylim([temp_o1.min() - 0.15, temp_oz.max() + 0.15])
         ax2.set_xlabel("time (ms)")
-        setp(ax2.get_yticklabels(), visible=False)
+        pyplot.setp(ax2.get_yticklabels(), visible=False)
         ax2.set_ylabel("EEG ")
         ax2.legend()
 
@@ -419,18 +418,18 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax2z.patch.set_alpha(0.1)
         ax2z.set_xticks([1000, 1100, 1200])
         ax2z.set_xlabel("time (ms)")
-        show()
+        pyplot.show()
         #savefig("Fig11_sampen_sto.pdf")
 
     plot_sampen = True
     if plot_sampen:
-        figure(2)
+        pyplot.figure(2)
         rseeg_data = numpy.array(rseeg)
         gs = gridspec.GridSpec(3, 1)
 
-        ax0 = subplot(gs[0, :])
-        ax1 = subplot(gs[1, :])
-        ax2 = subplot(gs[2, :])
+        ax0 = pyplot.subplot(gs[0, :])
+        ax1 = pyplot.subplot(gs[1, :])
+        ax2 = pyplot.subplot(gs[2, :])
 
         ax0.plot(time[start:stop], rseeg_data[start:stop, 0, eeg_nodes[2], 0], 'k', lw=2, label="OZ-RS")
         ax0.set_xlim([time[start], time[stop - 1]])
@@ -457,7 +456,7 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax2.set_ylabel("MSE")
         ax2.set_xlabel("temporal scale")
         ax2.legend(loc=2)
-        show()
+        pyplot.show()
         #savefig("Fig12_mse.pdf")
 
 

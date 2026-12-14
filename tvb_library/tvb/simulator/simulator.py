@@ -659,7 +659,8 @@ class Simulator(HasTraits):
             self._guesstimate_runtime()
             self._calculate_storage_requirement()
             # TODO a provided random_state should be used for history init
-            self.integrator.set_random_state(random_state)
+            if random_state is not None:
+                self.integrator.set_random_state(random_state)
         except Exception:
             if int(getattr(self, "_cpp_run_epoch", 0)) == run_epoch:
                 self._cpp_run_epoch = prev_epoch

@@ -587,7 +587,7 @@ class TestZeroArgConstructionAndTraits:
         assert "backend" in Simulator.declarative_attrs
         assert "rng_mode" in Simulator.declarative_attrs
         assert Simulator.backend.field_type is str
-        assert Simulator.backend.default == "python"
+        assert Simulator.backend.default == "auto"
         assert Simulator.rng_mode.field_type is str
         assert Simulator.rng_mode.default == "numpy"
 
@@ -595,9 +595,10 @@ class TestZeroArgConstructionAndTraits:
         assert ns.States is not None
         assert ns.zero_states() == ()
 
+        from tvb.simulator.backend import has_cpp
         sim = MosaicSimulator()
         assert sim.nets is None
-        assert sim.backend == "python"
+        assert sim.backend == ("cpp" if has_cpp() else "python")
         assert sim.rng_mode == "numpy"
         with pytest.raises(ValueError, match="nets must be set"):
             sim.configure()
@@ -643,9 +644,10 @@ class TestZeroArgConstructionAndTraits:
         with pytest.raises(ValueError, match="retired"):
             Simulator(nets=ns, simulation_length=1.0, backend="numba")
         with pytest.raises(ValueError, match="philox"):
-            Simulator(nets=ns, simulation_length=1.0, rng_mode="philox")
+            Simulator(nets=ns, simulation_length=1.0, backend="python", rng_mode="philox")
         with pytest.raises(TypeError):
             Simulator(nets=ns, simulation_length=1.0, backend=123)
+        sim.backend = "python"
         sim.rng_mode = "philox"
         with pytest.raises(ValueError, match="philox"):
             sim.configure()

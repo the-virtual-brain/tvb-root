@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import warnings
@@ -239,7 +240,9 @@ class Simplex(Bijector):
 
     def inverse(self, theta: np.ndarray) -> np.ndarray:
         p = np.asarray(theta, dtype=np.float64).ravel()
-        if p.size == 0 or not np.all(np.isfinite(p)) or np.any(p < 0.0) or np.sum(p) <= 0.0:
+        if p.size < 2:
+            raise ValueError(f"Simplex requires K >= 2 dimensions, got {p.size}")
+        if not np.all(np.isfinite(p)) or np.any(p < 0.0) or np.sum(p) <= 0.0:
             raise ValueError("Simplex.inverse requires finite non-negative weights with positive sum")
         p_reg = np.maximum(p, self.eps)
         p_reg = p_reg / np.sum(p_reg)
@@ -312,6 +315,124 @@ def _coerce_theta_with_bijector(
     return init_theta
 
 
+def _clamp_theta_for_bijector(
+    bij: Bijector, th_vals: np.ndarray
+) -> Tuple[np.ndarray, bool]:
+    """Clamp *th_vals* into the interior of *bij* bounds, returning ``(clamped, was_clamped)``."""
+    th_use = np.asarray(th_vals, dtype=np.float64).copy()
+    was_clamped = False
+    if isinstance(bij, SigmoidBox):
+        span = float(bij.hi - bij.lo)
+        margin = 1e-3 * span
+        lo_i, hi_i = bij.lo + margin, bij.hi - margin
+        if np.any(th_use < bij.lo) or np.any(th_use > bij.hi):
+            was_clamped = True
+        if np.any((th_use <= bij.lo + 1e-12) | (th_use >= bij.hi - 1e-12)):
+            th_use = np.clip(th_use, lo_i, hi_i)
+    elif isinstance(bij, (Softplus, SoftplusSigma)):
+        scale = float(bij.scale) if isinstance(bij, SoftplusSigma) else 1.0
+        floor = bij.lo + 1e-3 * scale
+        if np.any(th_use < bij.lo):
+            was_clamped = True
+        if np.any(th_use <= bij.lo + 1e-12):
+            th_use = np.maximum(th_use, floor)
+    elif isinstance(bij, Log):
+        if np.any(th_use < 0.0):
+            was_clamped = True
+        if np.any(th_use <= 1e-12):
+            th_use = np.maximum(th_use, 1e-3)
+    return th_use, was_clamped
+
+
+def _lower_classic_sim_compat(
+    sim: Any,
+    *,
+    monitors: Optional[Sequence[Any]] = None,
+    simulation_length: Optional[float] = None,
+    n_steps: Optional[int] = None,
+    profile: Any,
+    coupling_schedule: Any,
+    rng_mode: str = "numpy",
+) -> Tuple[Any, List[Any], int]:
+    """Lower classic Simulator honoring optional ``monitors=`` without permanently mutating ``sim``."""
+    from tvb.simulator import monitors as tvb_mon
+    from tvb.simulator.backend.cpp.ir_adapters import _lower_monitor, lower_classic_simulator
+
+    if getattr(sim, "current_state", None) is None or getattr(sim, "history", None) is None:
+        sim.configure()
+    if monitors is None:
+        return lower_classic_simulator(
+            sim,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            profile=profile,
+            coupling_schedule=coupling_schedule,
+            rng_mode=rng_mode,
+        )
+
+    prepared_mons: List[Any] = []
+    has_ir_spec = False
+    for m in monitors:
+        if isinstance(m, _ir.MonitorSpec):
+            has_ir_spec = True
+            prepared_mons.append(m)
+            continue
+        if isinstance(m, tvb_mon.BalloonWindkessel):
+            prepared_mons.append(m)
+            continue
+        mc = copy.copy(m)
+        if getattr(mc, "dt", None) is None or (
+            isinstance(mc, tvb_mon.Projection)
+            and not getattr(mc, "_gain_configuration_done", False)
+        ):
+            if hasattr(mc, "configure"):
+                mc.configure()
+            if hasattr(mc, "config_for_sim"):
+                mc.config_for_sim(sim)
+        prepared_mons.append(mc)
+
+    orig_monitors = sim.monitors
+    try:
+        if not has_ir_spec:
+            sim.monitors = prepared_mons
+            return lower_classic_simulator(
+                sim,
+                simulation_length=simulation_length,
+                n_steps=n_steps,
+                profile=profile,
+                coupling_schedule=coupling_schedule,
+                rng_mode=rng_mode,
+            )
+        sim.monitors = []
+        net_spec, _, resolved_steps = lower_classic_simulator(
+            sim,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            profile=profile,
+            coupling_schedule=coupling_schedule,
+            rng_mode=rng_mode,
+        )
+        n_nodes = int(net_spec.subnets[0].n_nodes)
+        dt = float(sim.integrator.dt)
+        mon_specs = [
+            _lower_monitor(
+                mon,
+                profile=profile,
+                scope=_ir.MonitorScope.Global,
+                subnet_idx=0,
+                mode_reduction=_ir.ModeReduction.Preserve,
+                sim=sim,
+                dt_fallback=dt,
+                rng_mode=rng_mode,
+                total_global_nodes=n_nodes,
+            )
+            for mon in prepared_mons
+        ]
+        return net_spec, mon_specs, resolved_steps
+    finally:
+        sim.monitors = orig_monitors
+
+
 def _resolve_cv_min(fp: "FitParameter", cv0: float, default_cv_min: float) -> float:
     """Determine minimum conduction speed bound for delay buffer sizing."""
     if fp.cv_min is not None:
@@ -320,7 +441,8 @@ def _resolve_cv_min(fp: "FitParameter", cv0: float, default_cv_min: float) -> fl
         return float(fp.bounds[0])
     if isinstance(fp.bijector, (SigmoidBox, Softplus, SoftplusSigma)) and fp.bijector.lo > 0:
         return float(fp.bijector.lo)
-    return float(min(default_cv_min, 0.25 * cv0))
+    cv_ref = float(fp.initial) if (fp.initial is not None and float(fp.initial) > 0) else cv0
+    return float(min(default_cv_min, 0.25 * min(cv0, cv_ref)))
 
 
 def _sanitize_gain_base(ms: Any, compiled_plan: Optional[Any], mi: int) -> np.ndarray:
@@ -397,8 +519,8 @@ class ParamLayout:
 
     def __init__(
         self,
-        net_spec: _ir.NetworkSpec,
-        mon_specs: Sequence[_ir.MonitorSpec],
+        net_spec: Any,
+        mon_specs: Sequence[Any],
         fit_params: Sequence[FitParameter],
         *,
         base_x0: Optional[Sequence[np.ndarray]] = None,
@@ -539,20 +661,44 @@ class ParamLayout:
 
         # Attach joint RegularizedHorseshoePrior auxiliary state blocks (log_lambda, log_tau, log_c)
         self.horseshoe_aux_specs: List[Tuple[str, Any, _ResolvedSlot]] = []
+        seen_hs_aux: Set[str] = set()
         for pr_obj in priors:
-            if getattr(pr_obj, "mode", None) == "joint" and hasattr(pr_obj, "aux_dim"):
-                tgt_slot = self.find_slot(pr_obj.param)
-                if tgt_slot is None:
+            if not hasattr(pr_obj, "param"):
+                raise ValueError(f"Prior {pr_obj!r} missing required .param attribute")
+            tgt_slot = self.find_slot(pr_obj.param)
+            if tgt_slot is None:
+                raise ValueError(
+                    f"Prior target param {pr_obj.param!r} not found in FitProblem params"
+                )
+            t_dim = tgt_slot.z_stop - tgt_slot.z_start
+            if hasattr(pr_obj, "laplacian"):
+                sh = pr_obj.laplacian.shape
+                if sh != (t_dim, t_dim):
                     raise ValueError(
-                        f"Prior target param {pr_obj.param!r} not found in FitProblem params"
+                        f"GraphLaplacianPrior({pr_obj.param!r}) laplacian shape {sh} != ({t_dim}, {t_dim})"
                     )
-                t_dim = tgt_slot.z_stop - tgt_slot.z_start
+            if hasattr(pr_obj, "mean") and hasattr(pr_obj, "std"):
+                for attr_n in ("mean", "std"):
+                    sz = int(np.asarray(getattr(pr_obj, attr_n)).size)
+                    if sz not in (1, t_dim):
+                        raise ValueError(
+                            f"GaussianPrior({pr_obj.param!r}).{attr_n} length {sz} != target size {t_dim}"
+                        )
+            if hasattr(pr_obj, "loc") and hasattr(pr_obj, "scale"):
+                for attr_n in ("loc", "scale"):
+                    sz = int(np.asarray(getattr(pr_obj, attr_n)).size)
+                    if sz not in (1, t_dim):
+                        raise ValueError(
+                            f"LaplacePrior({pr_obj.param!r}).{attr_n} length {sz} != target size {t_dim}"
+                        )
+            if getattr(pr_obj, "mode", None) == "joint" and hasattr(pr_obj, "aux_dim"):
                 a_dim = int(pr_obj.aux_dim(t_dim))
                 aux_path = f"__hs_aux__.{tgt_slot.spec.path}"
-                if aux_path in self.slot_by_path:
+                if aux_path in seen_hs_aux or aux_path in self.slot_by_path:
                     raise ValueError(
                         f"Duplicate RegularizedHorseshoePrior on param {pr_obj.param!r}"
                     )
+                seen_hs_aux.add(aux_path)
                 aux_slot = _ResolvedSlot(
                     spec=FitParameter(path=aux_path),
                     kind="horseshoe_aux",
@@ -1330,9 +1476,99 @@ class ParamLayout:
                 if cidx in (s.proj_indices or (s.index,)):
                     return s
                 continue
-            if (s.kind, s.index, s.sub_idx) == (ckind, cidx, csub) and s.node_idx == cnode:
+            if (s.kind, s.index, s.sub_idx) == (ckind, cidx, csub) and (
+                s.node_idx == cnode
+                or (s.kind == "subnet_param" and s.node_idx == -2 and cnode in (-1, -2))
+            ):
                 return s
         return None
+
+    def resolve_slot(self, key: str) -> _ResolvedSlot:
+        """Resolve *key* (exact path or canonical alias) to a unique active parameter slot."""
+        sl = self.slot_by_path.get(key)
+        if sl is not None and sl.kind != "horseshoe_aux":
+            return sl
+        if key in ("cv", "conduction_speed"):
+            broadcast_cv = [
+                s for s in self.slots
+                if s.kind == "proj_cv" and s.spec.path in ("cv", "conduction_speed")
+            ]
+            if len(broadcast_cv) == 1:
+                return broadcast_cv[0]
+            cv_slots = [s for s in self.slots if s.kind == "proj_cv"]
+            if len(cv_slots) == 1:
+                return cv_slots[0]
+            raise ValueError(
+                f"Parameter {key!r} not uniquely resolved in FitProblem params "
+                f"{[s.spec.path for s in self.slots if s.kind != 'horseshoe_aux']}"
+            )
+        canon = self.resolve_key_canon(key)
+        if canon is not None:
+            ckind, cidx, csub, cnode = canon
+            matches: List[_ResolvedSlot] = []
+            for s in self.slots:
+                if s.kind == "horseshoe_aux":
+                    continue
+                if ckind == "proj_cv":
+                    if s.kind == "proj_cv" and (s.proj_indices or (s.index,)) == (cidx,):
+                        matches.append(s)
+                elif (s.kind, s.index, s.sub_idx) == (ckind, cidx, csub) and (
+                    s.node_idx == cnode
+                    or (s.kind == "subnet_param" and s.node_idx == -2 and cnode in (-1, -2))
+                ):
+                    matches.append(s)
+            if len(matches) == 1:
+                return matches[0]
+        raise ValueError(
+            f"Parameter {key!r} not found in FitProblem params "
+            f"{[s.spec.path for s in self.slots if s.kind != 'horseshoe_aux']}"
+        )
+
+    def resolve_z_indices(self, key: str) -> List[int]:
+        """Resolve *key* (exact path, alias, or node-indexed slice) to ``z`` vector indices."""
+        sl = self.slot_by_path.get(key)
+        if sl is not None and sl.kind != "horseshoe_aux":
+            return list(range(sl.z_start, sl.z_stop))
+        if key in ("cv", "conduction_speed"):
+            broadcast_cv = [
+                s for s in self.slots
+                if s.kind == "proj_cv" and s.spec.path in ("cv", "conduction_speed")
+            ]
+            if broadcast_cv:
+                return list(range(broadcast_cv[0].z_start, broadcast_cv[0].z_stop))
+            cv_idxs = [
+                idx
+                for s in self.slots
+                if s.kind == "proj_cv"
+                for idx in range(s.z_start, s.z_stop)
+            ]
+            if cv_idxs:
+                return sorted(set(cv_idxs))
+            raise ValueError(f"Unknown parameter path {key!r}")
+        canon = self.resolve_key_canon(key)
+        if canon is not None:
+            ckind, cidx, csub, cnode = canon
+            idxs: Set[int] = set()
+            for s in self.slots:
+                if s.kind == "horseshoe_aux":
+                    continue
+                if ckind == "proj_cv":
+                    if s.kind == "proj_cv" and (s.proj_indices or (s.index,)) == (cidx,):
+                        idxs.update(range(s.z_start, s.z_stop))
+                    continue
+                if (s.kind, s.index, s.sub_idx) != (ckind, cidx, csub):
+                    continue
+                if s.node_idx == cnode:
+                    idxs.update(range(s.z_start, s.z_stop))
+                elif s.kind == "subnet_param" and s.node_idx == -2 and cnode in (-1, -2):
+                    idxs.update(range(s.z_start, s.z_stop))
+                elif s.kind == "subnet_param" and s.node_idx == -2 and cnode >= 0:
+                    idxs.add(s.z_start + cnode)
+                elif s.kind == "subnet_param" and s.node_idx >= 0 and cnode == -1:
+                    idxs.update(range(s.z_start, s.z_stop))
+            if idxs:
+                return sorted(idxs)
+        raise ValueError(f"Unknown parameter path {key!r}")
 
     def z_from_param_values(
         self,
@@ -1358,18 +1594,28 @@ class ParamLayout:
                 explicit_sweep_cv_pis.add(c_cv[1])
 
         # Apply uniform updates before indexed per-node overrides if both exist
+        broadcast_cv_slots = [
+            sl
+            for sl in self.slots
+            if sl.kind == "proj_cv" and sl.spec.path in ("cv", "conduction_speed")
+        ]
         matched_any = False
         pending: List[Tuple[_ResolvedSlot, Optional[int], float]] = []
         for raw_k, raw_v in param_values:
             rk_s = str(raw_k)
             if rk_s in ("cv", "conduction_speed"):
-                for sl in self.slots:
-                    if sl.kind != "proj_cv":
-                        continue
-                    sl_pis = set(sl.proj_indices or (sl.index,))
-                    if sl_pis - explicit_sweep_cv_pis:
+                if broadcast_cv_slots:
+                    for sl in broadcast_cv_slots:
                         pending.append((sl, None, float(raw_v)))
                         matched_any = True
+                else:
+                    for sl in self.slots:
+                        if sl.kind != "proj_cv":
+                            continue
+                        sl_pis = set(sl.proj_indices or (sl.index,))
+                        if sl_pis - explicit_sweep_cv_pis:
+                            pending.append((sl, None, float(raw_v)))
+                            matched_any = True
                 continue
             canon = self.resolve_key_canon(rk_s)
             if canon is None:
@@ -1427,26 +1673,7 @@ class ParamLayout:
             th_use = raw_th.copy()
             was_clamped = False
             if clamp_bounds:
-                if isinstance(bij, SigmoidBox):
-                    span = float(bij.hi - bij.lo)
-                    margin = 1e-3 * span
-                    lo_i, hi_i = bij.lo + margin, bij.hi - margin
-                    if np.any(th_use < bij.lo) or np.any(th_use > bij.hi):
-                        was_clamped = True
-                    if np.any((th_use <= bij.lo + 1e-12) | (th_use >= bij.hi - 1e-12)):
-                        th_use = np.clip(th_use, lo_i, hi_i)
-                elif isinstance(bij, (Softplus, SoftplusSigma)):
-                    scale = float(bij.scale) if isinstance(bij, SoftplusSigma) else 1.0
-                    floor = bij.lo + 1e-3 * scale
-                    if np.any(th_use < bij.lo):
-                        was_clamped = True
-                    if np.any(th_use <= bij.lo + 1e-12):
-                        th_use = np.maximum(th_use, floor)
-                elif isinstance(bij, Log):
-                    if np.any(th_use < 0.0):
-                        was_clamped = True
-                    if np.any(th_use <= 1e-12):
-                        th_use = np.maximum(th_use, 1e-3)
+                th_use, was_clamped = _clamp_theta_for_bijector(bij, th_use)
             if was_clamped and clamped_out is not None:
                 clamped_out.add(sl.spec.path)
             coerced = _coerce_theta_with_bijector(
@@ -1465,9 +1692,13 @@ class ParamLayout:
         if z_arr.size != self.dim:
             raise ValueError(f"Expected parameter vector of length {self.dim}, got {z_arr.size}")
 
-        theta, dtheta_dz = _fit.bijector_forward(z_arr, self._cpp_specs)
-        theta = np.array(theta, dtype=np.float64, copy=bool(self._custom_bijector_slots))
-        dtheta_dz = np.array(dtheta_dz, dtype=np.float64, copy=bool(self._custom_bijector_slots))
+        if self.dim == 0:
+            theta = np.zeros(0, dtype=np.float64)
+            dtheta_dz = np.zeros(0, dtype=np.float64)
+        else:
+            theta, dtheta_dz = _fit.bijector_forward(z_arr, self._cpp_specs)
+            theta = np.array(theta, dtype=np.float64, copy=bool(self._custom_bijector_slots))
+            dtheta_dz = np.array(dtheta_dz, dtype=np.float64, copy=bool(self._custom_bijector_slots))
 
         custom_vjp_slots: List[Tuple[_ResolvedSlot, np.ndarray, Optional[np.ndarray]]] = []
         if self._custom_bijector_slots:
@@ -1807,11 +2038,16 @@ def available_fit_params(
         mon_specs = prob_src.mon_specs
         recorder_names = dict(getattr(prob_src.layout, "recorder_names", {}) or {})
     elif isinstance(model_or_sim, ClassicSimulator):
+        if subnet_monitors is not None:
+            raise ValueError(
+                "subnet_monitors is only supported for Mosaic NetworkSet / Simulator, not classic Simulator"
+            )
         sim = model_or_sim
         if getattr(sim, "current_state", None) is None or getattr(sim, "history", None) is None:
             sim.configure()
-        net_spec, mon_specs, _ = lower_classic_simulator(
+        net_spec, mon_specs, _ = _lower_classic_sim_compat(
             sim,
+            monitors=monitors,
             n_steps=1,
             profile=_ir.ScientificProfile.ClassicCompat,
             coupling_schedule=_ir.CouplingStageMode.OncePerStep,

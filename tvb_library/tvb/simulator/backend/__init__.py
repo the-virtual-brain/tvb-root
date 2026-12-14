@@ -26,3 +26,58 @@
 
 from .base import BaseBackend
 from .ref import ReferenceBackend
+
+
+def has_cpp() -> bool:
+    """Return True if the compiled ``_cpp`` extension is available on this CPU."""
+    try:
+        from .cpp import cpp_executor_supported
+
+        return bool(cpp_executor_supported())
+    except ImportError:
+        return False
+
+
+def sweep(*args, **kwargs):
+    """Lazy wrapper around :func:`tvb.simulator.backend.cpp.notebook.sweep`."""
+    if not has_cpp():
+        raise RuntimeError(
+            "backend.sweep requires the compiled C++ backend (tvb.simulator.backend.cpp._cpp)."
+        )
+    try:
+        from .cpp.notebook import sweep as _cpp_sweep
+    except ImportError as exc:
+        raise RuntimeError(
+            "backend.sweep requires the compiled C++ backend (tvb.simulator.backend.cpp._cpp)."
+        ) from exc
+    return _cpp_sweep(*args, **kwargs)
+
+
+def available_sweep_params(obj, monitors=None, subnet_monitors=None):
+    """Discover sweepable parameter paths for a Mosaic or classic simulator."""
+    from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+    if not isinstance(obj, ClassicSimulator):
+        from .mosaic_common import _is_mosaic_simulator
+
+        target = obj.nets if _is_mosaic_simulator(obj) else obj
+        return target.available_sweep_params(
+            monitors=monitors, subnet_monitors=subnet_monitors
+        )
+    if not has_cpp():
+        raise RuntimeError(
+            "available_sweep_params on a classic Simulator requires the compiled C++ backend "
+            "(tvb.simulator.backend.cpp._cpp)."
+        )
+    from tvb.simulator.fit import available_fit_params
+
+    return available_fit_params(obj, monitors=monitors)
+
+
+__all__ = [
+    "BaseBackend",
+    "ReferenceBackend",
+    "available_sweep_params",
+    "has_cpp",
+    "sweep",
+]

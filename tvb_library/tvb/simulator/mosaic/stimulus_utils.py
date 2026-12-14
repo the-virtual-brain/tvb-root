@@ -40,6 +40,14 @@ from .stimulus import Stim
 from .projection_utils import create_all_to_all_weights
 
 
+__all__ = [
+    "create_stimulus",
+    "constant_stim",
+    "pulse_stim",
+    "sinusoid_stim",
+]
+
+
 def create_stimulus(
     target_subnet,
     stimulus,
@@ -153,149 +161,175 @@ def create_stimulus(
     return stim
 
 
-def _make_weight_vector(n_nodes, target_node, amplitude=1.0):
+def _make_weight_vector(n_nodes, target_node, amplitude=1.0, weight=None):
     """Build a per-node weight vector for StimuliRegion."""
+    if weight is not None:
+        w = np.asarray(weight, dtype=np.float64).ravel().copy()
+        if w.shape != (n_nodes,):
+            raise ValueError(
+                f"weight must have length {n_nodes}, got shape {w.shape}"
+            )
+        return w
     if target_node is None:
-        return np.full(n_nodes, amplitude)
-    w = np.zeros(n_nodes)
-    w[target_node] = amplitude
+        return np.full(n_nodes, float(amplitude), dtype=np.float64)
+    w = np.zeros(n_nodes, dtype=np.float64)
+    w[target_node] = float(amplitude)
     return w
 
 
-def constant_stim(subnet, amplitude, target_node=0, target_cvar=0,
-                  projection_scale=1.0, simulation_length=None):
-    """Create a constant-amplitude stimulus in one call.
-
-    Builds a Linear(a=0, b=amplitude) temporal equation, a minimal
-    Connectivity, a StimuliRegion, and a configured Stim.
-
-    Parameters
-    ----------
-    subnet : Subnetwork
-        Target subnetwork.
-    amplitude : float
-        Constant stimulus amplitude.
-    target_node : int or None
-        Which node to stimulate. None → all nodes.
-    target_cvar : int
-        Target coupling-variable index (default 0).
-    projection_scale : float
-        Scaling factor for the stimulus.
-    simulation_length : float or None
-        If provided, ``stim.configure(simulation_length)`` is called.
-
-    Returns
-    -------
-    Stim
-        Ready-to-use stimulus.
-    """
-    from tvb.datatypes import equations as eqs
+def _build_region_stim(
+    subnet,
+    temporal,
+    *,
+    target_node=0,
+    target_cvar=0,
+    cvar=None,
+    weight=None,
+    projection_scale=1.0,
+    scale=None,
+    simulation_length=None,
+):
+    """Create a regional Stim wrapping *temporal* with resolved cvar/weights."""
     from tvb.datatypes.patterns import StimuliRegion
+    from .cvar_utils import resolve_target_cvar
 
+    eff_cvar = target_cvar if cvar is None else cvar
+    cvar_arr = resolve_target_cvar(subnet.model, eff_cvar)
+    eff_scale = projection_scale if scale is None else scale
+    w_vec = _make_weight_vector(subnet.nnodes, target_node, weight=weight)
+    pattern = StimuliRegion.from_weights(weight=w_vec, temporal=temporal)
+    stim = Stim(
+        target=subnet,
+        stimulus=pattern,
+        target_cvar=cvar_arr,
+        projection_scale=float(eff_scale),
+    )
+    if simulation_length is not None:
+        stim.configure(simulation_length=simulation_length)
+    return stim
+
+
+def constant_stim(
+    subnet,
+    amplitude=None,
+    target_node=0,
+    target_cvar=0,
+    projection_scale=1.0,
+    simulation_length=None,
+    *,
+    weight=None,
+    amp=None,
+    cvar=None,
+    scale=None,
+):
+    """Create a constant-amplitude stimulus in one call."""
+    from tvb.datatypes import equations as eqs
+
+    eff_amp = amplitude if amp is None else amp
+    if eff_amp is None:
+        raise TypeError("constant_stim() missing required argument: 'amplitude' (or 'amp')")
     temporal = eqs.Linear()
     temporal.parameters["a"] = 0.0
-    temporal.parameters["b"] = float(amplitude)
-    weight = _make_weight_vector(subnet.nnodes, target_node)
-    pattern = StimuliRegion.from_weights(weight=weight, temporal=temporal)
-    target_cvar = np.array([target_cvar], dtype=np.int_)
-    stim = Stim(target=subnet, stimulus=pattern,
-                target_cvar=target_cvar, projection_scale=projection_scale)
-    if simulation_length is not None:
-        stim.configure(simulation_length=simulation_length)
-    return stim
+    temporal.parameters["b"] = float(eff_amp)
+    return _build_region_stim(
+        subnet,
+        temporal,
+        target_node=target_node,
+        target_cvar=target_cvar,
+        cvar=cvar,
+        weight=weight,
+        projection_scale=projection_scale,
+        scale=scale,
+        simulation_length=simulation_length,
+    )
 
 
-def pulse_stim(subnet, amplitude, onset, period, pulse_width,
-               target_node=0, target_cvar=0,
-              projection_scale=1.0, simulation_length=None):
-    """Create a pulse-train stimulus in one call.
-
-    Parameters
-    ----------
-    subnet : Subnetwork
-        Target subnetwork.
-    amplitude : float
-        Pulse amplitude.
-    onset : float
-        Onset time (ms).
-    period : float
-        Pulse period T (ms).
-    pulse_width : float
-        Pulse width tau (ms).
-    target_node : int or None
-        Which node to stimulate. None → all nodes.
-    target_cvar : int
-        Target coupling-variable index (default 0).
-    projection_scale : float
-        Scaling factor for the stimulus.
-    simulation_length : float or None
-        If provided, ``stim.configure(simulation_length)`` is called.
-
-    Returns
-    -------
-    Stim
-        Ready-to-use stimulus.
-    """
+def pulse_stim(
+    subnet,
+    amplitude=None,
+    onset=None,
+    period=None,
+    pulse_width=None,
+    target_node=0,
+    target_cvar=0,
+    projection_scale=1.0,
+    simulation_length=None,
+    *,
+    weight=None,
+    amp=None,
+    T=None,
+    width=None,
+    tau=None,
+    cvar=None,
+    scale=None,
+):
+    """Create a pulse-train stimulus in one call."""
     from tvb.datatypes import equations as eqs
-    from tvb.datatypes.patterns import StimuliRegion
 
+    eff_amp = amplitude if amp is None else amp
+    eff_period = period if T is None else T
+    eff_width = pulse_width
+    if width is not None:
+        eff_width = width
+    elif tau is not None:
+        eff_width = tau
+    if eff_amp is None or onset is None or eff_period is None or eff_width is None:
+        raise TypeError(
+            "pulse_stim() requires amplitude/amp, onset, period/T, and pulse_width/width/tau"
+        )
     temporal = eqs.PulseTrain()
     temporal.parameters["onset"] = float(onset)
-    temporal.parameters["T"] = float(period)
-    temporal.parameters["tau"] = float(pulse_width)
-    temporal.parameters["amp"] = float(amplitude)
-    weight = _make_weight_vector(subnet.nnodes, target_node)
-    pattern = StimuliRegion.from_weights(
-        weight=weight, temporal=temporal,
+    temporal.parameters["T"] = float(eff_period)
+    temporal.parameters["tau"] = float(eff_width)
+    temporal.parameters["amp"] = float(eff_amp)
+    return _build_region_stim(
+        subnet,
+        temporal,
+        target_node=target_node,
+        target_cvar=target_cvar,
+        cvar=cvar,
+        weight=weight,
+        projection_scale=projection_scale,
+        scale=scale,
+        simulation_length=simulation_length,
     )
-    target_cvar = np.array([target_cvar], dtype=np.int_)
-    stim = Stim(target=subnet, stimulus=pattern,
-                target_cvar=target_cvar, projection_scale=projection_scale)
-    if simulation_length is not None:
-        stim.configure(simulation_length=simulation_length)
-    return stim
 
 
-def sinusoid_stim(subnet, amplitude, frequency, target_node=0,
-                  target_cvar=0, projection_scale=1.0,
-                  simulation_length=None):
-    """Create a sinusoidal stimulus in one call.
-
-    Parameters
-    ----------
-    subnet : Subnetwork
-        Target subnetwork.
-    amplitude : float
-        Sinusoid amplitude.
-    frequency : float
-        Sinusoid frequency.
-    target_node : int or None
-        Which node to stimulate. None → all nodes.
-    target_cvar : int
-        Target coupling-variable index (default 0).
-    projection_scale : float
-        Scaling factor for the stimulus.
-    simulation_length : float or None
-        If provided, ``stim.configure(simulation_length)`` is called.
-
-    Returns
-    -------
-    Stim
-        Ready-to-use stimulus.
-    """
+def sinusoid_stim(
+    subnet,
+    amplitude=None,
+    frequency=None,
+    target_node=0,
+    target_cvar=0,
+    projection_scale=1.0,
+    simulation_length=None,
+    *,
+    weight=None,
+    amp=None,
+    freq=None,
+    cvar=None,
+    scale=None,
+):
+    """Create a sinusoidal stimulus in one call."""
     from tvb.datatypes import equations as eqs
-    from tvb.datatypes.patterns import StimuliRegion
 
+    eff_amp = amplitude if amp is None else amp
+    eff_freq = frequency if freq is None else freq
+    if eff_amp is None or eff_freq is None:
+        raise TypeError(
+            "sinusoid_stim() requires amplitude/amp and frequency/freq"
+        )
     temporal = eqs.Sinusoid()
-    temporal.parameters["amp"] = float(amplitude)
-    temporal.parameters["frequency"] = float(frequency)
-    weight = _make_weight_vector(subnet.nnodes, target_node)
-    pattern = StimuliRegion.from_weights(
-        weight=weight, temporal=temporal,
+    temporal.parameters["amp"] = float(eff_amp)
+    temporal.parameters["frequency"] = float(eff_freq)
+    return _build_region_stim(
+        subnet,
+        temporal,
+        target_node=target_node,
+        target_cvar=target_cvar,
+        cvar=cvar,
+        weight=weight,
+        projection_scale=projection_scale,
+        scale=scale,
+        simulation_length=simulation_length,
     )
-    target_cvar = np.array([target_cvar], dtype=np.int_)
-    stim = Stim(target=subnet, stimulus=pattern,
-                target_cvar=target_cvar, projection_scale=projection_scale)
-    if simulation_length is not None:
-        stim.configure(simulation_length=simulation_length)
-    return stim

@@ -1,11 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -22,7 +23,7 @@
 # Combining TVB's coherent **Parameter Sweep** and **Reverse-Mode Fit** APIs
 # solves both global exploration and fast precision convergence:
 #
-# 1. **Stage 1 — Global Exploration (`nb.sweep`)**: Scan a 2-D Cartesian grid
+# 1. **Stage 1 — Global Exploration (`sweep`)**: Scan a 2-D Cartesian grid
 #    `("model.tau", "coupling_scale")` in parallel.
 # 2. **Stage 2 — Unified Objective Bridge (`FitProblem.score_sweep`)**: Score
 #    every sweep row directly under the exact differentiable `FitProblem`
@@ -32,7 +33,7 @@
 #
 # **What you'll learn**
 #
-# - How coherent aliases (`"model.tau"`, `"coupling_scale"`) bridge `nb.sweep`
+# - How coherent aliases (`"model.tau"`, `"coupling_scale"`) bridge `sweep`
 #   and `FitProblem`
 # - How to build a Cartesian sweep grid (`grid=True`) over multiple parameters
 # - How `FitProblem.score_sweep(..., top_k=3)` and `z_from_sweep` initialize
@@ -40,37 +41,32 @@
 #
 # **Setup**: 3-node coupled `Generic2dOscillator` (`DT = 0.5 ms`, `120` steps =
 # `60 ms`), recovering `(TRUE_TAU = 1.40 ms, TRUE_SCALE = 0.90)` via an `8 x 6 = 48`
-# point coarse sweep grid before multi-start L-BFGS-B refinement.
+# point coarse grid before multi-start L-BFGS-B refinement.
 
 # %% [markdown]
 # ## 1. Imports and coupled oscillator network definition
 #
-# We import `nb` (high-level parameter sweeps), `FitParameter`, `FitProblem`,
-# `ScipyOptimizer`, and `available_fit_params`. Note how `Generic2dOscillator`
-# emits state variable `0` ($V$), modulated globally by time constant `tau`
-# (`model.tau`) and inter-regional linear coupling strength (`coupling_scale`).
+# We import `sweep` from `tvb.simulator.backend` alongside `FitParameter`,
+# `FitProblem`, `ScipyOptimizer`, `available_fit_params`, and `simulate` from
+# `tvb.simulator.fit`. Note how `Generic2dOscillator` emits state variable `0` ($V$),
+# modulated globally by time constant `tau` (`model.tau`) and inter-regional
+# linear coupling strength (`coupling_scale`).
 
 # %%
-import pathlib
 import numpy as np
-import scipy.sparse as sp
 import matplotlib.pyplot as plt
 
 from tvb.simulator import integrators, models, monitors
-from tvb.simulator.backend.cpp import notebook as nb
+from tvb.simulator.backend import sweep
 from tvb.simulator.fit import (
     FitParameter,
     FitProblem,
     ScipyOptimizer,
     TrajectoryTarget,
     available_fit_params,
+    simulate,
 )
-from tvb.simulator.mosaic import (
-    IntraProjection,
-    NetworkSet,
-    Subnetwork,
-    coupling as mosaic_coupling,
-)
+from tvb.simulator.mosaic import Linear, NetworkSet, Subnetwork, intra
 
 # %% [markdown]
 # Next we set the simulation constants (`DT = 0.5 ms`, `N_STEPS = 120`), asymmetric
@@ -78,9 +74,6 @@ from tvb.simulator.mosaic import (
 # and heterogeneous initial states `X0` with shape `(n_svar=2, n_nodes=3, n_modes=1)`.
 
 # %%
-_FIG_DIR = (pathlib.Path(__file__).resolve().parent / "figures") if "__file__" in globals() else pathlib.Path("figures")
-_FIG_DIR.mkdir(parents=True, exist_ok=True)
-
 DT = 0.5
 N_NODES = 3
 N_STEPS = 120  # 60 ms multi-cycle oscillatory trajectory
@@ -110,75 +103,67 @@ def build_osc_net(tau: float, coupling_scale: float):
         d=np.array([0.08]),
         I=np.array([0.0]),
     )
-    m.configure()
-    w_csr = sp.csr_matrix(WEIGHTS)
-    l_csr = sp.csr_matrix(
-        (np.full(w_csr.nnz, 2.0, dtype=np.float64), w_csr.indices, w_csr.indptr),
-        shape=w_csr.shape,
-    )
-    proj = IntraProjection(
-        weights=w_csr,
-        lengths=l_csr,
-        cv=4.0,
-        dt=DT,
-        cfun=mosaic_coupling.Linear(a=np.array([float(coupling_scale)])),
-        source_cvar=np.r_[0],
-        target_cvar=np.r_[0],
-    )
     sn = Subnetwork(
         name="osc",
         model=m,
         scheme=integrators.HeunDeterministic(dt=DT),
         nnodes=N_NODES,
-        projections=[proj],
-    ).configure()
+    )
+    sn.projections = [
+        intra(
+            sn,
+            "V",
+            "V",
+            weights=WEIGHTS,
+            lengths=2.0,
+            cv=4.0,
+            coupling=Linear(a=np.array([float(coupling_scale)])),
+        )
+    ]
     return NetworkSet(subnets=[sn]).configure()
 
 # %% [markdown]
 # ## 2. Target synthesis and shared parameter inspection
 #
-# We generate ground-truth traces at `(TRUE_TAU = 1.40, TRUE_SCALE = 0.90)` and
-# verify that `"coupling_scale"` and `"model.tau"` are mutually understood by
-# both `available_fit_params` and `nb.available_sweep_params`.
+# We generate ground-truth traces at `(TRUE_TAU = 1.40, TRUE_SCALE = 0.90)` using
+# `simulate(...)` and verify that `"coupling_scale"` and `"model.tau"` are mutually
+# understood by both `available_fit_params` and `NetworkSet.available_sweep_params()`.
 
 # %%
 TRUE_TAU = 1.40
 TRUE_SCALE = 0.90
 
 net_true = build_osc_net(TRUE_TAU, TRUE_SCALE)
-prob_ref = FitProblem(
+t_ax, y_target = simulate(
     net_true,
-    targets=[TrajectoryTarget(np.zeros((N_STEPS, 1, N_NODES, 1)))],
-    params=[FitParameter("model.tau")],
     monitors=[monitors.Raw()],
     n_steps=N_STEPS,
     initial_states=[X0],
-)
-t_ax, y_target = prob_ref.predict()[0]
+)[0]
 
 print("Target trace shape (T, VOI, N, M):", y_target.shape)
-print("Shared sweep coupling aliases:", nb.available_sweep_params(net_true)["coupling"])
+print("Shared sweep coupling aliases:", net_true.available_sweep_params()["coupling"])
 print(available_fit_params(net_true, monitors=[monitors.Raw()]))
 
 # %% [markdown]
 # ## 3. Stage 1 — Coarse 2-D Cartesian parameter sweep (`grid=True`)
 #
-# Passing `grid=True` to `nb.sweep` expands our `8`-point `tau_grid` and
+# Passing `grid=True` to `sweep` expands our `8`-point `tau_grid` and
 # `6`-point `scale_grid` into all `48` parameter combinations (`8 x 6`) and
-# simulates them concurrently. Notice `n_steps=N_STEPS`
+# simulates them concurrently in parallel. Notice `n_steps=N_STEPS`
 # matches `FitProblem`'s exact duration argument.
 
 # %%
 tau_grid = np.linspace(0.85, 2.95, 8, dtype=np.float32)
 scale_grid = np.linspace(0.15, 1.65, 6, dtype=np.float32)
 
-sw_2d = nb.sweep(
+sw_2d = sweep(
     build_osc_net(2.4, 0.3),
     n_steps=N_STEPS,
     grid=True,
     monitor="raw",
     initial_states=[X0],
-    **{"model.tau": tau_grid, "coupling_scale": scale_grid},
+    params={"model.tau": tau_grid, "coupling_scale": scale_grid},
 )
 print(f"Evaluated {sw_2d.sweep_values.shape[0]} grid pairs in {sw_2d.elapsed:.3f}s")
 print("sweep_values shape:", sw_2d.sweep_values.shape, "| param_keys:", sw_2d.param_keys)
@@ -219,9 +204,9 @@ for rank_i, row_idx in enumerate(scored["ranking"][:3]):
 # avoids the false local minimum reached by the unguided run and finds the exact global optimum.
 
 # %%
-y_init = prob.predict(prob.initial_z())[0][1]
-loss_init = prob.evaluate(prob.initial_z(), compute_grad=False).loss
-res_bad = ScipyOptimizer("L-BFGS-B", maxiter=30).run(prob, z0=prob.initial_z())
+y_init = prob.predict()[0][1]
+loss_init = prob.evaluate(compute_grad=False).loss
+res_bad = ScipyOptimizer("L-BFGS-B", maxiter=30).run(prob)
 
 y_sweep_best = prob.predict(scored["best_z"])[0][1]
 best_path = []
@@ -262,7 +247,7 @@ assert res_best.loss < res_bad.loss * 0.01
 # Left: `log10` loss contour across the 2-D parameter sweep showing the far initial
 # guess (square), the top-3 warm-start triangles, the short L-BFGS-B refinement path,
 # and the planted star. Right: comparison of the far guess, best coarse grid point,
-# and final refined trajectory on ROI `0`, saved to `figures/fit_sweep_warmstart_multistart.png`.
+# and final refined trajectory on ROI `0`.
 
 # %%
 loss_grid = scored["losses"].reshape(len(tau_grid), len(scale_grid))
@@ -309,13 +294,12 @@ ax2.legend(fontsize=8.5)
 ax2.grid(alpha=0.3)
 
 fig.tight_layout()
-fig.savefig(_FIG_DIR / "fit_sweep_warmstart_multistart.png", dpi=150)
 plt.show()
 
 # %% [markdown]
 # ## Summary & Practical Takeaways
 #
-# - **Unified workflow**: You do not need custom glue code between `nb.sweep` and
+# - **Unified workflow**: You do not need custom glue code between `sweep` and
 #   `FitProblem` — shared parameter names (`"model.tau"`, `"coupling_scale"`,
 #   `"cv"`) let `score_sweep` and `z_from_sweep` bridge both directly.
 # - **Why top-`k` > 1**: On strongly multistable or delayed oscillatory networks,

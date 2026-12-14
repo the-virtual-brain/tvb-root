@@ -67,11 +67,11 @@ class Simulator(t.HasTraits):
         List of monitors for recording data
     simulation_length : float
         Total simulation time in milliseconds
-    backend : str, default="python"
-        Execution backend: ``"python"`` (pure Python ``NetworkSet.step``),
-        ``"cpp"`` (SIMD C++ ``CppBackend``), or ``"auto"`` (selects
-        ``"cpp"`` when ``_cpp`` is available and monitors/projections are
-        supported, falling back to ``"python"``).
+    backend : str, default="auto"
+        Execution backend: ``"auto"`` (selects ``"cpp"`` when ``_cpp`` is
+        available and monitors/projections are supported, falling back to
+        ``"python"``), ``"cpp"`` (C++ ``CppBackend``), or ``"python"``
+        (pure Python ``NetworkSet.step``).
     rng_mode : str, default="numpy"
         Stochastic noise RNG mode: ``"numpy"`` (parity with NumPy's
         ``RandomState``) or ``"philox"`` (fast C++ Philox4x32-10 PRNG;
@@ -86,9 +86,9 @@ class Simulator(t.HasTraits):
     simulation_length: float = t.Float(default=0.0)
     backend: str = t.Attr(
         field_type=str,
-        default="python",
+        default="auto",
         label="Backend",
-        doc="Execution backend: 'python' or 'cpp'.",
+        doc="Execution backend: 'auto', 'cpp', or 'python'.",
     )
     rng_mode: str = t.Attr(
         field_type=str,
@@ -132,7 +132,9 @@ class Simulator(t.HasTraits):
                         "backend='cpp' requires the compiled '_cpp' extension "
                         "(Python >= 3.11 or WASM build with '_cpp')."
                     ) from exc
-        requested_auto = self.backend == "auto"
+        requested_auto = self.backend == "auto" or (
+            self._requested_auto_backend and self.backend == self._auto_resolved_backend
+        )
         if requested_auto and self.rng_mode == "philox" and not cpp_available:
             raise ImportError(
                 "backend='auto' with rng_mode='philox' requires the compiled '_cpp' extension."
@@ -144,13 +146,17 @@ class Simulator(t.HasTraits):
                 self.backend = self._resolve_auto_backend(cpp_available)
             else:
                 self.backend = "cpp" if cpp_available else "python"
+            self._auto_resolved_backend = self.backend
             if self.backend == "python" and self.rng_mode == "philox":
                 raise ValueError(
                     "backend='auto' resolved to 'python', which does not support rng_mode='philox'"
                 )
+        else:
+            self._auto_resolved_backend = None
 
     def __init__(self, **kwargs):
         self._requested_auto_backend = False
+        self._auto_resolved_backend = None
         self._cpp_available = False
         self._configured = False
         super().__init__(**kwargs)
@@ -250,25 +256,57 @@ class Simulator(t.HasTraits):
             elif isinstance(monitor, Projection) and (
                 getattr(monitor, "_gain_is_explicit", False)
                 or getattr(monitor, "_gain", None) is not None
+                or getattr(monitor, "projection", None) is not None
             ):
+                if (
+                    getattr(monitor, "sensors", None) is not None
+                    and not getattr(monitor, "_gain_is_explicit", False)
+                ):
+                    monitor.sensors.configure()
                 vois = getattr(monitor, "variables_of_interest", None)
                 monitor.voi = (
                     np.asarray(vois, dtype=int)
                     if vois is not None
                     else np.arange(total_vois, dtype=int)
                 )
-                if not getattr(monitor, "_gain_configuration_done", False):
-                    monitor._period_in_steps = max(1, int(monitor.period / self._dt0))
-                monitor._state = np.zeros(
-                    (monitor.gain.shape[0], len(monitor.voi)), dtype=np.float64
-                )
-                if getattr(monitor, "obsnoise", None) is not None:
-                    if getattr(monitor.obsnoise, "ntau", 0.0) > 0.0:
-                        monitor.obsnoise.configure_coloured(
-                            dt=self._dt0, shape=(monitor.gain.shape[0], len(monitor.voi))
-                        )
-                    else:
-                        monitor.obsnoise.configure_white(dt=self._dt0)
+                gain_mat = getattr(monitor, "gain", None)
+                if gain_mat is None and getattr(monitor, "projection", None) is not None:
+                    gain_mat = monitor.projection.projection_data
+                if gain_mat is not None:
+                    gain_arr = np.asarray(gain_mat, dtype=np.float64)
+                    eff_dt = float(getattr(monitor, "dt", None) or getattr(self, "_dt0", 1.0))
+                    if not getattr(monitor, "_gain_configuration_done", False):
+                        monitor._period_in_steps = max(1, int(float(monitor.period) / eff_dt))
+                    monitor._state = np.zeros(
+                        (gain_arr.shape[0], len(monitor.voi)), dtype=np.float64
+                    )
+                    if isinstance(monitor, EEG):
+                        n_sensors = (
+                            int(getattr(monitor.sensors, "number_of_sensors", 0) or 0)
+                            if getattr(monitor, "sensors", None) is not None
+                            else 0
+                        ) or gain_arr.shape[0]
+                        ref_vec = np.zeros((n_sensors,), dtype=np.float64)
+                        ref = getattr(monitor, "reference", None)
+                        if ref:
+                            if (
+                                str(ref).lower() != "average"
+                                and getattr(monitor, "sensors", None) is not None
+                            ):
+                                sensor_names = list(monitor.sensors.labels)
+                                ref_vec[sensor_names.index(ref)] = 1.0
+                            else:
+                                ref_vec[:] = 1.0 / n_sensors
+                        ref_mask = np.isfinite(gain_arr).all(axis=1)
+                        monitor._ref_vec_mask = ref_mask
+                        monitor._ref_vec = ref_vec[ref_mask]
+                    if getattr(monitor, "obsnoise", None) is not None:
+                        if getattr(monitor.obsnoise, "ntau", 0.0) > 0.0:
+                            monitor.obsnoise.configure_coloured(
+                                dt=eff_dt, shape=(gain_arr.shape[0], len(monitor.voi))
+                            )
+                        else:
+                            monitor.obsnoise.configure_white(dt=eff_dt)
 
     def validate_dts(self):
         """Validate integration time steps across subnetworks and configure monitors.
@@ -345,7 +383,7 @@ class Simulator(t.HasTraits):
             raise ValueError("Simulator.nets must be set before configure().")
         self._validate_backend_and_rng()
         self._validate_monitor_placement()
-        if self.monitors:
+        if self.monitors and len(self.nets.subnets) > 1:
             missing = [sn.name for sn in self.nets.subnets if sn.node_indices is None]
             if missing:
                 warnings.warn(
@@ -378,6 +416,7 @@ class Simulator(t.HasTraits):
         self.validate_dts()
         self.validate_vois()
         self._configured = True
+        return self
 
     def run(self, **kwargs):
         """Run the simulation and return recorded monitor data.
@@ -637,6 +676,11 @@ class Simulator(t.HasTraits):
                     node_off += nn
             result.append((t, data))
         return result
+
+    @property
+    def local_results(self) -> dict:
+        """Return ``{subnetwork_name: [(times, data), ...]}`` for all local Recorders."""
+        return {sn.name: sn.recorded for sn in self.nets.subnets if sn.monitors}
 
 
 MosaicSimulator = Simulator
