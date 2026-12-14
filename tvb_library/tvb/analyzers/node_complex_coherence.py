@@ -189,23 +189,22 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
                 ts = sp_signal.detrend(ts, axis=0)
 
             datalocfft = numpy.fft.fft(ts * window_mask, axis=0)
-            datalocfft = numpy.matrix(datalocfft)
 
             for f in numpy.arange(nfreq):  # for all frequencies
                 if npat == 1:
                     if not average_segments:
-                        cs[:, :, f, i] += numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f, i] += numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f, i] += numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
+                        av[:, f, i] += datalocfft[f, :]
                     else:
-                        cs[:, :, f] += numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f] += numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f] += numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
+                        av[:, f] += datalocfft[f, :]
                 else:
                     if not average_segments:
-                        cs[:, :, f, j, i] = numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f, j, i] = numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f, j, i] = numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
+                        av[:, f, j, i] = datalocfft[f, :]
                     else:
-                        cs[:, :, f, j] += numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f, j] += numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f, j] += numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
+                        av[:, f, j] += datalocfft[f, :]
             del datalocfft
 
         nave += 1.0
@@ -225,31 +224,31 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
             if npat == 1:
                 if not average_segments:
                     for i in numpy.arange(nseg):
-                        cs[:, :, f, i] = cs[:, :, f, i] - av[:, f, i] * av[:, f, i].conj().T
+                        cs[:, :, f, i] = cs[:, :, f, i] - numpy.outer(av[:, f, i], av[:, f, i].conj())
                 else:
-                    cs[:, :, f] = cs[:, :, f] - av[:, f] * av[:, f].conj().T
+                    cs[:, :, f] = cs[:, :, f] - numpy.outer(av[:, f], av[:, f].conj())
             else:
                 if not average_segments:
                     for i in numpy.arange(nseg):
                         for j in numpy.arange(nepochs):
-                            cs[:, :, f, j, i] = cs[:, :, f, j, i] - av[:, f, j, i] * av[:, f, j, i].conj().T
+                            cs[:, :, f, j, i] = cs[:, :, f, j, i] - numpy.outer(av[:, f, j, i], av[:, f, j, i].conj())
 
                 else:
                     for j in numpy.arange(nepochs):
-                        cs[:, :, f, j] = cs[:, :, f, j] - av[:, f, j] * av[:, f, j].conj().T
+                        cs[:, :, f, j] = cs[:, :, f, j] - numpy.outer(av[:, f, j], av[:, f, j].conj())
 
     # Compute Complex Coherence
     ndim = len(cs.shape)
     if ndim == 3:
         for i in numpy.arange(cs.shape[2]):
-            temp = numpy.array(cs[:, :, i])
-            coh[:, :, i] = cs[:, :, i] / numpy.sqrt(temp.diagonal().conj().T * temp.diagonal())
+            power = cs[:, :, i].diagonal().real
+            coh[:, :, i] = cs[:, :, i] / numpy.sqrt(numpy.outer(power, power))
 
     elif ndim == 4:
         for i in numpy.arange(cs.shape[2]):
             for j in numpy.arange(cs.shape[3]):
-                temp = numpy.array(numpy.squeeze(cs[:, :, i, j]))
-                coh[:, :, i, j] = temp / numpy.sqrt(temp.diagonal().conj().T * temp.diagonal().T)
+                power = cs[:, :, i, j].diagonal().real
+                coh[:, :, i, j] = cs[:, :, i, j] / numpy.sqrt(numpy.outer(power, power))
 
     log.debug("result")
     log.debug(narray_describe(cs))

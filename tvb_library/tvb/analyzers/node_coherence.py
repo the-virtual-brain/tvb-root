@@ -103,11 +103,12 @@ def _coherence(data, sample_rate, nfft=256, imag=False):
     F = numpy.fft.fft(wins)
     fs = numpy.fft.fftfreq(nfft, 1e3 / sample_rate)
     # broadcasts to [node_i, node_j, ..., window, time]
-    G = F[:, numpy.newaxis] * F.conj()
+    # the spectra are averaged over windows before taking the ratio, which is identically one otherwise
+    G = (F[:, numpy.newaxis] * F.conj()).mean(axis=-2)
+    dG = numpy.array([G[i, i].real for i in range(nn)])
     if imag:
         G = G.imag
-    dG = numpy.array([G[i, i] for i in range(nn)])
-    C = (numpy.abs(G)**2 / (dG[:, numpy.newaxis] * dG)).mean(axis=-2)
+    C = numpy.abs(G)**2 / (dG[:, numpy.newaxis] * dG)
     mask = fs > 0.0
     # C_ = numpy.abs(C.mean(axis=0).mean(axis=0))
     return numpy.transpose(C[..., mask], (4, 0, 1, 2, 3)), fs[mask]
