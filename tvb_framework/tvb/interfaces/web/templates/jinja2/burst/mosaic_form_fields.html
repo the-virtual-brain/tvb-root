@@ -9,6 +9,9 @@
     {% if renderer.monitor_name %}
         <legend>{{ renderer.monitor_name }}</legend>
     {% endif %}
+    {% if renderer.monitor_notice %}
+        <p class="mosaic-projections-note mosaic-projections-warning">{{ renderer.monitor_notice }}</p>
+    {% endif %}
     {% if renderer.form.ordered_fields %}
         {% set form_fields = renderer.form.ordered_fields %}
     {% else %}

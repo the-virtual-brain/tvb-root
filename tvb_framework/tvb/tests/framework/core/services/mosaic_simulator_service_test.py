@@ -1027,10 +1027,10 @@ class TestMosaicSimulatorService(object):
         reordered = MosaicSubnetworkViewModel().dynamics.model
         reordered.variables_of_interest = ('W', 'V + W', 'V')
 
-        changed = self.service.reconcile_monitor_variables([monitor], previous, reordered)
+        dropped = self.service.reconcile_monitor_variables([monitor], previous, reordered)
 
         # W moved from position 1 to 0, and is still the one recorded
-        assert not changed
+        assert dropped == []
         assert list(monitor.variables_of_interest) == [0]
 
     def test_a_variable_the_model_no_longer_watches_is_dropped(self):
@@ -1041,9 +1041,11 @@ class TestMosaicSimulatorService(object):
         changed_model = MosaicSubnetworkViewModel().dynamics.model
         changed_model.variables_of_interest = ('V', 'V - W')
 
-        changed = self.service.reconcile_monitor_variables([both, only_w, every], previous, changed_model)
+        dropped = self.service.reconcile_monitor_variables([both, only_w, every], previous, changed_model)
 
-        assert changed
+        # reported per Monitor: what it lost, and what it records now
+        assert [(entry['monitor'], entry['dropped'], entry['recorded']) for entry in dropped] == [
+            (both, ['W'], ['V']), (only_w, ['W'], ['V', 'V - W'])]
         assert list(both.variables_of_interest) == [0]
         # left with nothing, it records everything the Model watches
         assert only_w.variables_of_interest is None
@@ -1173,3 +1175,25 @@ class TestMosaicSimulatorService(object):
 
     def test_the_raw_monitor_is_not_judged_on_its_period_multiple(self):
         self.service.validate_period_multiples([RawViewModel()], 0.3)
+
+    # ---------------------------------------------------------------- Length for a newly chosen BOLD
+
+    def test_a_newly_chosen_bold_monitor_gets_room_for_its_samples(self):
+        bold = BoldViewModel()
+
+        # the default 2000 ms period, ten times over, where the default simulation lasts 1000 ms
+        assert self.service.length_for_new_bold([], [bold], 1000.0) == 2000.0 * 10
+
+    def test_the_slowest_new_bold_monitor_decides(self):
+        fast, slow = BoldViewModel(), BoldViewModel()
+        fast.period, slow.period = 500.0, 3000.0
+
+        assert self.service.length_for_new_bold([], [fast, TemporalAverageViewModel(), slow], 1000.0) == 30000.0
+
+    def test_the_length_is_left_alone_when_long_enough_or_bold_was_already_chosen(self):
+        bold = BoldViewModel()
+
+        assert self.service.length_for_new_bold([], [bold], 20000.0) is None
+        # chosen before: a length set since then is the user's, even a shorter one
+        assert self.service.length_for_new_bold([bold], [bold], 6000.0) is None
+        assert self.service.length_for_new_bold([], [TemporalAverageViewModel()], 10.0) is None

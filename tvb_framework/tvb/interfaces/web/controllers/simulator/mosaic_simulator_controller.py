@@ -507,11 +507,14 @@ class MosaicSimulatorController(BurstBaseController):
 
         # A Subnetwork's own Monitors record variables of its Model by position, so they follow it onto
         # the Model being stored. Done before storing, while the Model they were chosen from is at hand.
+        dropped = []
         for subnetwork in subnetworks:
             dynamics = draft.get(subnetwork.id)
             if dynamics is not None:
-                self.mosaic_simulator_service.reconcile_monitor_variables(
-                    subnetwork.monitors, subnetwork.dynamics.model, dynamics.model)
+                for entry in self.mosaic_simulator_service.reconcile_monitor_variables(
+                        subnetwork.monitors, subnetwork.dynamics.model, dynamics.model):
+                    entry['subnetwork'] = subnetwork.name
+                    dropped.append(entry)
         self.mosaic_simulator_service.store_dynamics(subnetworks, draft)
         mosaic_simulator.subnetworks = subnetworks
         self.context.set_mosaic_simulator(mosaic_simulator)
@@ -519,7 +522,49 @@ class MosaicSimulatorController(BurstBaseController):
         form = MosaicSubnetworkDynamicsFragment()
         form.fill_from_trait(mosaic_simulator)
         self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL)
-        return self._dynamics_step_rules(form, subnetworks, draft).to_dict()
+        return self._dynamics_step_rules(form, subnetworks, draft,
+                                         notice_message=self._remember_dropped_variables(dropped)).to_dict()
+
+    def _remember_dropped_variables(self, dropped):
+        """
+        Keep what each Subnetwork Monitor lost on this save, until that Monitor's step is submitted again,
+        so its step and the closing step can say so too.
+
+        :param dropped: as ``reconcile_monitor_variables`` reports it, each entry naming its Subnetwork
+        :return: the message the save answers with, or None when no Monitor lost anything
+        """
+        if not dropped:
+            return None
+        remembered = dict(self.context.monitor_variables_dropped)
+        sentences = []
+        for entry in dropped:
+            key = str(entry['monitor'].gid)
+            earlier = remembered.get(key, {}).get('dropped', [])
+            remembered[key] = {'dropped': earlier + [name for name in entry['dropped'] if name not in earlier],
+                               'recorded': entry['recorded']}
+            sentences.append('the {} of {} no longer records {}, and records {} instead'.format(
+                self._monitor_legend(entry['monitor'], False), entry['subnetwork'],
+                ', '.join(entry['dropped']), ', '.join(entry['recorded'])))
+        self.context.set_monitor_variables_dropped(remembered)
+        return ('Subnetwork dynamics saved. A Model no longer watches some variables its Subnetwork '
+                'Monitors recorded: {}.'.format('; '.join(sentences)))
+
+    def _dropped_variables_note(self, monitor):
+        """
+        :return: what the given Subnetwork Monitor lost when its Model was last saved, for its own step;
+                 None when it lost nothing, or its step was submitted since
+        """
+        entry = self.context.monitor_variables_dropped.get(str(monitor.gid))
+        if entry is None:
+            return None
+        return ('The Model of this Subnetwork no longer watches {}, which this Monitor recorded: it now '
+                'records {}. Check the variables below and press Next to keep them.'
+                .format(', '.join(entry['dropped']), ', '.join(entry['recorded'])))
+
+    def _forget_dropped_variables(self, monitor):
+        remembered = dict(self.context.monitor_variables_dropped)
+        if remembered.pop(str(monitor.gid), None) is not None:
+            self.context.set_monitor_variables_dropped(remembered)
 
     # ---------------------------------------------------------------- Projections
 
@@ -964,12 +1009,23 @@ class MosaicSimulatorController(BurstBaseController):
             if not form.validate():
                 return self._monitors_step_rules(form).to_dict()
 
+            previous_monitors = self.mosaic_simulator_service.all_monitors(mosaic_simulator)
             form.fill_trait(mosaic_simulator)
             # the Monitor selectors are built on ad hoc Lists carrying no field_name, so fill_trait
             # skips them and the Monitors are built here, the way the classic Cockpit builds its own
             mosaic_simulator.monitors = form.monitors_from_post(mosaic_simulator.monitors)
             for subnetwork in subnetworks:
                 subnetwork.monitors = form.subnetwork_monitors_from_post(subnetwork)
+
+            # A BOLD Monitor's default period is longer than the default simulation, which could never be
+            # launched, so choosing one makes room for it. The length is only asked on the closing step,
+            # which says so.
+            raised_length = self.mosaic_simulator_service.length_for_new_bold(
+                previous_monitors, self.mosaic_simulator_service.all_monitors(mosaic_simulator),
+                mosaic_simulator.simulation_length)
+            if raised_length is not None:
+                mosaic_simulator.simulation_length = raised_length
+                self.context.set_length_raised_for_bold(raised_length)
             self.context.set_mosaic_simulator(mosaic_simulator)
 
             return self._monitor_chain_step(mosaic_simulator, 0)
@@ -1060,6 +1116,9 @@ class MosaicSimulatorController(BurstBaseController):
             else:
                 subnetwork.monitors = [candidate if stored is monitor else stored
                                        for stored in subnetwork.monitors]
+                if not is_equation:
+                    # its variables were just confirmed, so what it lost is no longer news
+                    self._forget_dropped_variables(candidate)
             self.context.set_mosaic_simulator(mosaic_simulator)
             return self._monitor_chain_step(mosaic_simulator, index + 1)
 
@@ -1156,6 +1215,8 @@ class MosaicSimulatorController(BurstBaseController):
         self.context.add_last_loaded_form_url_to_session(url)
         rules = self._step_rules(form, url, previous_url)
         rules.monitor_name = self._monitor_legend(monitor, is_equation, subnetwork)
+        if subnetwork is not None and not is_equation:
+            rules.monitor_notice = self._dropped_variables_note(monitor)
         rules.is_monitor_step = True
         rules.next_step_url = self._monitor_step_after(mosaic_simulator, index)
         return rules.to_dict()
@@ -1229,15 +1290,35 @@ class MosaicSimulatorController(BurstBaseController):
         rules.is_launch_fragment = True
         rules.output_layout = self.mosaic_simulator_service.output_layout(subnetworks)
         rules.subnetwork_outputs = self._subnetwork_outputs(subnetworks)
+        rules.length_note = self._length_note(mosaic_simulator)
         return rules.to_dict()
+
+    def _length_note(self, mosaic_simulator):
+        """
+        :return: why the simulation length is what the closing step shows, while it is still the one raised
+                 for a newly chosen BOLD Monitor; None otherwise
+        """
+        raised = self.context.length_raised_for_bold
+        if raised is None or mosaic_simulator.simulation_length != raised:
+            return None
+        if not any(isinstance(monitor, BoldViewModel)
+                   for monitor in self.mosaic_simulator_service.all_monitors(mosaic_simulator)):
+            return None
+        return ('The simulation length was raised to {:.10g} ms when a BOLD Monitor was chosen, so that it '
+                'records {} samples. Shorten it if fewer will do.'
+                .format(raised, self.mosaic_simulator_service.BOLD_SAMPLES_BY_DEFAULT))
 
     def _subnetwork_outputs(self, subnetworks):
         """
         :return: what each Subnetwork Monitor records, its Monitor named the way the selector names it
         """
         rows = self.mosaic_simulator_service.subnetwork_outputs(subnetworks)
+        dropped = self.context.monitor_variables_dropped
         for row in rows:
-            row['monitor_name'] = self._monitor_ui_name(row.pop('monitor'))
+            monitor = row.pop('monitor')
+            row['monitor_name'] = self._monitor_ui_name(monitor)
+            # what its Model no longer watches, while its step was not submitted again since
+            row['dropped'] = dropped.get(str(monitor.gid), {}).get('dropped', [])
         return rows
 
     def _default_simulation_name(self):
@@ -1484,7 +1565,7 @@ class MosaicSimulatorController(BurstBaseController):
         selected = self._selected_subnetwork(subnetworks)
         return draft[selected.id], mosaic_simulator
 
-    def _dynamics_step_rules(self, form, subnetworks, draft, error_message=None):
+    def _dynamics_step_rules(self, form, subnetworks, draft, error_message=None, notice_message=None):
         rules = MosaicSimulatorFragmentRenderingRules(
             form, MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL, MosaicSimulatorURLs.SET_SUBNETWORKS_URL,
             is_dynamics_summary_fragment=True, fragment_title="Subnetwork dynamics", subnetworks=subnetworks,
@@ -1493,6 +1574,7 @@ class MosaicSimulatorController(BurstBaseController):
             dynamics_by_id=draft, selected_subnetwork=self._selected_subnetwork(subnetworks).id,
             is_modified=not self.mosaic_simulator_service.same_dynamics(subnetworks, draft))
         rules.error_message = error_message
+        rules.notice_message = notice_message
         rules.next_step_url = MosaicSimulatorURLs.SUBNETWORK_EDITOR_URL
         return rules
 

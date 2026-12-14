@@ -2681,6 +2681,125 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
         assert 'TemporalAverage' in answer['error'] and 'record nothing' in answer['error']
 
+    # ---------------------------------------------------------------- Variables a Model no longer watches
+
+    def _save_dynamics_watching(self, subnetwork, variables):
+        """Save the dynamics with the given Subnetwork's Model watching other variables."""
+        self._open_dynamics_step()
+        self._dynamics_draft()[subnetwork.id].model.variables_of_interest = tuple(variables)
+        cherrypy.request.method = "POST"
+        return self.mosaic_controller.save_subnetwork_dynamics()
+
+    def _subnetwork_recording_w(self):
+        """Subnetwork B watching V and W, with a Temporal average recording W alone."""
+        saved = self._two_subnetworks_watching_two_variables()
+        self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average']})
+        self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1], period='0.9765625',
+                                               variables_of_interest='W')
+        return saved
+
+    def test_saving_dynamics_says_which_monitor_lost_a_variable(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._subnetwork_recording_w()
+            renderer = self._save_dynamics_watching(saved[1], ['V'])['renderer']
+
+        # answered as an accepted save, with a warning in place of the usual confirmation
+        assert renderer.form_action_url == MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL
+        assert renderer.error_message is None
+        notice = renderer.notice_message
+        assert 'Temporal average monitor of {}'.format(saved[1].name) in notice
+        assert 'no longer records W, and records V instead' in notice
+
+    def test_saving_dynamics_that_keep_every_recorded_variable_says_nothing_more(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._subnetwork_recording_w()
+            renderer = self._save_dynamics_watching(saved[1], ['W', 'V'])['renderer']
+
+        assert renderer.notice_message is None
+
+    def test_the_notice_reaches_the_client_with_the_saved_step(self):
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._subnetwork_recording_w()
+            html = self._save_dynamics_watching(saved[1], ['V'])
+
+        assert 'data-mosaic-notice="Subnetwork dynamics saved.' in html
+
+    def test_the_monitor_step_says_what_it_lost_until_it_is_submitted_again(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._subnetwork_recording_w()
+            self._save_dynamics_watching(saved[1], ['V'])
+            cherrypy.request.method = "GET"
+            before = self.mosaic_controller.set_monitor_params('TemporalAverageViewModel', saved[1].id)['renderer']
+            summary_before = self.mosaic_controller.set_simulation_summary()['renderer'].subnetwork_outputs
+
+            self._submit_subnetwork_monitor_params('TemporalAverageViewModel', saved[1], period='0.9765625',
+                                                   variables_of_interest='V')
+            cherrypy.request.method = "GET"
+            after = self.mosaic_controller.set_monitor_params('TemporalAverageViewModel', saved[1].id)['renderer']
+            summary_after = self.mosaic_controller.set_simulation_summary()['renderer'].subnetwork_outputs
+
+        assert 'no longer watches W' in before.monitor_notice and 'now records V' in before.monitor_notice
+        assert summary_before[0]['dropped'] == ['W']
+        # confirmed on its step: no longer news
+        assert after.monitor_notice is None
+        assert summary_after[0]['dropped'] == []
+
+    def test_a_monitor_chosen_anew_carries_no_earlier_notice(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved = self._subnetwork_recording_w()
+            self._save_dynamics_watching(saved[1], ['V'])
+            # left out, then chosen again: a new Monitor
+            self._choose_subnetwork_monitors(['Raw recording'], {})
+            rendering_rules = self._choose_subnetwork_monitors(['Raw recording'], {saved[1]: ['Temporal average']})
+
+        assert rendering_rules['renderer'].monitor_notice is None
+
+    # ---------------------------------------------------------------- Length for a newly chosen BOLD
+
+    def test_choosing_bold_raises_a_length_it_could_never_record_in(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            # the default length, shorter than BOLD's default 2000 ms period
+            self._choose_monitors(['Temporal average', 'BOLD'], simulation_length='1000.0')
+            length = self.mosaic_controller.context.mosaic_simulator.simulation_length
+            renderer = self._get_step(MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)['renderer']
+
+        assert length == 20000.0
+        assert renderer.form.simulation_length.value == 20000.0
+        assert 'raised to 20000 ms' in renderer.length_note and '10 samples' in renderer.length_note
+
+    def test_choosing_bold_for_a_subnetwork_raises_the_length_too(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            saved, _ = self._two_saved_subnetworks_at_the_projections()
+            self._choose_subnetwork_monitors(['Temporal average'], {saved[0]: ['BOLD']}, simulation_length='1000.0')
+            length = self.mosaic_controller.context.mosaic_simulator.simulation_length
+
+        assert length == 20000.0
+
+    def test_a_length_set_after_bold_was_chosen_is_kept(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['BOLD'], simulation_length='1000.0')
+            # a shorter length entered since, which still records BOLD three times, and BOLD still chosen
+            self._choose_monitors(['BOLD', 'Temporal average'], simulation_length='6000.0')
+            length = self.mosaic_controller.context.mosaic_simulator.simulation_length
+            renderer = self._get_step(MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)['renderer']
+
+        assert length == 6000.0
+        # and the closing step no longer explains a length that is not the raised one
+        assert renderer.length_note is None
+
+    def test_a_length_long_enough_for_bold_is_left_alone(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['BOLD'], simulation_length='30000.0')
+            length = self.mosaic_controller.context.mosaic_simulator.simulation_length
+            renderer = self._get_step(MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)['renderer']
+
+        assert length == 30000.0
+        assert renderer.length_note is None
+
     # ---------------------------------------------------------------- Launch
 
     def _reach_the_launch_step(self, simulation_length='20.0'):

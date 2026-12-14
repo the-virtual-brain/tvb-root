@@ -15,7 +15,8 @@
       data-mosaic-context-title="{{ renderer.context_title if renderer.context_title else '' }}"
       data-mosaic-modified="{{ 'true' if renderer.is_modified else 'false' }}"
       {% if renderer.next_step_url %} data-mosaic-next-url="{{ renderer.next_step_url }}" {% endif %}
-      {% if renderer.error_message %} data-mosaic-error="{{ renderer.error_message }}" {% endif %}>
+      {% if renderer.error_message %} data-mosaic-error="{{ renderer.error_message }}" {% endif %}
+      {% if renderer.notice_message %} data-mosaic-notice="{{ renderer.notice_message }}" {% endif %}>
     {% if renderer.is_subnetworks_summary_fragment %}
         {% include 'burst/mosaic_subnetworks_summary.html' %}
     {% elif renderer.is_projections_fragment %}

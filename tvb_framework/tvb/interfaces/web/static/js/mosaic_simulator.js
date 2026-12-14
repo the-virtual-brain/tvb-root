@@ -869,7 +869,13 @@ function mosaicSaveSubnetworkDynamics(continueUrl) {
                     done();
                     return;
                 }
-                displayMessage("Subnetwork dynamics saved.");
+                // a save can change more than the dynamics, e.g. the variables a Subnetwork Monitor records
+                const notice = savedForm.dataset.mosaicNotice || "";
+                if (notice !== "") {
+                    displayMessage(notice, "warningMessage");
+                } else {
+                    displayMessage("Subnetwork dynamics saved.");
+                }
 
                 const actionsForm = document.getElementById(MOSAIC_SAVE_DYNAMICS_URL);
                 if (continueUrl && actionsForm !== null) {

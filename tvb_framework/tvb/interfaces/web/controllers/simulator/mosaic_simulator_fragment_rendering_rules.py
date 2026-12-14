@@ -94,6 +94,13 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.section_level = 0
         # a refusal the client has to show, since a message set on the session only reaches a full page
         self.error_message = None
+        # something an accepted step changed besides what was asked, which the client shows as a warning
+        # in place of its usual confirmation
+        self.notice_message = None
+        # on a Subnetwork Monitor's step: the variables it lost when its Model was last saved
+        self.monitor_notice = None
+        # on the closing step: why the simulation length is what it shows
+        self.length_note = None
         # the wizard step listing the generated Projections
         self.is_projections_fragment = False
         self.projection_rows = []

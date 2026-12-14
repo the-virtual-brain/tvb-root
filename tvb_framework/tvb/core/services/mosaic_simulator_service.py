@@ -57,7 +57,7 @@ from tvb.simulator.coupling import Linear as ClassicLinear
 from tvb.simulator.mosaic import coupling as mosaic_coupling
 from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection, \
     extract_connectivity_subset
-from tvb.simulator.monitors import GlobalAverage, Projection, Raw, RawVoi, SpatialAverage
+from tvb.simulator.monitors import Bold, GlobalAverage, Projection, Raw, RawVoi, SpatialAverage
 from tvb.storage.h5.file.exceptions import FileStorageException
 
 
@@ -1070,6 +1070,33 @@ class MosaicSimulatorService(object):
                     "record nothing. Shorten its sampling period or lengthen the simulation."
                     .format(cls.monitor_name(monitor), period, simulation_length))
 
+    # How many samples a newly chosen BOLD Monitor is given room for when the simulation is too short for
+    # it. Its default 2000 ms period is longer than the default 1000 ms simulation, which could never be
+    # launched; a single sample would launch, but says little about a haemodynamic response.
+    BOLD_SAMPLES_BY_DEFAULT = 10
+
+    @classmethod
+    def length_for_new_bold(cls, previous_monitors, monitors, simulation_length):
+        """
+        The simulation length to use once the given Monitors are chosen: long enough for every BOLD Monitor
+        chosen anew to record ``BOLD_SAMPLES_BY_DEFAULT`` samples. A BOLD Monitor that was already chosen
+        is left alone, so a length set since it was chosen is never overridden, and the length is never
+        lowered.
+
+        :param previous_monitors: the Monitors chosen before, global and per Subnetwork alike
+        :param monitors: the Monitors chosen now
+        :return: the raised length, or None when it is long enough already
+        """
+        previous_gids = {monitor.gid for monitor in previous_monitors or []}
+        periods = [float(monitor.period) for monitor in monitors or []
+                   if isinstance(monitor, Bold) and monitor.gid not in previous_gids]
+        if not periods:
+            return None
+        required = max(periods) * cls.BOLD_SAMPLES_BY_DEFAULT
+        if simulation_length is not None and simulation_length >= required:
+            return None
+        return required
+
     @staticmethod
     def monitor_name(monitor):
         """
@@ -1130,19 +1157,25 @@ class MosaicSimulatorService(object):
         """
         Carry the variables a Subnetwork's Monitors record over to the Model the Subnetwork now holds. They
         are matched by name, so a reordered or extended selection keeps them; a variable the Model no longer
-        watches is dropped, and a Monitor left with none records all of them.
+        watches is dropped, and a Monitor left with none records all of them. A Monitor recording all of
+        them keeps doing so, whatever they now are, so it loses nothing.
 
-        :return: True when a Monitor lost a variable it recorded, so the change can be reported
+        :return: one entry per Monitor that lost a variable it recorded, so the change can be reported:
+                 the Monitor, the names it lost and the names it records now
         """
-        changed = False
+        dropped = []
         for monitor in monitors or []:
             if monitor.variables_of_interest is None:
                 continue
             names = cls.chosen_variables(monitor, previous_model)
-            kept = [name for name in names if name in cls.watched_variables(model)]
-            changed = changed or len(kept) != len(names)
+            watched = cls.watched_variables(model)
+            kept = [name for name in names if name in watched]
             cls.choose_variables(monitor, kept, model)
-        return changed
+            if len(kept) != len(names):
+                dropped.append({'monitor': monitor,
+                                'dropped': [name for name in names if name not in watched],
+                                'recorded': cls.chosen_variables(monitor, model)})
+        return dropped
 
     @staticmethod
     def build_subnetwork_monitors(subnetwork):
