@@ -35,12 +35,13 @@ const MOSAIC_SUBNETWORKS_STEP_URL = "/burst/mosaic/set_subnetworks";
 const MOSAIC_DYNAMICS_STEP_URL = "/burst/mosaic/set_subnetwork_dynamics";
 const MOSAIC_SUBNETWORK_EDITOR_URL = "/burst/mosaic/subnetwork_editor";
 const MOSAIC_SAVE_DYNAMICS_URL = "/burst/mosaic/save_subnetwork_dynamics";
+const MOSAIC_SUBNETWORK_EDITOR_ID = "mosaic-subnetwork-editor";
+const MOSAIC_MONITORS_EDITOR_ID = "mosaic-monitors-editor";
 // The cockpit steps, in wizard order, used to rebuild the stack when a step is no longer on screen.
 //
 // It deliberately stops at the Subnetwork dynamics. Rebuilding walks this list and renders every step
-// on it, which for the Projections would mean regenerating the whole NetworkSet on any step back, and
-// for the Monitors would mean rendering them out of order, since the Monitor parameter steps depend on
-// what was selected and have no fixed urls at all. A step that is not on the list falls back to
+// on it, which for the Projections would mean regenerating the whole NetworkSet on any step back. A step
+// that is not on the list - the Projections, the Monitors editor, the closing step - falls back to
 // rebuilding up to the dynamics, which is where a user can reach all of them again.
 const MOSAIC_WIZARD_STEPS = ["/burst/mosaic/set_connectivity", MOSAIC_SUBNETWORKS_STEP_URL,
     MOSAIC_DYNAMICS_STEP_URL];
@@ -346,14 +347,14 @@ function _renderMosaicStack(stepUrls) {
 
 /**
  * The wizard step found in the given element: its url, the url answering with the step after it, and a
- * form of it to lock. The Subnetwork editor is one step made of several forms, named after its sections,
- * so it is told apart by its marker instead.
+ * form of it to lock. An editor - the Subnetwork one or the Monitors one - is one step made of several
+ * forms, named after its sections, so it is told apart by its marker instead, and names its own url.
  */
 function _mosaicStepIn(element) {
     const editor = element.querySelector("[data-mosaic-editor]");
     if (editor !== null) {
-        return {url: MOSAIC_SUBNETWORK_EDITOR_URL, nextUrl: editor.dataset.mosaicNextUrl || "",
-            form: editor.querySelector("form")};
+        return {url: editor.dataset.mosaicStepUrl || MOSAIC_SUBNETWORK_EDITOR_URL,
+            nextUrl: editor.dataset.mosaicNextUrl || "", form: editor.querySelector("form")};
     }
     const form = element.querySelector("form");
     if (form === null) {
@@ -635,10 +636,19 @@ function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
     _queueMosaicRequest(function (done) {
         // looked up now rather than when the change happened: an earlier task may have replaced it
         const section = document.getElementById(sectionUrl);
-        if (section === null || section.closest("[data-mosaic-editor]") === null) {
+        const editor = section === null ? null : section.closest("[data-mosaic-editor]");
+        if (editor === null) {
             done();
             return;
         }
+        // Only the Subnetwork editor feeds the selector of the step above it. The Monitors editor carries
+        // its tabs itself, so it is rendered again when what they describe changed: the Monitors chosen,
+        // or a Monitor confirming its variables after its Model dropped some.
+        const isSubnetworkEditor = editor.id === MOSAIC_SUBNETWORK_EDITOR_ID;
+        const reloadsEditor = classChanged || section.querySelector(".mosaic-monitor-notice") !== null;
+        const afterwards = isSubnetworkEditor ? _refreshMosaicDynamicsStep : function (finished) {
+            finished();
+        };
 
         doAjaxCall({
             type: "POST",
@@ -647,8 +657,27 @@ function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
             traditional: true,
             success: function (response) {
                 const fragment = _asFragment(response);
-                const newForm = fragment.querySelector("form");
 
+                // An accepted section of the Monitors editor answers with the whole editor. Its first form
+                // is the selection section, so it must not be read as this section handed back: that
+                // would put the editor inside itself. It replaces the editor on screen only when its
+                // sections changed; otherwise what is on screen already shows what was applied, and
+                // replacing it would take the focus away from the field the user moved on to.
+                const answeredEditor = fragment.querySelector("[data-mosaic-editor]");
+                if (answeredEditor !== null && answeredEditor.id === editor.id) {
+                    const current = document.getElementById(editor.id);
+                    if (reloadsEditor && current !== null) {
+                        current.replaceWith(fragment);
+                        _typesetMosaic(document.getElementById(editor.id));
+                        if (typeof setupMenuEvents === "function") {
+                            setupMenuEvents();
+                        }
+                    }
+                    afterwards(done);
+                    return;
+                }
+
+                const newForm = fragment.querySelector("form");
                 if (newForm !== null && newForm.id === sectionUrl) {
                     section.replaceWith(fragment);
                     _typesetMosaic(document.getElementById(sectionUrl));
@@ -659,16 +688,17 @@ function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
                     return;
                 }
 
-                if (classChanged) {
-                    _reloadMosaicEditor(isModelChange, function () {
-                        _refreshMosaicDynamicsStep(done);
+                if (reloadsEditor) {
+                    _reloadMosaicEditor(editor.id, isModelChange, function () {
+                        afterwards(done);
                     });
                     return;
                 }
-                _refreshMosaicDynamicsStep(done);
+                afterwards(done);
             },
             error: function () {
-                displayMessage("This Subnetwork configuration could not be applied.", "errorMessage");
+                displayMessage(isSubnetworkEditor ? "This Subnetwork configuration could not be applied." :
+                    "This Monitor configuration could not be applied.", "errorMessage");
                 done();
             }
         });
@@ -676,22 +706,29 @@ function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
 }
 
 /**
- * Render the Subnetwork editor again from the draft, in place. After a Model change the Set up region
- * Model panel is closed as well: it only offers configurations of the Model it was opened for.
+ * Render an editor again, in place: the Subnetwork editor from the draft, the Monitors editor from the
+ * configuration. After a Model change the Set up region Model panel is closed as well: it only offers
+ * configurations of the Model it was opened for.
  */
-function _reloadMosaicEditor(closeRegionModel, done) {
+function _reloadMosaicEditor(editorId, closeRegionModel, done) {
+    const current = document.getElementById(editorId);
+    if (current === null) {
+        done();
+        return;
+    }
     doAjaxCall({
         type: "GET",
-        url: MOSAIC_SUBNETWORK_EDITOR_URL,
+        url: current.dataset.mosaicEditorUrl || MOSAIC_SUBNETWORK_EDITOR_URL,
         success: function (response) {
-            const editor = document.querySelector("[data-mosaic-editor]");
+            // looked up again: what is on screen may have been replaced while the request was out
+            const editor = document.getElementById(editorId);
             const fragment = _asFragment(response);
             if (editor === null || fragment.querySelector("[data-mosaic-editor]") === null) {
                 done();
                 return;
             }
             editor.replaceWith(fragment);
-            _typesetMosaic(document.querySelector("[data-mosaic-editor]"));
+            _typesetMosaic(document.getElementById(editorId));
             if (typeof setupMenuEvents === "function") {
                 setupMenuEvents();
             }
@@ -712,10 +749,11 @@ function _editorSectionOf(element) {
     return section !== null && section.closest("[data-mosaic-editor]") !== null ? section : null;
 }
 
-// The fields choosing the class of what a section configures. Every other field is one of that class's
-// parameters. They are told apart by name rather than by element: the Noise is chosen with radio
-// buttons, not with a select.
-const MOSAIC_CLASS_FIELDS = ["model", "integrator", "noise", "equation"];
+// The fields choosing the class of what a section configures, or which sections there are: the Monitors
+// a tab records with, and a BOLD Monitor's haemodynamic response Equation. Every other field is one of
+// that class's parameters. They are told apart by name rather than by element: the Noise is chosen with
+// radio buttons, not with a select.
+const MOSAIC_CLASS_FIELDS = ["model", "integrator", "noise", "equation", "monitors", "hrf_kernel"];
 
 document.addEventListener("change", function (event) {
     const section = _editorSectionOf(event.target);
@@ -775,7 +813,7 @@ function mosaicSelectSubnetwork(subnetworkId) {
         }
         // Once the user has moved on from the editor it only shows what each Subnetwork is configured
         // with: Previous back to it is the way to edit again, so the steps after it stay as they are.
-        const editor = _mosaicFormsDiv().querySelector("[data-mosaic-editor]");
+        const editor = document.getElementById(MOSAIC_SUBNETWORK_EDITOR_ID);
         const isReadOnly = editor !== null && !editor.contains(_activeMosaicForm());
 
         doAjaxCall({
@@ -1024,3 +1062,66 @@ document.addEventListener("change", function (event) {
     }
     _applyMosaicProjection();
 });
+
+// ---------------------------------------------------------------- Monitors
+
+/**
+ * Show another tab of the Monitors editor: the global Monitors, or one Subnetwork's own. While the editor
+ * is the step being configured the tab opens editable; once the user has moved on it only shows what
+ * that tab is configured with, locked like the finished step it belongs to. Queued, so a field applied
+ * on the way out of the previous tab reaches the server first.
+ */
+function mosaicSelectMonitorScope(scope) {
+    _queueMosaicRequest(function (done) {
+        const editor = document.getElementById(MOSAIC_MONITORS_EDITOR_ID);
+        if (editor === null) {
+            done();
+            return;
+        }
+        const isReadOnly = !editor.contains(_activeMosaicForm());
+
+        doAjaxCall({
+            type: "POST",
+            url: "/burst/mosaic/select_monitor_scope/",
+            data: {scope: scope},
+            success: function (response) {
+                const current = document.getElementById(MOSAIC_MONITORS_EDITOR_ID);
+                const fragment = _asFragment(response);
+                const newEditor = fragment.querySelector("[data-mosaic-editor]");
+                if (current === null || newEditor === null) {
+                    displayMessage("These Monitors could not be opened.", "errorMessage");
+                    done();
+                    return;
+                }
+                current.replaceWith(fragment);
+                if (isReadOnly) {
+                    _lockMosaicForm(newEditor.querySelector("form"));
+                }
+                _typesetMosaic(newEditor);
+                if (typeof setupMenuEvents === "function") {
+                    setupMenuEvents();
+                }
+                done();
+            },
+            error: function () {
+                displayMessage("These Monitors could not be opened.", "errorMessage");
+                done();
+            }
+        });
+    });
+}
+
+/**
+ * Move on from the Monitors editor to the closing step. Every section is applied as soon as it changes,
+ * so this waits for the ones still on their way: the closing step reports what they configured.
+ */
+function mosaicMonitorsNext(actionsForm, url) {
+    const formId = actionsForm.id;
+    _queueMosaicRequest(function (done) {
+        const current = document.getElementById(formId);
+        if (current !== null) {
+            mosaicSubmitTo(current, url);
+        }
+        done();
+    });
+}

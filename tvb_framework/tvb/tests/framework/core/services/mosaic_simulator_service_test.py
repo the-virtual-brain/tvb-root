@@ -1081,20 +1081,6 @@ class TestMosaicSimulatorService(object):
         with pytest.raises(MosaicSubnetworkException, match='integration step size'):
             self.service.validate_sampling_periods(self.service.all_monitors(mosaic_simulator), 0.1)
 
-    def test_the_subnetwork_outputs_are_described(self):
-        subnetworks = self._two_blocks()
-        model = self._watching(subnetworks[1], ['V', 'W'])
-        raw = RawViewModel()
-        self.service.choose_variables(raw, ['W'], model)
-        subnetworks[1].monitors = [raw, GlobalAverageViewModel()]
-
-        rows = self.service.subnetwork_outputs(subnetworks)
-
-        assert [(row['subnetwork'], type(row['monitor']).__name__, row['period'], row['variables'], row['shape'])
-                for row in rows] == [
-            ('Subnetwork B', 'RawViewModel', None, ['W'], (1, 4)),
-            ('Subnetwork B', 'GlobalAverageViewModel', GlobalAverageViewModel().period, ['V', 'W'], (2, 1))]
-
     def test_a_raw_monitor_recording_a_selection_is_built_as_raw_voi(self):
         model = self._watching(self.subnetworks[0], ['V', 'W'])
         selective, full = RawViewModel(), RawViewModel()

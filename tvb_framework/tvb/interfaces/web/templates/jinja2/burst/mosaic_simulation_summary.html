@@ -2,7 +2,7 @@
 {#- The closing step of the global Mosaic Simulator configuration, above the     -#}
 {#- simulation length and name: a warning when the Monitors will not record in   -#}
 {#- region order, because the Subnetworks watch different numbers of variables,  -#}
-{#- and what each Subnetwork's own Monitors record, apart from the global ones.  -#}
+{#- and why the simulation length is what it is when BOLD raised it.            -#}
 {#- ============================================================================ -#}
 {% if renderer.output_layout and not renderer.output_layout.is_merged %}
     <p class="mosaic-projections-note mosaic-projections-warning">
@@ -12,32 +12,6 @@
         the Subnetworks stacked one after another rather than placed at their Connectivity positions.
         Give every Subnetwork the same number of variables to watch to record in region order instead.
     </p>
-{% endif %}
-{% if renderer.subnetwork_outputs %}
-    <table class="mosaic-subnetworks-summary mosaic-subnetwork-outputs">
-        <tr>
-            <th scope="col">Subnetwork</th>
-            <th scope="col">Monitor</th>
-            <th scope="col">Period</th>
-            <th scope="col">Variables</th>
-            <th scope="col" title="Variables &times; regions, the Subnetwork's own regions in its own order">Records</th>
-        </tr>
-        {% for row in renderer.subnetwork_outputs %}
-            <tr>
-                <th scope="row">{{ row.subnetwork }}</th>
-                <td>{{ row.monitor_name }}</td>
-                <td>{{ 'every step' if row.period is none else '%.10g ms' | format(row.period) }}</td>
-                <td>
-                    {{ row.variables | join(', ') }}
-                    {% if row.dropped %}
-                        <span class="mosaic-projection-reset"
-                              title="The Model of {{ row.subnetwork }} no longer watches {{ row.dropped | join(', ') }}, which this Monitor recorded">changed with the Model</span>
-                    {% endif %}
-                </td>
-                <td class="mosaic-summary-count">{{ row.shape[0] }} &times; {{ row.shape[1] }}</td>
-            </tr>
-        {% endfor %}
-    </table>
 {% endif %}
 {% if renderer.length_note %}
     <p class="mosaic-projections-note">{{ renderer.length_note }}</p>

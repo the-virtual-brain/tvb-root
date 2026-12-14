@@ -127,19 +127,21 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.projection_row = None
         self.projection_applied = False
         self.projection_error = None
-        # the legend a Monitor parameters step carries, the way the classic Cockpit titles its own
+        # the legend a Monitor parameters section carries, the way the classic Cockpit titles its own
         self.monitor_name = None
-        # a step of the Monitors section: the Monitor selection and each Monitor's parameters, outlined
-        # as one section
-        self.is_monitor_step = False
+        # The Monitors editor: one tab per scope - the global Monitors, then each Subnetwork's own - and
+        # under the selected one every section configuring its Monitors, closed by a row of actions
+        self.is_monitors_editor = False
+        self.monitor_scopes = []
+        self.editor_actions = None
+        # the row closing the Monitors editor: Previous and Next, nothing to fill in
+        self.is_monitors_actions_fragment = False
         # the closing step of the global configuration: the simulation length and name, and Launch
         self.is_simulation_summary_fragment = False
         # True on the step carrying the Launch button
         self.is_launch_fragment = False
         # how the Monitors will lay out what they record, for the warning when it is not region ordered
         self.output_layout = None
-        # what each Subnetwork's own Monitors record, apart from the global ones
-        self.subnetwork_outputs = []
         # the Region Model panel: the Subnetwork being configured, its regions and the Dynamics on offer
         self.region_model_subnetwork = None
         self.region_model_rows = []

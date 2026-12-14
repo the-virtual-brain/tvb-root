@@ -66,9 +66,18 @@ class MosaicSimulatorURLs(object):
     SELECT_INTER_PROJECTION_URL = '/burst/mosaic/select_inter_projection'
     SET_PROJECTION_INCLUDED_URL = '/burst/mosaic/set_projection_included'
     # the global configuration: what the simulation records, for how long, and what that produces
-    SET_MONITORS_URL = '/burst/mosaic/set_monitors'
-    # opens the Monitors step without submitting it, which is what moving on from the Projections does
+    # The Monitors editor: one tab for the global Monitors and one per Subnetwork, every section of the
+    # selected tab under it. It is one wizard step, remembered by this url.
+    MONITORS_EDITOR_URL = '/burst/mosaic/monitors_editor'
+    SELECT_MONITOR_SCOPE_URL = '/burst/mosaic/select_monitor_scope'
+    # the row closing the Monitors editor, which Previous from the closing step goes back to
+    MONITORS_ACTIONS_URL = '/burst/mosaic/monitors_actions'
+    # opens the Monitors editor, which is what moving on from the Projections does
     OPEN_MONITORS_URL = '/burst/mosaic/open_monitors'
+    # The sections of the Monitors editor: which Monitors a tab records with, and each Monitor's
+    # parameters. Each carries the Monitor's class and, for a Subnetwork's own, the Subnetwork's identifier
+    # as path segments.
+    SET_MONITORS_URL = '/burst/mosaic/set_monitors'
     SET_MONITOR_PARAMS_URL = '/burst/mosaic/set_monitor_params'
     SET_MONITOR_EQUATION_URL = '/burst/mosaic/set_monitor_equation'
     SET_SIMULATION_SUMMARY_URL = '/burst/mosaic/set_simulation_summary'

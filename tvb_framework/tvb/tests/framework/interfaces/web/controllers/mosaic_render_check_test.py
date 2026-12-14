@@ -446,11 +446,12 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         self.mosaic_controller.save_subnetwork_dynamics()
         return self.mosaic_controller.set_projections()
 
-    def test_what_the_monitor_steps_return(self):
+    def test_what_the_monitors_editor_returns(self):
         """
-        Render the whole global configuration chain, a projection Monitor and a BOLD one included. There
-        is no JavaScript test infrastructure here, so this is what catches a step that does not render,
-        one that posts to the wrong url, and a Monitor form still offering the variables of interest.
+        Render the Monitors editor: its tabs, the selection of each tab, a projection Monitor and a BOLD one,
+        and a Subnetwork's own Monitor. There is no JavaScript test infrastructure here, so this is what
+        catches a section that does not render, one that posts to the wrong url, and a global Monitor form
+        still offering the variables of interest.
         """
         with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
                 patch('cherrypy.session', self.sess_mock, create=True):
@@ -458,56 +459,63 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
 
             projections_html = self._reach_the_projections()
 
-            # Next on the Projections step opens the global configuration
-            monitors_html = self.mosaic_controller.open_monitors()
+            # Next on the Projections step opens the Monitors editor
+            editor_html = self.mosaic_controller.open_monitors()
 
-            # the simulation length is asked on the closing step; the BOLD period below is checked
-            # against it, so a long one is set, the way an earlier pass through that step leaves it
-            self.mosaic_controller.context.mosaic_simulator.simulation_length = 6000.0
+            # a plain Monitor, one carrying datatype fields, and a BOLD one with its Equation
+            chosen_html = self.mosaic_controller.set_monitors(monitors=['Temporal average', 'EEG', 'BOLD'])
 
-            # a plain Monitor followed by one carrying datatype fields
-            tavg_html = self.mosaic_controller.set_monitors(monitors=['Temporal average', 'EEG'])
-            eeg_html = self.mosaic_controller.set_monitor_params(
-                'TemporalAverageViewModel', period='1.0')
+            # a Subnetwork's own tab, with a Monitor recording it alone
+            subnetwork_id = self._first_subnetwork_id()
+            self.mosaic_controller.select_monitor_scope(scope=subnetwork_id)
+            subnetwork_html = self.mosaic_controller.set_monitors(subnetwork_id, monitors=['Temporal average'])
 
-            # and a BOLD Monitor, which takes an Equation step of its own after its parameters
-            bold_html = self.mosaic_controller.set_monitors(monitors=['BOLD'])
-            equation_html = self.mosaic_controller.set_monitor_params(
-                'BoldViewModel', period='2000.0', hrf_kernel='Hrf Kernel: Mixture Of Gammas')
-
-        # the Projections step now carries a way onward, which opens the Monitors step
+        # the Projections step now carries a way onward, which opens the Monitors editor
         assert "mosaicSubmitTo(this.parentElement, '/burst/mosaic/open_monitors')" in projections_html
 
-        # the global configuration step asks what to record - how long for is asked last - and opens
-        # without refusing anything
-        assert 'action="/burst/mosaic/set_monitors"' in monitors_html
-        assert 'simulation_length' not in monitors_html
-        assert 'BOLD' in monitors_html
-        assert 'Field required' not in monitors_html
-        # it opens the Monitors section, which each Monitor's step continues
-        assert 'class="mosaic-monitor-step"' in monitors_html
-        assert 'class="mosaic-monitor-step"' in tavg_html
-        assert 'class="mosaic-monitor-step"' in equation_html
+        # one step made of several forms, remembered by its own url, moving on to the closing step
+        assert 'data-mosaic-editor="true"' in editor_html
+        assert 'data-mosaic-step-url="/burst/mosaic/monitors_editor"' in editor_html
+        assert 'data-mosaic-editor-url="/burst/mosaic/monitors_editor"' in editor_html
+        assert 'data-mosaic-next-url="/burst/mosaic/set_simulation_summary"' in editor_html
+        # a tab for the whole network, then one per Subnetwork, live once the step is locked
+        assert 'data-mosaic-keep-enabled="true"' in editor_html
+        assert "mosaicSelectMonitorScope('')" in editor_html
+        assert "mosaicSelectMonitorScope('{}')".format(subnetwork_id) in editor_html
+        assert 'Whole network' in editor_html
+        # the selection is a section applied as it changes; how long for is asked last, and nothing is
+        # refused on opening
+        assert re.search(r'<form[^>]*action="/burst/mosaic/set_monitors"[^>]*class="mosaic-editor-section',
+                         editor_html)
+        assert 'simulation_length' not in editor_html
+        assert 'BOLD' in editor_html
+        assert 'Field required' not in editor_html
+        # the row closing it: Previous to the Projections, Next waiting for the sections on their way
+        assert "mosaicPreviousStep(this.parentElement, '/burst/mosaic/set_projections')" in editor_html
+        assert "mosaicMonitorsNext(this.parentElement, '/burst/mosaic/set_simulation_summary')" in editor_html
+        assert 'class="mosaic-editor-actions"' in editor_html
 
-        # the first chosen Monitor's own step, with a legend and without the variables of interest
-        assert 'action="/burst/mosaic/set_monitor_params/TemporalAverageViewModel"' in tavg_html
-        assert 'Temporal average monitor' in tavg_html
-        assert 'name="variables_of_interest"' not in tavg_html
+        # every chosen Monitor's section, with a legend and without the variables of interest
+        assert 'action="/burst/mosaic/set_monitor_params/TemporalAverageViewModel"' in chosen_html
+        assert 'Temporal average monitor' in chosen_html
+        assert 'action="/burst/mosaic/set_monitor_params/EEGViewModel"' in chosen_html
+        assert 'EEG monitor' in chosen_html
+        assert 'name="sensors"' in chosen_html
+        assert 'name="projection"' in chosen_html
+        assert 'name="region_mapping"' in chosen_html
+        assert 'name="variables_of_interest"' not in chosen_html
+        # BOLD carries its haemodynamic response kernel, and its Equation is a section nested under it
+        assert 'action="/burst/mosaic/set_monitor_params/BoldViewModel"' in chosen_html
+        assert 'name="hrf_kernel"' in chosen_html
+        assert re.search(r'action="/burst/mosaic/set_monitor_equation/BoldViewModel"[^>]*'
+                         r'class="mosaic-editor-section mosaic-editor-level-1"', chosen_html)
+        assert 'haemodynamic response' in chosen_html
 
-        # the EEG step renders the datatype fields it needs
-        assert 'action="/burst/mosaic/set_monitor_params/EEGViewModel"' in eeg_html
-        assert 'EEG monitor' in eeg_html
-        assert 'name="sensors"' in eeg_html
-        assert 'name="projection"' in eeg_html
-        assert 'name="region_mapping"' in eeg_html
-        assert 'name="variables_of_interest"' not in eeg_html
-
-        # BOLD carries its haemodynamic response kernel, and its Equation follows on its own step
-        assert 'action="/burst/mosaic/set_monitor_params/BoldViewModel"' in bold_html
-        assert 'name="hrf_kernel"' in bold_html
-        assert 'name="variables_of_interest"' not in bold_html
-        assert 'action="/burst/mosaic/set_monitor_equation/BoldViewModel"' in equation_html
-        assert 'haemodynamic response' in equation_html
+        # a Subnetwork's own Monitor offers its Model's variables, and its sections name the Subnetwork
+        assert 'action="/burst/mosaic/set_monitors/{}"'.format(subnetwork_id) in subnetwork_html
+        assert 'action="/burst/mosaic/set_monitor_params/TemporalAverageViewModel/{}"'.format(
+            subnetwork_id) in subnetwork_html
+        assert 'name="variables_of_interest"' in subnetwork_html
 
     def test_what_the_simulation_summary_returns(self):
         """
@@ -520,8 +528,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             self._reach_the_projections()
             self.mosaic_controller.context.mosaic_simulator.simulation_length = 100.0
             self.mosaic_controller.set_monitors(monitors=['Raw recording', 'Temporal average'])
-            summary_html = self.mosaic_controller.set_monitor_params(
-                'TemporalAverageViewModel', period='1.0')
+            self.mosaic_controller.set_monitor_params('TemporalAverageViewModel', period='1.0')
+            summary_html = self.mosaic_controller.set_simulation_summary()
 
         assert 'action="/burst/mosaic/set_simulation_summary"' in summary_html
         # no summary of the Monitors any more
@@ -530,8 +538,9 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         # one Subnetwork, so the variable counts trivially agree: the output is region ordered, and there
         # is nothing to warn about
         assert 'different numbers of variables' not in summary_html
-        # it comes after the Monitors section, outside it
-        assert 'class="mosaic-monitor-step"' not in summary_html
+        # it comes after the Monitors editor, outside it, and steps back to its row of actions
+        assert 'data-mosaic-editor' not in summary_html
+        assert "mosaicPreviousStep(this.parentElement, '/burst/mosaic/monitors_actions')" in summary_html
         # and the step closes the wizard: the simulation length and a name for it, asked last, in that
         # order, and the Launch button, labelled
         length_at = summary_html.index('name="simulation_length"')

@@ -51,13 +51,16 @@ class MosaicSimulatorContext(object):
     # kind is selected
     KEY_LAST_PROJECTION_BY_KIND = 'mosaic_simulator_last_projection_by_kind'
     # The Subnetwork Monitors that lost a variable they recorded when their Subnetwork's Model was saved,
-    # by Monitor gid: what they lost and what they record now. Kept until that Monitor's step is submitted
-    # again, so the change is still reported there and on the closing step after the save's own message.
+    # by Monitor gid: what they lost and what they record now. Kept until that Monitor's section is
+    # submitted again, so the change is still reported there and on its tab after the save's own message.
     # A Monitor chosen anew has another gid, so a stale entry never reaches it.
     KEY_MONITOR_VARIABLES_DROPPED = 'mosaic_simulator_monitor_variables_dropped'
     # The simulation length raised for a newly chosen BOLD Monitor, so that the closing step can say so
     # while the length is still that one
     KEY_LENGTH_RAISED_FOR_BOLD = 'mosaic_simulator_length_raised_for_bold'
+    # The tab the Monitors editor shows: an empty string for the global Monitors, a Subnetwork identifier
+    # for that Subnetwork's own
+    KEY_SELECTED_MONITOR_SCOPE = 'mosaic_simulator_selected_monitor_scope'
 
     @property
     def project(self):
@@ -106,6 +109,14 @@ class MosaicSimulatorContext(object):
     @staticmethod
     def set_monitor_variables_dropped(dropped_by_gid):
         common.add2session(MosaicSimulatorContext.KEY_MONITOR_VARIABLES_DROPPED, dropped_by_gid)
+
+    @property
+    def selected_monitor_scope(self):
+        return common.get_from_session(self.KEY_SELECTED_MONITOR_SCOPE)
+
+    @staticmethod
+    def set_selected_monitor_scope(scope):
+        common.add2session(MosaicSimulatorContext.KEY_SELECTED_MONITOR_SCOPE, scope)
 
     @property
     def length_raised_for_bold(self):
@@ -163,6 +174,7 @@ class MosaicSimulatorContext(object):
         common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
         common.remove_from_session(MosaicSimulatorContext.KEY_MONITOR_VARIABLES_DROPPED)
         common.remove_from_session(MosaicSimulatorContext.KEY_LENGTH_RAISED_FOR_BOLD)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_MONITOR_SCOPE)
 
     @staticmethod
     def add_last_loaded_form_url_to_session(last_loaded_form_url):
@@ -180,3 +192,4 @@ class MosaicSimulatorContext(object):
         common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
         common.remove_from_session(MosaicSimulatorContext.KEY_MONITOR_VARIABLES_DROPPED)
         common.remove_from_session(MosaicSimulatorContext.KEY_LENGTH_RAISED_FOR_BOLD)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_MONITOR_SCOPE)

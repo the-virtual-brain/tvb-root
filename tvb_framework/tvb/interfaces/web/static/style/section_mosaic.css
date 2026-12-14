@@ -415,45 +415,31 @@ form[id="/burst/mosaic/set_subnetwork_dynamics"] + .mosaic-subnetwork-editor .mo
 }
 
 /**
- * The Monitors section: the Monitor selection and each Monitor's parameters, outlined as one section
- * like the Connectivity one. They are one wizard step each, so the outline is split over their
- * fieldsets: the first step opens it, the ones under it carry its sides, and the last one on screen
- * closes it. A finished step's hidden buttons take no room, which is what lets them meet; the step being
- * configured keeps its buttons under the outline. The closing step - the output, the simulation length
- * and name, and Launch - comes after the section, outside it.
+ * The Monitors editor: one tab per scope - the global Monitors, then each Subnetwork's own - sitting on
+ * the outlined block of the selected tab's sections, the way the Subnetwork tabs sit on their editor.
+ * The strip's baseline stands in for the block's top edge.
  */
-.mosaic-monitor-step > fieldset {
-    background: rgba(65, 146, 31, 0.05);
-    border: 2px solid #41921f;
-    border-bottom: none;
-    border-top: none;
-    margin: 0 24px;
-    padding-bottom: 4px;
+.mosaic-monitors-editor .mosaic-subnetwork-tabs {
+    margin-bottom: 0;
 }
 
-.mosaic-monitor-step.is-locked > button {
-    display: none;
-}
-
-form:not(.mosaic-monitor-step) + .mosaic-monitor-step > fieldset {
-    border-radius: 4px 4px 0 0;
-    border-top: 2px solid #41921f;
-    margin-top: 4px;
-    padding-top: 4px;
-}
-
-.mosaic-monitor-step:not(:has(+ .mosaic-monitor-step)) > fieldset {
-    border-bottom: 2px solid #41921f;
+.mosaic-monitors-editor .mosaic-editor-fields {
     border-radius: 0 0 4px 4px;
-    margin-bottom: 10px;
+    border-top: none;
 }
 
-form:not(.mosaic-monitor-step) + .mosaic-monitor-step:not(:has(+ .mosaic-monitor-step)) > fieldset {
-    border-radius: 4px;
+/* how many Monitors a tab records with */
+.mosaic-tab-count {
+    background: rgba(0, 0, 0, 0.12);
+    border-radius: 8px;
+    font-size: 10px;
+    min-width: 8px;
+    padding: 0 5px;
+    text-align: center;
 }
 
-/* the section's own title for each Monitor's parameters, where the classic Cockpit shows its legend */
-.mosaic-monitor-step legend {
+/* each Monitor's own title, where the classic Cockpit shows its legend */
+.mosaic-monitors-editor legend {
     padding-top: 4px;
 }
 
@@ -475,12 +461,6 @@ form[id="/burst/mosaic/set_simulation_summary"].is-locked > fieldset {
     border-color: #8a8d96;
 }
 
-/* gray once none of its steps is the one being configured */
-#mosaic-simulator-forms:not(:has(.mosaic-monitor-step:not(.is-locked))) .mosaic-monitor-step > fieldset {
-    background: rgba(0, 0, 0, 0.03);
-    border-color: #8a8d96;
-}
-
 /**
  * The outlined sections are green while they are the one being configured, and gray once the user has
  * moved on past them, the way a finished step's fields are greyed out. Stepping back makes them green
@@ -488,7 +468,8 @@ form[id="/burst/mosaic/set_simulation_summary"].is-locked > fieldset {
  *
  * - the Connectivity section, while neither the Connectivity step nor the Subnetworks summary under it
  *   is the step being configured;
- * - the Subnetwork editor, once its Next has moved on, and with it the tabs joined to it;
+ * - the Subnetwork editor and the Monitors editor, once their Next has moved on, and with them the tabs
+ *   joined to them;
  * - the Projections list, once its Next has moved on.
  */
 form[id="/burst/mosaic/set_connectivity"].is-locked:not(:has(+ form[id="/burst/mosaic/set_subnetworks"]:not(.is-locked))) > fieldset,
@@ -499,7 +480,8 @@ form[id="/burst/mosaic/set_projections"].is-locked .mosaic-projections-list {
     border-color: #8a8d96;
 }
 
-form[id="/burst/mosaic/set_subnetwork_dynamics"]:has(+ .mosaic-subnetwork-editor .mosaic-editor-actions.is-locked) .mosaic-subnetwork-tabs {
+form[id="/burst/mosaic/set_subnetwork_dynamics"]:has(+ .mosaic-subnetwork-editor .mosaic-editor-actions.is-locked) .mosaic-subnetwork-tabs,
+.mosaic-monitors-editor:has(.mosaic-editor-actions.is-locked) .mosaic-subnetwork-tabs {
     --mosaic-tab-accent: #8a8d96;
     --mosaic-tab-selected: #c2c4c9;
 }

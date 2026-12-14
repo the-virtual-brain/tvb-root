@@ -57,7 +57,7 @@ from tvb.simulator.coupling import Linear as ClassicLinear
 from tvb.simulator.mosaic import coupling as mosaic_coupling
 from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection, \
     extract_connectivity_subset
-from tvb.simulator.monitors import Bold, GlobalAverage, Projection, Raw, RawVoi, SpatialAverage
+from tvb.simulator.monitors import Bold, Projection, Raw, RawVoi, SpatialAverage
 from tvb.storage.h5.file.exceptions import FileStorageException
 
 
@@ -1209,27 +1209,6 @@ class MosaicSimulatorService(object):
             for monitor in cls.build_subnetwork_monitors(subnetwork):
                 library_subnetwork.add_monitor(monitor)
         return library_subnetworks
-
-    @classmethod
-    def subnetwork_outputs(cls, subnetworks):
-        """
-        Describe what each Subnetwork Monitor records, for the closing step: they are recorded apart from
-        the global Monitors, one array each, in the Subnetwork's own region order.
-
-        :return: one row per Subnetwork Monitor, carrying the Monitor itself for its name
-        """
-        rows = []
-        for subnetwork in subnetworks or []:
-            model = subnetwork.dynamics.model
-            for monitor in subnetwork.monitors or []:
-                variables = cls.chosen_variables(monitor, model)
-                nodes = 1 if isinstance(monitor, GlobalAverage) else len(subnetwork.node_indices)
-                rows.append({'subnetwork': subnetwork.name,
-                             'monitor': monitor,
-                             'period': None if isinstance(monitor, Raw) else float(monitor.period),
-                             'variables': variables,
-                             'shape': (len(variables), nodes)})
-        return rows
 
     # ---------------------------------------------------------------- Helpers
 
