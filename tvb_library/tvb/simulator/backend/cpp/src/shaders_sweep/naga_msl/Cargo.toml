@@ -1,0 +1,7 @@
+[package]
+name = "gpulite-naga-msl"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+naga = { version = "=31.0.1", features = ["wgsl-in", "msl-out"] }

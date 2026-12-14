@@ -96,6 +96,7 @@ jobs:
           python -m pytest tvb/tests/library/simulator/backend/test_cpp_surfaces.py \
                             tvb/tests/library/simulator/backend/test_cpp_sweeps_and_features.py \
                             tvb/tests/library/simulator/backend/test_cpp_vulkan_sweeps.py \
+                            tvb/tests/library/simulator/backend/test_cpp_dl_tape_and_fit.py \
                             tvb/tests/library/simulator/backend/test_cpp_classic_simulator.py \
                             -q -p no:cacheprovider
 

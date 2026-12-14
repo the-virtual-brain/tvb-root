@@ -117,13 +117,8 @@ inline bool feature_params_equal(const tvb::FeatureParams &a,
          a.roi_indices == b.roi_indices;
 }
 
-inline bool will_use_vulkan_device(
+inline bool will_use_gpu_device(
     const tvb::ir::CompiledNetwork &net, const MonteCarloConfig &cfg) {
-#ifdef __EMSCRIPTEN__
-  (void)net;
-  (void)cfg;
-  return false;
-#else
   std::string norm = tvb::ir::gpu_detail::trim_lower_ascii(cfg.device);
   if (norm.empty() && !cfg.device_explicit) {
     if (const char *env = std::getenv("TVB_SWEEP_DEVICE")) {
@@ -133,22 +128,30 @@ inline bool will_use_vulkan_device(
   if (norm.empty() || norm == "cpu" || norm == "cpu-openmp") {
     return false;
   }
-  if (norm != "auto" && norm.rfind("vulkan", 0) != 0) {
+  if (norm != "auto" && norm.rfind("vulkan", 0) != 0 &&
+      norm.rfind("metal", 0) != 0 && norm.rfind("webgpu", 0) != 0) {
     return false;
   }
-  std::string vk_reason;
-  const bool vk_ok = tvb::ir::vulkan_supports_network(net, &vk_reason);
-  if (!vk_ok) return false;
+  tvb::ir::SweepBackendSupport sup;
+  sup.vulkan_supported = tvb::ir::vulkan_supports_network(net, &sup.vulkan_reason);
+  sup.vulkan_probe_diag = tvb::ir::gpu_detail::cached_vulkan_probe().diagnostic;
+  sup.metal_supported = tvb::ir::metal::metal_supports_network(net, &sup.metal_reason);
+  sup.webgpu_supported =
+      tvb::ir::webgpu::webgpu_supports_network(net, &sup.webgpu_reason);
   try {
-    const auto &probe = tvb::ir::gpu_detail::cached_vulkan_probe();
     const auto res = tvb::ir::resolve_sweep_device_from_list(
-        tvb::ir::available_sweep_devices(), cfg.device, cfg.device_explicit,
-        vk_ok, vk_reason, probe.diagnostic);
-    return res.device.kind == tvb::ir::SweepDeviceKind::Vulkan;
+        tvb::ir::available_sweep_devices(), cfg.device, cfg.device_explicit, sup);
+    return res.device.kind == tvb::ir::SweepDeviceKind::Vulkan ||
+           res.device.kind == tvb::ir::SweepDeviceKind::Metal ||
+           res.device.kind == tvb::ir::SweepDeviceKind::WebGPU;
   } catch (...) {
     return false;
   }
-#endif
+}
+
+inline bool will_use_vulkan_device(
+    const tvb::ir::CompiledNetwork &net, const MonteCarloConfig &cfg) {
+  return will_use_gpu_device(net, cfg);
 }
 
 inline int64_t resolve_chunk_size(
@@ -161,9 +164,9 @@ inline int64_t resolve_chunk_size(
         "MonteCarloSweepRunner::run: chunk_size must be >= 0");
   }
   if (cfg.chunk_size > 0) return std::min<int64_t>(cfg.chunk_size, kMaxInt);
-  if (net != nullptr && will_use_vulkan_device(*net, cfg)) {
-    // Saturate GPU lanes and amortize Vulkan setup across larger chunks;
-    // VulkanSweepExecutor's auto-batcher shrinks B_batch if VRAM is tight.
+  if (net != nullptr && will_use_gpu_device(*net, cfg)) {
+    // Saturate GPU lanes and amortize GPU setup across larger chunks;
+    // the GPU executor's auto-batcher shrinks B_batch if VRAM is tight.
     constexpr int64_t kGpuDefaultChunk = 2048;
     const int64_t eff =
         (cfg.n_sims > 0) ? std::min<int64_t>(cfg.n_sims, kGpuDefaultChunk)

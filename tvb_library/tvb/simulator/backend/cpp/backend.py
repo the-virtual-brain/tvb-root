@@ -4432,7 +4432,7 @@ class CppBackend:
             device=device,
         )
 
-        if not str(getattr(res, "backend", "")).startswith("cpp-vulkan"):
+        if not str(getattr(res, "backend", "")).startswith(("cpp-vulkan", "cpp-metal", "cpp-webgpu")):
             eff_workers_label = eff_threads if eff_threads > 0 else _default_workers()
             res.backend = f"cpp-simd(width={int(width)},workers={eff_workers_label})"
 

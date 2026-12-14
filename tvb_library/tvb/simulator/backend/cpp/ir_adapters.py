@@ -8693,12 +8693,14 @@ def run_ir_sweep_result(
             grp_fp = _clone_feature_params_with_fs(eff_fp, float(fs_i))
             _dev = str(getattr(ir_res, "device_used", None) or "cpu")
             if bool(getattr(ir_res, "gpu_ds64", False)) and not _dev.endswith("ds64"):
-                if _dev.startswith("vulkan:"):
-                    _rerun_dev = f"{_dev}:ds64"
-                elif _dev == "vulkan":
-                    _rerun_dev = "vulkan-ds64"
-                else:
-                    _rerun_dev = _dev
+                _rerun_dev = _dev
+                for _gpu_pfx in ("vulkan", "metal", "webgpu"):
+                    if _dev.startswith(f"{_gpu_pfx}:"):
+                        _rerun_dev = f"{_dev}:ds64"
+                        break
+                    if _dev == _gpu_pfx:
+                        _rerun_dev = f"{_gpu_pfx}-ds64"
+                        break
             else:
                 _rerun_dev = _dev
             sub_res = run_ir_sweep(
@@ -8760,9 +8762,10 @@ def run_ir_sweep_result(
     hnf = getattr(ir_res, "had_non_finite", None)
     stft_sh = getattr(ir_res, "stft_token_shape", None)
     dev_used = str(getattr(ir_res, "device_used", "cpu-openmp"))
-    if dev_used.startswith("vulkan"):
+    _gpu_prefix = next((p for p in ("vulkan", "metal", "webgpu") if dev_used.startswith(p)), None)
+    if _gpu_prefix is not None:
         backend_label = (
-            f"cpp-vulkan(device={ir_res.device_name},"
+            f"cpp-{_gpu_prefix}(device={ir_res.device_name},"
             f"batch={int(ir_res.gpu_batch_size)})"
         )
     else:
@@ -8786,6 +8789,10 @@ def run_ir_sweep_result(
         bw_local=bw_local,
         had_non_finite=(np.asarray(hnf, dtype=bool) if hnf is not None else None),
         stft_token_shape=(tuple(stft_sh) if stft_sh and stft_sh[1] > 0 else None),
+        device_used=dev_used,
+        gpu_hybrid_feature_readback=bool(
+            getattr(ir_res, "gpu_hybrid_feature_readback", False)
+        ),
     )
 
 
