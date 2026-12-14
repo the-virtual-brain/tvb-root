@@ -940,6 +940,18 @@ table.mosaic-projections-summary tr.mosaic-projection-row > th[scope="row"] {
     color: #a06800;
 }
 
+/* edits to an added Projection that are not in the simulation until it is updated with them */
+.mosaic-projection-pending {
+    color: #a06800;
+    font-size: 10px;
+    font-weight: bold;
+    margin-left: 4px;
+}
+
+.mosaic-projection-actions .btn + .btn {
+    margin-left: 6px;
+}
+
 /**
  * Links in the third column. base.css gives a bare link a dark grey, which is close to invisible on
  * this column's dark ground, so they are the column's own cream and underlined.

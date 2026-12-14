@@ -336,6 +336,11 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # the editor, and the step, with that Projection added, and removed again
             added_html = self.mosaic_controller.set_projection_included(projection_key=key, included='true')
             added_step_html = self.mosaic_controller.set_projections()
+            # an edit to it is pending until it is updated with it
+            pending_html = self.mosaic_controller.set_projection(projection_key=key, cv='3.0',
+                                                                 **dict(edit, scale='5.0'))
+            updated_html = self.mosaic_controller.update_projection(projection_key=key, cv='3.0',
+                                                                    **dict(edit, scale='5.0'))
             excluded_html = self.mosaic_controller.set_projection_included(projection_key=key, included='false')
             excluded_step_html = self.mosaic_controller.set_projections()
 
@@ -363,12 +368,31 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert '<th scope="col">Coupling</th>' not in added_step_html
         assert '<th scope="col">Speed</th>' not in added_step_html
         assert 'Kuramoto &times;' not in added_step_html and 'mm/ms' not in added_step_html
-        # and the editor checks it in the Intra picker, counts it, and offers to remove it
-        assert re.search(r'<option value="{}"[^>]*>✓ Subnetwork A</option>'.format(key), added_html)
+        # and the editor counts it, and offers to remove it; the Intra picker names it without a check mark
+        assert re.search(r'<option value="{}"[^>]*>Subnetwork A</option>'.format(key), added_html)
+        assert '✓' not in re.search(r'<select id="mosaic-intra-subnetwork".*?</select>', added_html, re.S).group(0)
         assert '1 of 1 added' in added_html
         assert "mosaicSetProjectionIncluded('{}', false)".format(key) in added_html
         assert 'Remove from the simulation' in added_html
         assert 'data-mosaic-changed="true"' in added_html
+        # and to update it: nothing is pending yet, so there is nothing to discard
+        assert "mosaicUpdateProjection('{}')".format(key) in added_html
+        assert 'data-mosaic-pending="false"' in added_html
+        assert 'Discard changes' not in added_html and 'mosaic-projection-pending' not in added_html
+
+        # an edit to an added Projection is pending: marked, the Update button highlighted, and a way to
+        # discard it; nothing reached the simulation, so the list on the step is not reloaded
+        assert 'data-mosaic-pending="true"' in pending_html
+        assert 'data-mosaic-changed="false"' in pending_html
+        assert 'changes not in the simulation yet' in pending_html
+        assert re.search(r'class="btn btn-primary btn-next"\s+tabindex="1" id="mosaic-projection-update"',
+                         pending_html)
+        assert "Discard changes" in pending_html
+        assert "mosaicSelectProjection('{}')".format(key) in pending_html
+        # updated, it is no longer pending, and the list on the step follows
+        assert 'data-mosaic-pending="false"' in updated_html
+        assert 'data-mosaic-changed="true"' in updated_html
+        assert 'Discard changes' not in updated_html
 
         # the editor, in the third column: a single Intra tab, its picker choosing the Subnetwork
         assert 'id="mosaic-projections-config"' in configure_html
@@ -424,9 +448,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'value="Kuramoto"/>' in kuramoto_html
         assert 'name="b"' not in kuramoto_html
 
-        # removed again, it is no longer checked in the editor, and leaves the list on the step
+        # removed again, it is no longer counted in the editor, and leaves the list on the step
         assert '0 of 1 added' in excluded_html
-        assert '✓ Subnetwork A' not in excluded_html
         assert 'Add to the simulation' in excluded_html
         assert 'data-mosaic-changed="true"' in excluded_html
         assert '<table' not in excluded_step_html

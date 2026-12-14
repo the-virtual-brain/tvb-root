@@ -769,6 +769,32 @@ class TestMosaicSimulatorService(object):
         assert [(projection.included, projection.scale) for projection in offered] == \
                [(False, 1.0), (False, 1.0), (True, 2.5)]
 
+    def test_two_configurations_of_a_projection_are_compared_by_what_they_simulate(self):
+        import copy
+        from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum
+        from tvb.simulator.mosaic.coupling import Kuramoto
+
+        connectivity = self._connectivity()
+        projection = self._projections(connectivity, self._two_blocks())[2]
+        same = copy.deepcopy(projection)
+        # whether it is added is not part of what it simulates
+        same.included = not projection.included
+
+        changes = [('scale', 2.5), ('cv', 7.0), ('delays', MosaicProjectionDelaysEnum.NONE),
+                   ('source_cvar', ['W']), ('coupling', None), ('coupling', Kuramoto())]
+        changed = []
+        for name, value in changes:
+            other = copy.deepcopy(projection)
+            setattr(other, name, value)
+            changed.append(other)
+        other_parameters = copy.deepcopy(projection)
+        other_parameters.coupling.a = numpy.array([0.5])
+
+        assert self.service.same_projection(projection, same)
+        for other in changed + [other_parameters]:
+            assert not self.service.same_projection(projection, other)
+            assert not self.service.same_projection(other, projection)
+
     def test_every_projection_starts_with_linear_at_the_connectivity_speed(self):
         from tvb.simulator.coupling import Linear as ClassicLinear
         from tvb.simulator.mosaic.coupling import Linear

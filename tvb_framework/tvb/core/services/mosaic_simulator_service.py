@@ -817,6 +817,27 @@ class MosaicSimulatorService(object):
         """
         return [projection for projection in projections or [] if projection.included]
 
+    @staticmethod
+    def same_projection(first, second):
+        """
+        :return: whether two configurations of the same Projection simulate alike: the same coupling
+                 variables, scale, delays, conduction speed, coupling function and coupling parameters
+        """
+        if (list(first.source_cvar or []) != list(second.source_cvar or [])
+                or list(first.target_cvar or []) != list(second.target_cvar or [])
+                or first.scale != second.scale or first.delays != second.delays or first.cv != second.cv
+                or type(first.coupling) is not type(second.coupling)):
+            return False
+        if first.coupling is None:
+            return True
+        for name in type(first.coupling).declarative_attrs:
+            if name.startswith('_') or name == 'gid':
+                continue
+            if not numpy.array_equal(numpy.asarray(getattr(first.coupling, name)),
+                                     numpy.asarray(getattr(second.coupling, name))):
+                return False
+        return True
+
     @classmethod
     def validate_projection(cls, projection):
         """

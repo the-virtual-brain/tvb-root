@@ -631,6 +631,7 @@ class MosaicSimulatorController(BurstBaseController):
             rules.coupling_parameters_for = (rules.coupling_form.coupling_class.__name__
                                              if rules.coupling_form is not None else '')
             rules.projection_applied = edit.get('applied', False)
+            rules.projection_pending = edit.get('pending', False)
             rules.projection_error = edit.get('error')
             rules.projection_row = [row for row in rules.projection_rows if row['key'] == rules.selected_projection][0]
         return rules
@@ -679,7 +680,7 @@ class MosaicSimulatorController(BurstBaseController):
             return
         keys = [self.mosaic_simulator_service.projection_key(projection) for projection in intra]
         rules.intra_projection = next((key for key in (rules.selected_projection, last_key) if key in keys), keys[0])
-        rules.intra_options = [{'key': key, 'name': names[projection.source_id], 'included': projection.included,
+        rules.intra_options = [{'key': key, 'name': names[projection.source_id],
                                 'is_selected': key == rules.intra_projection}
                                for key, projection in zip(keys, intra)]
 
@@ -711,7 +712,6 @@ class MosaicSimulatorController(BurstBaseController):
                        if projection.source_id == current.source_id}
         rules.inter_targets = [{'id': subnetwork.id, 'name': names[subnetwork.id],
                                 'is_connected': subnetwork.id in from_source,
-                                'included': subnetwork.id in from_source and from_source[subnetwork.id].included,
                                 'is_selected': subnetwork.id == current.target_id}
                                for subnetwork in subnetworks if subnetwork.id != current.source_id]
 
@@ -783,33 +783,27 @@ class MosaicSimulatorController(BurstBaseController):
         self.context.set_selected_projection(projection_key)
 
         including = str(included).lower() in ('true', 'on', '1')
-        edit = None
         if including and 'cv' in data:
-            candidate, edit = self._edit_projection(connectivity, subnetworks, mosaic_simulator.dt, projections,
-                                                    index, data, included=True)
-            if not edit['applied']:
-                return self._projections_editor_rules(connectivity, subnetworks, projections, reset,
-                                                      edit).to_dict()
-            projections[index] = candidate
-        else:
-            projection.included = including
+            return self._store_projection_edit(mosaic_simulator, connectivity, subnetworks, projections, reset,
+                                               index, data)
 
+        projection.included = including
         self._store_added_projections(mosaic_simulator, projections)
-        return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit,
+        return self._projections_editor_rules(connectivity, subnetworks, projections, reset,
                                               changed=True).to_dict()
 
     @expose_fragment('burst/mosaic_projections_editor')
     def set_projection(self, projection_key=None, **data):
         """
-        Apply what was edited on one Projection, as soon as it was edited.
+        Check what was edited on one Projection, as soon as it was edited. Nothing is stored here.
 
-        The change is tried on a copy first: it is applied only when the form accepts it, the Projection
-        makes sense for the library, and the whole NetworkSet still builds with it. A refused one answers
-        with the editor showing the values as entered and the reasons, and leaves the configuration as it
-        was.
+        The change is tried on a copy: it is valid only when the form accepts it, the Projection makes
+        sense for the library and, for an added one, the whole NetworkSet still builds with it. A refused
+        one answers with the editor showing the values as entered and the reasons.
 
-        Only an added Projection is stored in the session. A change to one not added yet is checked and
-        answered with, but stays on screen, until the Projection is added with it.
+        A change to a Projection not added yet stays on screen until the Projection is added with it. A
+        change to an added one stays on screen too, marked as pending, until the user updates the
+        Projection with it (``update_projection``) or discards it by opening the Projection again.
         """
         try:
             mosaic_simulator, connectivity, subnetworks, projections, reset = self._projections_configuration()
@@ -821,13 +815,52 @@ class MosaicSimulatorController(BurstBaseController):
 
         candidate, edit = self._edit_projection(connectivity, subnetworks, mosaic_simulator.dt, projections,
                                                 index, data, included=projection.included)
-        stored = edit['applied'] and candidate.included
-        if edit['applied']:
+        if projection.included:
+            # the editor differs from what the simulation holds, unless the change was valid and changes nothing
+            edit['pending'] = not (edit['applied'] and
+                                   self.mosaic_simulator_service.same_projection(candidate, projection))
+        elif edit['applied']:
             projections[index] = candidate
-        if stored:
-            self._store_added_projections(mosaic_simulator, projections)
+        return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit).to_dict()
+
+    @expose_fragment('burst/mosaic_projections_editor')
+    def update_projection(self, projection_key=None, **data):
+        """
+        Update a Projection already added to the simulation with the settings its editor shows. They are
+        checked the way an edit is, and the stored Projection is replaced with them, or not changed at all:
+        a refused update answers with the editor showing the values as entered, still pending, and why.
+        Answers with the Projections editor.
+        """
+        try:
+            mosaic_simulator, connectivity, subnetworks, projections, reset = self._projections_configuration()
+            index, projection = self._find_projection(projections, projection_key)
+        except MosaicSubnetworkException as excep:
+            return self._projections_editor_error(str(excep))
+        self.context.set_selected_projection(projection_key)
+
+        if not projection.included or 'cv' not in data:
+            # nothing to update: a Projection not added is added with its own button, and an editor that
+            # posted no fields has no settings to update it with
+            return self._projections_editor_rules(connectivity, subnetworks, projections, reset).to_dict()
+        return self._store_projection_edit(mosaic_simulator, connectivity, subnetworks, projections, reset,
+                                           index, data)
+
+    def _store_projection_edit(self, mosaic_simulator, connectivity, subnetworks, projections, reset, index, data):
+        """
+        Store one Projection, part of the simulation, with the settings posted for it, when they are valid.
+        A refused one leaves the configuration as it was, and is shown as entered and pending.
+
+        :return: the Projections editor, answering a change of the configuration when one was stored
+        """
+        candidate, edit = self._edit_projection(connectivity, subnetworks, mosaic_simulator.dt, projections,
+                                                index, data, included=True)
+        if not edit['applied']:
+            edit['pending'] = projections[index].included
+            return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit).to_dict()
+        projections[index] = candidate
+        self._store_added_projections(mosaic_simulator, projections)
         return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit,
-                                              changed=stored).to_dict()
+                                              changed=True).to_dict()
 
     def _edit_projection(self, connectivity, subnetworks, dt, projections, index, data, included):
         """
