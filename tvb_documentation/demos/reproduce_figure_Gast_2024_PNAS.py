@@ -1,13 +1,14 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
 #       jupytext_version: 1.19.5
 #   kernelspec:
-#     display_name: Python 3 (ipykernel)
+#     display_name: Python 3
 #     language: python
 #     name: python3
 # ---
@@ -40,13 +41,14 @@
 #    the paper derives analytically for that network (Gast, Schmidt & Knösche, 2021;
 #    Gast, Solla & Kennedy, 2024).
 #
-# The 2024 model is **not** in TVB's model library. TVB does ship a *related* Gast
-# family in `tvb.simulator.models.infinite_theta` (`GastSchmidtKnosche_SD` /
-# `GastSchmidtKnosche_SF`, Gast, Schmidt & Knosche 2020), but those are
-# Ott-Antonsen reductions of **QIF / theta** neurons, whereas the 2024 PNAS model
-# uses **adaptive Izhikevich** neurons (Eqs. 1-9). The equations below are
-# therefore implemented directly with NumPy/SciPy; the notebook lives in the TVB
-# demo collection as a literature-reproduction demo (cf. `remake_figure_WilsonCowan.ipynb`).
+# TVB ships the two-population mean-field model as
+# `tvb.simulator.models.GastSollaKennedy` (demonstrated on a whole-brain connectome
+# in `simulate_gast_solla_kennedy_resting_state.ipynb`; distinct from the QIF/theta
+# `GastSchmidtKnosche_SD` / `GastSchmidtKnosche_SF` models in
+# `tvb.simulator.models.infinite_theta`), whereas this notebook implements both
+# the 1-pop/2-pop mean-field ODEs and the microscopic adaptive-Izhikevich spiking
+# network directly in NumPy/SciPy to reproduce all 12 bifurcation and SNN-vs-MF
+# panels of Fig. 2 (cf. `remake_figure_WilsonCowan.ipynb`).
 #
 # > **Note.** This is a from-scratch, self-contained reproduction, not the authors' code.
 # > The authors' own scripts (PyRates / RectiPy / PyCoBi) are archived at
@@ -125,19 +127,20 @@
 # extended here to *adaptive Izhikevich* neurons (Gast, Schmidt & Knosche 2021).
 # The threshold half-width $\Delta$ thereby survives as an explicit *macroscopic*
 # parameter - which is exactly what makes "turning the heterogeneity knob"
-# possible at the mean-field level. The finite, sparsely coupled ($p=0.2$)
-# spiking networks simulated below only approximate that limit, so the spiking
-# and mean-field curves agree quantitatively but not perfectly.
+# possible at the mean-field level. The finite, sparsely coupled ($p=0.25$,
+# $N=800$ neurons per population) spiking networks simulated below only approximate
+# that limit, so the spiking and mean-field curves agree quantitatively but not perfectly.
 
 # %%
-import warnings
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+import os
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
-from scipy.optimize import root
+from scipy.optimize import brentq, root
 
-warnings.filterwarnings("ignore")
 PI = np.pi
 
 # region colours (from the paper's figure)
@@ -195,7 +198,8 @@ J = dict(rr=16.0, rf=16.0, fr=4.0, ff=4.0)
 E_AMPA, E_GABA = 0.0, -65.0
 
 # Integration / analysis settings
-DT = 1e-2          # ms, Euler step (as in the paper)
+DT_MF = 2e-2       # ms, Euler step for mean-field ODEs
+DT = 2e-2          # ms, Euler step for spiking networks
 DS = 0.1           # ms, output sampling step
 T_SIM = 2500.0     # ms, total simulation time
 CUTOFF = 500.0     # ms, discarded transient
@@ -258,7 +262,7 @@ def rhs_two_mf(y, I_fs, Drs, Dfs, kappa_rs, I_rs=I_RS_FIXED):
     return np.array([dr, dv, du, ds, dr0, dv0, du0, ds0])
 
 
-def simulate_mf_single(Delta, kappa, I_of_t, T=T_SIM, dt=DT, ds=DS,
+def simulate_mf_single(Delta, kappa, I_of_t, T=T_SIM, dt=DT_MF, ds=DS,
                        y0=(0.0, RS["vr"], 0.0, 0.0)):
     y = np.array(y0, float)
     n, ev = int(T / dt), int(round(ds / dt))
@@ -271,7 +275,7 @@ def simulate_mf_single(Delta, kappa, I_of_t, T=T_SIM, dt=DT, ds=DS,
     return np.array(ts), np.array(rs_)
 
 
-def simulate_mf_two(Drs, Dfs, kappa_rs, I_fs_of_t, I_rs=I_RS_FIXED, T=T_SIM, dt=DT, ds=DS):
+def simulate_mf_two(Drs, Dfs, kappa_rs, I_fs_of_t, I_rs=I_RS_FIXED, T=T_SIM, dt=DT_MF, ds=DS):
     y = np.array([0.0, RS["vr"], 0.0, 0.0, 0.0, FS["vr"], 0.0, 0.0], float)
     n, ev = int(T / dt), int(round(ds / dt))
     ts, rr, rf = [], [], []
@@ -286,14 +290,15 @@ def simulate_mf_two(Drs, Dfs, kappa_rs, I_fs_of_t, I_rs=I_RS_FIXED, T=T_SIM, dt=
 # ### Spiking network
 #
 # Neurons are Izhikevich cells (Eqs. 1-3) with spike thresholds sampled from a
-# truncated Lorentzian and sparse (p = 20 %) random synaptic coupling. The low-pass
+# truncated Lorentzian and sparse ($p = 0.25$) random synaptic coupling. The low-pass
 # synaptic input of a projection is tracked in aggregate,
 # $\dot S = -S/\tau_s + \sum_{j\,\text{spike}} W_{\cdot j}$, which makes the
-# 2,000-neuron network cheap to integrate.
+# 800-neuron (1-pop) and 1,600-neuron ($800 + 800$, 2-pop) networks cheap to integrate.
 #
 # The mean-field reduction, by contrast, assumes an *all-to-all* coupled,
 # infinitely large population. The gap between that limit and the finite
-# ($N=2{,}000$), sparse ($p=0.2$) network simulated here is one quantitative
+# ($N=800$ per population; $800$ in 1-pop, $1{,}600$ in 2-pop), sparse ($p=0.25$)
+# networks simulated here is one quantitative
 # source of the residual mismatch between the black (spiking) and orange
 # (mean-field) curves in the dynamics panels below.
 
@@ -307,85 +312,112 @@ def trunc_lorentz(n, eta, delta, lb, ub, seed=0):
     return eta + delta * np.tan(PI * u - PI / 2)
 
 
-def rand_incidence(n_pre, n_post, p, seed=0):
-    """Dense 0/1 incidence matrix M[post, pre] with round(p*n_pre) sources per target."""
+def rand_incidence_T(n_pre, n_post, p, seed=0):
+    """Contiguous transposed 0/1 incidence matrix M_T[pre, post] with round(p*n_pre) inputs/target."""
     rng = np.random.default_rng(seed)
     k = int(round(p * n_pre))
-    M = np.zeros((n_post, n_pre), np.float32)
+    M_T = np.zeros((n_pre, n_post), np.float32)
     for i in range(n_post):
-        M[i, rng.choice(n_pre, k, replace=False)] = 1.0
-    return M, k
+        M_T[rng.choice(n_pre, k, replace=False), i] = 1.0
+    return M_T, k
 
 
 V_SPIKE, V_RESET = 1000.0, -1000.0
 
 
-def simulate_snn_single(N=2000, p=0.2, Delta=0.5, kappa=10.0, I_of_t=None,
+def simulate_snn_single(N=800, p=0.25, Delta=0.5, kappa=10.0, I_step=(31.0, 53.0),
                         T=T_SIM, dt=DT, ds=DS, seed=0):
     vr, vt, C, k = RS["vr"], RS["vt"], RS["C"], RS["k"]
     b, tau_u, tau_s, g, Er = RS["b"], RS["tau_u"], RS["tau_s"], RS["g"], RS["Er"]
-    thrs = trunc_lorentz(N, vt, Delta, vr, 2 * vt - vr, seed=seed + 1)
-    M, nsrc = rand_incidence(N, N, p, seed=seed + 2)
-    w = 1.0 / nsrc                                   # row sum = 1, g scales it
-    v = np.full(N, vr); u = np.zeros(N); S = np.zeros(N)
+    thrs = trunc_lorentz(N, vt, Delta, vr, 2 * vt - vr, seed=seed + 1).astype(np.float32)
+    M_T, nsrc = rand_incidence_T(N, N, p, seed=seed + 2)
+    w = np.float32(1.0 / nsrc)                       # row sum = 1, g scales it
+    v = np.full(N, vr, dtype=np.float32)
+    u = np.float32(0.0)
+    S = np.zeros(N, dtype=np.float32)
+    lo, hi = I_step
     n, ev = int(T / dt), int(round(ds / dt))
-    ts, rs_, buf = [], [], []
+    n_out = (n + ev - 1) // ev
+    ts = np.arange(n_out, dtype=np.float64) * ds
+    rs_ = np.zeros(n_out, dtype=np.float64)
+    i_lo, i_hi = int(750.0 / dt), int(2000.0 / dt)
+    dec_s = np.float32(1.0 - dt / tau_s)
+    dt_C = np.float32(dt / C)
+    dt_u = np.float32(dt / tau_u)
+    inv_Ndt = 1000.0 / (N * dt)
+    out_idx = 0
+    acc = 0.0
     for i in range(n):
-        spike = v >= V_SPIKE
-        idx = np.flatnonzero(spike); nsp = idx.size
+        idx = np.flatnonzero(v >= V_SPIKE)
+        nsp = idx.size
         if nsp:
-            S += w * M[:, idx].sum(axis=1)
+            S += w * M_T[idx].sum(axis=0)
             v[idx] = V_RESET
-        S -= dt * S / tau_s
-        u += dt * ((b * (v.mean() - vr) - u) / tau_u + kappa * (nsp / (N * dt)))
-        v += dt * (k * (v - vr) * (v - thrs) - u + I_of_t(i * dt) + g * S * (Er - v)) / C
-        buf.append(nsp / (N * dt) * 1000.0)          # instantaneous rate (Hz)
+        S *= dec_s
+        u += dt_u * (b * (float(v.mean()) - vr) - u) + dt * kappa * (nsp / (N * dt))
+        I_cur = hi if i_lo < i < i_hi else lo
+        v += dt_C * (k * (v - vr) * (v - thrs) - u + I_cur + g * S * (Er - v))
+        acc += nsp * inv_Ndt
         if i % ev == 0:
-            ts.append(i * dt); rs_.append(np.mean(buf)); buf = []
-    return np.array(ts), np.array(rs_)
+            rs_[out_idx] = acc / (1.0 if i == 0 else ev)
+            acc = 0.0
+            out_idx += 1
+    return ts, rs_
 
 
-def simulate_snn_two(Nrs=2000, Nfs=2000, p=0.2, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
-                     I_fs_of_t=None, I_rs=I_RS_FIXED, T=T_SIM, dt=DT, ds=DS, seed=0):
+def simulate_snn_two(Nrs=800, Nfs=800, p=0.25, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
+                     I_step=(47.0, 25.0), I_rs=I_RS_FIXED, T=T_SIM, dt=DT, ds=DS, seed=0):
     vr, vt, C, k, b, tau_ur, tau_sr = (RS["vr"], RS["vt"], RS["C"], RS["k"],
                                        RS["b"], RS["tau_u"], RS["tau_s"])
     vr0, vt0, C0, k0, b0, tau_u0, tau_s0 = (FS["vr"], FS["vt"], FS["C"], FS["k"],
                                             FS["b"], FS["tau_u"], FS["tau_s"])
-    thr_rs = trunc_lorentz(Nrs, vt, Drs, vr, 2 * vt - vr, seed=seed + 1)
-    thr_fs = trunc_lorentz(Nfs, vt0, Dfs, vr0, 2 * vt0 - vr0, seed=seed + 2)
-    M_ee, n_ee = rand_incidence(Nrs, Nrs, p, seed=seed + 3)   # RS -> RS
-    M_ie, n_ie = rand_incidence(Nfs, Nrs, p, seed=seed + 4)   # RS -> FS
-    M_ei, n_ei = rand_incidence(Nrs, Nfs, p, seed=seed + 5)   # FS -> RS
-    M_ii, n_ii = rand_incidence(Nfs, Nfs, p, seed=seed + 6)   # FS -> FS
-    w_ee, w_ie = J["rr"] / n_ee, J["fr"] / n_ie
-    w_ei, w_ii = J["rf"] / n_ei, J["ff"] / n_ii
-    v_r = np.full(Nrs, vr); u_r = np.zeros(Nrs); S_ee = np.zeros(Nrs); S_ei = np.zeros(Nrs)
-    v_f = np.full(Nfs, vr0); u_f = np.zeros(Nfs); S_ie = np.zeros(Nfs); S_ii = np.zeros(Nfs)
+    thr_rs = trunc_lorentz(Nrs, vt, Drs, vr, 2 * vt - vr, seed=seed + 1).astype(np.float32)
+    thr_fs = trunc_lorentz(Nfs, vt0, Dfs, vr0, 2 * vt0 - vr0, seed=seed + 2).astype(np.float32)
+    M_ee_T, n_ee = rand_incidence_T(Nrs, Nrs, p, seed=seed + 3)   # RS -> RS
+    M_ie_T, n_ie = rand_incidence_T(Nrs, Nfs, p, seed=seed + 4)   # RS -> FS
+    M_ei_T, n_ei = rand_incidence_T(Nfs, Nrs, p, seed=seed + 5)   # FS -> RS
+    M_ii_T, n_ii = rand_incidence_T(Nfs, Nfs, p, seed=seed + 6)   # FS -> FS
+    w_ee, w_ie = np.float32(J["rr"] / n_ee), np.float32(J["fr"] / n_ie)
+    w_ei, w_ii = np.float32(J["rf"] / n_ei), np.float32(J["ff"] / n_ii)
+    v_r = np.full(Nrs, vr, dtype=np.float32); u_r = 0.0
+    S_ee = np.zeros(Nrs, dtype=np.float32); S_ei = np.zeros(Nrs, dtype=np.float32)
+    v_f = np.full(Nfs, vr0, dtype=np.float32); u_f = 0.0
+    S_ie = np.zeros(Nfs, dtype=np.float32); S_ii = np.zeros(Nfs, dtype=np.float32)
+    lo, hi = I_step
     n, ev = int(T / dt), int(round(ds / dt))
-    ts, rr, rf, br, bf = [], [], [], [], []
+    n_out = (n + ev - 1) // ev
+    ts = np.arange(n_out, dtype=np.float64) * ds
+    rr = np.zeros(n_out, dtype=np.float64); rf = np.zeros(n_out, dtype=np.float64)
+    i_lo, i_hi = int(750.0 / dt), int(2000.0 / dt)
+    dec_r = np.float32(1.0 - dt / tau_sr); dec_f = np.float32(1.0 - dt / tau_s0)
+    dt_C = np.float32(dt / C); dt_C0 = np.float32(dt / C0)
+    inv_Nr = 1000.0 / (Nrs * dt); inv_Nf = 1000.0 / (Nfs * dt)
+    out_idx = 0; ar = af = 0.0
     for i in range(n):
         ir = np.flatnonzero(v_r >= V_SPIKE); nr = ir.size
         if_ = np.flatnonzero(v_f >= V_SPIKE); nf = if_.size
         if nr:
-            S_ee += w_ee * M_ee[:, ir].sum(axis=1)
-            S_ie += w_ie * M_ie[:, ir].sum(axis=1)
+            S_ee += w_ee * M_ee_T[ir].sum(axis=0)
+            S_ie += w_ie * M_ie_T[ir].sum(axis=0)
             v_r[ir] = V_RESET
         if nf:
-            S_ei += w_ei * M_ei[:, if_].sum(axis=1)
-            S_ii += w_ii * M_ii[:, if_].sum(axis=1)
+            S_ei += w_ei * M_ei_T[if_].sum(axis=0)
+            S_ii += w_ii * M_ii_T[if_].sum(axis=0)
             v_f[if_] = V_RESET
-        S_ee -= dt * S_ee / tau_sr; S_ei -= dt * S_ei / tau_s0
-        S_ie -= dt * S_ie / tau_sr; S_ii -= dt * S_ii / tau_s0
-        u_r += dt * ((b * (v_r.mean() - vr) - u_r) / tau_ur + kappa_rs * (nr / (Nrs * dt)))
-        u_f += dt * (b0 * (v_f.mean() - vr0) - u_f) / tau_u0
-        v_r += dt * (k * (v_r - vr) * (v_r - thr_rs) - u_r + I_rs
-                     + 1.0 * S_ee * (E_AMPA - v_r) + 1.0 * S_ei * (E_GABA - v_r)) / C
-        v_f += dt * (k0 * (v_f - vr0) * (v_f - thr_fs) - u_f + I_fs_of_t(i * dt)
-                     + 1.0 * S_ie * (E_AMPA - v_f) + 1.0 * S_ii * (E_GABA - v_f)) / C0
-        br.append(nr / (Nrs * dt) * 1000.0); bf.append(nf / (Nfs * dt) * 1000.0)
+        S_ee *= dec_r; S_ei *= dec_f; S_ie *= dec_r; S_ii *= dec_f
+        u_r += dt * ((b * (float(v_r.mean()) - vr) - u_r) / tau_ur + kappa_rs * (nr / (Nrs * dt)))
+        u_f += dt * (b0 * (float(v_f.mean()) - vr0) - u_f) / tau_u0
+        I_fs = hi if i_lo < i < i_hi else lo
+        v_r += dt_C * (k * (v_r - vr) * (v_r - thr_rs) - u_r + I_rs
+                       + S_ee * (E_AMPA - v_r) + S_ei * (E_GABA - v_r))
+        v_f += dt_C0 * (k0 * (v_f - vr0) * (v_f - thr_fs) - u_f + I_fs
+                        + S_ie * (E_AMPA - v_f) + S_ii * (E_GABA - v_f))
+        ar += nr * inv_Nr; af += nf * inv_Nf
         if i % ev == 0:
-            ts.append(i * dt); rr.append(np.mean(br)); rf.append(np.mean(bf)); br, bf = [], []
-    return np.array(ts), np.array(rr), np.array(rf)
+            div = 1.0 if i == 0 else ev
+            rr[out_idx] = ar / div; rf[out_idx] = af / div
+            ar = af = 0.0; out_idx += 1
+    return ts, rr, rf
 
 # %% [markdown]
 # ## 2. Bifurcation analysis of the mean-field equations
@@ -415,31 +447,24 @@ def simulate_snn_two(Nrs=2000, Nfs=2000, p=0.2, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
 # with the published figure.
 
 # %%
-def fixed_points_single(I, Delta, kappa, P=RS, n_v=7, n_r=7):
-    def res(rv):
-        r, v = rv
-        s = P["tau_s"] * r
-        u = P["b"] * (v - P["vr"]) + (kappa / P["a"]) * r
-        return rhs_single_mf([r, v, u, s], I, Delta, kappa, P)[[0, 1]]
+def _r_of_v_single(v, Delta, P=RS):
+    C, k, vr, vt, tau_s, g = P["C"], P["k"], P["vr"], P["vt"], P["tau_s"], P["g"]
+    A = g * tau_s
+    B = k * (2.0 * v - vr - vt)
+    C0 = Delta * k * k * abs(v - vr) / (PI * C)
+    disc = np.maximum(B * B + 4.0 * A * C0, 0.0)
+    return np.maximum((B + np.sqrt(disc)) / (2.0 * A), 0.0)
 
-    sols = []
-    for v0 in np.linspace(-70, -35, n_v):
-        for r0 in np.linspace(0.0, 0.06, n_r):
-            sol = root(res, [r0, v0], method="hybr")
-            if not sol.success or not np.all(np.isfinite(sol.x)):
-                continue
-            if np.abs(res(sol.x)).max() > 1e-7 or sol.x[0] < -1e-7:
-                continue
-            if any(abs(sol.x[0] - a) < 1e-5 and abs(sol.x[1] - b_) < 1e-2 for a, b_ in sols):
-                continue
-            sols.append(sol.x)
-    out = []
-    for r, v in sols:
-        Jm = jac_single(r, v, I, Delta, kappa, P)
-        ev = np.linalg.eigvals(Jm)
-        out.append(dict(r=r, v=v, stable=ev.real.max() < 0,
-                        focus=ev.real.max() >= 0 and np.abs(ev.imag).max() > 1e-9))
-    return out
+
+def _dv_single(v, I, Delta, kappa, P=RS):
+    C, k, vr, vt, b, a, tau_s, g, Er = (P["C"], P["k"], P["vr"], P["vt"],
+                                        P["b"], P["a"], P["tau_s"], P["g"], P["Er"])
+    r = _r_of_v_single(v, Delta, P)
+    s = tau_s * r
+    u = b * (v - vr) + (kappa / a) * r
+    sgn = 1.0 if v >= vr else -1.0
+    return (-PI * C * r * (Delta * sgn + PI * C * r / k) + I + g * s * (Er - v)
+            + k * (v - vr) * (v - vt) - u) / C
 
 
 def jac_single(r, v, I, Delta, kappa, P=RS):
@@ -457,67 +482,142 @@ def jac_single(r, v, I, Delta, kappa, P=RS):
     return np.array([[A, B, 0, Cc], [D, E, F, G], [kappa, a * b, -a, 0], [1, 0, 0, -1 / tau_s]])
 
 
-def classify_single(I, Delta, kappa, P=RS, **kw):
-    fps = fixed_points_single(I, Delta, kappa, P, **kw)
-    q = any(f["stable"] and f["r"] < 5e-3 for f in fps)
-    sp = any(f["stable"] and f["r"] >= 5e-3 for f in fps)
-    osc = any(f["focus"] for f in fps)
-    return (2 if (osc and not q and not sp) else (1 if (q and sp) else 0))
-
-
-def diagram_single(kappa, Is, Ds):
+def diagram_single(kappa, Is, Ds, P=RS):
+    vs = np.linspace(-75.0, -20.0, 200)
     Z = np.zeros((len(Ds), len(Is)))
+    C, k, vr, vt, b, a, tau_s, g, Er = (P["C"], P["k"], P["vr"], P["vt"],
+                                        P["b"], P["a"], P["tau_s"], P["g"], P["Er"])
     for i, D in enumerate(Ds):
+        r_vec = _r_of_v_single(vs, D, P)
+        s_vec = tau_s * r_vec
+        u_vec = b * (vs - vr) + (kappa / a) * r_vec
+        sgn = np.where(vs >= vr, 1.0, -1.0)
+        base_dv = (-PI * C * r_vec * (D * sgn + PI * C * r_vec / k)
+                   + g * s_vec * (Er - vs) + k * (vs - vr) * (vs - vt) - u_vec) / C
         for j, I in enumerate(Is):
-            Z[i, j] = classify_single(I, D, kappa)
+            vals = base_dv + I / C
+            idx = np.where(vals[:-1] * vals[1:] <= 0.0)[0]
+            q = sp_fp = osc = False
+            for k_idx in idx:
+                v_root = brentq(_dv_single, vs[k_idx], vs[k_idx + 1], args=(I, D, kappa, P))
+                r_root = float(_r_of_v_single(v_root, D, P))
+                ev = np.linalg.eigvals(jac_single(r_root, v_root, I, D, kappa, P))
+                if ev.real.max() < 0:
+                    if r_root < 5e-3:
+                        q = True
+                    else:
+                        sp_fp = True
+                elif np.abs(ev.imag).max() > 1e-9:
+                    osc = True
+            if D == 0.0:
+                # At Delta=0, r=0 is always an equilibrium branch: k(v-vr)(v-vt) - b(v-vr) + I = 0
+                disc0 = (k * (vt - vr) + b) ** 2 - 4.0 * k * I
+                if disc0 >= 0.0:
+                    v0 = 0.5 * (vr + vt + b / k - np.sqrt(disc0) / k)
+                    ev0 = np.linalg.eigvals(jac_single(0.0, v0, I, 0.0, kappa, P))
+                    if ev0.real.max() < 0:
+                        q = True
+            Z[i, j] = (2 if (osc and not q and not sp_fp) else (1 if (q and sp_fp) else 0))
     return Z
 
+
 # %%
-def fixed_points_two(I_fs, Drs, Dfs, kappa_rs, n_v=4, n_r=4):
-    def res(y):
-        return rhs_two_mf(y, I_fs, Drs, Dfs, kappa_rs)
-
-    sols = []
-    for v0 in np.linspace(-55, -35, n_v + 1):
-        for r0 in (0.0, 0.005, 0.02, 0.04):
-            sol = root(res, [r0, v0, 0.0, 0.0, 0.0, -50.0, 0.0, 0.0], method="hybr")
-            if not sol.success or not np.all(np.isfinite(sol.x)):
-                continue
-            if np.abs(res(sol.x)).max() > 1e-7 or sol.x[0] < -1e-7 or sol.x[4] < -1e-7:
-                continue
-            if any(np.allclose(sol.x, s, atol=1e-3) for s in sols):
-                continue
-            sols.append(sol.x)
-    out = []
-    for y in sols:
-        Jm = jac_fd(rhs_two_mf, y, I_fs, Drs, Dfs, kappa_rs)
-        ev = np.linalg.eigvals(Jm)
-        out.append(dict(r=y[0], stable=ev.real.max() < 0,
-                        focus=ev.real.max() >= 0 and np.abs(ev.imag).max() > 1e-9))
-    return out
-
-
-def jac_fd(fun, y, *args, h=1e-7):
-    n = len(y); Jm = np.zeros((n, n)); f0 = fun(y, *args)
-    for i in range(n):
-        yp = y.copy(); yp[i] += h * (1 + abs(y[i]))
-        Jm[:, i] = (fun(yp, *args) - f0) / (h * (1 + abs(y[i])))
+def jac_two_analytic(y, Drs, Dfs, kappa_rs):
+    r, v, _, s, r0, v0, _, s0 = y
+    s_ee, s_ei = s * J["rr"], s0 * J["rf"]
+    s_ie, s_ii = s * J["fr"], s0 * J["ff"]
+    C, k, vr, vt, b, a, tau_s = (RS["C"], RS["k"], RS["vr"], RS["vt"],
+                                 RS["b"], RS["a"], RS["tau_s"])
+    C0, k0, vr0, vt0, b0, a0, tau_s0 = (FS["C"], FS["k"], FS["vr"], FS["vt"],
+                                        FS["b"], FS["a"], FS["tau_s"])
+    sg = 1.0 if v >= vr else -1.0
+    sg0 = 1.0 if v0 >= vr0 else -1.0
+    Jm = np.zeros((8, 8))
+    Jm[0, 0] = (k * (2 * v - vr - vt) - s_ee - s_ei) / C
+    Jm[0, 1] = (2 * r * k + Drs * k * k * sg / (PI * C)) / C
+    Jm[0, 3] = -r * J["rr"] / C
+    Jm[0, 7] = -r * J["rf"] / C
+    Jm[1, 0] = -PI * C * (Drs * sg + 2 * PI * C * r / k) / C
+    Jm[1, 1] = (k * (2 * v - vr - vt) - s_ee - s_ei) / C
+    Jm[1, 2] = -1.0 / C
+    Jm[1, 3] = J["rr"] * (E_AMPA - v) / C
+    Jm[1, 7] = J["rf"] * (E_GABA - v) / C
+    Jm[2, 0], Jm[2, 1], Jm[2, 2] = kappa_rs, a * b, -a
+    Jm[3, 0], Jm[3, 3] = 1.0, -1.0 / tau_s
+    Jm[4, 4] = (k0 * (2 * v0 - vr0 - vt0) - s_ie - s_ii) / C0
+    Jm[4, 5] = (2 * r0 * k0 + Dfs * k0 * k0 * sg0 / (PI * C0)) / C0
+    Jm[4, 3] = -r0 * J["fr"] / C0
+    Jm[4, 7] = -r0 * J["ff"] / C0
+    Jm[5, 4] = -PI * C0 * (Dfs * sg0 + 2 * PI * C0 * r0 / k0) / C0
+    Jm[5, 5] = (k0 * (2 * v0 - vr0 - vt0) - s_ie - s_ii) / C0
+    Jm[5, 6] = -1.0 / C0
+    Jm[5, 3] = J["fr"] * (E_AMPA - v0) / C0
+    Jm[5, 7] = J["ff"] * (E_GABA - v0) / C0
+    Jm[6, 5], Jm[6, 6] = a0 * b0, -a0
+    Jm[7, 4], Jm[7, 7] = 1.0, -1.0 / tau_s0
     return Jm
 
 
-def classify_two(I_fs, Drs, Dfs, kappa_rs):
-    fps = fixed_points_two(I_fs, Drs, Dfs, kappa_rs)
-    q = any(f["stable"] and f["r"] < 5e-3 for f in fps)
-    sp = any(f["stable"] and f["r"] >= 5e-3 for f in fps)
-    osc = any(f["focus"] for f in fps)
-    return (2 if (osc and not q and not sp) else (1 if (q and sp) else 0))
+def fixed_points_two(I_fs, Drs, Dfs, kappa_rs, extra_seeds=(), I_rs=I_RS_FIXED):
+    C, k, vr, vt, b, a, tau_s = (RS["C"], RS["k"], RS["vr"], RS["vt"],
+                                 RS["b"], RS["a"], RS["tau_s"])
+    C0, k0, vr0, vt0, b0, tau_s0 = (FS["C"], FS["k"], FS["vr"], FS["vt"],
+                                    FS["b"], FS["tau_s"])
+
+    def res4(x):
+        r, v, r0, v0 = x
+        s, s0 = tau_s * r, tau_s0 * r0
+        u, u0 = b * (v - vr) + (kappa_rs / a) * r, b0 * (v0 - vr0)
+        s_ee, s_ei = s * J["rr"], s0 * J["rf"]
+        s_ie, s_ii = s * J["fr"], s0 * J["ff"]
+        sg = 1.0 if v >= vr else -1.0
+        sg0 = 1.0 if v0 >= vr0 else -1.0
+        dr = (r * (k * (2 * v - vr - vt) - s_ee - s_ei) + Drs * k * k * abs(v - vr) / (PI * C)) / C
+        dv = (-PI * C * r * (Drs * sg + PI * C * r / k) + I_rs + s_ee * (E_AMPA - v)
+              + s_ei * (E_GABA - v) + k * (v - vr) * (v - vt) - u) / C
+        dr0 = (r0 * (k0 * (2 * v0 - vr0 - vt0) - s_ie - s_ii) + Dfs * k0 * k0 * abs(v0 - vr0) / (PI * C0)) / C0
+        dv0 = (-PI * C0 * r0 * (Dfs * sg0 + PI * C0 * r0 / k0) + I_fs + s_ie * (E_AMPA - v0)
+               + s_ii * (E_GABA - v0) + k0 * (v0 - vr0) * (v0 - vt0) - u0) / C0
+        return np.array([dr, dv, dr0, dv0])
+
+    seeds = list(extra_seeds) + [
+        (0.0, -55.0, 0.0, -50.0),
+        (0.005, -45.0, 0.005, -50.0),
+        (0.02, -40.0, 0.02, -45.0),
+        (0.04, -35.0, 0.04, -40.0),
+    ]
+    sols = []
+    for x0 in seeds:
+        sol = root(res4, x0, method="hybr")
+        if not sol.success or not np.all(np.isfinite(sol.x)):
+            continue
+        if np.abs(res4(sol.x)).max() > 1e-7 or sol.x[0] < -1e-7 or sol.x[2] < -1e-7:
+            continue
+        if any(np.allclose(sol.x, s_, atol=1e-3) for s_ in sols):
+            continue
+        sols.append(sol.x)
+
+    out, seeds_out = [], []
+    for r, v, r0, v0 in sols:
+        y = np.array([r, v, b * (v - vr) + (kappa_rs / a) * r, tau_s * r,
+                      r0, v0, b0 * (v0 - vr0), tau_s0 * r0])
+        ev = np.linalg.eigvals(jac_two_analytic(y, Drs, Dfs, kappa_rs))
+        out.append(dict(r=r, stable=ev.real.max() < 0,
+                        focus=ev.real.max() >= 0 and np.abs(ev.imag).max() > 1e-9))
+        seeds_out.append((r, v, r0, v0))
+    return out, seeds_out
 
 
 def diagram_two(Dfs, kappa_rs, Is, Ds):
     Z = np.zeros((len(Ds), len(Is)))
     for i, D in enumerate(Ds):
+        prev_seeds = ()
         for j, I in enumerate(Is):
-            Z[i, j] = classify_two(I, D, Dfs, kappa_rs)
+            fps, prev_seeds = fixed_points_two(I, D, Dfs, kappa_rs, extra_seeds=prev_seeds)
+            q = any(f["stable"] and f["r"] < 5e-3 for f in fps)
+            sp = any(f["stable"] and f["r"] >= 5e-3 for f in fps)
+            osc = any(f["focus"] for f in fps)
+            Z[i, j] = (2 if (osc and not q and not sp) else (1 if (q and sp) else 0))
     return Z
 
 # %% [markdown]
@@ -529,8 +629,10 @@ cmap_bif = ListedColormap(["white", C_GRAY, C_GREEN])
 
 def plot_bifurcation(ax, Is, Ds, Z, title, xlabel, flip=False, legend=False):
     ax.contourf(Is, Ds, Z, levels=[-0.5, 0.5, 1.5, 2.5], colors=cmap_bif.colors)
-    ax.contour(Is, Ds, Z, levels=[0.5], colors=[C_FOLD], linewidths=1.4)
-    ax.contour(Is, Ds, Z, levels=[1.5], colors=[C_HOPF], linewidths=1.4)
+    if Z.min() < 0.5 < Z.max():
+        ax.contour(Is, Ds, Z, levels=[0.5], colors=[C_FOLD], linewidths=1.4)
+    if Z.min() < 1.5 < Z.max():
+        ax.contour(Is, Ds, Z, levels=[1.5], colors=[C_HOPF], linewidths=1.4)
     ax.set_title(title, fontsize=9)
     ax.set_xlabel(xlabel, fontsize=9)
     ax.set_ylabel(r"$\Delta_{rs}$ (mV)", fontsize=9)
@@ -593,12 +695,21 @@ Z_B = diagram_single(100.0, Is_s, Ds_s)
 print("single-population diagrams done")
 
 # %%
-Is_t = np.linspace(10, 70, 45)
-Ds_t = np.linspace(0.0, 2.0, 26)
-Z_E = diagram_two(2.0, 10.0, Is_t, Ds_t)
-Z_F = diagram_two(2.0, 100.0, Is_t, Ds_t)
-Z_I = diagram_two(0.2, 10.0, Is_t, Ds_t)
-Z_J = diagram_two(0.2, 100.0, Is_t, Ds_t)
+Is_t = np.linspace(10, 70, 31)
+Ds_t = np.linspace(0.0, 2.0, 21)
+_two_args = [(2.0, 10.0), (2.0, 100.0), (0.2, 10.0), (0.2, 100.0)]
+
+
+def _run_two_diagram(args):
+    return diagram_two(args[0], args[1], Is_t, Ds_t)
+
+
+if "fork" in multiprocessing.get_all_start_methods():
+    with ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context("fork")) as pool:
+        _z_two = list(pool.map(_run_two_diagram, _two_args))
+else:
+    _z_two = [_run_two_diagram(a) for a in _two_args]
+Z_E, Z_F, Z_I, Z_J = _z_two
 print("two-population diagrams done")
 
 # %% [markdown]
@@ -611,25 +722,33 @@ print("two-population diagrams done")
 # mean-field model; the network rate is smoothed with a 10 ms moving average.
 
 # %%
-# --- single population, panels C (kappa=10) and D (kappa=100) ---
+# --- spiking networks (panels C, D, G, H, K, L) run concurrently across worker processes ---
 proto_single = {k: (lambda lo, hi: (lambda t: hi if 750.0 < t < 2000.0 else lo))(lo, hi)
                 for k, (lo, hi) in I_RS_SINGLE.items()}
-dyn_single = {}
-for kappa in (10.0, 100.0):
-    lo, hi = I_RS_SINGLE[kappa]
-    dyn_single[kappa] = simulate_snn_single(Delta=0.5, kappa=kappa, I_of_t=proto_single[kappa])
-print("single-population dynamics done")
+
+
+def _run_snn_job(job):
+    kind, key = job
+    if kind == "single":
+        return simulate_snn_single(Delta=0.5, kappa=key, I_step=I_RS_SINGLE[key])
+    Dfs, kappa = key
+    return simulate_snn_two(Drs=0.5, Dfs=Dfs, kappa_rs=kappa, I_step=I_FS_TWO[(Dfs, kappa)])
+
+
+_snn_jobs = [("single", 10.0), ("single", 100.0)] + [("two", k) for k in I_FS_TWO]
+if "fork" in multiprocessing.get_all_start_methods():
+    with ProcessPoolExecutor(max_workers=6, mp_context=multiprocessing.get_context("fork")) as pool:
+        _snn_res = list(pool.map(_run_snn_job, _snn_jobs))
+else:
+    _snn_res = [_run_snn_job(j) for j in _snn_jobs]
+
+dyn_single = {10.0: _snn_res[0], 100.0: _snn_res[1]}
+dyn_two = {k: res for k, res in zip(I_FS_TWO, _snn_res[2:])}
+print("spiking network dynamics done")
 
 # %%
 mf_single = {kappa: simulate_mf_single(0.5, kappa, proto_single[kappa]) for kappa in (10.0, 100.0)}
 print("single-population mean-field done")
-
-# %%
-dyn_two = {}
-for (Dfs, kappa), (lo, hi) in I_FS_TWO.items():
-    proto = lambda t, lo=lo, hi=hi: hi if 750.0 < t < 2000.0 else lo
-    dyn_two[(Dfs, kappa)] = simulate_snn_two(Drs=0.5, Dfs=Dfs, kappa_rs=kappa, I_fs_of_t=proto)
-print("two-population dynamics done")
 
 # %%
 mf_two = {}
@@ -689,7 +808,6 @@ outer = fig.add_gridspec(3, 1, hspace=0.45, height_ratios=[1, 1, 1])
 for bi in range(3):
     draw_block(fig, outer[bi], bi)
 fig.suptitle("Figure 2 (reproduction) - Gast, Solla & Kennedy, PNAS 2024", fontsize=11)
-fig.savefig("reproduce_figure_Gast_2024_PNAS.png", dpi=130, bbox_inches="tight")
 plt.show()
 
 # %% [markdown]
@@ -701,7 +819,6 @@ plt.show()
 # reproduction (bottom).
 
 # %%
-import os
 _fig = "figures/Gast_2024_pnas_fig2.jpg"
 if not os.path.exists(_fig):
     _fig = "tvb_documentation/demos/figures/Gast_2024_pnas_fig2.jpg"
@@ -713,7 +830,7 @@ orig_cols = (0, ORIGINAL.shape[1])
 figc = plt.figure(figsize=(13, 14))
 comp = figc.add_gridspec(3, 1, hspace=0.35, height_ratios=[1, 1, 1])
 for bi in range(3):
-    gg = comp[bi].subgridspec(2, 1, height_ratios=[1.0, 1.5], hspace=0.12)
+    gg = comp[bi].subgridspec(2, 1, height_ratios=[1.0, 1.5], hspace=0.26)
     axo = figc.add_subplot(gg[0])
     y0, y1 = orig_rows[bi]
     axo.imshow(ORIGINAL[y0:y1, orig_cols[0]:orig_cols[1]], aspect="equal")
@@ -722,7 +839,6 @@ for bi in range(3):
     draw_block(figc, gg[1], bi)
 figc.suptitle("Original manuscript (top of each block) vs. this reproduction (bottom)",
               fontsize=11)
-figc.savefig("reproduce_figure_Gast_2024_PNAS_comparison.png", dpi=120, bbox_inches="tight")
 plt.show()
 
 # %% [markdown]
@@ -763,8 +879,8 @@ plt.show()
 #   continuation, and codimension-2 points are not located numerically (see section 2).
 # * **Finite, sparse spiking networks.** The mean field is exact only for
 #   all-to-all coupling in the large-$N$ limit; the simulated networks use
-#   $N=2{,}000$ neurons with $p=0.2$ random connectivity, integrated by explicit
-#   Euler at $dt=0.01$ ms - a source of the residual black/orange mismatch and
+#   $N=800$ neurons with $p=0.25$ random connectivity, integrated by explicit
+#   Euler at $dt=0.02$ ms - a source of the residual black/orange mismatch and
 #   of the need to smooth the network rate.
 # * **Inputs read off the figure.** The low/high current values of the dynamics
 #   panels were taken from the star markers of the published figure and are

@@ -34,6 +34,14 @@ from tvb.simulator.fit import (
     SigmoidBox,
     Softplus,
     TrajectoryTarget,
+    analytical_psd,
+    find_fixed_point,
+    lyapunov_fc,
+    make_eeg_monitor,
+    model_jacobian,
+    network_jacobian,
+    simulate,
+    warmstart_fc,
 )
 from tvb.simulator.models import ModelsEnum
 from tvb.simulator.mosaic import (
@@ -1173,8 +1181,9 @@ def test_api_coherence_sweep_and_fit():
     msim_bold.configure()
     assert available_fit_params(msim_bold)["monitor"]  # exposes mon.0.hrf
     assert nb.available_sweep_params(msim) == msim.nets.available_sweep_params()
-    with pytest.raises(TypeError, match="available_fit_params|run_ir_sweep"):
-        nb.available_sweep_params(sim_cl_ref)
+    af_cl_nb = nb.available_sweep_params(sim_cl_ref)
+    assert isinstance(af_cl_nb, FitParamsCatalog)
+    assert list(af_cl_nb.keys()) == list(available_fit_params(sim_cl_ref).keys())
 
     # ------------------------------------------------------------------
     # 4. Duration aliases & subnet_monitors parity
@@ -1215,8 +1224,9 @@ def test_api_coherence_sweep_and_fit():
     ir_msim = run_ir_sweep_result(msim, {"coupling_scale": [0.2, 0.5]}, width=1)
     assert ir_msim.raw["ctx"].shape[1] == 6
 
-    with pytest.raises(TypeError, match="run_ir_sweep|FitProblem"):
-        nb.sweep(sim_cl_ref, width=1, workers=1, **{"model.a": [-0.5, -0.4]})
+    sr_cl = nb.sweep(sim_cl_ref, width=1, workers=1, **{"model.a": [-0.5, -0.4]})
+    assert sr_cl.sweep_values.shape == (2, 1)
+    assert sr_cl.merged_tavg.shape[0] == 2
     with pytest.raises(TypeError, match="run_ir_sweep|FitProblem"):
         run_ir_sweep_result(sim_cl_ref, {"model.a": [-0.5, -0.4]})
 
@@ -1669,3 +1679,424 @@ def test_fresh_review_regressions():
         ).configure()
         chunks = [c for c in sim_huge(simulation_length=5.0) if c is not None]
         assert len(chunks) == 5
+
+
+def test_fit_stage1_ux_ergonomics():
+    """Verify Stage 1 fit UX: simulate, make_eeg_monitor, z_from_params, model_jacobian, LinearizedMoments."""
+    from tvb.simulator import models as sim_models
+
+    g2d = sim_models.Generic2dOscillator(a=np.array([-0.5]), b=np.array([-1.0]))
+    g2d.configure()
+    conn = connectivity.Connectivity(
+        weights=np.array([[0.0, 0.2], [0.2, 0.0]]),
+        tract_lengths=np.array([[0.0, 6.0], [6.0, 0.0]]),
+        region_labels=np.array(["a", "b"]),
+        centres=np.zeros((2, 3)),
+        orientations=np.zeros((2, 3)),
+        cortical=np.ones(2, dtype=bool),
+        speed=np.array([3.0]),
+    )
+    conn.configure()
+
+    # 1. fit.make_eeg_monitor + fit.simulate on classic Simulator with cubic_delays
+    gain = np.array([[0.8, -0.2], [0.1, 0.9]], dtype=np.float64)
+    eeg = make_eeg_monitor(gain, period=1.0)
+    sim_cl = classic_sim.Simulator(
+        model=g2d,
+        connectivity=conn,
+        coupling=sim_coupling.Linear(a=np.array([0.3])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.TemporalAverage(period=1.0), eeg),
+        simulation_length=6.0,
+    ).configure()
+    outs_sim = simulate(sim_cl, params={"coupling.a": 0.4}, cubic_delays=True)
+    assert len(outs_sim) == 2
+    assert outs_sim[0][1].shape[2] == 2
+    assert outs_sim[1][1].shape[2] == 2
+
+    # 2. FitProblem.z_from_params + dict predict/evaluate
+    prob = FitProblem(
+        sim_cl,
+        targets=[
+            TrajectoryTarget(outs_sim[0][1], monitor_idx=0),
+            TrajectoryTarget(outs_sim[1][1], monitor_idx=1),
+        ],
+        params=[FitParameter("coupling.a"), FitParameter("model.a")],
+    )
+    z_map = prob.z_from_params({"coupling.a": 0.4, "classic.a": -0.5})
+    pred = prob.predict({"coupling.a": 0.4, "model.a": -0.5})
+    np.testing.assert_allclose(pred[0][1], outs_sim[0][1], rtol=1e-4, atol=1e-4)
+    ev = prob.evaluate({"coupling.a": 0.4, "model.a": -0.5}, compute_grad=True)
+    assert np.isfinite(ev.loss) and ev.grad_z.shape == z_map.shape
+    with pytest.raises(ValueError, match="Unknown FitProblem parameter"):
+        prob.z_from_params({"nonexistent_param": 1.0})
+
+    # 3. fit.model_jacobian and flat linearized functions (+ LinearizedMoments compat)
+    rww = sim_models.ReducedWongWang(w=np.array([0.9]))
+    rww.configure()
+    x0 = np.full((1, 2, 1), 0.1, dtype=np.float64)
+    jac = model_jacobian(rww, x0, param_overrides={"w": 0.85})
+    assert "J_x" in jac and jac["J_x"].shape == (2, 1, 1, 1)
+
+    w_mat = np.array([[0.0, 0.2], [0.2, 0.0]], dtype=np.float64)
+    xs, ok = find_fixed_point(rww, x0, weights=w_mat, coupling_a=0.5)
+    assert ok
+    A0, Ac = network_jacobian(rww, xs, w_mat, coupling_a=0.5)
+    fc_tgt = lyapunov_fc(A0 + Ac, 1e-4 * np.eye(2), obs_svar=0, n_nodes=2)
+    freqs_hz = np.array([2.0, 10.0, 20.0])
+    psd = analytical_psd(A0 + Ac, 1e-4 * np.eye(2), freqs_hz)
+    assert psd.shape == (3, 2) and np.all(np.isfinite(psd)) and np.all(psd >= 0)
+    assert np.allclose(LinearizedMoments.analytical_psd(A0 + Ac, 1e-4 * np.eye(2), freqs_hz), psd)
+    ws = warmstart_fc(
+        rww,
+        fc_tgt,
+        w_mat,
+        x0,
+        optimize_params=["w"],
+        maxiter=10,
+    )
+    assert "params" in ws and ws["params"].shape == (2, len(ws["param_vector"]))
+
+    # Backwards-compatible LinearizedMoments namespace still works identically.
+    xs_compat, ok_compat = LinearizedMoments.find_fixed_point(
+        rww, x0, weights=w_mat, coupling_a=0.5
+    )
+    assert ok_compat and np.allclose(xs_compat, xs)
+
+
+def test_stage1b_linearized_and_fit_regressions():
+    """Verify Stage 1B fixes across linearized analysis, ParamLayout, FitProblem, targets, and optimizers."""
+    from tvb.simulator import models as sim_models
+    from tvb.simulator.fit import Simplex, available_fit_params, pack_model_params
+    from tvb.simulator.mosaic.simulator import Simulator as MosaicSimulator
+
+    # 1. lyapunov_fc unstable A & non-positive obs_svar=1; scalar analytical_psd + unstable guard
+    with pytest.raises(ValueError, match="Hurwitz"):
+        lyapunov_fc(np.array([[0.1, 0.0], [0.0, -1.0]]), np.eye(2), n_nodes=2)
+    with pytest.raises(ValueError, match="Hurwitz"):
+        lyapunov_fc(np.array([[0.0, 0.0], [0.0, -1.0]]), np.eye(2), n_nodes=2)
+    A_dec = np.diag([-2.0, -2.0, -1.5, -1.5])
+    Q_part = np.diag([1e-3, 1e-3, 0.0, 0.0])
+    with pytest.raises(ValueError, match="non-positive"):
+        lyapunov_fc(A_dec, Q_part, obs_svar=1, n_nodes=2)
+    fc_s1 = lyapunov_fc(A_dec, np.eye(4) * 1e-3, obs_svar=1, n_nodes=2)
+    assert fc_s1.shape == (2, 2) and np.allclose(np.diag(fc_s1), 1.0)
+
+    psd_scalar = analytical_psd(np.diag([-2.0, -1.5]), 1e-3 * np.eye(2), 10.0)
+    assert psd_scalar.shape == (1, 2) and np.all(psd_scalar > 0.0)
+    with pytest.raises(ValueError, match="Hurwitz"):
+        analytical_psd(np.array([[0.2, 0.0], [0.0, -1.0]]), np.eye(2), [5.0])
+
+    # 2. warmstart_fc CSR weights, param_dict/param_names, eager validation, non-false success
+    rww = sim_models.ReducedWongWang(w=np.array([0.6]))
+    rww.configure()
+    w2 = np.array([[0.0, 0.25], [0.2, 0.0]], dtype=np.float64)
+    w2_csr = sp.csr_matrix(w2)
+    x0_rww = np.full((1, 2, 1), 0.1, dtype=np.float64)
+    xs_rww, ok_rww = find_fixed_point(rww, x0_rww, weights=w2_csr, coupling_a=0.4)
+    assert ok_rww
+    A0_rww, Ac_rww = network_jacobian(rww, xs_rww, w2_csr, coupling_a=0.4)
+    fc_rww = lyapunov_fc(A0_rww + Ac_rww, 1e-4 * np.eye(2), obs_svar=0, n_nodes=2)
+    ws_csr = warmstart_fc(
+        rww,
+        fc_rww,
+        w2_csr,
+        x_guess=x0_rww,
+        optimize_params=["w"],
+        maxiter=40,
+    )
+    assert "param_names" in ws_csr and "param_dict" in ws_csr
+    assert set(ws_csr["param_dict"].keys()) == set(ws_csr["param_names"])
+    assert ws_csr["success"] is True
+
+    with pytest.raises(ValueError, match="target_fc"):
+        warmstart_fc(rww, np.ones((1, 1)), np.ones((1, 1)), x_guess=np.zeros((1, 1, 1)))
+    with pytest.raises(ValueError, match="cvar_idx"):
+        warmstart_fc(rww, fc_rww, w2_csr, x_guess=x0_rww, cvar_idx=3)
+    with pytest.raises(ValueError, match="obs_svar"):
+        warmstart_fc(rww, fc_rww, w2_csr, x_guess=x0_rww, obs_svar=2)
+    with pytest.raises(ValueError, match="base_params"):
+        warmstart_fc(rww, fc_rww, w2_csr, base_params=np.zeros((2, 3)), x_guess=x0_rww)
+    with pytest.raises(ValueError, match="at least one parameter"):
+        warmstart_fc(rww, fc_rww, w2_csr, x_guess=x0_rww, fit_coupling_a=False)
+
+    sh_unst = sim_models.SupHopf(a=np.array([2.0]), omega=np.array([1.0]))
+    sh_unst.configure()
+    ws_fail = warmstart_fc(
+        sh_unst,
+        fc_rww,
+        w2_csr,
+        x_guess=np.zeros((2, 2, 1)),
+        optimize_params=["a"],
+        init_coupling_a=0.0,
+        fit_coupling_a=False,
+        maxiter=5,
+    )
+    assert ws_fail["success"] is False
+
+    # 3. Multi-cvar (SupHopf, WilsonCowan, JansenRit) and 3D mode-coupled (ReducedSetFitzHughNagumo)
+    sh = sim_models.SupHopf(a=np.array([-0.8]), omega=np.array([1.2]))
+    sh.configure()
+    xs_sh, ok_sh = find_fixed_point(sh, np.full((2, 2, 1), 0.3), weights=w2, coupling_a=0.5)
+    assert ok_sh and np.allclose(xs_sh, 0.0, atol=1e-7)
+    A0_sh, Ac_sh = network_jacobian(sh, xs_sh, w2_csr, coupling_a=0.5)
+    assert Ac_sh[0, 1] != 0.0 and Ac_sh[2, 3] != 0.0
+    # 2D params of shape (2, 2) on 2-node SupHopf (n_nodes == n_parm) must not be mistaken for weights
+    with pytest.raises(ValueError, match="weights"):
+        network_jacobian(sh, xs_sh, pack_model_params(sh, 2, dtype=np.float64))
+
+    wc = sim_models.WilsonCowan()
+    wc.configure()
+    xs_wc, ok_wc = find_fixed_point(wc, np.full((2, 2, 1), 0.1), weights=w2, coupling_a=0.2)
+    assert ok_wc
+    A0_wc, Ac_wc = network_jacobian(wc, xs_wc, w2_csr, coupling_a=0.2)
+    assert A0_wc.shape == (4, 4) and Ac_wc.shape == (4, 4)
+
+    jr = sim_models.JansenRit()
+    jr.configure()
+    xs_jr, ok_jr = find_fixed_point(jr, np.zeros((6, 2, 1)), weights=w2, coupling_a=0.1)
+    assert ok_jr
+    A0_jr, Ac_jr = network_jacobian(jr, xs_jr, w2_csr, coupling_a=0.1)
+    assert A0_jr.shape == (12, 12) and np.any(Ac_jr[:, 2:4] != 0.0)
+
+    rs = sim_models.ReducedSetFitzHughNagumo()
+    rs.configure()
+    xs_rs, ok_rs = find_fixed_point(rs, np.full((4, 2, 1), 0.05), weights=w2, coupling_a=0.2)
+    assert ok_rs
+    A0_rs, Ac_rs = network_jacobian(rs, xs_rs, w2_csr, coupling_a=0.2)
+    assert A0_rs.shape == (8, 8) and Ac_rs.shape == (8, 8)
+
+    # Eigenvalue near +damping (A = [[+1e-6]]) must not make solve singular
+    lin_d = sim_models.Linear(gamma=np.array([1e-6]))
+    lin_d.configure()
+    xs_lin, ok_lin = find_fixed_point(lin_d, np.array([[[0.5]]]), damping=1e-6)
+    assert ok_lin and np.allclose(xs_lin, 0.0, atol=1e-8)
+
+    # 4. float64 Model precision in model_jacobian & non-mutation of unconfigured Model
+    rww_lo = sim_models.ReducedWongWang(I_o=np.array([0.3]))
+    rww_lo.configure()
+    rww_hi = sim_models.ReducedWongWang(I_o=np.array([0.3 + 1e-12]))
+    rww_hi.configure()
+    j_lo = model_jacobian(rww_lo, np.array([[[0.1]]]))
+    j_hi = model_jacobian(rww_hi, np.array([[[0.1]]]))
+    np.testing.assert_allclose(
+        j_hi["dx"][0, 0, 0] - j_lo["dx"][0, 0, 0],
+        j_lo["J_p"][0, 0, 0, 7] * 1e-12,
+        rtol=1e-2,
+        atol=1e-16,
+    )
+    j_ov = model_jacobian(rww_lo, x0_rww, param_overrides={"I_o": np.array([0.25, 0.35])})
+    assert j_ov["dx"].shape == (1, 2, 1)
+    with pytest.raises(ValueError, match="param_overrides"):
+        model_jacobian(rww_lo, x0_rww, param_overrides={"I_o": np.array([0.1, 0.2, 0.3])})
+
+    ec3_raw = sim_models.EpileptorCodim3()
+    assert getattr(ec3_raw, "E0", None) is None
+    p_ec3_64 = pack_model_params(ec3_raw, 2, dtype=np.float64)
+    assert p_ec3_64.dtype == np.float64 and getattr(ec3_raw, "E0", None) is None
+    j_ec3 = model_jacobian(ec3_raw, np.zeros((3, 2, 1)))
+    assert "J_x" in j_ec3 and getattr(ec3_raw, "E0", None) is None
+
+    # 5. z_from_params aliases & clamp_bounds, partial "cv", priors/freeze aliases, optimizers z0={}, simulate per_node & monitors=
+    nets_pn = _build_rww_network(dt=0.5, n_nodes=2, I_o=0.30)
+    x0_pn = np.full((1, 2, 1), 0.2, dtype=np.float32)
+    y_pn = simulate(
+        nets_pn,
+        monitors=[monitors.Raw()],
+        n_steps=6,
+        initial_states=[x0_pn],
+        params={"model.I_o": np.array([0.25, 0.45])},
+        seeds=[3, 5],
+    )[0][1]
+    assert y_pn.shape == (6, 1, 2, 1)
+
+    prob_pn = FitProblem(
+        nets_pn,
+        targets=[TrajectoryTarget(y_pn)],
+        params=[FitParameter("ctx.I_o", per_node=True, bounds=(0.1, 0.6))],
+        priors=[GaussianPrior("model.I_o", mean=0.3, std=0.2)],
+        monitors=[monitors.Raw()],
+        n_steps=6,
+        initial_states=[x0_pn],
+    )
+    z_vec_al = prob_pn.z_from_params({"model.I_o": np.array([0.25, 0.45])})
+    assert np.allclose(prob_pn.params_dict(z_vec_al)["ctx.I_o"], [0.25, 0.45], atol=1e-6)
+    z_clamp = prob_pn.z_from_params({"model.I_o": np.array([-0.5, 2.0])}, clamp_bounds=True)
+    th_clamp = prob_pn.params_dict(z_clamp)["ctx.I_o"]
+    assert np.all((th_clamp > 0.1) & (th_clamp < 0.6))
+    with pytest.raises(ValueError, match="Empty array"):
+        prob_pn.z_from_params({"model.I_o": np.array([])})
+
+    prob_pn.freeze(["model.I_o"])
+    assert prob_pn.frozen_indices == [0, 1]
+    prob_pn.unfreeze(["ctx.I_o[0]"])
+    assert prob_pn.frozen_indices == [1]
+    prob_pn.unfreeze()
+
+    with pytest.raises(ValueError, match="not found"):
+        FitProblem(
+            nets_pn,
+            targets=[TrajectoryTarget(y_pn)],
+            params=[FitParameter("ctx.I_o")],
+            priors=[GaussianPrior("nonexistent.param")],
+            monitors=[monitors.Raw()],
+            n_steps=6,
+        )
+    with pytest.raises(ValueError, match="laplacian shape"):
+        FitProblem(
+            nets_pn,
+            targets=[TrajectoryTarget(y_pn)],
+            params=[FitParameter("ctx.I_o", per_node=True)],
+            priors=[GraphLaplacianPrior("ctx.I_o", laplacian=np.eye(5))],
+            monitors=[monitors.Raw()],
+            n_steps=6,
+        )
+    with pytest.raises(ValueError, match="K >= 2"):
+        Simplex().inverse(np.array([1.0]))
+
+    res_adam_dict = AdamWOptimizer(lr=0.05).run(prob_pn, z0={"model.I_o": np.array([0.22, 0.40])}, n_steps=2)
+    res_lbfgs_dict = ScipyOptimizer("L-BFGS-B", maxiter=2).run(prob_pn, z0={"model.I_o": np.array([0.22, 0.40])})
+    assert np.isfinite(res_adam_dict.loss) and np.isfinite(res_lbfgs_dict.loss)
+
+    # Partial "cv" update preserves explicit "<proj>.cv" slot, and <proj>.cv honors fp.initial for cv_min
+    a_net = Subnetwork(name="A", model=sim_models.Linear(gamma=np.array([-0.4])), scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2).configure()
+    b_net = Subnetwork(name="B", model=sim_models.Linear(gamma=np.array([-0.5])), scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2).configure()
+    c_net = Subnetwork(name="C", model=sim_models.Linear(gamma=np.array([-0.6])), scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2).configure()
+    p_ab = InterProjection(source=a_net, target=b_net, weights=sp.csr_matrix([[0.0, 0.3], [0.2, 0.0]]), lengths=sp.csr_matrix([[0.0, 1.5], [1.5, 0.0]]), cv=1.5, dt=0.5, cfun=mosaic_coupling.Linear(a=np.array([0.4])), source_cvar=np.r_[0], target_cvar=np.r_[0])
+    p_bc = InterProjection(source=b_net, target=c_net, weights=sp.csr_matrix([[0.0, 0.3], [0.2, 0.0]]), lengths=sp.csr_matrix([[0.0, 1.5], [1.5, 0.0]]), cv=2.0, dt=0.5, cfun=mosaic_coupling.Linear(a=np.array([0.6])), source_cvar=np.r_[0], target_cvar=np.r_[0])
+    net_2i = NetworkSet(subnets=[a_net, b_net, c_net], projections=[p_ab, p_bc]).configure()
+    with pytest.warns(UserWarning, match="precedence"):
+        prob_cv = FitProblem(
+            net_2i,
+            targets=[TrajectoryTarget(np.zeros((4, 1, 2, 1)))],
+            params=[
+                FitParameter("cv", bounds=(0.5, 5.0)),
+                FitParameter("A_to_B.cv", initial=0.04),
+            ],
+            subnet_monitors={"B": [monitors.Raw()]},
+            n_steps=4,
+        )
+    assert prob_cv.net_spec.projections[0].cv_min == pytest.approx(0.01)
+    z_cv_part = prob_cv.z_from_params({"cv": 3.0})
+    p_cv_part = prob_cv.params_dict(z_cv_part)
+    assert p_cv_part["cv"][0] == pytest.approx(3.0, abs=1e-6)
+    assert p_cv_part["A_to_B.cv"][0] == pytest.approx(0.04, abs=1e-6)
+
+    # simulate() on multi-subnet NetworkSet / MosaicSimulator with InterProjection (scalar + per-node dict params)
+    out_2i = simulate(
+        net_2i,
+        subnet_monitors={"B": [monitors.Raw()]},
+        n_steps=4,
+        params={"A.gamma": np.array([-0.3, -0.5]), "A_to_B.cv": 1.2},
+    )
+    assert len(out_2i) == 1 and out_2i[0][1].shape == (4, 1, 2, 1)
+    msim_2i = MosaicSimulator(
+        nets=net_2i,
+        monitors=[monitors.Raw()],
+        simulation_length=2.0,
+    ).configure()
+    out_msim_2i = simulate(msim_2i, params={"B.gamma": -0.7, "A_to_B.scale": 0.5})
+    assert len(out_msim_2i) == 1 and out_msim_2i[0][1].shape == (4, 1, 6, 1)
+
+    # Classic Simulator monitors= override in simulate() & available_fit_params() without mutating sim.monitors
+    conn_ov = connectivity.Connectivity(
+        weights=np.array([[0.0, 0.2], [0.2, 0.0]]),
+        tract_lengths=np.zeros((2, 2)),
+        region_labels=np.array(["a", "b"]),
+        centres=np.eye(2),
+        orientations=np.eye(2),
+        cortical=np.ones(2, dtype=bool),
+        speed=np.array([np.inf]),
+    )
+    conn_ov.configure()
+    orig_mon = monitors.Raw()
+    sim_ov = classic_sim.Simulator(
+        model=sim_models.Generic2dOscillator(),
+        connectivity=conn_ov,
+        coupling=sim_coupling.Linear(a=np.array([0.2])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=[orig_mon],
+        simulation_length=4.0,
+    ).configure()
+    outs_ov = simulate(sim_ov, monitors=[monitors.Bold(period=10.0)], n_steps=20)
+    assert len(outs_ov) == 1 and sim_ov.monitors == [orig_mon]
+    cat_ov = available_fit_params(sim_ov, monitors=[monitors.Bold(period=10.0)])
+    assert "mon.0.hrf" in cat_ov["monitor"] and sim_ov.monitors == [orig_mon]
+    with pytest.raises(ValueError, match="subnet_monitors"):
+        available_fit_params(sim_ov, subnet_monitors={"classic": [monitors.Raw()]})
+
+    # Integer freq_mask on "psd" & weights != mse error
+    sig = np.column_stack([np.sin(np.arange(32) * 0.4), np.cos(np.arange(32) * 0.4)])
+    ft_fft_idx = FeatureTarget(
+        "psd",
+        np.ones((3, 2)),
+        options={"dt": 1.0, "freq_mask": np.array([1, 2, 4])},
+    )
+    _, g_fft = ft_fft_idx.loss_and_cotangent(np.arange(32), sig, compute_grad=True)
+    fd_fft = _fd_grad_array(
+        lambda v: ft_fft_idx.loss_and_cotangent(np.arange(32), v, compute_grad=False)[0],
+        sig,
+        eps=1e-6,
+    )
+    np.testing.assert_allclose(g_fft, fd_fft, rtol=1e-4, atol=1e-5)
+    with pytest.raises(ValueError, match="mse"):
+        TrajectoryTarget(np.zeros((4, 1, 2, 1)), loss="l1", weights=np.ones((4, 1, 2, 1)))
+    with pytest.raises(ValueError, match="mse"):
+        FeatureTarget("mean", np.zeros(2), loss="l1", options={"weights": np.ones(2)})
+
+    # 6. make_eeg_monitor on mosaic.Simulator (cpp) + validation
+    gain_e = np.array([[0.8, -0.2], [0.1, 0.9]], dtype=np.float64)
+    eeg_cpp = make_eeg_monitor(gain_e, period=1.0)
+    assert eeg_cpp._gain_is_explicit is True and eeg_cpp._preserve_explicit_gain is True
+    np.testing.assert_allclose(np.linalg.norm(eeg_cpp.sensors.locations, axis=1), 85.0)
+    msim_cpp = MosaicSimulator(
+        nets=nets_pn, monitors=[eeg_cpp], simulation_length=4.0, backend="cpp"
+    ).configure()
+    out_cpp = msim_cpp.run(initial_conditions=[x0_pn])
+    assert len(out_cpp) == 1 and out_cpp[0][1].shape[2] == 2
+    with pytest.raises(ValueError, match="gain"):
+        make_eeg_monitor(np.ones(2))
+    with pytest.raises(ValueError, match="locations"):
+        make_eeg_monitor(gain_e, locations=np.zeros((3, 3)))
+    with pytest.raises(ValueError, match="labels"):
+        make_eeg_monitor(gain_e, labels=["E1"])
+
+
+def test_make_eeg_monitor_mosaic_python_and_subcortical_classic():
+    """Verify make_eeg_monitor on mosaic.Simulator(backend='python') and subcortical classic Simulator."""
+    from tvb.simulator import models as sim_models
+    from tvb.simulator.mosaic.simulator import Simulator as MosaicSimulator
+
+    gain_e = np.array([[0.8, -0.2], [0.1, 0.9]], dtype=np.float64)
+    nets_pn = _build_rww_network(dt=0.5, n_nodes=2, I_o=0.30)
+    x0_pn = np.full((1, 2, 1), 0.2, dtype=np.float32)
+
+    eeg_py = make_eeg_monitor(gain_e, period=1.0)
+    msim_py = MosaicSimulator(
+        nets=nets_pn, monitors=[eeg_py], simulation_length=4.0, backend="python"
+    ).configure()
+    out_py = msim_py.run(initial_conditions=[x0_pn])
+    assert len(out_py) == 1 and out_py[0][1].shape[2] == 2
+
+    conn_sub = connectivity.Connectivity(
+        weights=np.array([[0.0, 0.2], [0.2, 0.0]]),
+        tract_lengths=np.zeros((2, 2)),
+        region_labels=np.array(["a", "b"]),
+        centres=np.array([[0.0, 0.0, 50.0], [10.0, 0.0, 10.0]]),
+        orientations=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+        cortical=np.array([True, False]),
+        speed=np.array([np.inf]),
+    )
+    conn_sub.configure()
+    eeg_sub = make_eeg_monitor(gain_e, period=1.0)
+    sim_sub = classic_sim.Simulator(
+        model=sim_models.Generic2dOscillator(),
+        connectivity=conn_sub,
+        coupling=sim_coupling.Linear(a=np.array([0.2])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=[eeg_sub],
+        simulation_length=4.0,
+    ).configure()
+    np.testing.assert_allclose(eeg_sub.gain, gain_e)
+    out_sub = sim_sub.run()
+    assert len(out_sub) == 1 and out_sub[0][1].shape[2] == 2

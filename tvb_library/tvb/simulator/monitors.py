@@ -601,7 +601,8 @@ class Projection(Monitor):
 
         # Classic configuration can change the source axis and does not always
         # map file data. It is not an explicit assignment of local-region gain.
-        self._gain_is_explicit = False
+        if not getattr(self, "_preserve_explicit_gain", False):
+            self._gain_is_explicit = False
         super(Projection, self).config_for_sim(simulator)
         self._sim = simulator
         if hasattr(self, 'sensors'):
@@ -671,7 +672,7 @@ class Projection(Monitor):
             self._gain = gain
 
         # append analytic sub-cortical to lead field
-        if have_subcortical:
+        if have_subcortical and not getattr(self, "_preserve_explicit_gain", False):
             # need matrix of shape (proj.shape[0], len(sc_ind))
             src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
             sub_gain = self.analytic(*src)

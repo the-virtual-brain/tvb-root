@@ -6,7 +6,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import threading
-from typing import Any, Callable, Optional, Sequence, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -193,7 +193,7 @@ def _make_sim_host_callbacks(
 
 def make_jax_simulator(
     source: Any,
-    params: Sequence[FitParameter],
+    params: Optional[Sequence[FitParameter]] = None,
     *,
     monitors: Optional[Sequence[Any]] = None,
     subnet_monitors: Optional[Any] = None,
@@ -222,9 +222,48 @@ def make_jax_simulator(
     jax, jnp = _require_jax()
 
     if isinstance(source, FitProblem):
+        conflicts = []
+        if params is not None:
+            conflicts.append("params")
+        if monitors is not None:
+            conflicts.append("monitors")
+        if subnet_monitors is not None:
+            conflicts.append("subnet_monitors")
+        if priors:
+            conflicts.append("priors")
+        if simulation_length is not None:
+            conflicts.append("simulation_length")
+        if n_steps is not None:
+            conflicts.append("n_steps")
+        if burn_in != 0.0:
+            conflicts.append("burn_in")
+        if segment_length != 0:
+            conflicts.append("segment_length")
+        if max_checkpoints != 0:
+            conflicts.append("max_checkpoints")
+        if worker_scratch_budget_bytes != 256 * 1024 * 1024:
+            conflicts.append("worker_scratch_budget_bytes")
+        if initial_states is not None:
+            conflicts.append("initial_states")
+        if seed is not None:
+            conflicts.append("seed")
+        if seeds is not None:
+            conflicts.append("seeds")
+        if profile is not None:
+            conflicts.append("profile")
+        if rng_mode is not None:
+            conflicts.append("rng_mode")
+        if conflicts:
+            raise ValueError(
+                f"Unexpected conflicting FitProblem arguments {conflicts} when passing an existing FitProblem."
+            )
         prob = source
     else:
-        dummy = TrajectoryTarget(monitor_idx=monitor_idx, target_data=np.zeros((1, 1)))
+        if params is None:
+            raise ValueError(
+                "make_jax_simulator requires params=... when source is not a FitProblem"
+            )
+        dummy = TrajectoryTarget(monitor_idx=0, target_data=np.zeros((1, 1)))
         prob = FitProblem(
             source,
             targets=[dummy],
@@ -246,11 +285,20 @@ def make_jax_simulator(
             rng_mode=rng_mode,
         )
 
+    n_mons = len(prob.mon_specs)
+    eff_mon_idx = int(monitor_idx)
+    if eff_mon_idx < 0:
+        eff_mon_idx += n_mons
+    if eff_mon_idx < 0 or eff_mon_idx >= n_mons:
+        raise ValueError(
+            f"monitor_idx={monitor_idx} out of range for {n_mons} monitor(s)"
+        )
+
     z0 = prob.initial_z()
-    sample_out = np.asarray(prob.predict(z0)[monitor_idx][1], dtype=np.float32)
+    sample_out = np.asarray(prob.predict(z0)[eff_mon_idx][1], dtype=np.float32)
     out_shape = sample_out.shape
     _run_fwd_host, _run_bwd_host, _sim_batch_fwd_host, _sim_batch_bwd_host = (
-        _make_sim_host_callbacks(prob, monitor_idx, pool_memory_budget_bytes, out_shape)
+        _make_sim_host_callbacks(prob, eff_mon_idx, pool_memory_budget_bytes, out_shape)
     )
 
     @jax.custom_vjp
@@ -367,26 +415,73 @@ def make_jax_loss(fit_problem: Any, **fit_kwargs) -> Callable[[Any], Any]:
 
 
 def make_jax_model_dfun(
-    model_name: str,
+    model_name: Union[str, Any],
     *,
     derived: Optional[np.ndarray] = None,
     include_derived_jac: bool = True,
-    rs_nu: int = 1500,
-    rs_nv: int = 1500,
-    rs_corrected_d_p: bool = True,
+    rs_nu: Optional[int] = None,
+    rs_nv: Optional[int] = None,
+    rs_corrected_d_p: Optional[bool] = None,
 ) -> Callable[..., Any]:
     """Wrap C++ neural mass ``dfun(x, c, p[, lc])`` with ``@jax.custom_jvp`` supporting ``jvp``, ``grad``, ``vjp``, and ``vmap``."""
     jax, jnp = _require_jax()
-    info = _ir.find_model_by_name(model_name)
-    if info is None:
-        raise ValueError(f"Unknown C++ IR model {model_name!r}")
+    if isinstance(model_name, str):
+        eff_name = model_name
+        info = _ir.find_model_by_name(eff_name)
+        if info is None:
+            raise ValueError(f"Unknown C++ IR model {eff_name!r}")
+        eff_rs_nu = 1500 if rs_nu is None else int(rs_nu)
+        eff_rs_nv = 1500 if rs_nv is None else int(rs_nv)
+        eff_rs_corr = True if rs_corrected_d_p is None else bool(rs_corrected_d_p)
+    else:
+        from tvb.simulator.backend.cpp.ir_adapters import _lookup_model_info
+
+        info = _lookup_model_info(model_name, allow_custom=False)
+        eff_name = str(info.name)
+        eff_rs_nu = (
+            int(getattr(model_name, "nu", 1500)) if rs_nu is None else int(rs_nu)
+        )
+        eff_rs_nv = (
+            int(getattr(model_name, "nv", 1500)) if rs_nv is None else int(rs_nv)
+        )
+        eff_rs_corr = (
+            bool(getattr(model_name, "corrected_d_p", True))
+            if rs_corrected_d_p is None
+            else bool(rs_corrected_d_p)
+        )
 
     drv_const = (
         None
         if derived is None
         else np.ascontiguousarray(derived, dtype=np.float64)
     )
-    mode_coupled = bool(getattr(info, "mode_coupled", False))
+    mode_coupled = (
+        bool(getattr(info, "mode_coupled", False))
+        or int(getattr(info, "id", -1)) in (120, 121)
+        or eff_name in ("ReducedSetFitzHughNagumo", "ReducedSetHindmarshRose")
+    )
+
+    def _resolve_drv_arg(p_np, n_modes: int, np_dt):
+        if drv_const is not None:
+            return np.ascontiguousarray(drv_const, dtype=np_dt)
+        if eff_name in ("ReducedSetFitzHughNagumo", "ReducedSetHindmarshRose") and (
+            eff_rs_nu != 1500
+            or eff_rs_nv != 1500
+            or (eff_name == "ReducedSetHindmarshRose" and not eff_rs_corr)
+        ):
+            p_arr = np.asarray(p_np, dtype=np.float64)
+            p0 = p_arr if p_arr.ndim == 1 else p_arr[0]
+            drv_raw = _ir.recompute_reduced_set_derived(
+                eff_name,
+                np.ascontiguousarray(p0, dtype=np.float64),
+                n_modes=int(n_modes),
+                nu=eff_rs_nu,
+                nv=eff_rs_nv,
+                corrected_d_p=eff_rs_corr,
+                with_jac=False,
+            )
+            return np.ascontiguousarray(drv_raw, dtype=np_dt)
+        return None
 
     def _make_jac_host(with_lc: bool):
         def _jac_host(*arrays):
@@ -397,10 +492,10 @@ def make_jax_model_dfun(
                 lc_np = None
             dt_str = "float64" if np.asarray(x_np).dtype == np.float64 else "float32"
             np_dt = np.float64 if dt_str == "float64" else np.float32
-            drv_arg = None if drv_const is None else np.ascontiguousarray(drv_const, dtype=np_dt)
+            drv_arg = _resolve_drv_arg(p_np, int(x_np.shape[2]), np_dt)
             lc_arg = None if lc_np is None else np.ascontiguousarray(lc_np, dtype=np_dt)
             res = _ir.eval_model_jacobian(
-                model_name,
+                eff_name,
                 np.ascontiguousarray(x_np, dtype=np_dt),
                 np.ascontiguousarray(c_np, dtype=np_dt),
                 np.ascontiguousarray(p_np, dtype=np_dt),
@@ -409,9 +504,9 @@ def make_jax_model_dfun(
                 wrt="all",
                 dtype=dt_str,
                 include_derived_jac=bool(include_derived_jac),
-                rs_nu=int(rs_nu),
-                rs_nv=int(rs_nv),
-                rs_corrected_d_p=bool(rs_corrected_d_p),
+                rs_nu=eff_rs_nu,
+                rs_nv=eff_rs_nv,
+                rs_corrected_d_p=eff_rs_corr,
             )
             outs = (
                 np.ascontiguousarray(res["dx"], dtype=np_dt),
@@ -437,9 +532,9 @@ def make_jax_model_dfun(
     def _dfun_host_no_lc(x_np, c_np, p_np):
         dt_str = "float64" if np.asarray(x_np).dtype == np.float64 else "float32"
         np_dt = np.float64 if dt_str == "float64" else np.float32
-        drv_arg = None if drv_const is None else np.ascontiguousarray(drv_const, dtype=np_dt)
+        drv_arg = _resolve_drv_arg(p_np, int(x_np.shape[2]), np_dt)
         res = _ir.eval_model_jacobian(
-            model_name,
+            eff_name,
             np.ascontiguousarray(x_np, dtype=np_dt),
             np.ascontiguousarray(c_np, dtype=np_dt),
             np.ascontiguousarray(p_np, dtype=np_dt),
@@ -447,18 +542,18 @@ def make_jax_model_dfun(
             wrt="state",
             dtype=dt_str,
             include_derived_jac=bool(include_derived_jac),
-            rs_nu=int(rs_nu),
-            rs_nv=int(rs_nv),
-            rs_corrected_d_p=bool(rs_corrected_d_p),
+            rs_nu=eff_rs_nu,
+            rs_nv=eff_rs_nv,
+            rs_corrected_d_p=eff_rs_corr,
         )
         return np.ascontiguousarray(res["dx"], dtype=np_dt)
 
     def _dfun_host_with_lc(x_np, c_np, p_np, lc_np):
         dt_str = "float64" if np.asarray(x_np).dtype == np.float64 else "float32"
         np_dt = np.float64 if dt_str == "float64" else np.float32
-        drv_arg = None if drv_const is None else np.ascontiguousarray(drv_const, dtype=np_dt)
+        drv_arg = _resolve_drv_arg(p_np, int(x_np.shape[2]), np_dt)
         res = _ir.eval_model_jacobian(
-            model_name,
+            eff_name,
             np.ascontiguousarray(x_np, dtype=np_dt),
             np.ascontiguousarray(c_np, dtype=np.float64 if np_dt == np.float64 else np.float32),
             np.ascontiguousarray(p_np, dtype=np_dt),
@@ -467,9 +562,9 @@ def make_jax_model_dfun(
             wrt="state",
             dtype=dt_str,
             include_derived_jac=bool(include_derived_jac),
-            rs_nu=int(rs_nu),
-            rs_nv=int(rs_nv),
-            rs_corrected_d_p=bool(rs_corrected_d_p),
+            rs_nu=eff_rs_nu,
+            rs_nv=eff_rs_nv,
+            rs_corrected_d_p=eff_rs_corr,
         )
         return np.ascontiguousarray(res["dx"], dtype=np_dt)
 

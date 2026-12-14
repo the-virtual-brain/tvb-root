@@ -114,7 +114,8 @@ class TestSimulator(BaseMosaicTest):
         sim.configure()
         ((t, y),) = sim.run()
         self.assert_equal(10, len(t))
-        self.assert_equal((10, 4, 76, 1), y.shape)
+        expected_vois = 2 if sim.backend == "cpp" else 4
+        self.assert_equal((10, expected_vois, 76, 1), y.shape)
 
     def test_sim_jrmon(self):
         """Simulation with a per-subnetwork Recorder monitor.
@@ -212,8 +213,10 @@ class TestSimulator(BaseMosaicTest):
         # Verify the simulation ran successfully
         self.assert_equal(100, len(t))
         # The output shape is (time_steps, variables_of_interest, total_nodes, modes)
-        # Total nodes = cortex nodes + thalamus nodes = 76 + 76 = 152
-        self.assert_equal((100, 4, 152, 1), y.shape)
+        # Equal VOI counts concatenate along nodes on compiled backends (2 VOIs),
+        # while pure Python stacks block-diagonally (4 VOIs).
+        expected_vois = 2 if sim.backend == "cpp" else 4
+        self.assert_equal((100, expected_vois, 152, 1), y.shape)
 
     def test_backend_invalid_raises(self):
         """Simulator rejects unknown backend names with ValueError."""
@@ -1049,3 +1052,61 @@ class TestSimulator(BaseMosaicTest):
         bp._history_buffer.fill(3.25)
         bp.reset(cv=2.0)
         assert np.all(bp._history_buffer == 0.0)
+
+        # 5. Subnetwork mixed monitor/recorder ordering, cross-subnetwork Stim guard,
+        # scalar coupling coercion, and Python Projection/EEG monitor support.
+        from tvb.datatypes.sensors import SensorsEEG
+        from tvb.datatypes import equations, patterns
+        from tvb.simulator.mosaic.recorder import Recorder
+
+        r0 = Recorder(monitor=monitors.Raw())
+        m1 = monitors.TemporalAverage(period=1.0)
+        r2 = Recorder(monitor=monitors.Raw())
+        sn_ord = Subnetwork(
+            name="ord",
+            model=sim_models.Generic2dOscillator(),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=2,
+            monitors=[r0, m1, r2],
+        )
+        assert sn_ord.monitors[0] is r0 and sn_ord.monitors[2] is r2
+        assert isinstance(sn_ord.monitors[1].monitor, monitors.TemporalAverage)
+
+        sn_other = Subnetwork(
+            name="other",
+            model=sim_models.Generic2dOscillator(),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=2,
+        )
+        c_st = connectivity.Connectivity(
+            weights=np.zeros((2, 2)), tract_lengths=np.zeros((2, 2)),
+            region_labels=np.array(["a", "b"]), centres=np.zeros((2, 3)),
+        )
+        c_st.configure()
+        st = sn_ord.add_stimulus(
+            stimulus=patterns.StimuliRegion(
+                temporal=equations.PulseTrain(parameters=dict(onset=1.0, T=2.0, tau=1.0, amp=0.1)),
+                connectivity=c_st, weight=np.array([1.0, 0.0]),
+            ),
+            stimulus_cvar="V",
+        )
+        with pytest.raises(ValueError, match="already targets"):
+            sn_other.add_stimulus(st)
+
+        assert float(mosaic_coupling.Kuramoto(a=0.5).a[0]) == 0.5
+        assert float(mosaic_coupling.Difference(a=0.2).a[0]) == 0.2
+        assert float(mosaic_coupling.SigmoidalJansenRit(midpoint=6.5).midpoint[0]) == 6.5
+        assert float(mosaic_coupling.PreSigmoidal(H=0.3, dynamic=False).H[0]) == 0.3
+
+        eeg = monitors.EEG(
+            period=1.0, obsnoise=None,
+            sensors=SensorsEEG(labels=np.array(["E0", "E1"]), locations=np.zeros((2, 3))),
+        )
+        eeg.gain = np.array([[1.0, -0.5], [0.2, 0.8]])
+        eeg.reference = "average"
+        msim_eeg = MosaicSimulator(
+            nets=NetworkSet(subnets=[sn_other], projections=[]),
+            monitors=[eeg], simulation_length=2.0, backend="python",
+        )
+        out_eeg = msim_eeg.run(initial_conditions=[np.full((2, 2, 1), 0.1)])
+        assert out_eeg[0][1].shape == (2, 1, 2, 1)

@@ -127,6 +127,7 @@ def create_inter_projection(
     target_scales=None,
     mode_map=None,
     coupling=None,
+    cfun=None,
 ):
     """Factory function to create an InterProjection.
 
@@ -215,16 +216,21 @@ def create_inter_projection(
         dt = source_subnet.scheme.dt
 
     if cv is None:
-        cv = 3.0  # Default conduction velocity
+        if connectivity is not None and getattr(connectivity, "speed", None) is not None:
+            cv = float(np.asarray(connectivity.speed, dtype=float).ravel()[0])
+        else:
+            cv = 3.0  # Default conduction velocity
 
     # Extract weights/lengths from connectivity if needed
     if connectivity is not None:
-        # Determine source and target indices
-        # This assumes subnets are ordered and we need the mapping
-        # For now, raise error if not provided
+        if source_indices is None:
+            source_indices = getattr(source_subnet, "node_indices", None)
+        if target_indices is None:
+            target_indices = getattr(target_subnet, "node_indices", None)
         if source_indices is None or target_indices is None:
             raise ValueError(
-                "source_indices and target_indices must be provided when using connectivity"
+                "source_indices and target_indices must be provided (or set on "
+                "source/target subnetwork.node_indices) when using connectivity"
             )
 
         conn_subset = extract_connectivity_subset(
@@ -242,16 +248,16 @@ def create_inter_projection(
     elif weights is None:
         raise ValueError("Must provide either connectivity or explicit weights/lengths")
 
-    # Validate weights and lengths
-    if not isinstance(weights, sp.csr_matrix):
-        raise TypeError(f"Weights must be scipy.sparse.csr_matrix, got {type(weights)}")
-    if lengths is not None and not isinstance(lengths, sp.csr_matrix):
-        raise TypeError(f"Lengths must be scipy.sparse.csr_matrix, got {type(lengths)}")
+    from .base_projection import _coerce_csr_weights_and_lengths
+
+    weights, lengths = _coerce_csr_weights_and_lengths(weights, lengths)
 
     # If lengths not provided, create zero-lengths matrix (no delays)
     if lengths is None:
         r, c = weights.shape
         lengths = sp.csr_matrix((r, c), dtype=np.float64)
+
+    eff_coupling = cfun if coupling is None else coupling
 
     # Resolve cvar names to indices
     from .cvar_utils import resolve_source_cvar, resolve_target_cvar
@@ -272,7 +278,7 @@ def create_inter_projection(
         scale=scale,
         target_scales=target_scales,
         mode_map=mode_map,
-        cfun=coupling,
+        cfun=eff_coupling,
     )
 
     return proj
@@ -290,6 +296,7 @@ def create_intra_projection(
     scale=1.0,
     target_scales=None,
     coupling=None,
+    cfun=None,
 ):
     """Factory function to create an IntraProjection.
 
@@ -334,7 +341,10 @@ def create_intra_projection(
         dt = subnet.scheme.dt
 
     if cv is None:
-        cv = 3.0  # Default conduction velocity
+        if connectivity is not None and getattr(connectivity, "speed", None) is not None:
+            cv = float(np.asarray(connectivity.speed, dtype=float).ravel()[0])
+        else:
+            cv = 3.0  # Default conduction velocity
 
     # Validate inputs
     if weights is None and connectivity is None:
@@ -349,20 +359,30 @@ def create_intra_projection(
                 "subnet.node_indices must be set when using connectivity for "
                 "intra-projection extraction"
             )
-        subset = extract_connectivity_subset(connectivity, source_indices, target_indices)
-        weights = subset["weights"]
-        lengths = subset["lengths"]
+        subset = extract_connectivity_subset(
+            connectivity,
+            source_indices,
+            target_indices,
+            use_weights=(weights is None),
+            use_lengths=(lengths is None),
+        )
+        if weights is None:
+            weights = subset["weights"]
+        if lengths is None:
+            lengths = subset["lengths"]
 
-    # Validate sparse matrices if provided/extracted
-    if weights is not None and not isinstance(weights, sp.csr_matrix):
-        raise TypeError(f"Weights must be scipy.sparse.csr_matrix, got {type(weights)}")
-    if lengths is not None and not isinstance(lengths, sp.csr_matrix):
-        raise TypeError(f"Lengths must be scipy.sparse.csr_matrix, got {type(lengths)}")
+    # Coerce weights/lengths (supports dense arrays and scalar lengths)
+    from .base_projection import _coerce_csr_weights_and_lengths
+
+    if weights is not None:
+        weights, lengths = _coerce_csr_weights_and_lengths(weights, lengths)
 
     # If lengths not provided, create zero-lengths matrix (no delays)
     if lengths is None and weights is not None:
         r, c = weights.shape
         lengths = sp.csr_matrix((r, c), dtype=np.float64)
+
+    eff_coupling = cfun if coupling is None else coupling
 
     # Resolve cvar names to indices
     from .cvar_utils import resolve_source_cvar, resolve_target_cvar
@@ -380,10 +400,14 @@ def create_intra_projection(
         dt=dt,
         scale=scale,
         target_scales=target_scales,
-        cfun=coupling,
+        cfun=eff_coupling,
     )
 
     return proj
+
+
+inter = create_inter_projection
+intra = create_intra_projection
 
 
 def create_all_to_all_weights(n_nodes):

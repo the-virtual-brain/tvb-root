@@ -714,11 +714,6 @@ def _broadcast_nsig_array(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def pack_model_params(model, n_nodes: int = 1, model_info=None) -> np.ndarray:
-    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32."""
-    return _pack_model_params(model, int(n_nodes), model_info=model_info)
-
-
 def _lower_noise(
     noise,
     n_svar: int,
@@ -1021,8 +1016,8 @@ def _lookup_model_info(model, *, allow_custom: bool = False):
     )
 
 
-def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
-    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32.
+def _pack_model_params(model, n_nodes: int, model_info=None, dtype=np.float32) -> np.ndarray:
+    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)``.
 
     Supports ``'<attr>:<idx>'`` array-element expansion (Zerlaut ``P_e:k`` / ``P_i:k``,
     CerebellarMF ``P_grc:k`` / etc.), broadcasts scalar/length-1 attributes across
@@ -1035,7 +1030,9 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
     names = [str(p) for p in model_info.parm_names]
     n_nodes = int(n_nodes)
     n_parm = len(names)
-    out = np.empty((n_nodes, n_parm), dtype=np.float32)
+    out_dtype = np.dtype(dtype)
+    out = np.empty((n_nodes, n_parm), dtype=out_dtype)
+    model_work = model
     model_name = type(model).__name__
 
     # Track total coefficient counts for indexed polynomial tables (e.g. Zerlaut
@@ -1053,7 +1050,7 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
             base, idx_s = key.split(":", 1)
             idx = int(idx_s)
             n_coeff = indexed_counts.get(base, idx + 1)
-            raw = np.asarray(getattr(model, base), dtype=np.float32)
+            raw = np.asarray(getattr(model_work, base), dtype=out_dtype)
             is_zerlaut_poly = (
                 model_name in ("ZerlautAdaptationFirstOrder", "ZerlautAdaptationSecondOrder")
                 and base in ("P_e", "P_i")
@@ -1095,16 +1092,18 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
                     f"got shape {raw.shape}"
                 )
         else:
-            val = getattr(model, key, None)
-            if val is None and hasattr(model, "update_derived_parameters"):
-                model.update_derived_parameters()
-                val = getattr(model, key, None)
+            val = getattr(model_work, key, None)
+            if val is None and hasattr(model_work, "update_derived_parameters"):
+                if model_work is model:
+                    model_work = copy.copy(model)
+                model_work.update_derived_parameters()
+                val = getattr(model_work, key, None)
             if val is None:
                 raise ValueError(
                     f"{model_name}.{key}: parameter attribute is missing or None "
                     f"(did you call model.configure()?)"
                 )
-            raw = np.asarray(val, dtype=np.float32)
+            raw = np.asarray(val, dtype=out_dtype)
             flat = raw.ravel()
             if flat.size == 1:
                 out[:, col_i] = float(flat[0])
@@ -1118,12 +1117,12 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
                     f"(n_nodes), got shape {raw.shape} (size {flat.size})"
                 )
 
-    return np.ascontiguousarray(out, dtype=np.float32)
+    return np.ascontiguousarray(out, dtype=out_dtype)
 
 
-def pack_model_params(model, n_nodes: int = 1, model_info=None) -> np.ndarray:
-    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32."""
-    return _pack_model_params(model, int(n_nodes), model_info=model_info)
+def pack_model_params(model, n_nodes: int = 1, model_info=None, dtype=np.float32) -> np.ndarray:
+    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)``."""
+    return _pack_model_params(model, int(n_nodes), model_info=model_info, dtype=dtype)
 
 
 def _extract_voi_specs(model) -> List[ir.VoiTerm]:

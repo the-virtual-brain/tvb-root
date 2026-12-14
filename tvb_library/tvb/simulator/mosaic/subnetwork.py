@@ -139,6 +139,38 @@ class Subnetwork(t.HasTraits):
         ROIs padded with zero rows/columns in the local connectivity matrix.""",
     )
 
+    def __init__(self, **kwargs):
+        """Initialize a Subnetwork, wrapping any raw Monitor objects in Recorders."""
+        monitors_arg = kwargs.get("monitors")
+        raw_indices = []
+        pending_raw = []
+        if monitors_arg is not None:
+            kept_recorders = []
+            for idx, m in enumerate(monitors_arg):
+                if isinstance(m, Monitor):
+                    raw_indices.append(idx)
+                    pending_raw.append(m)
+                else:
+                    kept_recorders.append(m)
+            kwargs["monitors"] = kept_recorders
+        super().__init__(**kwargs)
+        if pending_raw:
+            kept_it = iter(list(self.monitors))
+            raw_it = iter(pending_raw)
+            total = len(pending_raw) + len(self.monitors)
+            raw_set = set(raw_indices)
+            self.monitors = []
+            for idx in range(total):
+                if idx in raw_set:
+                    self.add_monitor(next(raw_it))
+                else:
+                    self.monitors.append(next(kept_it))
+
+    @property
+    def recorded(self) -> list:
+        """Return list of ``(times, data)`` arrays recorded on this subnetwork."""
+        return [rec.to_arrays() for rec in self.monitors]
+
     def __deepcopy__(self, memodict=None):
         return _deepcopy_mosaic_hastraits(self, memodict)
 
@@ -560,8 +592,8 @@ class Subnetwork(t.HasTraits):
         return nx
 
 
-    def add_stimulus(self, stimulus, stimulus_cvar, **kwargs):
-        """Attach an external stimulus to this subnetwork.
+    def add_stimulus(self, stimulus, stimulus_cvar=None, **kwargs):
+        """Attach an external stimulus or pre-built :class:`Stim` to this subnetwork.
 
         Convenience method that creates a
         :class:`~tvb.simulator.mosaic.stimulus.Stim` via
@@ -605,7 +637,26 @@ class Subnetwork(t.HasTraits):
         ... )
         """
         # Import here to avoid circular dependency
+        from .stimulus import Stim
         from . import stimulus_utils
+
+        if isinstance(stimulus, Stim):
+            if stimulus.target is None:
+                stimulus.target = self
+            elif stimulus.target is not self:
+                raise ValueError(
+                    f"Stimulus already targets subnetwork {stimulus.target.name!r}, "
+                    f"cannot attach to {self.name!r}."
+                )
+            if isinstance(self.stimuli, tuple):
+                self.stimuli = []
+            self.stimuli.append(stimulus)
+            return stimulus
+
+        if stimulus_cvar is None:
+            raise TypeError(
+                "add_stimulus() missing required argument: 'stimulus_cvar'"
+            )
 
         stim = stimulus_utils.create_stimulus(
             target_subnet=self,

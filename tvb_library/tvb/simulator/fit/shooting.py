@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -17,6 +17,11 @@ from .result import FitEvalResult
 from .targets import TrajectoryTarget
 
 _ir = _cpp.ir
+
+if TYPE_CHECKING:
+    from tvb.simulator.backend.cpp._cpp.ir import AdjointConfig
+else:
+    AdjointConfig = Any
 
 if HAS_CPP:
     _HEMODYNAMIC_MONITOR_KINDS = frozenset({
@@ -342,7 +347,7 @@ class ShootingProblem:
         win_idx: int = -1,
         collect_outputs: bool = True,
         collect_final_states: bool = True,
-    ) -> _ir.AdjointConfig:
+    ) -> AdjointConfig:
         derived_spec = unpacked.get("derived_recompute", self.layout.derived_recompute)
         init_hists = self.base_problem._initial_histories if win_idx == 0 else []
         return _ir.AdjointConfig(

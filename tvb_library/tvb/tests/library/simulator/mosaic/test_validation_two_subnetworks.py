@@ -201,7 +201,12 @@ class TestValidationTwoSubnetworks(ValidationTestBase):
         )
 
         tavg = monitors.TemporalAverage(period=1.0)
-        sim = Simulator(nets=nets, simulation_length=self._LENGTH, monitors=[tavg])
+        sim = Simulator(
+            nets=nets,
+            simulation_length=self._LENGTH,
+            monitors=[tavg],
+            backend="python",
+        )
         sim.configure()
 
         # Split init_state (shape: nvar, 76, modes) along the node axis

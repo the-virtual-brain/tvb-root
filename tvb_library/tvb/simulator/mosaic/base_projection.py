@@ -75,6 +75,68 @@ from tvb.basic.neotraits.ex import TraitFinalAttributeError
 from .coupling import Coupling, from_classic_coupling
 
 
+def _coerce_csr_weights_and_lengths(weights, lengths=None):
+    """Coerce dense/sparse weight and length inputs into matching CSR matrices."""
+    if isinstance(weights, sp.csr_matrix):
+        w_csr = weights
+    elif sp.issparse(weights):
+        w_csr = weights.tocsr()
+    else:
+        if isinstance(weights, (str, bytes)):
+            raise TypeError(
+                f"Weights must be array-like or scipy.sparse matrix, got {type(weights)}"
+            )
+        w_arr = np.asarray(weights, dtype=np.float64)
+        if w_arr.ndim != 2:
+            raise ValueError(f"Weights must be 2D, got shape {w_arr.shape}")
+        w_csr = sp.csr_matrix(w_arr)
+
+    if lengths is None:
+        l_csr = None
+    elif isinstance(lengths, sp.csr_matrix):
+        l_csr = lengths
+    elif sp.issparse(lengths):
+        l_csr = lengths.tocsr()
+    elif np.isscalar(lengths) and not isinstance(lengths, (str, bytes, bool)):
+        val = float(lengths)
+        if val == 0.0:
+            l_csr = sp.csr_matrix(w_csr.shape, dtype=np.float64)
+        else:
+            l_csr = sp.csr_matrix(
+                (
+                    np.full(w_csr.nnz, val, dtype=np.float64),
+                    w_csr.indices.copy(),
+                    w_csr.indptr.copy(),
+                ),
+                shape=w_csr.shape,
+            )
+    else:
+        if isinstance(lengths, (str, bytes)):
+            raise TypeError(
+                f"Lengths must be array-like, scalar, or scipy.sparse matrix, got {type(lengths)}"
+            )
+        l_arr = np.asarray(lengths, dtype=np.float64)
+        if l_arr.shape != w_csr.shape:
+            raise ValueError(
+                f"Lengths shape {l_arr.shape} must match weights shape {w_csr.shape}"
+            )
+        if w_csr.nnz == 0:
+            l_csr = sp.csr_matrix(w_csr.shape, dtype=np.float64)
+        else:
+            rows = np.repeat(np.arange(w_csr.shape[0]), np.diff(w_csr.indptr))
+            sampled = l_arr[rows, w_csr.indices]
+            if np.any(sampled != 0.0):
+                l_csr = sp.csr_matrix(
+                    (sampled, w_csr.indices.copy(), w_csr.indptr.copy()),
+                    shape=w_csr.shape,
+                    dtype=np.float64,
+                )
+            else:
+                l_csr = sp.csr_matrix(w_csr.shape, dtype=np.float64)
+
+    return w_csr, l_csr
+
+
 def _deepcopy_mosaic_hastraits(obj, memodict=None):
     """Memoizing ``__deepcopy__`` for Mosaic ``HasTraits`` graphs with circular refs."""
     memo = {} if memodict is None else memodict
@@ -255,6 +317,23 @@ class BaseProjection(t.HasTraits):
             contains non-zero entries but ``cv`` or ``dt`` is not
             provided.
         """
+        if "coupling" in kwargs and "cfun" not in kwargs:
+            kwargs["cfun"] = kwargs.pop("coupling")
+        for key in ("source_cvar", "target_cvar"):
+            val = kwargs.get(key)
+            if isinstance(val, (int, np.integer)):
+                kwargs[key] = np.array([int(val)], dtype=np.int_)
+            elif isinstance(val, (list, tuple)) and val and all(
+                isinstance(x, (int, np.integer)) for x in val
+            ):
+                kwargs[key] = np.array(val, dtype=np.int_)
+        if "weights" in kwargs and kwargs["weights"] is not None:
+            w_csr, l_csr = _coerce_csr_weights_and_lengths(
+                kwargs["weights"], kwargs.get("lengths")
+            )
+            kwargs["weights"] = w_csr
+            if "lengths" in kwargs or l_csr is not None:
+                kwargs["lengths"] = l_csr
         if "cfun" in kwargs and kwargs["cfun"] is not None:
             kwargs["cfun"] = from_classic_coupling(kwargs["cfun"])
         super().__init__(**kwargs)
