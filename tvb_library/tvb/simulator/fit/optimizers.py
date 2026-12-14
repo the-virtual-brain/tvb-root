@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 from scipy import optimize as sp_optimize
@@ -14,6 +14,20 @@ from ._ext import _cpp
 from .result import FitResult
 
 _cpp_fit = _cpp.fit
+
+
+def _resolve_init_z(
+    problem: Any, z0: Optional[Union[np.ndarray, Mapping[str, Any]]]
+) -> np.ndarray:
+    if z0 is None:
+        return problem.initial_z()
+    if isinstance(z0, Mapping):
+        if not hasattr(problem, "z_from_params"):
+            raise TypeError(
+                f"{type(problem).__name__} does not support mapping z0 (missing z_from_params)"
+            )
+        return np.ascontiguousarray(problem.z_from_params(z0), dtype=np.float64).copy()
+    return np.ascontiguousarray(z0, dtype=np.float64).copy()
 
 
 class AdamWOptimizer:
@@ -53,17 +67,13 @@ class AdamWOptimizer:
     def run(
         self,
         problem: Any,
-        z0: Optional[np.ndarray] = None,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
         *,
         n_steps: int = 100,
         callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
     ) -> FitResult:
         t0 = time.perf_counter()
-        init_z = (
-            problem.initial_z()
-            if z0 is None
-            else np.ascontiguousarray(z0, dtype=np.float64).copy()
-        )
+        init_z = _resolve_init_z(problem, z0)
         total_sched = int(self.total_steps) if self.total_steps is not None else int(n_steps)
         use_groups = bool(self.lr_multipliers)
         if use_groups:
@@ -262,18 +272,14 @@ class ScipyOptimizer:
     def run(
         self,
         problem: Any,
-        z0: Optional[np.ndarray] = None,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
         *,
         residual_fn: Optional[Callable[[np.ndarray], Any]] = None,
         n_steps: Optional[int] = None,
         callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
     ) -> FitResult:
         t0 = time.perf_counter()
-        init_z = (
-            problem.initial_z()
-            if z0 is None
-            else np.ascontiguousarray(z0, dtype=np.float64).copy()
-        )
+        init_z = _resolve_init_z(problem, z0)
         maxit = int(n_steps) if n_steps is not None else self.maxiter
         history_loss: List[float] = []
         history_gnorm: List[float] = []

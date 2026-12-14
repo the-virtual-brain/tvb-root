@@ -158,12 +158,6 @@ Available coupling functions:
 - SigmoidalJansenRit: a * (2*e0) / (1 + exp(r*(v0-x))) (pre-summation, JansenRit-specific)
 - PreSigmoidal: H * (Q + tanh(G*(P*x-theta))) (pre-summation with dynamic threshold)
 """
-
-import warnings
-
-msg = "Mosaic simulation is experimental: please report bugs or suggestions."
-warnings.warn(msg)
-
 from .base_projection import BaseProjection
 from .intra_projection import IntraProjection
 from .inter_projection import InterProjection
@@ -179,7 +173,19 @@ from .simulator import Simulator, MosaicSimulator
 from .stimulus import Stim
 from . import cvar_utils
 from . import projection_utils
+from .projection_utils import (
+    create_inter_projection,
+    create_intra_projection,
+    inter,
+    intra,
+)
 from . import stimulus_utils
+from .stimulus_utils import (
+    constant_stim,
+    create_stimulus,
+    pulse_stim,
+    sinusoid_stim,
+)
 from . import coupling
 from .coupling import (
     Coupling,
@@ -209,7 +215,15 @@ __all__ = [
     "Stim",
     "cvar_utils",
     "projection_utils",
+    "create_inter_projection",
+    "create_intra_projection",
+    "inter",
+    "intra",
     "stimulus_utils",
+    "create_stimulus",
+    "constant_stim",
+    "pulse_stim",
+    "sinusoid_stim",
     "coupling",
     "Coupling",
     "Linear",

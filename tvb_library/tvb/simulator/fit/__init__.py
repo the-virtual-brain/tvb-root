@@ -4,7 +4,15 @@
 from __future__ import annotations
 
 from .inference_bridge import InferencePrior, coerce_fit_priors, fit_params_from_prior
-from .linearized import LinearizedMoments
+from .linearized import (
+    LinearizedMoments,
+    analytical_psd,
+    find_fixed_point,
+    lyapunov_fc,
+    model_jacobian,
+    network_jacobian,
+    warmstart_fc,
+)
 from .neural_ode import (
     estimate_time_derivatives,
     fine_tune_neural_ode_whole_brain,
@@ -35,7 +43,7 @@ from .priors import (
     LaplacePrior,
     RegularizedHorseshoePrior,
 )
-from .problem import FitProblem
+from .problem import FitProblem, make_eeg_monitor, simulate
 from .result import FitEvalResult, FitResult
 from .shooting import ShootingProblem
 from .targets import BaseTarget, CustomTarget, FeatureTarget, TrajectoryTarget
@@ -68,14 +76,22 @@ __all__ = [
     "Softplus",
     "SoftplusSigma",
     "TrajectoryTarget",
+    "analytical_psd",
     "available_fit_params",
     "coerce_fit_priors",
     "estimate_time_derivatives",
+    "find_fixed_point",
     "fine_tune_neural_ode_whole_brain",
     "fit_neural_ode_derivatives",
     "fit_neural_ode_trajectories",
     "fit_params_from_prior",
+    "lyapunov_fc",
+    "make_eeg_monitor",
     "make_horizon_curriculum",
+    "model_jacobian",
+    "network_jacobian",
     "pack_model_params",
+    "simulate",
     "simulate_neural_mass_batch",
+    "warmstart_fc",
 ]

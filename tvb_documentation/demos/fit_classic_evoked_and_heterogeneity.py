@@ -1,11 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -17,26 +18,26 @@
 #
 # Many existing TVB pipelines are already written around the classic monolithic
 # `tvb.simulator.simulator.Simulator` rather than Mosaic `NetworkSet`. Both
-# `tvb.simulator.fit.FitProblem` and the sweep function `run_ir_sweep`
+# `tvb.simulator.fit.FitProblem` and `tvb.simulator.backend.sweep`
 # accept configured classic `Simulator` objects **directly** (preserving
-# `ClassicCompat` / `OncePerStep` / NumPy-parity defaults).
+# exact numerical parity with classic TVB).
 #
 # In this notebook we construct an evoked-response connectome simulation using
 # `patterns.StimuliRegion` (`PulseTrain`) plus spatially heterogeneous regional
-# excitability `model.a[0..5]`, warm-start stimulus scaling via `run_ir_sweep`, and
+# excitability `model.a[0..5]`, warm-start stimulus scaling via `sweep`, and
 # jointly recover all `7` parameters (`stimulus.scale` + 6 regional `a[i]` values)
 # via exact reverse-mode adjoints.
 #
 # **What you'll learn**
 #
-# - Why delayed `run_ir_sweep(sim, ...)` requires constant configured
+# - Why delayed `sweep(sim, ...)` requires constant configured
 #   `initial_conditions` (or explicit `initial_states=[x0]`) instead of classic
 #   TVB's random default history buffer
 # - How to inspect valid classic parameter paths with `available_fit_params(sim)`
-#   (and why `nb.sweep(sim)` directs classic users to `run_ir_sweep`)
-# - How to sweep `"stimulus.scale"` via `run_ir_sweep` and warm-start `FitProblem`
+#   and `available_sweep_params(sim)`
+# - How to sweep `"stimulus.scale"` via `sweep(sim, ...)` and warm-start `FitProblem`
 # - How to fit per-region heterogeneous parameters (`per_node=True`) alongside
-#   scalar `"stimulus.scale"` (`StateDerivative` stimulus adjoint)
+#   scalar `"stimulus.scale"` (time-varying pulse stimulus sensitivity)
 #
 # **Setup**: 6-region `Generic2dOscillator` connectome (`DT = 0.5 ms`, `70` steps =
 # `35 ms`) with `StimuliRegion` pulsing regions `R0` and `R1` (`TRUE_STIM_SCALE = 1.65`)
@@ -45,17 +46,17 @@
 # %% [markdown]
 # ## 1. Imports, structural connectivity, and history buffer configuration
 #
-# Note we import `run_ir_sweep` directly from `ir_adapters` alongside standard
-# classic TVB datatypes (`connectivity`, `equations`, `patterns`) and `tvb.simulator.fit`.
+# Note we import `sweep` and `available_sweep_params` from `tvb.simulator.backend`
+# alongside standard classic TVB datatypes (`connectivity`, `equations`, `patterns`)
+# and `tvb.simulator.fit`.
 
 # %%
-import pathlib
 import numpy as np
 import matplotlib.pyplot as plt
 
 from tvb.datatypes import connectivity, equations, patterns
 from tvb.simulator import coupling, integrators, models, monitors, simulator
-from tvb.simulator.backend.cpp.ir_adapters import run_ir_sweep
+from tvb.simulator.backend import available_sweep_params, sweep
 from tvb.simulator.fit import (
     FitParameter,
     FitProblem,
@@ -69,14 +70,11 @@ from tvb.simulator.fit import (
 # Next we configure a small 6-region delayed `Connectivity` (`speed = 2.0 mm/ms`).
 # Note an important detail for classic delayed runs: calling `sim.configure()`
 # with `initial_conditions=None` fills `sim.history.buffer` with *random time-varying*
-# samples at negative lags, whereas `run_ir_sweep` broadcasts a single
-# constant pre-$t_0$ state across sweep members. Tiling `IC_CONST` explicitly across
-# `HORIZON = max(idelays) + 1` ensures exact parity between single-run simulation and parameter sweeps.
+# samples at negative lags, whereas `sweep` broadcasts a single
+# constant pre-$t_0$ state across lanes. Tiling `IC_CONST` explicitly across
+# `HORIZON = max(idelays) + 1` ensures exact parity between Python and compiled sweeps.
 
 # %%
-_FIG_DIR = (pathlib.Path(__file__).resolve().parent / "figures") if "__file__" in globals() else pathlib.Path("figures")
-_FIG_DIR.mkdir(parents=True, exist_ok=True)
-
 DT = 0.5
 N_NODES = 6
 N_STEPS = 70  # 35 ms evoked response
@@ -172,19 +170,21 @@ fig_ev.tight_layout()
 plt.show()
 
 # %% [markdown]
-# Calling `available_fit_params(sim_true)` works identically on classic `Simulator`
-# instances (returning single-subnet shorthands like `"model.<param>"` and
-# `"stimulus.scale"`, alongside `"classic.<param>"` and `"connectivity.<attr>"`).
+# Calling `available_fit_params(sim_true)` (or `available_sweep_params(sim_true)`)
+# works identically on classic `Simulator` instances, returning single-subnet
+# shorthands like `"model.<param>"` and `"stimulus.scale"`, alongside
+# `"classic.<param>"` and `"connectivity.<attr>"`.
 
 # %%
 avail = available_fit_params(sim_true)
+assert list(avail.keys()) == list(available_sweep_params(sim_true).keys())
 print(avail)
 
 # %% [markdown]
-# ## 4. Stage 1 — 1-D classic stimulus sweep via `run_ir_sweep`
+# ## 4. Stage 1 — 1-D classic stimulus sweep via `sweep`
 #
-# While `nb.sweep` intentionally targets Mosaic networks, **`run_ir_sweep`** executes
-# parameter sweeps directly on classic `Simulator` instances. We scan `5` values
+# `tvb.simulator.backend.sweep` executes compiled parameter sweeps directly
+# on classic `Simulator` instances as well as Mosaic networks. We scan `5` values
 # of `"stimulus.scale"` (`0.5` to `2.5`) while excitability starts uniform (`-0.25`)
 # and score them on `prob_stim_sw` to pick the best starting amplitude (`1.50`).
 
@@ -198,16 +198,15 @@ prob_stim_sw = FitProblem(
     params=[FitParameter("stimulus.scale", bounds=(0.1, 4.0))],
 )
 stim_grid = np.linspace(0.5, 2.5, 5, dtype=np.float32)
-sw_ir = run_ir_sweep(
+sw_cl = sweep(
     sim_fit,
-    {"stimulus.scale": stim_grid},
+    params={"stimulus.scale": stim_grid},
     n_steps=N_STEPS,
-    width=1,
 )
-stim_scores = prob_stim_sw.score_sweep(sw_ir, param_grid={"stimulus.scale": stim_grid})
+stim_scores = prob_stim_sw.score_sweep(sw_cl)
 init_stim_scale = float(stim_grid[stim_scores["best_index"]])
 print("Sweep losses across scale=", stim_grid, "->", np.round(stim_scores["losses"], 2))
-print(f"Coarse classic run_ir_sweep picked stimulus.scale={init_stim_scale:.2f} (true {TRUE_STIM_SCALE})")
+print(f"Coarse classic sweep picked stimulus.scale={init_stim_scale:.2f} (true {TRUE_STIM_SCALE})")
 
 # %% [markdown]
 # ## 5. Stage 2 — Joint recovery of regional `model.a` (`per_node=True`) and `stimulus.scale`
@@ -217,8 +216,8 @@ print(f"Coarse classic run_ir_sweep picked stimulus.scale={init_stim_scale:.2f} 
 # - Setting `per_node=True` on `FitParameter("model.a", ...)` expands scalar `a` into
 #   `6` independent regional parameters (`a[0..5]`), bounded by `(-1.2, 0.5)`.
 # - Pairing it with `GaussianPrior("model.a", ...)` adds mild regularization centered at
-#   `-0.25`. Meanwhile `"stimulus.scale"` differentiates through the `StimTarget.StateDerivative`
-#   branch inside C++ `AdjointRunner`.
+#   `-0.25`. Meanwhile `"stimulus.scale"` differentiates exact pulse-train stimulus
+#   sensitivities at every integration step.
 
 # %%
 prob_joint = FitProblem(
@@ -230,7 +229,7 @@ prob_joint = FitProblem(
     ],
     priors=[GaussianPrior("model.a", mean=-0.25, std=0.45, weight=1e-3)],
 )
-prob_init_pred = prob_joint.predict(prob_joint.initial_z())[0][1]
+prob_init_pred = prob_joint.predict()[0][1]
 
 res = ScipyOptimizer("L-BFGS-B", maxiter=80).run(prob_joint)
 a_fit = np.asarray(res.params["model.a"], dtype=np.float64).ravel()
@@ -251,8 +250,7 @@ assert corr_a > 0.98
 # Left: bar comparison of the uniform initial excitability (`-0.25`), true regional
 # gradient (`-0.60 .. +0.10`), and fitted regional values. Right: exact waveform
 # overlap in both directly stimulated region `R0` and downstream region `R3`
-# compared against the unguided initial prediction (`"Initial guess R0"`), saved to
-# `figures/fit_classic_evoked_and_heterogeneity.png`.
+# compared against the unguided initial prediction (`"Initial guess R0"`).
 
 # %%
 y_fit = res.outputs[0][1]
@@ -282,16 +280,16 @@ ax2.legend(fontsize=8)
 ax2.grid(alpha=0.3)
 
 fig.tight_layout()
-fig.savefig(_FIG_DIR / "fit_classic_evoked_and_heterogeneity.png", dpi=150)
 plt.show()
 
 # %% [markdown]
 # ## Summary & Practical Takeaways
 #
 # - **Zero rewrite needed**: Classic `tvb.simulator.Simulator` workflows can inspect
-#   parameters (`available_fit_params`), run parameter sweeps (`run_ir_sweep`), and run
-#   reverse-mode optimization (`FitProblem`) natively via `ClassicCompat` lowering.
-# - **Delayed history rule**: Remember that classic `run_ir_sweep` requires
+#   parameters (`available_fit_params` / `available_sweep_params`), run parameter sweeps
+#   (`sweep`), and run reverse-mode optimization (`FitProblem`) natively with
+#   exact classic TVB numerical parity.
+# - **Delayed history rule**: Remember that classic `sweep` requires
 #   constant pre-$t_0$ history or explicit `initial_states=[x0]`; `FitProblem` can
 #   also ingest full `sim.history.buffer` when `use_simulator_history=True`.
 # - **Smooth regional gradients**: On full connectomes, swap `GaussianPrior` for

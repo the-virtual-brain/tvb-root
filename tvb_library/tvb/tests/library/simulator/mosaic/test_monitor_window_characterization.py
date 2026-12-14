@@ -262,8 +262,12 @@ def test_public_raw_companion_and_trailing_step(route, kind, merged, monkeypatch
             _run(route, mons, 9, monkeypatch, merged=merged)
         return
     if route != "classic" and not merged:
-        with pytest.warns(UserWarning, match="do not have node_indices"):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             raw, (times, data) = _run(route, mons, 9, monkeypatch, merged=merged)
+        assert not [w for w in caught if "do not have node_indices" in str(w.message)]
     else:
         raw, (times, data) = _run(route, mons, 9, monkeypatch, merged=merged)
     np.testing.assert_array_equal(raw[0], np.arange(1, 10) * DT)

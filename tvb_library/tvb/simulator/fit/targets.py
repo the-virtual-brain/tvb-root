@@ -399,6 +399,10 @@ class TrajectoryTarget(BaseTarget):
         if not np.isfinite(float(self.weight)):
             raise ValueError(f"TrajectoryTarget.weight must be finite, got {self.weight!r}")
         _parse_loss_kind(self.loss)
+        if self.weights is not None and self.loss != "mse":
+            raise ValueError(
+                f"TrajectoryTarget.weights is only supported with loss='mse', got loss={self.loss!r}"
+            )
 
     def to_cpp_spec(self) -> Any:
         """Build a live C++ ``TrajectoryTargetSpec`` from current target attributes."""
@@ -414,6 +418,10 @@ class TrajectoryTarget(BaseTarget):
         w_arg = None
         w_shape = None
         if self.weights is not None:
+            if self.loss != "mse":
+                raise ValueError(
+                    f"TrajectoryTarget.weights is only supported with loss='mse', got loss={self.loss!r}"
+                )
             w_arr = np.ascontiguousarray(self.weights, dtype=np.float64)
             if w_arr.size == 0:
                 raise ValueError("TrajectoryTarget.weights must not be empty")
@@ -498,6 +506,13 @@ class FeatureTarget(BaseTarget):
         lk = _parse_loss_kind(self.loss)
         if lk == _cpp_fit.LossKind.EnvelopePhase:
             raise ValueError("Unsupported FeatureTarget loss 'envelope_phase'")
+        if (
+            self.options.get("weights", None) is not None
+            or self.options.get("loss_weights", None) is not None
+        ) and self.loss != "mse":
+            raise ValueError(
+                f"FeatureTarget options['weights'] is only supported with loss='mse', got loss={self.loss!r}"
+            )
 
     def to_cpp_spec(
         self, *, times: Optional[np.ndarray] = None, auto_fs: bool = True
@@ -518,6 +533,13 @@ class FeatureTarget(BaseTarget):
             raise ValueError("FeatureTarget.target_value contains non-finite values")
 
         opt = normalize_feature_options(self.options, feature=eff_feature)
+        if (
+            opt.get("weights", None) is not None
+            or opt.get("loss_weights", None) is not None
+        ) and self.loss != "mse":
+            raise ValueError(
+                f"FeatureTarget options['weights'] is only supported with loss='mse', got loss={self.loss!r}"
+            )
         cpp_opts = _build_feature_options(
             opt, feature=eff_feature, times=times, auto_fs=auto_fs
         )

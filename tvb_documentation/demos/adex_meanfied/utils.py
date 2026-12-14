@@ -40,7 +40,7 @@ class AlphaFunction(TemporalApplicableEquation):
     equation = Final(
         label="Alpha Function Equation",
         default="NumExpr doesn't support heaviside function",
-        doc=""":math:`amp * ( heaviside(t_0 - var ,0.5)*exp(-(var - t_0) ** 2 / (T_1 ** 2)) + heaviside(var - t_0, 0.5)*nexp(-(var - t_0) ** 2 / (T_2 ** 2))) + b` """)
+        doc=r""":math:`amp * ( heaviside(t_0 - var ,0.5)*exp(-(var - t_0) ** 2 / (T_1 ** 2)) + heaviside(var - t_0, 0.5)*\exp(-(var - t_0) ** 2 / (T_2 ** 2))) + b` """)
 
     parameters = Attr(
         field_type=dict,

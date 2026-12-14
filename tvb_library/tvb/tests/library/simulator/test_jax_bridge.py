@@ -151,9 +151,22 @@ def test_jax_custom_vjp_jvp_jit_and_vmap():
     loss_batch = jax.vmap(loss_fn)(jnp.stack([jnp.asarray(z0), jnp.asarray(z0 + 0.05)]))
     assert loss_batch.shape == (2,)
     prob.freeze(["ctx.I_o"])
-    sim_frz, _, _ = tvb_jax.make_jax_simulator(prob, params=[FitParameter("ctx.I_o")])
+    sim_frz, _, _ = tvb_jax.make_jax_simulator(prob)
     g_frz = jax.grad(lambda zv: jnp.sum(sim_frz(zv) ** 2))(jnp.asarray(z0))
     np.testing.assert_array_equal(np.asarray(g_frz), 0.0)
+    sim_neg, _, _ = tvb_jax.make_jax_simulator(prob, monitor_idx=-1)
+    np.testing.assert_allclose(np.asarray(sim_neg(jnp.asarray(z0))), y0, rtol=1e-5, atol=1e-6)
+    with pytest.raises(ValueError, match="conflicting"):
+        tvb_jax.make_jax_simulator(prob, params=[FitParameter("ctx.I_o")])
+    with pytest.raises(ValueError, match="out of range"):
+        tvb_jax.make_jax_simulator(prob, monitor_idx=5)
+    dfun_inst = tvb_jax.make_jax_model_dfun(m)
+    np.testing.assert_allclose(
+        np.asarray(dfun_inst(jnp.asarray(x0), c0, p0)),
+        np.asarray(prim),
+        rtol=1e-5,
+        atol=1e-6,
+    )
 
 
 def test_pyproject_excludes_internal_docs():
@@ -247,7 +260,9 @@ def test_jax_bridge_host_callbacks_multi_seed_and_dfun_flags():
 def test_pure_python_import_without_cpp_extension():
     """fit and jax packages must import cleanly without _cpp (e.g. Python < 3.12)."""
     code = """
+import inspect
 import sys
+import typing
 import numpy as np
 
 sys.modules["tvb.simulator.backend.cpp._cpp"] = None
@@ -255,7 +270,59 @@ sys.modules["tvb.simulator.backend.cpp._cpp"] = None
 import tvb.simulator.fit as tvb_fit
 import tvb.simulator.jax as tvb_jax
 
+# 1. typing.get_type_hints across fit.__all__ without _cpp
+for name in tvb_fit.__all__:
+    obj = getattr(tvb_fit, name)
+    if inspect.isfunction(obj):
+        typing.get_type_hints(obj)
+    elif inspect.isclass(obj):
+        for mname, member in inspect.getmembers(obj):
+            if mname.startswith("__") and mname != "__init__":
+                continue
+            if inspect.isfunction(member) or inspect.ismethod(member):
+                typing.get_type_hints(member)
+
+# 2. All Bijectors work in pure Python
+for bij, vals in [
+    (tvb_fit.Identity(), np.array([1.0, -2.0])),
+    (tvb_fit.Log(), np.array([0.5, 2.0])),
+    (tvb_fit.Softplus(lo=0.1), np.array([0.5, 2.0])),
+    (tvb_fit.SoftplusSigma(lo=0.1, scale=2.0), np.array([0.5, 2.0])),
+    (tvb_fit.SigmoidBox(0.0, 2.0), np.array([0.3, 1.7])),
+    (tvb_fit.Simplex(), np.array([0.2, 0.3, 0.5])),
+]:
+    z = bij.inverse(vals)
+    th, jac = bij.forward_and_jac(z)
+    np.testing.assert_allclose(th, vals, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(bij.forward_only(z), th, rtol=1e-12)
 assert float(tvb_fit.Log().forward_only(np.array([0.0]))[0]) == 1.0
+try:
+    tvb_fit.Simplex().inverse(np.array([1.0]))
+except ValueError:
+    pass
+else:
+    raise AssertionError("Expected ValueError for Simplex.inverse on length < 2")
+
+# 3. lyapunov_fc and analytical_psd work in pure Python
+A = np.array([[-2.0, 0.3], [0.2, -1.5]])
+Q = 1e-3 * np.eye(2)
+fc = tvb_fit.lyapunov_fc(A, Q, n_nodes=2)
+assert fc.shape == (2, 2)
+np.testing.assert_allclose(np.diag(fc), 1.0)
+psd_scalar = tvb_fit.analytical_psd(A, Q, 10.0)
+assert psd_scalar.shape == (1, 2) and np.all(psd_scalar > 0.0)
+try:
+    tvb_fit.lyapunov_fc(np.array([[0.1, 0.0], [0.0, -1.0]]), Q)
+except ValueError:
+    pass
+else:
+    raise AssertionError("Expected ValueError for unstable A in lyapunov_fc")
+
+# 4. make_eeg_monitor works in pure Python with Fibonacci 85 mm default locations
+eeg = tvb_fit.make_eeg_monitor(np.array([[0.8, -0.2], [0.1, 0.9]]))
+assert eeg._gain_is_explicit is True and eeg._preserve_explicit_gain is True
+np.testing.assert_allclose(np.linalg.norm(eeg.sensors.locations, axis=1), 85.0)
+
 assert isinstance(tvb_jax.is_jax_available(), bool)
 
 try:
