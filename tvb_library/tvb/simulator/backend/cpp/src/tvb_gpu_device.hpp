@@ -193,17 +193,28 @@ inline int select_best_simple_gpu_candidate(
 inline int select_best_auto_hw_candidate(
     const std::vector<SweepDeviceInfo> &devices, bool vk_ok, bool mtl_ok,
     bool wg_ok) {
+  // Prioritize the platform-native GPU backend first, then fall back to any
+  // other supported hardware GPU present in `devices`. In real runs
+  // `available_sweep_devices()` only enumerates backends supported on the
+  // current platform, while unit tests can exercise mock device lists
+  // uniformly across Linux, macOS, Windows, and Emscripten WASM32.
 #if defined(__EMSCRIPTEN__)
-  (void)vk_ok;
-  (void)mtl_ok;
   if (wg_ok) {
     const int wg = select_best_simple_gpu_candidate(
         devices, SweepDeviceKind::WebGPU, /*require_hardware=*/true);
     if (wg >= 0) return wg;
   }
+  if (vk_ok) {
+    const int vk = select_best_vk_candidate(devices, /*require_hardware=*/true);
+    if (vk >= 0) return vk;
+  }
+  if (mtl_ok) {
+    const int mtl = select_best_simple_gpu_candidate(
+        devices, SweepDeviceKind::Metal, /*require_hardware=*/true);
+    if (mtl >= 0) return mtl;
+  }
   return -1;
 #elif defined(__APPLE__)
-  (void)wg_ok;
   if (mtl_ok) {
     const int mtl = select_best_simple_gpu_candidate(
         devices, SweepDeviceKind::Metal, /*require_hardware=*/true);
@@ -213,13 +224,26 @@ inline int select_best_auto_hw_candidate(
     const int vk = select_best_vk_candidate(devices, /*require_hardware=*/true);
     if (vk >= 0) return vk;
   }
+  if (wg_ok) {
+    const int wg = select_best_simple_gpu_candidate(
+        devices, SweepDeviceKind::WebGPU, /*require_hardware=*/true);
+    if (wg >= 0) return wg;
+  }
   return -1;
 #else
-  (void)mtl_ok;
-  (void)wg_ok;
   if (vk_ok) {
     const int vk = select_best_vk_candidate(devices, /*require_hardware=*/true);
     if (vk >= 0) return vk;
+  }
+  if (mtl_ok) {
+    const int mtl = select_best_simple_gpu_candidate(
+        devices, SweepDeviceKind::Metal, /*require_hardware=*/true);
+    if (mtl >= 0) return mtl;
+  }
+  if (wg_ok) {
+    const int wg = select_best_simple_gpu_candidate(
+        devices, SweepDeviceKind::WebGPU, /*require_hardware=*/true);
+    if (wg >= 0) return wg;
   }
   return -1;
 #endif

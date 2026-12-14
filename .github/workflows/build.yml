@@ -104,6 +104,7 @@ jobs:
           echo "PATH=$PATH:/opt/sonar-scanner/bin:/opt/nodejs/bin" >> $GITHUB_ENV
 
       - name: SonarCloud Scan
+        if: ${{ github.repository == 'the-virtual-brain/tvb-root' }}
         uses: SonarSource/sonarcloud-github-action@master
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
