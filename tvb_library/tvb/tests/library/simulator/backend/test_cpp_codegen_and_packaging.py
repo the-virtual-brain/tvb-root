@@ -2678,11 +2678,41 @@ def test_wgsl_model_codegen_determinism_and_manifest(tmp_path):
         if checked_in_dir.is_dir():
             checked_files = sorted(checked_in_dir.glob("model_*.wgsl"))
             assert len(checked_files) == 27
+            lit_re = re.compile(
+                r"^(var<private>\s+[A-Za-z0-9_]+_lit:\s+array<f32,\s*\d+>\s*=\s*array<f32,\s*\d+>\()([^)]*)(\);)$"
+            )
             for ref_p in checked_files:
                 assert ref_p.name in by_name, f"Missing {ref_p.name} from dfungen.emit_wgsl_shaders"
-                assert by_name[ref_p.name] == ref_p.read_text(encoding="utf-8"), (
-                    f"Checked-in {ref_p.name} drifted from dfungen.emit_wgsl_shaders"
+                gen_txt = by_name[ref_p.name]
+                ref_txt = ref_p.read_text(encoding="utf-8")
+                if gen_txt == ref_txt:
+                    continue
+                # Derived quadrature literals (e.g. ReducedSetFitzHughNagumo IE_i/II_i)
+                # can differ at ~1e-17 (float64 cancellation noise) across libm/SIMD
+                # implementations under --hermetic; all non-literal lines must match exactly.
+                gen_lines = gen_txt.splitlines()
+                ref_lines = ref_txt.splitlines()
+                assert len(gen_lines) == len(ref_lines), (
+                    f"Checked-in {ref_p.name} line count drifted from dfungen.emit_wgsl_shaders"
                 )
+                for lno, (gl, rl) in enumerate(zip(gen_lines, ref_lines), start=1):
+                    if gl == rl:
+                        continue
+                    gm = lit_re.match(gl)
+                    rm = lit_re.match(rl)
+                    assert gm and rm and gm.group(1) == rm.group(1) and gm.group(3) == rm.group(3), (
+                        f"Checked-in {ref_p.name}:{lno} drifted from dfungen.emit_wgsl_shaders:\n"
+                        f"  gen: {gl}\n  ref: {rl}"
+                    )
+                    gvals = np.array([float(x.strip()) for x in gm.group(2).split(",")], dtype=np.float64)
+                    rvals = np.array([float(x.strip()) for x in rm.group(2).split(",")], dtype=np.float64)
+                    np.testing.assert_allclose(
+                        gvals,
+                        rvals,
+                        rtol=1e-6,
+                        atol=1e-12,
+                        err_msg=f"Checked-in {ref_p.name}:{lno} literal array drifted",
+                    )
         bundle_dir = tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp" / "shaders_wgsl"
         if bundle_dir.is_dir():
             manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))

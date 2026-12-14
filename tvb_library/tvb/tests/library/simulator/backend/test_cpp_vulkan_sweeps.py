@@ -1437,7 +1437,7 @@ def test_vulkan_multidt_banded_welch_rerun_preserves_ds64(gpu_dev, monkeypatch):
         device="cpu",
     )
     seen_devices.clear()
-    target_dev = "vulkan:0:ds64" if gpu_dev == "vulkan:0" else gpu_dev
+    target_dev = f"{gpu_dev}:ds64"
     res_vk = run_ir_sweep_result(
         ns,
         nstep=64,
@@ -1452,10 +1452,7 @@ def test_vulkan_multidt_banded_welch_rerun_preserves_ds64(gpu_dev, monkeypatch):
     )
     assert res_vk.backend.startswith(_gpu_backend_label_prefix(gpu_dev))
     assert len(seen_devices) >= 2
-    if gpu_dev == "vulkan:0":
-        assert all(d is not None and d.endswith(":ds64") for d in seen_devices), seen_devices
-    else:
-        assert all(d == gpu_dev for d in seen_devices), seen_devices
+    assert all(d is not None and d.endswith(":ds64") for d in seen_devices), seen_devices
     for sname in ("fast", "slow"):
         for fk in ("spectrum_stats", "spectrum_auc"):
             _assert_close(

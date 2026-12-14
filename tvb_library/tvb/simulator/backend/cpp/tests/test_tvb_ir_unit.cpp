@@ -7857,7 +7857,16 @@ TEST(vulkan_device_discovery_and_resolution) {
   CHECK(devs[0].id == "cpu-openmp");
   CHECK(devs[0].kind == SweepDeviceKind::CpuOpenMP);
   CHECK(!devs[0].is_hardware_gpu);
+#if !defined(__APPLE__) || defined(__EMSCRIPTEN__)
   CHECK(!has_metal_device());
+#else
+  {
+    const bool has_mtl_in_devs = std::any_of(
+        devs.begin(), devs.end(),
+        [](const SweepDeviceInfo &d) { return d.kind == SweepDeviceKind::Metal; });
+    CHECK(has_metal_device() == has_mtl_in_devs);
+  }
+#endif
 
   SweepDeviceInfo cpu_d;
   cpu_d.id = "cpu-openmp";
@@ -7932,11 +7941,33 @@ TEST(vulkan_device_discovery_and_resolution) {
     CHECK(r.device.device_index == 0);
     CHECK(r.force_ds64);
   }
-  // Metal stub throws clearly
+  // Missing Metal device throws clearly when only Vulkan is present
   CHECK_THROWS(resolve_sweep_device_from_list(mock_hw, "metal", true, true),
                std::runtime_error);
   CHECK_THROWS(resolve_sweep_device_from_list(mock_hw, "metal:0", true, true),
                std::runtime_error);
+
+  // Mock Metal device resolution (bare, indexed, :ds64)
+  {
+    SweepDeviceInfo mtl_d;
+    mtl_d.id = "metal:0";
+    mtl_d.kind = SweepDeviceKind::Metal;
+    mtl_d.device_index = 0;
+    mtl_d.name = "Apple GPU";
+    mtl_d.is_hardware_gpu = true;
+    mtl_d.is_software_rasterizer = false;
+    mtl_d.supports_fp64 = false;
+    const std::vector<SweepDeviceInfo> mock_mtl = {cpu_d, mtl_d};
+    const auto r_bare = resolve_sweep_device_from_list(mock_mtl, "metal", true, true);
+    CHECK(r_bare.device.kind == SweepDeviceKind::Metal);
+    CHECK(r_bare.device.device_index == 0);
+    CHECK(r_bare.use_ds64);
+    const auto r_ds = resolve_sweep_device_from_list(mock_mtl, "metal:0:ds64", true, true);
+    CHECK(r_ds.device.kind == SweepDeviceKind::Metal);
+    CHECK(r_ds.device.device_index == 0);
+    CHECK(r_ds.force_ds64);
+    CHECK(r_ds.use_ds64);
+  }
 }
 
 TEST(vulkan_sweep_lavapipe_parity) {
@@ -9585,6 +9616,97 @@ TEST(vulkan_multisubbatch_tail_and_burnin_fc_fcd_parity) {
   // Tail rows (10, 11) must reflect their distinct overrides, not sub-batch 0 (rows 0, 1).
   CHECK(std::abs(gpu_res.features[0].data[10u * 4u] - gpu_res.features[0].data[0u]) > 1e-3);
   CHECK(std::abs(gpu_res.features[0].data[11u * 4u] - gpu_res.features[0].data[1u * 4u]) > 1e-3);
+}
+
+TEST(metal_sweep_parity_and_fc_fcd) {
+  if (!has_metal_device()) {
+    std::cout << "  [SKIP] No Apple Metal compute device in environment\n";
+    return;
+  }
+
+  NetworkSpec ns = make_linear_spec(4, 0.05, -0.05f, IntegratorKind::HeunStochastic);
+  ns.coupling_schedule = CouplingStageMode::OncePerStep;
+  ns.subnets[0].noise.kind = NoiseKind::Additive;
+  ns.subnets[0].noise.rng_kind = RngKind::Philox4x32;
+  ns.subnets[0].noise.nsig = {0.02f};
+  ns.subnets[0].noise.seed = 42u;
+  ProjectionSpec p;
+  p.name = "intra";
+  p.src_subnet = 0;
+  p.tgt_subnet = 0;
+  p.indptr = {0, 2, 4, 6, 8};
+  p.indices = {0, 1, 1, 2, 2, 3, 3, 0};
+  p.weights = {0.2f, 0.3f, 0.25f, 0.35f, 0.15f, 0.4f, 0.3f, 0.2f};
+  p.idelays = {0, 1, 0, 1, 0, 1, 0, 1};
+  p.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+  p.coupling_kind = CouplingKind::Linear;
+  p.coupling_params = {0.2f, 0.0f};
+  ns.projections = {p};
+  auto net = compile_network(ns);
+  CHECK(tvb::ir::metal::metal_supports_network(*net));
+
+  MonitorSpec ms;
+  ms.kind = MonitorKind::Raw;
+  ms.scope = MonitorScope::Global;
+  ms.period = 0.05;
+  auto plan = plan_monitors(net, {ms});
+
+  auto make_cfg = [&](const std::string &dev, bool retain) {
+    SweepConfig cfg;
+    cfg.n_sweep = 6;
+    cfg.width = 4;
+    cfg.n_steps = 48;
+    cfg.retain_traces = retain;
+    cfg.seed = 314u;
+    cfg.initial_states = {{0.5f, -0.3f, 0.8f, 0.1f}};
+    cfg.feature_names = {
+        "mean", "std", "median", "psd_raw", "spectrum_stats",
+        "spectrum_auc", "fc_tril", "fc_summary", "fcd_summary"};
+    cfg.feature_params.fs = 20000.0;
+    cfg.feature_params.bins = 8;
+    cfg.feature_params.order = 3;
+    cfg.feature_params.has_band = true;
+    cfg.feature_params.lo = 0.0;
+    cfg.feature_params.hi = 5000.0;
+    cfg.feature_params.burn_in_ms = 0.25;
+    cfg.feature_params.fcd_win_samples = 12;
+    cfg.feature_params.fcd_step_samples = 4;
+    SweepOverrideSpec ov;
+    ov.target = OverrideTarget::SubnetParam;
+    ov.index = 0;
+    ov.param_idx = 0;
+    ov.values = {-0.02f, -0.04f, -0.06f, -0.08f, -0.10f, -0.12f};
+    cfg.overrides = {ov};
+    cfg.device = dev;
+    cfg.device_explicit = true;
+    return cfg;
+  };
+
+  const SweepResult res_cpu = SweepRunner(net, plan, make_cfg("cpu", true)).run();
+  for (const std::string &dev : {"metal:0", "metal:0:ds64"}) {
+    const SweepResult res_mtl = SweepRunner(net, plan, make_cfg(dev, true)).run();
+    CHECK(res_mtl.n_completed == res_cpu.n_completed);
+    CHECK(res_mtl.gpu_batch_size > 0);
+    CHECK(res_mtl.had_non_finite == res_cpu.had_non_finite);
+    CHECK(res_mtl.monitor_outputs[0].data.size() == res_cpu.monitor_outputs[0].data.size());
+    for (size_t k = 0; k < res_cpu.monitor_outputs[0].data.size(); ++k) {
+      CHECK_NEAR(res_mtl.monitor_outputs[0].data[k], res_cpu.monitor_outputs[0].data[k], 1e-4);
+    }
+    CHECK(res_mtl.features.size() == res_cpu.features.size());
+    for (size_t fi = 0; fi < res_cpu.features.size(); ++fi) {
+      const auto &cf = res_cpu.features[fi].data;
+      const auto &mf = res_mtl.features[fi].data;
+      CHECK(cf.size() == mf.size());
+      for (size_t k = 0; k < cf.size(); ++k) {
+        if (std::isnan(cf[k])) {
+          CHECK(std::isnan(mf[k]));
+        } else {
+          CHECK(std::isfinite(mf[k]));
+          CHECK_NEAR(mf[k], cf[k], 1e-3 * std::max(1.0, std::fabs(cf[k])));
+        }
+      }
+    }
+  }
 }
 #endif
 

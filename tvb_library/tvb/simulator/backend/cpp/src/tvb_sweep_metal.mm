@@ -164,11 +164,21 @@ inline MTLCompileOptions *new_strict_compile_options() {
   return opts;
 }
 
+struct CompiledMetalPipeline {
+  id<MTLComputePipelineState> pso = nil;
+  // (threadgroup argument index, 16-byte-aligned byte length) from reflection.
+  // Naga's MSL backend emits WGSL var<workgroup> globals as kernel parameters
+  // `threadgroup T&`, which Metal treats as dynamic threadgroup memory bindings.
+  std::vector<std::pair<uint32_t, NSUInteger>> threadgroup_mem;
+  uint32_t threadgroup_mask = 0u;
+};
+
 struct MetalDeviceContext {
   int ordinal = 0;
   std::string device_name;
   uint64_t max_buffer_length = 0u;
   uint64_t recommended_max_working_set_size = 0u;
+  uint32_t max_threadgroup_memory_length = 32768u;
   bool has_unified_memory = false;
   bool is_software_rasterizer = false;
 
@@ -177,9 +187,8 @@ struct MetalDeviceContext {
 
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
-  std::array<id<MTLComputePipelineState>, gpu_sweep::kNumSweepPipelines>
-      pipelines{};
-  std::array<id<MTLComputePipelineState>, tvb::dl_metal::kNumDlPipelines>
+  std::array<CompiledMetalPipeline, gpu_sweep::kNumSweepPipelines> pipelines{};
+  std::array<CompiledMetalPipeline, tvb::dl_metal::kNumDlPipelines>
       dl_pipelines{};
 
   // Persistent reusable unified/shared buffers.
@@ -205,10 +214,14 @@ struct MetalDeviceContext {
 
   ~MetalDeviceContext() {
     for (auto &p : pipelines) {
-      objc_release_if_mrc(p);
+      objc_release_if_mrc(p.pso);
+      p.threadgroup_mem.clear();
+      p.threadgroup_mask = 0u;
     }
     for (auto &p : dl_pipelines) {
-      objc_release_if_mrc(p);
+      objc_release_if_mrc(p.pso);
+      p.threadgroup_mem.clear();
+      p.threadgroup_mask = 0u;
     }
     for (auto &pc : pc_bufs) {
       objc_release_if_mrc(pc);
@@ -236,6 +249,7 @@ struct MetalDeviceContext {
       device_name = info.name;
       max_buffer_length = info.max_buffer_length;
       recommended_max_working_set_size = info.recommended_max_working_set_size;
+      max_threadgroup_memory_length = info.max_threadgroup_memory_length;
       has_unified_memory = info.has_unified_memory;
       is_software_rasterizer = info.is_software_rasterizer;
       queue = [device newCommandQueue];
@@ -246,11 +260,10 @@ struct MetalDeviceContext {
     }
   }
 
-  id<MTLComputePipelineState> compile_pipeline_span(const char *src_cstr,
-                                                    const char *entry_cstr,
-                                                    const char *kind,
-                                                    uint32_t pid,
-                                                    MTLCompileOptions *opts) {
+  CompiledMetalPipeline compile_pipeline_span(const char *src_cstr,
+                                              const char *entry_cstr,
+                                              const char *kind, uint32_t pid,
+                                              MTLCompileOptions *opts) {
     if (src_cstr == nullptr || entry_cstr == nullptr || src_cstr[0] == '\0' ||
         entry_cstr[0] == '\0') {
       throw std::runtime_error(std::string("missing Metal MSL source for ") +
@@ -282,9 +295,36 @@ struct MetalDeviceContext {
                                kind + " pipeline pid " + std::to_string(pid));
     }
 
+    MTLComputePipelineDescriptor *desc =
+        [[MTLComputePipelineDescriptor alloc] init];
+    if (desc == nil) {
+      objc_release_if_mrc(fn);
+      objc_release_if_mrc(lib);
+      throw std::runtime_error(
+          "Metal MTLComputePipelineDescriptor allocation failed");
+    }
+    desc.computeFunction = fn;
+
     ns_err = nil;
+    MTLComputePipelineReflection *refl = nil;
+    MTLPipelineOption refl_opt = MTLPipelineOptionNone;
+#if defined(__MAC_13_0)
+    if (@available(macOS 13.0, *)) {
+      refl_opt = MTLPipelineOptionBindingInfo;
+    } else
+#endif
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      refl_opt = MTLPipelineOptionArgumentInfo;
+#pragma clang diagnostic pop
+    }
     id<MTLComputePipelineState> pso =
-        [device newComputePipelineStateWithFunction:fn error:&ns_err];
+        [device newComputePipelineStateWithDescriptor:desc
+                                              options:refl_opt
+                                           reflection:&refl
+                                                error:&ns_err];
+    objc_release_if_mrc(desc);
     objc_release_if_mrc(fn);
     objc_release_if_mrc(lib);
     if (pso == nil) {
@@ -300,7 +340,53 @@ struct MetalDeviceContext {
           std::to_string(pid) + " maxTotalThreadsPerThreadgroup (" +
           std::to_string(static_cast<unsigned long>(max_t)) + ") < 64");
     }
-    return pso;
+
+    CompiledMetalPipeline compiled;
+    compiled.pso = pso;
+    NSUInteger total_tg_bytes = [pso staticThreadgroupMemoryLength];
+    auto record_tg_binding = [&](NSUInteger idx, NSUInteger data_size) {
+      const NSUInteger aligned =
+          std::max<NSUInteger>(16u, (data_size + 15u) & ~NSUInteger(15u));
+      compiled.threadgroup_mem.emplace_back(static_cast<uint32_t>(idx),
+                                            aligned);
+      if (idx < 32u) {
+        compiled.threadgroup_mask |= (1u << static_cast<uint32_t>(idx));
+      }
+      total_tg_bytes += aligned;
+    };
+    if (refl != nil) {
+#if defined(__MAC_13_0)
+      if (@available(macOS 13.0, *)) {
+        for (id<MTLBinding> b in refl.bindings) {
+          if (b.type == MTLBindingTypeThreadgroupMemory && b.used) {
+            id<MTLThreadgroupBinding> tb = (id<MTLThreadgroupBinding>)b;
+            record_tg_binding(b.index, tb.threadgroupMemoryDataSize);
+          }
+        }
+      } else
+#endif
+      {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (MTLArgument *arg in refl.arguments) {
+          if (arg.type == MTLArgumentTypeThreadgroupMemory && arg.active) {
+            record_tg_binding(arg.index, arg.threadgroupMemoryDataSize);
+          }
+        }
+#pragma clang diagnostic pop
+      }
+    }
+    if (max_threadgroup_memory_length > 0u &&
+        total_tg_bytes > max_threadgroup_memory_length) {
+      objc_release_if_mrc(compiled.pso);
+      throw std::runtime_error(
+          std::string("Metal ") + kind + " pipeline pid " +
+          std::to_string(pid) + " requires " +
+          std::to_string(static_cast<unsigned long>(total_tg_bytes)) +
+          " B threadgroup memory, exceeding device limit (" +
+          std::to_string(max_threadgroup_memory_length) + " B)");
+    }
+    return compiled;
   }
 
   void ensure_pipelines(uint64_t used_pids_mask) {
@@ -311,7 +397,7 @@ struct MetalDeviceContext {
       try {
         for (uint32_t pid = 0u; pid < gpu_sweep::kNumSweepPipelines; ++pid) {
           if (((used_pids_mask >> pid) & 1ULL) == 0ULL) continue;
-          if (pipelines[pid] != nil) continue;
+          if (pipelines[pid].pso != nil) continue;
           if (opts == nil) {
             opts = new_strict_compile_options();
           }
@@ -337,7 +423,7 @@ struct MetalDeviceContext {
       try {
         for (uint32_t pid = 0u; pid < tvb::dl_metal::kNumDlPipelines; ++pid) {
           if (((used_dl_mask >> pid) & 1u) == 0u) continue;
-          if (dl_pipelines[pid] != nil) continue;
+          if (dl_pipelines[pid].pso != nil) continue;
           if (opts == nil) {
             opts = new_strict_compile_options();
           }
@@ -597,6 +683,7 @@ struct MetalDeviceContext {
               [enc setBuffer:dummy_sizes_buf offset:0 atIndex:7];
 
               uint32_t bound_pid = UINT32_MAX;
+              uint32_t bound_tg_mask = 0u;
               for (uint32_t i = 0u; i < chunk.n_cmds; ++i) {
                 const size_t mbase = static_cast<size_t>(i) * 4u;
                 const uint32_t pid = chunk.cmd_meta[mbase + 0u];
@@ -609,30 +696,42 @@ struct MetalDeviceContext {
                   }
                 }
                 if (wg_x == 0u) continue;
-                id<MTLComputePipelineState> target_pso = nil;
+                const CompiledMetalPipeline *target_pipe = nullptr;
                 if (is_dl) {
                   if (pid >= tvb::dl_metal::kNumDlPipelines ||
-                      dl_pipelines[pid] == nil) {
+                      dl_pipelines[pid].pso == nil) {
                     encode_err = "Metal DL pipeline pid " +
                                  std::to_string(pid) + " not compiled";
                     break;
                   }
-                  target_pso = dl_pipelines[pid];
+                  target_pipe = &dl_pipelines[pid];
                 } else {
                   if (pid >= gpu_sweep::kNumSweepPipelines ||
-                      pipelines[pid] == nil) {
+                      pipelines[pid].pso == nil) {
                     encode_err = "Metal sweep pipeline pid " +
                                  std::to_string(pid) + " not compiled";
                     break;
                   }
-                  target_pso = pipelines[pid];
+                  target_pipe = &pipelines[pid];
                 }
                 if (cmd_slot >= gpu_sweep::kMaxCmdsPerChunk) {
                   encode_err = "Metal command slot exceeds kMaxCmdsPerChunk";
                   break;
                 }
                 if (pid != bound_pid) {
-                  [enc setComputePipelineState:target_pso];
+                  [enc setComputePipelineState:target_pipe->pso];
+                  uint32_t stale_mask =
+                      bound_tg_mask & ~target_pipe->threadgroup_mask;
+                  while (stale_mask != 0u) {
+                    const uint32_t idx =
+                        static_cast<uint32_t>(__builtin_ctz(stale_mask));
+                    [enc setThreadgroupMemoryLength:0 atIndex:idx];
+                    stale_mask &= (stale_mask - 1u);
+                  }
+                  for (const auto &tg : target_pipe->threadgroup_mem) {
+                    [enc setThreadgroupMemoryLength:tg.second atIndex:tg.first];
+                  }
+                  bound_tg_mask = target_pipe->threadgroup_mask;
                   bound_pid = pid;
                 }
                 [enc setBufferOffset:static_cast<NSUInteger>(cmd_slot) *
