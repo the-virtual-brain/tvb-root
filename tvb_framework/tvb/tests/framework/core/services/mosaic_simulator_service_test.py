@@ -1081,6 +1081,50 @@ class TestMosaicSimulatorService(object):
         with pytest.raises(MosaicSubnetworkException, match='integration step size'):
             self.service.validate_sampling_periods(self.service.all_monitors(mosaic_simulator), 0.1)
 
+    def test_the_monitors_recorded_with_follow_the_kind_chosen(self):
+        mosaic_simulator = MosaicSimulatorAdapterModel()
+        mosaic_simulator.subnetworks = self._two_blocks()
+        first, second = TemporalAverageViewModel(), RawViewModel()
+        mosaic_simulator.subnetworks[0].monitors = [first]
+        mosaic_simulator.subnetworks[1].monitors = [second]
+
+        # the whole network's by default, the Subnetworks' own kept aside
+        assert mosaic_simulator.monitor_kind == MosaicSimulatorAdapterModel.MONITOR_KIND_GLOBAL
+        assert not self.service.records_per_subnetwork(mosaic_simulator)
+        assert self.service.recording_monitors(mosaic_simulator) == list(mosaic_simulator.monitors)
+
+        mosaic_simulator.monitor_kind = MosaicSimulatorAdapterModel.MONITOR_KIND_SUBNETWORK
+        assert self.service.records_per_subnetwork(mosaic_simulator)
+        assert self.service.recording_monitors(mosaic_simulator) == [first, second]
+
+    def test_recording_per_subnetwork_needs_a_monitor_somewhere(self):
+        mosaic_simulator = MosaicSimulatorAdapterModel()
+        mosaic_simulator.subnetworks = self._two_blocks()
+        mosaic_simulator.monitor_kind = MosaicSimulatorAdapterModel.MONITOR_KIND_SUBNETWORK
+
+        with pytest.raises(MosaicSubnetworkException, match='No Subnetwork has a Monitor of its own'):
+            self.service.validate_recording_monitors(mosaic_simulator, 100.0)
+
+        local = TemporalAverageViewModel()
+        local.period = 1.0
+        mosaic_simulator.subnetworks[0].monitors = [local]
+        # sized from its period, so it has to fall on whole integration steps
+        with pytest.raises(MosaicSubnetworkException, match='not a whole number'):
+            self.service.validate_recording_monitors(mosaic_simulator, 100.0)
+        local.period = mosaic_simulator.dt * 64
+        self.service.validate_recording_monitors(mosaic_simulator, 100.0)
+
+    def test_the_global_monitors_set_aside_are_not_checked(self):
+        mosaic_simulator = MosaicSimulatorAdapterModel()
+        mosaic_simulator.subnetworks = self._two_blocks()
+        mosaic_simulator.monitors[0].period = 500.0
+        with pytest.raises(MosaicSubnetworkException, match='record nothing'):
+            self.service.validate_recording_monitors(mosaic_simulator, 100.0)
+
+        mosaic_simulator.monitor_kind = MosaicSimulatorAdapterModel.MONITOR_KIND_SUBNETWORK
+        mosaic_simulator.subnetworks[1].monitors = [RawViewModel()]
+        self.service.validate_recording_monitors(mosaic_simulator, 100.0)
+
     def test_a_raw_monitor_recording_a_selection_is_built_as_raw_voi(self):
         model = self._watching(self.subnetworks[0], ['V', 'W'])
         selective, full = RawViewModel(), RawViewModel()

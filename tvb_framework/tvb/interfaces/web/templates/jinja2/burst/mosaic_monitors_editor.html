@@ -1,0 +1,61 @@
+{#- ============================================================================ -#}
+{#- The Monitors editor: first whether the simulation records with the        -#}
+{#- Monitors of the whole network or with each Subnetwork's own, then the       -#}
+{#- Monitors of that kind - one tab per Subnetwork for their own - with every   -#}
+{#- section configuring them at once - which ones are chosen, then each one's   -#}
+{#- parameters - all editable, framed like the Subnetwork editor and closed by  -#}
+{#- the row moving on to the closing step. Answered when the step opens, when a -#}
+{#- tab is picked, and after a section changed which sections there are.       -#}
+{#-                                                                             -#}
+{#- Each section is its own form posting to its own url, which names the tab it -#}
+{#- belongs to, so it is applied there whatever tab is shown when it arrives.   -#}
+{#- ============================================================================ -#}
+{% if renderer.load_error %}
+    <p class="errorMessage">{{ renderer.load_error }}</p>
+{% else %}
+    <div class="mosaic-subnetwork-editor mosaic-monitors-editor {{ 'has-tabs' if renderer.monitor_scopes else '' }}"
+         id="mosaic-monitors-editor" data-mosaic-editor="true"
+         data-mosaic-step-url="{{ renderer.form_action_url }}"
+         data-mosaic-editor-url="{{ renderer.form_action_url }}"
+         data-mosaic-next-url="{{ renderer.next_step_url }}">
+        {%- if renderer.monitor_kind_section %}
+            <div class="mosaic-editor-fields mosaic-monitor-kind">
+                {% with renderer = renderer.monitor_kind_section %}
+                    {% include 'mosaic_simulator_fragment.html' %}
+                {% endwith %}
+            </div>
+        {%- endif %}
+
+        {#- Outside every form and marked to stay live: once the user moves on the editor is locked like
+            every finished step, but picking a tab only shows what that tab is configured with. -#}
+        {%- if renderer.monitor_scopes %}
+        <div class="mosaic-subnetwork-tabs mosaic-monitor-tabs" role="tablist" data-mosaic-keep-enabled="true">
+            {% for scope in renderer.monitor_scopes %}
+                <button type="button" role="tab"
+                        aria-selected="{{ 'true' if scope.is_selected else 'false' }}"
+                        class="mosaic-subnetwork-tab {{ 'is-selected' if scope.is_selected else '' }} {{ 'is-modified' if scope.is_modified else '' }}"
+                        title="{{ scope.name }}: {{ scope.monitors | join(', ') if scope.monitors else 'no Monitor of its own' }}{{ ' (a Monitor lost variables its Model no longer watches)' if scope.is_modified else '' }}"
+                        onclick="mosaicSelectMonitorScope('{{ scope.id }}')">
+                    <span class="mosaic-tab-name">{{ scope.name }}</span>
+                    <span class="mosaic-tab-count">{{ scope.monitors | length }}</span>
+                    {%- if scope.is_modified %}
+                        <span class="mosaic-tab-modified" aria-label="changed with its Model"></span>
+                    {%- endif %}
+                </button>
+            {% endfor %}
+        </div>
+        {%- endif %}
+
+        <div class="mosaic-editor-fields">
+            {% for section in renderer.editor_sections %}
+                {% with renderer = section %}
+                    {% include 'mosaic_simulator_fragment.html' %}
+                {% endwith %}
+            {% endfor %}
+        </div>
+
+        {% with renderer = renderer.editor_actions %}
+            {% include 'mosaic_simulator_fragment.html' %}
+        {% endwith %}
+    </div>
+{% endif %}

@@ -749,11 +749,11 @@ function _editorSectionOf(element) {
     return section !== null && section.closest("[data-mosaic-editor]") !== null ? section : null;
 }
 
-// The fields choosing the class of what a section configures, or which sections there are: the Monitors
-// a tab records with, and a BOLD Monitor's haemodynamic response Equation. Every other field is one of
-// that class's parameters. They are told apart by name rather than by element: the Noise is chosen with
-// radio buttons, not with a select.
-const MOSAIC_CLASS_FIELDS = ["model", "integrator", "noise", "equation", "monitors", "hrf_kernel"];
+// The fields choosing the class of what a section configures, or which sections there are: the kind of
+// Monitors recorded with, the Monitors a tab records with, and a BOLD Monitor's haemodynamic response
+// Equation. Every other field is one of that class's parameters. They are told apart by name rather than
+// by element: the Noise and the kind of Monitors are chosen with radio buttons, not with a select.
+const MOSAIC_CLASS_FIELDS = ["model", "integrator", "noise", "equation", "monitor_kind", "monitors", "hrf_kernel"];
 
 document.addEventListener("change", function (event) {
     const section = _editorSectionOf(event.target);
@@ -1066,10 +1066,10 @@ document.addEventListener("change", function (event) {
 // ---------------------------------------------------------------- Monitors
 
 /**
- * Show another tab of the Monitors editor: the global Monitors, or one Subnetwork's own. While the editor
- * is the step being configured the tab opens editable; once the user has moved on it only shows what
- * that tab is configured with, locked like the finished step it belongs to. Queued, so a field applied
- * on the way out of the previous tab reaches the server first.
+ * Show another Subnetwork tab of the Monitors editor, offered while each Subnetwork records with its own
+ * Monitors. While the editor is the step being configured the tab opens editable; once the user has moved
+ * on it only shows what that tab is configured with, locked like the finished step it belongs to. Queued,
+ * so a field applied on the way out of the previous tab reaches the server first.
  */
 function mosaicSelectMonitorScope(scope) {
     _queueMosaicRequest(function (done) {

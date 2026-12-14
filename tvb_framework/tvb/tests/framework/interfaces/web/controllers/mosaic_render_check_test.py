@@ -465,8 +465,9 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # a plain Monitor, one carrying datatype fields, and a BOLD one with its Equation
             chosen_html = self.mosaic_controller.set_monitors(monitors=['Temporal average', 'EEG', 'BOLD'])
 
-            # a Subnetwork's own tab, with a Monitor recording it alone
+            # recording per Subnetwork instead: a tab per Subnetwork, with a Monitor recording it alone
             subnetwork_id = self._first_subnetwork_id()
+            per_subnetwork_html = self.mosaic_controller.set_monitor_kind(monitor_kind='subnetwork')
             self.mosaic_controller.select_monitor_scope(scope=subnetwork_id)
             subnetwork_html = self.mosaic_controller.set_monitors(subnetwork_id, monitors=['Temporal average'])
 
@@ -478,11 +479,20 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'data-mosaic-step-url="/burst/mosaic/monitors_editor"' in editor_html
         assert 'data-mosaic-editor-url="/burst/mosaic/monitors_editor"' in editor_html
         assert 'data-mosaic-next-url="/burst/mosaic/set_simulation_summary"' in editor_html
-        # a tab for the whole network, then one per Subnetwork, live once the step is locked
-        assert 'data-mosaic-keep-enabled="true"' in editor_html
-        assert "mosaicSelectMonitorScope('')" in editor_html
-        assert "mosaicSelectMonitorScope('{}')".format(subnetwork_id) in editor_html
-        assert 'Whole network' in editor_html
+        # first, which kind of Monitors to record with, a section applied as it changes, the whole network
+        # chosen: no Subnetwork tab then
+        assert re.search(r'<form[^>]*action="/burst/mosaic/set_monitor_kind"[^>]*class="mosaic-editor-section',
+                         editor_html)
+        assert re.search(r'name="monitor_kind"[^>]*value="global"\s*checked', editor_html)
+        assert 'The Whole Network' in editor_html and 'Each Subnetwork Apart' in editor_html
+        assert 'mosaicSelectMonitorScope' not in editor_html
+        assert 'has-tabs' not in editor_html
+        # per Subnetwork: a tab each, live once the step is locked, joined to the sections under them
+        assert re.search(r'name="monitor_kind"[^>]*value="subnetwork"\s*checked', per_subnetwork_html)
+        assert 'data-mosaic-keep-enabled="true"' in per_subnetwork_html
+        assert "mosaicSelectMonitorScope('{}')".format(subnetwork_id) in per_subnetwork_html
+        assert "mosaicSelectMonitorScope('')" not in per_subnetwork_html
+        assert 'has-tabs' in per_subnetwork_html
         # the selection is a section applied as it changes; how long for is asked last, and nothing is
         # refused on opening
         assert re.search(r'<form[^>]*action="/burst/mosaic/set_monitors"[^>]*class="mosaic-editor-section',

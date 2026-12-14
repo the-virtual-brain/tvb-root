@@ -35,7 +35,8 @@ from tvb.adapters.forms.mosaic_monitor_forms import MosaicSpatialAverageMonitorF
 from tvb.adapters.forms.mosaic_projection_forms import CouplingFunctionSelectField, MosaicCouplingForm, \
     MosaicProjectionForm
 from tvb.adapters.forms.mosaic_simulator_fragments import MosaicConnectivityFragment, \
-    MosaicLaunchFragment, MosaicMonitorsFragment, MosaicSubnetworkDynamicsFragment, MosaicSubnetworksFragment
+    MosaicLaunchFragment, MosaicMonitorKindFragment, MosaicMonitorsFragment, MosaicSubnetworkDynamicsFragment, \
+    MosaicSubnetworksFragment
 from tvb.adapters.forms.monitor_forms import get_monitor_to_ui_name_dict
 from tvb.adapters.forms.integrator_forms import get_form_for_integrator
 from tvb.adapters.forms.model_forms import get_form_for_model
@@ -144,7 +145,7 @@ class MosaicSimulatorController(BurstBaseController):
         # actions is what Previous from the closing step goes back to, and the urls of its sections are
         # what earlier versions remembered, when each was a step of its own.
         if last_url is not None and (
-                last_url == MosaicSimulatorURLs.MONITORS_ACTIONS_URL or
+                last_url in (MosaicSimulatorURLs.MONITORS_ACTIONS_URL, MosaicSimulatorURLs.SET_MONITOR_KIND_URL) or
                 last_url.startswith(MosaicSimulatorURLs.SET_MONITORS_URL) or
                 last_url.startswith(MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL) or
                 last_url.startswith(MosaicSimulatorURLs.SET_MONITOR_EQUATION_URL)):
@@ -999,17 +1000,17 @@ class MosaicSimulatorController(BurstBaseController):
 
     # ---------------------------------------------------------------- Monitors
 
-    # Which Monitors a tab of the Monitors editor configures: the global ones, or one Subnetwork's own
+    # What the sections of the Monitors editor configure: the global Monitors, or one Subnetwork's own
     GLOBAL_MONITOR_SCOPE = ''
 
     @expose_fragment('mosaic_simulator_fragment')
     def monitors_editor(self, **data):
         """
-        The Monitors step: one tab for the global Monitors and one per Subnetwork, and under the selected
-        tab every section configuring its Monitors at once - which ones are chosen, then each one's
-        parameters - closed by the row moving on to the closing step. Each section is applied as soon as
-        it changes, like the Subnetwork editor's. The client asks for it again after a change altering
-        which sections there are.
+        The Monitors step: first which kind of Monitors the simulation records with, then the Monitors of
+        the whole network, or one tab per Subnetwork for its own, and under them every section configuring
+        those Monitors at once - which ones are chosen, then each one's parameters - closed by the row
+        moving on to the closing step. Each section is applied as soon as it changes, like the Subnetwork
+        editor's. The client asks for it again after a change altering which sections there are.
         """
         return self._monitors_editor().to_dict()
 
@@ -1023,10 +1024,38 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_fragment('mosaic_simulator_fragment')
     def select_monitor_scope(self, scope=None, **data):
         """
-        Show another tab of the Monitors editor: the global Monitors for an empty scope, a Subnetwork's
-        own for its identifier. An unknown one shows the global Monitors.
+        Show another Subnetwork tab of the Monitors editor, given the Subnetwork's identifier. An unknown
+        one shows the first Subnetwork.
         """
         self.context.set_selected_monitor_scope(scope or self.GLOBAL_MONITOR_SCOPE)
+        return self._monitors_editor().to_dict()
+
+    @expose_fragment('mosaic_simulator_fragment')
+    def set_monitor_kind(self, **data):
+        """
+        The section choosing whether the simulation records with the Monitors of the whole network or with
+        each Subnetwork's own. The kind left keeps how it was configured, so switching back restores it,
+        but it is not recorded with. Answers with the editor, which offers the Monitors of the kind chosen.
+        """
+        try:
+            mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
+        except MosaicSubnetworkException as excep:
+            return self._back_to_connectivity(str(excep))
+
+        if cherrypy.request.method != POST_REQUEST:
+            return self._monitors_editor().to_dict()
+
+        form = MosaicMonitorKindFragment()
+        form.fill_from_post(data)
+        if not form.validate():
+            # not one of the kinds on offer
+            return self._monitor_kind_rules(form).to_dict()
+
+        previous_monitors = self.mosaic_simulator_service.recording_monitors(mosaic_simulator)
+        mosaic_simulator.monitor_kind = form.monitor_kind.value
+        # a BOLD Monitor of the kind now recorded may have been chosen for a shorter simulation
+        self._make_room_for_new_bold(mosaic_simulator, previous_monitors)
+        self.context.set_mosaic_simulator(mosaic_simulator)
         return self._monitors_editor().to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
@@ -1056,23 +1085,29 @@ class MosaicSimulatorController(BurstBaseController):
         if not form.validate():
             return self._monitor_selection_rules(subnetwork, form).to_dict()
 
-        previous_monitors = self.mosaic_simulator_service.all_monitors(mosaic_simulator)
+        previous_monitors = self.mosaic_simulator_service.recording_monitors(mosaic_simulator)
         # the selector is built on an ad hoc List carrying no field_name, so fill_trait would skip it: the
         # Monitors are built here, the way the classic Cockpit builds its own
         owner.monitors = form.monitors_from_post(owner.monitors)
+        self._make_room_for_new_bold(mosaic_simulator, previous_monitors)
+        self.context.set_mosaic_simulator(mosaic_simulator)
 
-        # A BOLD Monitor's default period is longer than the default simulation, which could never be
-        # launched, so choosing one makes room for it. The length is only asked on the closing step, which
-        # says so.
+        return self._monitors_editor().to_dict()
+
+    def _make_room_for_new_bold(self, mosaic_simulator, previous_monitors):
+        """
+        A BOLD Monitor's default period is longer than the default simulation, which could never be
+        launched, so a BOLD Monitor newly recorded with makes room for itself. The length is only asked on
+        the closing step, which says so.
+
+        :param previous_monitors: the Monitors recorded with before the change
+        """
         raised_length = self.mosaic_simulator_service.length_for_new_bold(
-            previous_monitors, self.mosaic_simulator_service.all_monitors(mosaic_simulator),
+            previous_monitors, self.mosaic_simulator_service.recording_monitors(mosaic_simulator),
             mosaic_simulator.simulation_length)
         if raised_length is not None:
             mosaic_simulator.simulation_length = raised_length
             self.context.set_length_raised_for_bold(raised_length)
-        self.context.set_mosaic_simulator(mosaic_simulator)
-
-        return self._monitors_editor().to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
     def set_monitor_params(self, current_monitor_name, subnetwork_id=None, **data):
@@ -1175,13 +1210,16 @@ class MosaicSimulatorController(BurstBaseController):
                 return monitor
         return None
 
-    def _selected_monitor_scope(self, subnetworks):
+    def _selected_monitor_scope(self, mosaic_simulator, subnetworks):
         """
-        :return: the Subnetwork whose own Monitors the editor shows, or None for the global ones, which
-                 is also where a remembered Subnetwork that is no longer part of the configuration falls
-                 back to
+        :return: the Subnetwork whose own Monitors the editor shows - the tab last picked, or the first
+                 Subnetwork when that one is no longer part of the configuration - or None while the
+                 simulation records with the global Monitors
         """
-        return self._monitor_scope_subnetwork(subnetworks, self.context.selected_monitor_scope)
+        if not self.mosaic_simulator_service.records_per_subnetwork(mosaic_simulator) or not subnetworks:
+            return None
+        selected = self._monitor_scope_subnetwork(subnetworks, self.context.selected_monitor_scope)
+        return selected if selected is not None else subnetworks[0]
 
     @staticmethod
     def _build_monitor_url(url, monitor=None, subnetwork=None):
@@ -1210,11 +1248,15 @@ class MosaicSimulatorController(BurstBaseController):
             rules.is_monitors_editor = True
             return rules
 
-        selected = self._selected_monitor_scope(subnetworks)
+        per_subnetwork = self.mosaic_simulator_service.records_per_subnetwork(mosaic_simulator)
+        selected = self._selected_monitor_scope(mosaic_simulator, subnetworks)
         owner = mosaic_simulator if selected is None else selected
 
-        sections = [self._monitor_selection_rules(selected)]
-        for monitor in owner.monitors or []:
+        sections = []
+        if per_subnetwork == (selected is not None):
+            # per Subnetwork with no Subnetwork at all, there is nothing to choose a Monitor for
+            sections.append(self._monitor_selection_rules(selected))
+        for monitor in (owner.monitors or []) if sections else []:
             if selected is None and isinstance(monitor, RawViewModel):
                 # a global Raw records every integration step and documents its period as ignored, so
                 # it has nothing to configure
@@ -1227,19 +1269,19 @@ class MosaicSimulatorController(BurstBaseController):
         rules = MosaicSimulatorFragmentRenderingRules(
             None, MosaicSimulatorURLs.MONITORS_EDITOR_URL, MosaicSimulatorURLs.SET_PROJECTIONS_URL)
         rules.is_monitors_editor = True
+        rules.monitor_kind_section = self._monitor_kind_rules()
         rules.editor_sections = sections
         rules.editor_actions = self._monitors_actions_rules()
-        rules.monitor_scopes = self._monitor_scope_choices(mosaic_simulator, subnetworks, selected)
+        # the Subnetwork tabs, only while each Subnetwork records with its own Monitors
+        rules.monitor_scopes = self._monitor_scope_choices(subnetworks, selected) if per_subnetwork else []
         rules.next_step_url = MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL
         return rules
 
-    def _monitor_scope_choices(self, mosaic_simulator, subnetworks, selected):
+    def _monitor_scope_choices(self, subnetworks, selected):
         """
-        :return: one tab per scope - the global Monitors first, then each Subnetwork's own - naming the
-                 Monitors chosen there for its tooltip
+        :return: one tab per Subnetwork, naming the Monitors chosen for it for its tooltip
         """
-        scopes = [(self.GLOBAL_MONITOR_SCOPE, 'Whole network', mosaic_simulator.monitors)]
-        scopes.extend((subnetwork.id, subnetwork.name, subnetwork.monitors) for subnetwork in subnetworks or [])
+        scopes = [(subnetwork.id, subnetwork.name, subnetwork.monitors) for subnetwork in subnetworks or []]
         selected_id = self.GLOBAL_MONITOR_SCOPE if selected is None else selected.id
         dropped = self.context.monitor_variables_dropped
         return [{'id': scope_id,
@@ -1249,6 +1291,16 @@ class MosaicSimulatorController(BurstBaseController):
                  # a Monitor there lost a variable when its Model was saved, and was not looked at since
                  'is_modified': any(str(monitor.gid) in dropped for monitor in monitors or [])}
                 for scope_id, name, monitors in scopes]
+
+    def _monitor_kind_rules(self, form=None):
+        """
+        The section on top of the Monitors editor choosing which kind of Monitors the simulation records
+        with.
+        """
+        if form is None:
+            form = MosaicMonitorKindFragment()
+            form.fill_from_trait(self.context.mosaic_simulator)
+        return self._section_rules(form, MosaicSimulatorURLs.SET_MONITOR_KIND_URL)
 
     def _monitor_selection_rules(self, subnetwork, form=None):
         """
@@ -1350,7 +1402,9 @@ class MosaicSimulatorController(BurstBaseController):
             fragment_title="Simulation")
         rules.is_simulation_summary_fragment = True
         rules.is_launch_fragment = True
-        rules.output_layout = self.mosaic_simulator_service.output_layout(subnetworks)
+        if not self.mosaic_simulator_service.records_per_subnetwork(mosaic_simulator):
+            # how the Subnetworks are laid out in what a Monitor of the whole network records
+            rules.output_layout = self.mosaic_simulator_service.output_layout(subnetworks)
         rules.length_note = self._length_note(mosaic_simulator)
         return rules.to_dict()
 
@@ -1363,7 +1417,7 @@ class MosaicSimulatorController(BurstBaseController):
         if raised is None or mosaic_simulator.simulation_length != raised:
             return None
         if not any(isinstance(monitor, BoldViewModel)
-                   for monitor in self.mosaic_simulator_service.all_monitors(mosaic_simulator)):
+                   for monitor in self.mosaic_simulator_service.recording_monitors(mosaic_simulator)):
             return None
         return ('The simulation length was raised to {:.10g} ms when a BOLD Monitor was chosen, so that it '
                 'records {} samples. Shorten it if fewer will do.'
@@ -1402,12 +1456,8 @@ class MosaicSimulatorController(BurstBaseController):
         try:
             # the step size again too: it is shared through the session, so another tab can change it after
             # the Monitors were checked
-            monitors = self.mosaic_simulator_service.all_monitors(mosaic_simulator)
-            self.mosaic_simulator_service.validate_sampling_periods(monitors, mosaic_simulator.dt)
-            for subnetwork in mosaic_simulator.subnetworks or []:
-                self.mosaic_simulator_service.validate_period_multiples(subnetwork.monitors, mosaic_simulator.dt,
-                                                                        subnetwork.name)
-            self.mosaic_simulator_service.validate_recording_within(monitors, simulation_length)
+            # only the kind of Monitors recorded with: the other kind is set aside
+            self.mosaic_simulator_service.validate_recording_monitors(mosaic_simulator, simulation_length)
         except MosaicSubnetworkException as excep:
             return {'error': str(excep)}
         mosaic_simulator.simulation_length = simulation_length

@@ -651,13 +651,27 @@ class MosaicSimulatorAdapterModel(ViewModel):
             'every one of them.'
     )
 
+    # What the simulation records with: the Monitors of the whole network, or each Subnetwork's own
+    MONITOR_KIND_GLOBAL = 'global'
+    MONITOR_KIND_SUBNETWORK = 'subnetwork'
+
+    monitor_kind = Attr(
+        field_type=str,
+        default=MONITOR_KIND_GLOBAL,
+        choices=(MONITOR_KIND_GLOBAL, MONITOR_KIND_SUBNETWORK),
+        label='Record with',
+        doc='Which Monitors the simulation records with: the ones of the whole network, or each '
+            'Subnetwork\'s own. Only that kind is used; the other kind keeps how it was configured, so '
+            'switching back restores it.'
+    )
+
     monitors = List(
         of=MonitorViewModel,
         default=(TemporalAverageViewModel(),),
         label=Simulator.monitors.label,
         doc='The Monitors recording the whole Mosaic Simulator. They are global: '
             'tvb.simulator.mosaic.Simulator observes every Subnetwork at once and hands one array to '
-            'each Monitor.'
+            'each Monitor. Used when monitor_kind is the global one.'
     )
 
     simulation_length = Float(

@@ -129,9 +129,11 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.projection_error = None
         # the legend a Monitor parameters section carries, the way the classic Cockpit titles its own
         self.monitor_name = None
-        # The Monitors editor: one tab per scope - the global Monitors, then each Subnetwork's own - and
-        # under the selected one every section configuring its Monitors, closed by a row of actions
+        # The Monitors editor: the section choosing the kind of Monitors recorded with, then one tab per
+        # Subnetwork while that kind is each Subnetwork's own, and every section configuring the Monitors
+        # shown, closed by a row of actions
         self.is_monitors_editor = False
+        self.monitor_kind_section = None
         self.monitor_scopes = []
         self.editor_actions = None
         # the row closing the Monitors editor: Previous and Next, nothing to fill in

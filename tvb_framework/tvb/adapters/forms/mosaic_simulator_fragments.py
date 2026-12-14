@@ -31,7 +31,7 @@ from tvb.adapters.forms.simulator_fragments import SimulatorFinalFragment
 from tvb.basic.neotraits.api import Attr, List
 from tvb.core.adapters.abcadapter import ABCAdapterForm
 from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel
-from tvb.core.neotraits.forms import FloatField, MultiSelectField, StrField, TraitDataTypeSelectField
+from tvb.core.neotraits.forms import FloatField, MultiSelectField, SelectField, StrField, TraitDataTypeSelectField
 
 
 class MosaicConnectivityFragment(ABCAdapterForm):
@@ -90,14 +90,33 @@ class MosaicSubnetworkDynamicsFragment(ABCAdapterForm):
         return MosaicSimulatorAdapterModel
 
 
+class MosaicMonitorKindFragment(ABCAdapterForm):
+    """
+    The first section of the Monitors editor: whether the simulation records with the Monitors of the whole
+    network or with each Subnetwork's own. The editor then offers the Monitors of that kind only.
+    """
+
+    UI_NAMES = ('The whole network', 'Each subnetwork apart')
+
+    def __init__(self):
+        super(MosaicMonitorKindFragment, self).__init__()
+        self.monitor_kind = SelectField(MosaicSimulatorAdapterModel.monitor_kind, name='monitor_kind',
+                                        display_none_choice=False, ui_values=self.UI_NAMES)
+        self.ordered_fields = (self.monitor_kind,)
+
+    @staticmethod
+    def get_view_model():
+        return MosaicSimulatorAdapterModel
+
+
 class MosaicMonitorsFragment(ABCAdapterForm):
     """
     The section of the Monitors editor choosing which Monitors one of its tabs records with.
 
-    Two kinds of Monitors are chosen, each on tabs of its own. The global ones: tvb.simulator.mosaic.Simulator
-    observes every Subnetwork at once and hands one array to each of them, so there is one list of them for
-    the whole configuration. And, optionally, each Subnetwork's own: tvb.simulator.mosaic.Subnetwork.add_monitor
-    wraps them in a Recorder observing that Subnetwork alone, which records them apart from the global ones.
+    Two kinds of Monitors are chosen, and the simulation records with one of them only. The global ones:
+    tvb.simulator.mosaic.Simulator observes every Subnetwork at once and hands one array to each of them, so
+    there is one list of them for the whole configuration. Or each Subnetwork's own, on a tab per Subnetwork:
+    tvb.simulator.mosaic.Subnetwork.add_monitor wraps them in a Recorder observing that Subnetwork alone.
     How long the simulation runs is asked on the closing step, with its name.
     """
 
@@ -125,7 +144,7 @@ class MosaicMonitorsFragment(ABCAdapterForm):
             trait = List(of=str, label='Monitors of {}'.format(subnetwork.name),
                          choices=tuple(self.monitor_choices.keys()),
                          doc='Monitors recording this Subnetwork alone, each from the Model variables chosen '
-                             'for it. Optional: they are recorded apart from the global Monitors.')
+                             'for it. Optional: a Subnetwork with none is not recorded.')
         self.monitors = MultiSelectField(trait, name='monitors')
         if subnetwork is not None:
             # a List trait is always required, and choosing nothing is what keeps a Subnetwork out

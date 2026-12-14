@@ -46,7 +46,7 @@ from scipy import sparse
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.basic.logger.builder import get_logger
 from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum, MosaicProjectionViewModel, \
-    MosaicSubnetworkDynamics, MosaicSubnetworkViewModel, coupling_label
+    MosaicSimulatorAdapterModel, MosaicSubnetworkDynamics, MosaicSubnetworkViewModel, coupling_label
 from tvb.core.entities.load import load_entity_by_gid
 from tvb.core.neocom import h5
 from tvb.core.services.burst_config_serialization import SerializationManager
@@ -1107,6 +1107,50 @@ class MosaicSimulatorService(object):
     # ---------------------------------------------------------------- Subnetwork Monitors
 
     @staticmethod
+    def records_per_subnetwork(mosaic_simulator):
+        """
+        :return: whether the simulation records with each Subnetwork's own Monitors rather than with the
+                 Monitors of the whole network. The two are exclusive: the kind not chosen keeps how it was
+                 configured, but is not recorded with.
+        """
+        return getattr(mosaic_simulator, 'monitor_kind', None) == MosaicSimulatorAdapterModel.MONITOR_KIND_SUBNETWORK
+
+    @classmethod
+    def recording_monitors(cls, mosaic_simulator):
+        """
+        :return: the Monitors the simulation records with: each Subnetwork's own, in Subnetwork order, or
+                 the Monitors of the whole network, following the kind chosen
+        """
+        if cls.records_per_subnetwork(mosaic_simulator):
+            monitors = []
+            for subnetwork in mosaic_simulator.subnetworks or []:
+                monitors.extend(subnetwork.monitors or [])
+            return monitors
+        return list(mosaic_simulator.monitors or [])
+
+    @classmethod
+    def validate_recording_monitors(cls, mosaic_simulator, simulation_length):
+        """
+        Check the Monitors the simulation records with, as they are about to be launched: there is at least
+        one, each samples within the integration step size and the simulation length, and a Subnetwork's
+        own Monitor samples on whole integration steps, which is what its Recorder is sized from.
+
+        :raises MosaicSubnetworkException: naming the first problem found
+        """
+        monitors = cls.recording_monitors(mosaic_simulator)
+        if not monitors:
+            if cls.records_per_subnetwork(mosaic_simulator):
+                raise MosaicSubnetworkException(
+                    "No Subnetwork has a Monitor of its own, so nothing would be recorded. Choose a Monitor "
+                    "for at least one Subnetwork, or record with the Monitors of the whole network.")
+            raise MosaicSubnetworkException("Choose at least one Monitor of the whole network.")
+        cls.validate_sampling_periods(monitors, mosaic_simulator.dt)
+        if cls.records_per_subnetwork(mosaic_simulator):
+            for subnetwork in mosaic_simulator.subnetworks or []:
+                cls.validate_period_multiples(subnetwork.monitors, mosaic_simulator.dt, subnetwork.name)
+        cls.validate_recording_within(monitors, simulation_length)
+
+    @staticmethod
     def all_monitors(mosaic_simulator):
         """
         :return: every Monitor of the configuration, the global ones first and then each Subnetwork's own
@@ -1201,7 +1245,8 @@ class MosaicSimulatorService(object):
         """
         Attach each Subnetwork's own Monitors to the library Subnetwork built for it. This has to happen
         before ``tvb.simulator.mosaic.Simulator.configure``, which is what sizes their Recorders for the
-        simulation length.
+        simulation length. Only for a configuration recording per Subnetwork (``records_per_subnetwork``):
+        otherwise they are set aside, and the global Monitors are the ones handed to the Simulator.
 
         :param library_subnetworks: as built by ``build_library_subnetworks``, in configuration order
         """

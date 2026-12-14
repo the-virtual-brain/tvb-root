@@ -423,7 +423,8 @@ form[id="/burst/mosaic/set_subnetwork_dynamics"] + .mosaic-subnetwork-editor .mo
     margin-bottom: 0;
 }
 
-.mosaic-monitors-editor .mosaic-editor-fields {
+/* joined to the Subnetwork tabs above it, while there are tabs */
+.mosaic-monitors-editor.has-tabs .mosaic-editor-fields:not(.mosaic-monitor-kind) {
     border-radius: 0 0 4px 4px;
     border-top: none;
 }
