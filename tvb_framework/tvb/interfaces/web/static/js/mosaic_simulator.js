@@ -184,6 +184,8 @@ function mosaicReplaceStep(stepUrl, response) {
         setupMenuEvents();
     }
     if (inEditor) {
+        // the section on screen now holds no refused value, which may enable Save and Next again
+        _syncMosaicEditorActions();
         // what was put into the section changed the draft, which the selector describes
         _queueMosaicRequest(_refreshMosaicDynamicsStep);
     }
@@ -668,6 +670,7 @@ function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
                     if (typeof setupMenuEvents === "function") {
                         setupMenuEvents();
                     }
+                    _syncMosaicEditorActions();
                     done();
                     return;
                 }
@@ -676,6 +679,7 @@ function _applyMosaicEditorSection(sectionUrl, classChanged, isModelChange) {
                 section.querySelectorAll("dd > p.errorMessage").forEach(function (message) {
                     message.textContent = "";
                 });
+                _syncMosaicEditorActions();
 
                 if (classChanged) {
                     _reloadMosaicEditor(isModelChange, function () {
@@ -722,6 +726,29 @@ function _reloadMosaicEditor(closeRegionModel, done) {
             displayMessage("This Subnetwork configuration could not be reloaded.", "errorMessage");
             done();
         }
+    });
+}
+
+/** True while a section of the Subnetwork editor shows a refused value. */
+function _mosaicEditorShowsError() {
+    const editor = document.querySelector("[data-mosaic-editor]");
+    if (editor === null) {
+        return false;
+    }
+    return Array.prototype.some.call(editor.querySelectorAll("dd > p.errorMessage"), function (message) {
+        return message.textContent.trim() !== "";
+    });
+}
+
+/** Save Configuration and Next would store the last accepted values, not the refused ones on screen. */
+function _syncMosaicEditorActions() {
+    const actions = document.getElementById(MOSAIC_SAVE_DYNAMICS_URL);
+    if (actions === null) {
+        return;
+    }
+    const showsError = _mosaicEditorShowsError();
+    actions.querySelectorAll("button[name='save'], button[name='next']").forEach(function (button) {
+        button.disabled = showsError;
     });
 }
 
@@ -868,6 +895,12 @@ function _refreshMosaicDynamicsStep(done) {
  */
 function mosaicSaveSubnetworkDynamics(continueUrl) {
     _queueMosaicRequest(function (done) {
+        // Clicking Save or Next takes the focus off the field being edited, so its change is applied first.
+        // If that value was refused, nothing is stored.
+        if (_mosaicEditorShowsError()) {
+            done();
+            return;
+        }
         doAjaxCall({
             type: "POST",
             url: "/burst/mosaic/save_subnetwork_dynamics/",
