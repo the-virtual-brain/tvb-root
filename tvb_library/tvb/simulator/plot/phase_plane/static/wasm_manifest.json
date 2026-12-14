@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "emcc_version": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 4.0.9 (bbf1caa6e24f64fca9eb6a13a9e02d3f42123e77)",
-  "inputs_sha256": "6fff5681c8bdbe2b58def18093ca89215183630bccc4173ebd89d965e6898569",
+  "inputs_sha256": "7c579b473f3f23a77a7ebed8c0ea10af6e9eb9542b233a10518a56a5563b9f32",
   "artifacts_sha256": {
     "tvb_dyn_core.wasm": "95122bd36bdb3606a952dceaacceb233f8de2a6dc27debab5c2d95aa80992c8c",
     "tvb_dyn_core.mjs": "e0427c39320dee2a82fa5520460b61dda21e83f3d5b6e9dfcb18cb3cb9ecfadf"

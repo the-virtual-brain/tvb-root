@@ -1,7 +1,7 @@
 #pragma once
 // Device enumeration, capability probing, and selection policy for TVB v2 IR
-// parameter sweeps across CPU (OpenMP/SIMD), Vulkan 1.1 compute, and stubbed
-// Apple Metal.
+// parameter sweeps across CPU (OpenMP/SIMD), Vulkan 1.1 compute, native Apple
+// Metal 2.3 compute, and browser WebGPU (Emscripten).
 
 #include <algorithm>
 #include <array>
@@ -15,6 +15,7 @@
 
 #include "tvb_compiled_network.hpp"
 #include "tvb_sweep_metal.hpp"
+#include "tvb_sweep_webgpu.hpp"
 #include "tvb_vk_api.hpp"
 
 namespace tvb::ir {
@@ -23,6 +24,7 @@ enum class SweepDeviceKind : int32_t {
   CpuOpenMP = 0,
   Vulkan = 1,
   Metal = 2,
+  WebGPU = 3,
 };
 
 struct SweepDeviceInfo {
@@ -47,9 +49,23 @@ struct SweepDeviceInfo {
 struct ResolvedSweepDevice {
   SweepDeviceInfo device;
   bool force_ds64 = false;
+  bool use_ds64 = false;
   bool device_explicit = false;
   bool should_warn_gpu_available = false;
   std::string available_gpu_name;
+  SweepDeviceKind available_gpu_kind = SweepDeviceKind::CpuOpenMP;
+};
+
+struct SweepBackendSupport {
+  bool vulkan_supported = true;
+  std::string vulkan_reason;
+  std::string vulkan_probe_diag;
+  bool metal_supported = true;
+  std::string metal_reason;
+  std::string metal_probe_diag;
+  bool webgpu_supported = true;
+  std::string webgpu_reason;
+  std::string webgpu_probe_diag;
 };
 
 namespace gpu_detail {
@@ -148,6 +164,67 @@ inline int select_best_vk_candidate(const std::vector<SweepDeviceInfo> &devices,
   return best_idx;
 }
 
+inline int select_best_simple_gpu_candidate(
+    const std::vector<SweepDeviceInfo> &devices, SweepDeviceKind kind,
+    bool require_hardware) {
+  int best_idx = -1;
+  for (size_t i = 0u; i < devices.size(); ++i) {
+    const SweepDeviceInfo &d = devices[i];
+    if (d.kind != kind) continue;
+    if (require_hardware && !d.is_hardware_gpu) continue;
+    if (best_idx < 0) {
+      best_idx = static_cast<int>(i);
+      continue;
+    }
+    const SweepDeviceInfo &cur = devices[static_cast<size_t>(best_idx)];
+    const int hw_d = d.is_hardware_gpu ? 1 : 0;
+    const int hw_c = cur.is_hardware_gpu ? 1 : 0;
+    if (hw_d != hw_c) {
+      if (hw_d > hw_c) best_idx = static_cast<int>(i);
+      continue;
+    }
+    if (d.device_local_bytes > cur.device_local_bytes) {
+      best_idx = static_cast<int>(i);
+    }
+  }
+  return best_idx;
+}
+
+inline int select_best_auto_hw_candidate(
+    const std::vector<SweepDeviceInfo> &devices, bool vk_ok, bool mtl_ok,
+    bool wg_ok) {
+#if defined(__EMSCRIPTEN__)
+  (void)vk_ok;
+  (void)mtl_ok;
+  if (wg_ok) {
+    const int wg = select_best_simple_gpu_candidate(
+        devices, SweepDeviceKind::WebGPU, /*require_hardware=*/true);
+    if (wg >= 0) return wg;
+  }
+  return -1;
+#elif defined(__APPLE__)
+  (void)wg_ok;
+  if (mtl_ok) {
+    const int mtl = select_best_simple_gpu_candidate(
+        devices, SweepDeviceKind::Metal, /*require_hardware=*/true);
+    if (mtl >= 0) return mtl;
+  }
+  if (vk_ok) {
+    const int vk = select_best_vk_candidate(devices, /*require_hardware=*/true);
+    if (vk >= 0) return vk;
+  }
+  return -1;
+#else
+  (void)mtl_ok;
+  (void)wg_ok;
+  if (vk_ok) {
+    const int vk = select_best_vk_candidate(devices, /*require_hardware=*/true);
+    if (vk >= 0) return vk;
+  }
+  return -1;
+#endif
+}
+
 struct VulkanProbeResult {
   std::vector<SweepDeviceInfo> devices;
   std::string diagnostic;
@@ -213,6 +290,7 @@ inline VulkanProbeResult probe_vulkan_devices_uncached() {
           sweep_vk::VkPhysicalDeviceMemoryProperties mem{};
           get_p(pds[i], &props);
           get_f(pds[i], &feats);
+          (void)feats;
           get_m(pds[i], &mem);
 
           uint32_t qcount = 0u;
@@ -283,7 +361,8 @@ inline VulkanProbeResult probe_vulkan_devices_uncached() {
           info.is_software_rasterizer = is_software_vk_device(
               props.deviceName, static_cast<uint32_t>(props.deviceType));
           info.is_hardware_gpu = !info.is_software_rasterizer;
-          info.supports_fp64 = (feats.shaderFloat64 != sweep_vk::kFalse);
+          // All GPU sweep shaders target universal ds64 emulation.
+          info.supports_fp64 = false;
           info.device_local_bytes = dl_bytes;
           info.max_storage_buffer_range =
               static_cast<uint64_t>(props.limits.maxStorageBufferRange);
@@ -320,6 +399,115 @@ inline std::vector<SweepDeviceInfo> probe_vulkan_devices() {
   return cached_vulkan_probe().devices;
 }
 
+inline bool is_platform_unavail_reason(const std::string &reason) {
+  return reason.find("only available on") != std::string::npos ||
+         reason.find("unavailable") != std::string::npos;
+}
+
+inline bool resolve_gpu_backend_spec(
+    const std::vector<SweepDeviceInfo> &devices, const std::string &raw_spec,
+    const std::string &norm, const std::string &prefix,
+    const std::string &label, SweepDeviceKind kind, bool net_supported,
+    const std::string &unsupported_reason, const std::string &probe_diag,
+    ResolvedSweepDevice &res) {
+  const std::string ds64_alias = prefix + "-ds64";
+  const std::string idx_prefix = prefix + ":";
+  const bool is_bare = (norm == prefix || norm == ds64_alias);
+  const bool is_indexed = (norm.rfind(idx_prefix, 0) == 0);
+  if (!is_bare && !is_indexed) {
+    return false;
+  }
+
+  bool want_ds64 = (norm == ds64_alias);
+  int ord = -1;
+  if (is_indexed) {
+    std::string rest = norm.substr(idx_prefix.size());
+    const size_t colon = rest.find(':');
+    if (colon != std::string::npos) {
+      const std::string suffix = rest.substr(colon + 1u);
+      if (suffix != "ds64") {
+        throw std::invalid_argument("Unsupported " + label +
+                                    " device modifier in '" + raw_spec +
+                                    "'; expected ':ds64'");
+      }
+      want_ds64 = true;
+      rest = rest.substr(0u, colon);
+    } else if (rest.size() > 5u &&
+               rest.compare(rest.size() - 5u, 5u, "-ds64") == 0) {
+      want_ds64 = true;
+      rest = rest.substr(0u, rest.size() - 5u);
+    }
+    if (!parse_nonneg_int(rest, ord)) {
+      throw std::invalid_argument("Invalid " + label + " device specifier '" +
+                                  raw_spec + "'");
+    }
+  }
+
+  bool has_any_of_kind = false;
+  for (const auto &d : devices) {
+    if (d.kind == kind) {
+      has_any_of_kind = true;
+      break;
+    }
+  }
+
+  if (!net_supported &&
+      (has_any_of_kind || !is_platform_unavail_reason(unsupported_reason))) {
+    std::string msg = "Requested device='" + raw_spec +
+                      "', but network uses features/models not supported on " +
+                      label + " GPU";
+    if (!unsupported_reason.empty()) {
+      msg += " (" + unsupported_reason + ")";
+    }
+    throw std::invalid_argument(msg);
+  }
+
+  const std::string &eff_diag =
+      !probe_diag.empty() ? probe_diag : unsupported_reason;
+
+  if (is_bare) {
+    const int idx = (kind == SweepDeviceKind::Vulkan)
+                        ? select_best_vk_candidate(devices,
+                                                   /*require_hardware=*/false)
+                        : select_best_simple_gpu_candidate(
+                              devices, kind, /*require_hardware=*/false);
+    if (idx < 0) {
+      std::string msg = "Requested device='" + raw_spec + "', but no " + label +
+                        " compute device is available";
+      if (!eff_diag.empty()) {
+        msg += " (" + eff_diag + ")";
+      }
+      throw std::runtime_error(msg);
+    }
+    res.device = devices[static_cast<size_t>(idx)];
+    res.force_ds64 = want_ds64;
+    res.use_ds64 = true;
+    return true;
+  }
+
+  for (const auto &d : devices) {
+    if (d.kind == kind && d.device_index == ord) {
+      if (kind == SweepDeviceKind::Vulkan &&
+          (d.vk_api_version < sweep_vk::kApiVersion11 ||
+           d.compute_queue_family < 0)) {
+        throw std::runtime_error(
+            "Requested device '" + raw_spec +
+            "' does not meet Vulkan 1.1 compute requirements");
+      }
+      res.device = d;
+      res.force_ds64 = want_ds64;
+      res.use_ds64 = true;
+      return true;
+    }
+  }
+  std::string msg =
+      "Requested " + label + " device '" + raw_spec + "' not found";
+  if (!eff_diag.empty()) {
+    msg += " (" + eff_diag + ")";
+  }
+  throw std::runtime_error(msg);
+}
+
 }  // namespace gpu_detail
 
 inline std::vector<SweepDeviceInfo> available_sweep_devices() {
@@ -334,10 +522,55 @@ inline std::vector<SweepDeviceInfo> available_sweep_devices() {
   cpu.supports_fp64 = true;
   out.push_back(std::move(cpu));
 
+  for (const auto &md : metal::enumerate_metal_devices()) {
+    SweepDeviceInfo info;
+    info.id = "metal:" + std::to_string(md.ordinal);
+    info.kind = SweepDeviceKind::Metal;
+    info.device_index = md.ordinal;
+    info.name = md.name.empty() ? "Metal GPU" : md.name;
+    info.is_software_rasterizer = md.is_software_rasterizer;
+    info.is_hardware_gpu = !md.is_software_rasterizer;
+    info.supports_fp64 = false;
+    info.device_local_bytes = (md.recommended_max_working_set_size > 0u)
+                                  ? md.recommended_max_working_set_size
+                                  : md.max_buffer_length;
+    info.max_storage_buffer_range = md.max_buffer_length;
+    info.max_memory_alloc_size = md.max_buffer_length;
+    info.max_shared_memory_bytes = (md.max_threadgroup_memory_length > 0u)
+                                       ? md.max_threadgroup_memory_length
+                                       : 32768u;
+    info.max_workgroup_count = {65535u, 65535u, 65535u};
+    info.subgroup_size = 32u;
+    out.push_back(std::move(info));
+  }
+
   std::vector<SweepDeviceInfo> vk_devs = gpu_detail::probe_vulkan_devices();
   for (auto &d : vk_devs) {
     out.push_back(std::move(d));
   }
+
+  for (const auto &wd : webgpu::enumerate_webgpu_devices()) {
+    SweepDeviceInfo info;
+    info.id = "webgpu:" + std::to_string(wd.ordinal);
+    info.kind = SweepDeviceKind::WebGPU;
+    info.device_index = wd.ordinal;
+    info.name = wd.name.empty() ? "WebGPU" : wd.name;
+    info.is_software_rasterizer = wd.is_software_rasterizer;
+    info.is_hardware_gpu = !wd.is_software_rasterizer;
+    info.supports_fp64 = false;
+    info.device_local_bytes = (wd.max_buffer_size > 0u)
+                                  ? wd.max_buffer_size
+                                  : wd.max_storage_buffer_binding_size;
+    info.max_storage_buffer_range = wd.max_storage_buffer_binding_size;
+    info.max_memory_alloc_size = wd.max_buffer_size;
+    info.max_shared_memory_bytes = 16384u;
+    info.max_workgroup_count = {
+        wd.max_workgroup_count_x > 0u ? wd.max_workgroup_count_x : 65535u,
+        65535u, 65535u};
+    info.subgroup_size = 32u;
+    out.push_back(std::move(info));
+  }
+
   return out;
 }
 
@@ -352,6 +585,10 @@ inline bool has_vulkan_device() {
   return false;
 }
 
+inline bool has_metal_device() { return metal::is_metal_supported(); }
+
+inline bool has_webgpu_device() { return webgpu::is_webgpu_available(); }
+
 inline bool has_hardware_gpu_device() {
   for (const SweepDeviceInfo &d : available_sweep_devices()) {
     if (d.is_hardware_gpu &&
@@ -364,13 +601,9 @@ inline bool has_hardware_gpu_device() {
   return false;
 }
 
-inline bool has_metal_device() { return metal::is_metal_supported(); }
-
 inline ResolvedSweepDevice resolve_sweep_device_from_list(
     const std::vector<SweepDeviceInfo> &devices, const std::string &device_arg,
-    bool device_explicit_flag, bool vulkan_net_supported,
-    const std::string &unsupported_reason = "",
-    const std::string &vulkan_probe_diag = "") {
+    bool device_explicit_flag, const SweepBackendSupport &support) {
   ResolvedSweepDevice res;
 
   SweepDeviceInfo cpu_fallback;
@@ -389,10 +622,17 @@ inline ResolvedSweepDevice resolve_sweep_device_from_list(
     cpu_fallback.supports_fp64 = true;
   }
 
-  int best_hw_idx =
-      gpu_detail::select_best_vk_candidate(devices, /*require_hardware=*/true);
-  if (best_hw_idx >= 0) {
-    res.available_gpu_name = devices[static_cast<size_t>(best_hw_idx)].name;
+  const int best_hw_supported = gpu_detail::select_best_auto_hw_candidate(
+      devices, support.vulkan_supported, support.metal_supported,
+      support.webgpu_supported);
+  const int best_hw_any =
+      gpu_detail::select_best_auto_hw_candidate(devices, true, true, true);
+  const int best_hw_info =
+      (best_hw_supported >= 0) ? best_hw_supported : best_hw_any;
+  if (best_hw_info >= 0) {
+    const SweepDeviceInfo &hw = devices[static_cast<size_t>(best_hw_info)];
+    res.available_gpu_name = hw.name;
+    res.available_gpu_kind = hw.kind;
   }
 
   std::string raw_spec = device_arg;
@@ -401,9 +641,7 @@ inline ResolvedSweepDevice resolve_sweep_device_from_list(
 
   if (norm.empty() && device_explicit_flag) {
     // Callers like CompiledCppSim._run_wide set device_explicit=true and leave
-    // device="" (meaning CPU without warning). If device_explicit_flag is set
-    // cleanly to keep CPU, honor cpu-openmp unless env var was given? No:
-    // CompiledCppSim explicitly wants CPU without warning.
+    // device="" (meaning CPU without warning).
     norm = "cpu-openmp";
   } else if (norm.empty()) {
     const char *env = std::getenv("TVB_SWEEP_DEVICE");
@@ -427,102 +665,64 @@ inline ResolvedSweepDevice resolve_sweep_device_from_list(
 
   if (norm == "cpu" || norm == "cpu-openmp") {
     res.device = cpu_fallback;
-    res.should_warn_gpu_available =
-        !eff_explicit && best_hw_idx >= 0 && vulkan_net_supported;
+    res.use_ds64 = false;
+    res.should_warn_gpu_available = !eff_explicit && best_hw_supported >= 0;
     return res;
   }
 
   if (norm == "auto") {
-    if (best_hw_idx >= 0 && vulkan_net_supported) {
-      res.device = devices[static_cast<size_t>(best_hw_idx)];
+    if (best_hw_supported >= 0) {
+      res.device = devices[static_cast<size_t>(best_hw_supported)];
+      res.use_ds64 = true;
       return res;
     }
     res.device = cpu_fallback;
+    res.use_ds64 = false;
     return res;
   }
 
-  if (norm == "metal" || norm.rfind("metal:", 0) == 0) {
-    if (norm.rfind("metal:", 0) == 0) {
-      int ord = -1;
-      if (!gpu_detail::parse_nonneg_int(norm.substr(6), ord)) {
-        throw std::invalid_argument("Invalid Metal device index in '" +
-                                    raw_spec + "'");
-      }
-    }
-    metal::throw_metal_not_implemented(raw_spec);
+  if (gpu_detail::resolve_gpu_backend_spec(
+          devices, raw_spec, norm, "metal", "Metal", SweepDeviceKind::Metal,
+          support.metal_supported, support.metal_reason,
+          support.metal_probe_diag, res)) {
+    return res;
   }
 
-  if (norm == "vulkan" || norm == "vulkan-ds64" ||
-      norm.rfind("vulkan:", 0) == 0) {
-    if (!vulkan_net_supported) {
-      std::string msg =
-          "Requested device='" + raw_spec +
-          "', but network uses features/models not supported on Vulkan GPU";
-      if (!unsupported_reason.empty()) {
-        msg += " (" + unsupported_reason + ")";
-      }
-      throw std::invalid_argument(msg);
-    }
+  if (gpu_detail::resolve_gpu_backend_spec(
+          devices, raw_spec, norm, "vulkan", "Vulkan", SweepDeviceKind::Vulkan,
+          support.vulkan_supported, support.vulkan_reason,
+          support.vulkan_probe_diag, res)) {
+    return res;
+  }
 
-    if (norm == "vulkan" || norm == "vulkan-ds64") {
-      res.force_ds64 = (norm == "vulkan-ds64");
-      int idx = gpu_detail::select_best_vk_candidate(devices,
-                                                    /*require_hardware=*/false);
-      if (idx < 0) {
-        std::string msg =
-            "Requested device='" + raw_spec +
-            "', but no Vulkan 1.1 compute device is available";
-        if (!vulkan_probe_diag.empty()) {
-          msg += " (" + vulkan_probe_diag + ")";
-        }
-        throw std::runtime_error(msg);
-      }
-      res.device = devices[static_cast<size_t>(idx)];
-      return res;
-    }
-
-    // Parse "vulkan:<N>" or "vulkan:<N>:ds64"
-    std::string rest = norm.substr(7);
-    bool want_ds64 = false;
-    const size_t colon = rest.find(':');
-    if (colon != std::string::npos) {
-      const std::string suffix = rest.substr(colon + 1u);
-      if (suffix != "ds64") {
-        throw std::invalid_argument("Unsupported Vulkan device modifier in '" +
-                                    raw_spec + "'; expected ':ds64'");
-      }
-      want_ds64 = true;
-      rest = rest.substr(0u, colon);
-    }
-    int ord = -1;
-    if (!gpu_detail::parse_nonneg_int(rest, ord)) {
-      throw std::invalid_argument("Invalid Vulkan device specifier '" +
-                                  raw_spec + "'");
-    }
-    for (const auto &d : devices) {
-      if (d.kind == SweepDeviceKind::Vulkan && d.device_index == ord) {
-        if (d.vk_api_version < sweep_vk::kApiVersion11 ||
-            d.compute_queue_family < 0) {
-          throw std::runtime_error(
-              "Requested device '" + raw_spec +
-              "' does not meet Vulkan 1.1 compute requirements");
-        }
-        res.device = d;
-        res.force_ds64 = want_ds64;
-        return res;
-      }
-    }
-    std::string msg = "Requested Vulkan device '" + raw_spec + "' not found";
-    if (!vulkan_probe_diag.empty()) {
-      msg += " (" + vulkan_probe_diag + ")";
-    }
-    throw std::runtime_error(msg);
+  if (gpu_detail::resolve_gpu_backend_spec(
+          devices, raw_spec, norm, "webgpu", "WebGPU", SweepDeviceKind::WebGPU,
+          support.webgpu_supported, support.webgpu_reason,
+          support.webgpu_probe_diag, res)) {
+    return res;
   }
 
   throw std::invalid_argument(
       "Unsupported sweep device '" + raw_spec +
-      "'; expected 'auto', 'cpu', 'cpu-openmp', 'vulkan', 'vulkan:<index>', or "
-      "'metal'.");
+      "'; expected 'auto', 'cpu', 'cpu-openmp', 'vulkan', 'vulkan:<index>', "
+      "'metal', 'metal:<index>', 'webgpu', or 'webgpu:<index>'.");
+}
+
+inline ResolvedSweepDevice resolve_sweep_device_from_list(
+    const std::vector<SweepDeviceInfo> &devices, const std::string &device_arg,
+    bool device_explicit_flag, bool vulkan_net_supported,
+    const std::string &unsupported_reason = "",
+    const std::string &vulkan_probe_diag = "") {
+  SweepBackendSupport sup;
+  sup.vulkan_supported = vulkan_net_supported;
+  sup.vulkan_reason = unsupported_reason;
+  sup.vulkan_probe_diag = vulkan_probe_diag;
+  sup.metal_supported = vulkan_net_supported;
+  sup.metal_reason = unsupported_reason;
+  sup.webgpu_supported = vulkan_net_supported;
+  sup.webgpu_reason = unsupported_reason;
+  return resolve_sweep_device_from_list(devices, device_arg,
+                                        device_explicit_flag, sup);
 }
 
 }  // namespace tvb::ir

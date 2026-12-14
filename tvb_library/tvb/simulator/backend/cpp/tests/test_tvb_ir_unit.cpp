@@ -8602,13 +8602,31 @@ TEST(vulkan_arena_default_features_stay_on_gpu) {
     CHECK(!ap.fslots[0].entries[2].on_gpu);  // psd_raw -> host
   }
 
-  // 3) burn_in_ms > 0: all features route cleanly to host ND
+  // 3) burn_in_ms > 0 with contiguous mon_times: stays on GPU with trimmed [w_start, w_end)
   {
     SweepConfig cfg;
     cfg.n_sweep = 4;
     cfg.n_steps = 16;
     cfg.feature_names = {"mean", "std"};
-    cfg.feature_params.burn_in_ms = 0.2;
+    cfg.feature_params.burn_in_ms = 0.22;
+    const auto pre = make_pre(cfg);
+    vulkan_detail::ArenaPlan ap;
+    ap.build_static(*net, *plan, cfg, pre);
+    CHECK(!ap.has_hybrid_host_feats);
+    CHECK(ap.fslots[0].w_start == 4u);
+    CHECK(ap.fslots[0].w_end == 16u);
+    CHECK(ap.fslots[0].w_len == 12u);
+    CHECK(ap.fslots[0].entries[0].on_gpu);
+    CHECK(ap.fslots[0].entries[1].on_gpu);
+  }
+
+  // 4) roi_indices non-empty: routes cleanly to host ND
+  {
+    SweepConfig cfg;
+    cfg.n_sweep = 4;
+    cfg.n_steps = 16;
+    cfg.feature_names = {"mean", "std"};
+    cfg.feature_params.roi_indices = {0};
     const auto pre = make_pre(cfg);
     vulkan_detail::ArenaPlan ap;
     ap.build_static(*net, *plan, cfg, pre);
@@ -9426,6 +9444,149 @@ TEST(neural_ode_bifurcation_node_ad_and_auto2000) {
   CHECK_NEAR(last.u[0], std::atanh(0.4 * std::tanh(last.par1)), 1e-6);
   CHECK_NEAR(last.u[1], std::atanh(0.2 * std::tanh(last.par1)), 1e-6);
 }
+
+#ifndef __EMSCRIPTEN__
+TEST(vulkan_multisubbatch_tail_and_burnin_fc_fcd_parity) {
+  using namespace tvb::ir;
+  if (!has_vulkan_device()) {
+    std::cout << "  [SKIP] No Vulkan 1.1 compute device in environment\n";
+    return;
+  }
+
+  NetworkSpec ns = make_linear_spec(4, 0.05, -0.1f, IntegratorKind::HeunStochastic);
+  ns.subnets[0].noise.kind = NoiseKind::Additive;
+  ns.subnets[0].noise.rng_kind = RngKind::Philox4x32;
+  ns.subnets[0].noise.nsig = {0.08f};
+  ns.subnets[0].noise.seed = 0u;
+  ProjectionSpec p;
+  p.name = "intra";
+  p.src_subnet = 0;
+  p.tgt_subnet = 0;
+  p.indptr = {0, 2, 4, 6, 8};
+  p.indices = {0, 1, 1, 2, 2, 3, 3, 0};
+  p.weights = {0.2f, 0.3f, 0.25f, 0.35f, 0.15f, 0.4f, 0.3f, 0.2f};
+  p.idelays = {0, 1, 0, 1, 0, 1, 0, 1};
+  p.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+  p.coupling_kind = CouplingKind::Linear;
+  p.coupling_params = {0.2f, 0.0f};
+  ns.projections = {p};
+  auto net = compile_network(ns);
+
+  MonitorSpec ms;
+  ms.kind = MonitorKind::Raw;
+  ms.scope = MonitorScope::Global;
+  ms.period = 0.05;
+  auto plan = plan_monitors(net, {ms});
+
+  SweepConfig cfg;
+  cfg.n_sweep = 12;
+  cfg.width = 8;
+  cfg.n_steps = 48;
+  cfg.retain_traces = false;
+  cfg.seed = (1ull << 63) | (3ull << 56) | 17ull;
+  cfg.initial_states = {{0.5f, -0.3f, 0.8f, 0.1f}};
+  cfg.feature_names = {"mean", "std", "fc_tril", "fc_summary", "fcd_summary"};
+  cfg.feature_params.fs = 20000.0;
+  cfg.feature_params.burn_in_ms = 0.32;
+  cfg.feature_params.fcd_win_samples = 12;
+  cfg.feature_params.fcd_step_samples = 4;
+
+  SweepOverrideSpec ov;
+  ov.target = OverrideTarget::SubnetParam;
+  ov.index = 0;
+  ov.param_idx = 0;
+  ov.node_idx = -1;
+  ov.values.resize(12);
+  for (int r = 0; r < 12; ++r) {
+    ov.values[static_cast<size_t>(r)] = -0.05f - 0.04f * static_cast<float>(r);
+  }
+  cfg.overrides = {ov};
+  cfg.device = "cpu";
+  const SweepResult cpu_res = SweepRunner(net, plan, cfg).run();
+
+  sweep_detail::SweepPrecomputed pre;
+  pre.subnet_derived_size.assign(1u, 0);
+  pre.subnet_has_derived.assign(1u, 0u);
+  pre.subnet_noise_active.assign(1u, 1u);
+  pre.subnet_has_nsig_ov.assign(1u, 0u);
+  pre.subnet_eff_rng_kind.assign(1u, RngKind::Philox4x32);
+  pre.subnet_param_ovs = {{0u}};
+  pre.subnet_stim_ovs.resize(1u);
+  pre.subnet_derived_ovs.resize(1u);
+  pre.subnet_nsig_ovs.resize(1u);
+  pre.subnet_noise_scale_ovs.resize(1u);
+  pre.proj_param_ovs.resize(1u);
+  pre.proj_scale_ovs.resize(1u);
+  pre.proj_cv_ovs.resize(1u);
+  pre.proj_can_2step.assign(1u, false);
+  pre.mon_obsnoise_scale_ovs.resize(1u);
+  pre.eff_H_cap = {net->subnets[0].H_cap};
+  pre.mon_n_emit = {48};
+  pre.mon_times.resize(1u);
+  for (int i = 0; i < 48; ++i) pre.mon_times[0].push_back(0.05 * (i + 1));
+  pre.unique_feature_names = cfg.feature_names;
+  pre.feature_monitor_indices = {0};
+  pre.mon_to_feat_slots = {{0u}};
+  pre.feat_mon_w_start = {0};
+  pre.feat_mon_w_end = {48};
+  pre.feat_mon_w_len = {48};
+  pre.feat_mon_n_freq = {25};
+  pre.feat_mon_n_welch_sel = {25};
+  pre.feat_mon_n_space_eff = {4};
+  pre.has_tier1 = true;
+  pre.has_fc = true;
+  pre.has_fcd = true;
+  pre.max_t1_components = 5;
+
+  SweepResult gpu_res = cpu_res;
+  gpu_res.n_completed = 0;
+  gpu_res.had_non_finite.assign(12u, 0u);
+  for (auto &fo : gpu_res.features) {
+    std::fill(fo.data.begin(), fo.data.end(), std::numeric_limits<double>::quiet_NaN());
+  }
+  for (auto &slot : gpu_res.monitor_features) {
+    for (auto &fo : slot) {
+      std::fill(fo.data.begin(), fo.data.end(), std::numeric_limits<double>::quiet_NaN());
+    }
+  }
+
+  const ResolvedSweepDevice rdev =
+      resolve_sweep_device_from_list(available_sweep_devices(), "vulkan", true, true);
+  auto ctx = vulkan_detail::vulkan_context_cache().get_or_create(rdev.device.device_index);
+  std::lock_guard<std::mutex> exec_lk(ctx->exec_mu);
+  vulkan_detail::VulkanSweepSession session(*ctx);
+  std::vector<uint8_t> completed_groups(2u, 0u);
+  gpu_sweep::execute_gpu_groups_with_runner(
+      *net, *plan, cfg, pre, ctx->max_ssbo_range(),
+      ctx->max_alloc_size(), ctx->device_local_bytes(),
+      ctx->props.limits.maxComputeWorkGroupCount[0],
+      /*groups_to_run=*/{0u, 1u}, completed_groups, gpu_res, {},
+      [&](const gpu_sweep::ArenaPlan &ap, const gpu_sweep::GpuPreparedBatchPlan &bp,
+          uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst) {
+        session.run_batch(ap, bp, out_dst, flags_dst, mf_dst, {});
+      },
+      /*override_b_cap=*/5u,
+      /*prebuilt_ap=*/nullptr);
+
+  CHECK(completed_groups[0] == 1u && completed_groups[1] == 1u);
+  CHECK(gpu_res.n_completed == 12);
+  CHECK(gpu_res.gpu_batch_size == 5);
+  CHECK(!gpu_res.gpu_hybrid_feature_readback);
+  CHECK(gpu_res.features.size() == cpu_res.features.size());
+  for (size_t fi = 0; fi < cpu_res.features.size(); ++fi) {
+    const auto &cf = cpu_res.features[fi].data;
+    const auto &gf = gpu_res.features[fi].data;
+    CHECK(cf.size() == gf.size());
+    for (size_t k = 0; k < cf.size(); ++k) {
+      CHECK(std::isfinite(gf[k]));
+      CHECK_NEAR(gf[k], cf[k], 1e-4);
+    }
+  }
+  // Tail rows (10, 11) must reflect their distinct overrides, not sub-batch 0 (rows 0, 1).
+  CHECK(std::abs(gpu_res.features[0].data[10u * 4u] - gpu_res.features[0].data[0u]) > 1e-3);
+  CHECK(std::abs(gpu_res.features[0].data[11u * 4u] - gpu_res.features[0].data[1u * 4u]) > 1e-3);
+}
+#endif
 
 }  // namespace
 

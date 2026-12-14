@@ -78,6 +78,8 @@ class SweepResult:
     bw_local: dict = dataclasses.field(default_factory=dict)
     had_non_finite: Optional[np.ndarray] = None
     stft_token_shape: Optional[tuple] = None
+    device_used: Optional[str] = None
+    gpu_hybrid_feature_readback: bool = False
 
     @property
     def elapsed_seconds(self) -> float:

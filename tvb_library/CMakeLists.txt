@@ -198,6 +198,7 @@ else()
       STABLE_ABI NB_STATIC LTO NOMINSIZE
       tvb/simulator/backend/cpp/src/nb_ir.cpp
       tvb/simulator/backend/cpp/src/nb_cde.cpp
+      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
       tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
     )
     target_link_libraries(_cpp PRIVATE Threads::Threads)
@@ -205,9 +206,35 @@ else()
       target_link_libraries(_cpp PRIVATE ${CMAKE_DL_LIBS})
     endif()
     set_source_files_properties(
+      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
       tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
       PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
     )
+    if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+      enable_language(OBJCXX)
+      target_sources(_cpp PRIVATE
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
+        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
+      )
+      set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
+        PROPERTIES COMPILE_FLAGS "-fno-objc-arc"
+      )
+      set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
+        PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
+      )
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        set_source_files_properties(
+          tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
+          tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
+          PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
+        )
+      endif()
+      target_link_libraries(_cpp PRIVATE "-framework Metal" "-framework Foundation")
+    endif()
 
     # Float-exactness parity with the reference backends: keep fast-math OFF
     # and FP contraction OFF. -march=native is gated by TVB_CPP_NATIVE_ARCH
@@ -220,6 +247,7 @@ else()
         -O3 -funroll-loops -fopenmp-simd -ffp-contract=off -Werror=c++20-extensions
       )
       set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
         tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
         PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
       )
@@ -245,6 +273,7 @@ else()
         -O3 -funroll-loops -ffp-contract=off -Wno-unknown-pragmas -Werror=c++20-extensions
       )
       set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
         tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
         PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
       )
@@ -277,6 +306,7 @@ else()
     elseif(MSVC)
       target_compile_options(_cpp PRIVATE /O2 /fp:precise /wd4068)
       set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
         tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
         PROPERTIES COMPILE_OPTIONS "/O2;/GL-"
       )
@@ -718,6 +748,13 @@ set_target_properties(_cpp PROPERTIES
   CXX_EXTENSIONS OFF
   LIBRARY_OUTPUT_DIRECTORY tvb/simulator/backend/cpp
 )
+if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  set_target_properties(_cpp PROPERTIES
+    OBJCXX_STANDARD 17
+    OBJCXX_STANDARD_REQUIRED ON
+    OBJCXX_EXTENSIONS OFF
+  )
+endif()
 
 # Register internal C++ headers so editing any tvb_*.hpp triggers rebuilds.
 set(_tvb_cpp_headers)
@@ -751,9 +788,14 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_sweep.hpp
   tvb/simulator/backend/cpp/src/tvb_vk_api.hpp
   tvb/simulator/backend/cpp/src/tvb_gpu_device.hpp
+  tvb/simulator/backend/cpp/src/tvb_gpu_sweep_plan.hpp
+  tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.hpp
+  tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.hpp
   tvb/simulator/backend/cpp/src/tvb_sweep_metal.hpp
+  tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.hpp
   tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.hpp
   tvb/simulator/backend/cpp/src/tvb_sweep_vulkan.hpp
+  tvb/simulator/backend/cpp/src/tvb_sweep_webgpu.hpp
   tvb/simulator/backend/cpp/src/tvb_monitor_ad.hpp
   tvb/simulator/backend/cpp/src/tvb_adjoint.hpp
   tvb/simulator/backend/cpp/src/tvb_features_ad.hpp
@@ -784,6 +826,12 @@ if(_tvb_cpp_headers)
       APPEND PROPERTY OBJECT_DEPENDS "${_tvb_cpp_headers}"
     )
   endif()
+  if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    set_property(
+      SOURCE tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
+      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_cpp_headers}"
+    )
+  endif()
 endif()
 
 if(_tvb_have_gen_models)
@@ -807,6 +855,12 @@ if(_tvb_have_gen_models)
       SOURCE
         tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
         tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
+      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
+    )
+  endif()
+  if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    set_property(
+      SOURCE tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
       APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
     )
   endif()
@@ -922,12 +976,31 @@ if(TVB_CPP_BUILD_TESTS)
   )
   if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     list(APPEND _tvb_ir_test_sources
+      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
       tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
     )
     set_source_files_properties(
+      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
       tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
       PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
     )
+    if(APPLE)
+      enable_language(OBJCXX)
+      list(APPEND _tvb_ir_test_sources
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
+        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
+      )
+      set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
+        PROPERTIES COMPILE_FLAGS "-fno-objc-arc"
+      )
+      set_source_files_properties(
+        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
+        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
+        PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
+      )
+    endif()
   endif()
   if(_tvb_use_multi_isa_x86)
     list(APPEND _tvb_ir_test_sources
@@ -950,6 +1023,14 @@ if(TVB_CPP_BUILD_TESTS)
   endif()
   if(CMAKE_DL_LIBS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(tvb_ir_unit_tests PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    set_target_properties(tvb_ir_unit_tests PROPERTIES
+      OBJCXX_STANDARD 17
+      OBJCXX_STANDARD_REQUIRED ON
+      OBJCXX_EXTENSIONS OFF
+    )
+    target_link_libraries(tvb_ir_unit_tests PRIVATE "-framework Metal" "-framework Foundation")
   endif()
   if(TARGET tvb_auto2000_san)
     target_link_libraries(tvb_ir_unit_tests PRIVATE tvb_auto2000_san)
@@ -978,6 +1059,12 @@ if(TVB_CPP_BUILD_TESTS)
       SOURCE tvb/simulator/backend/cpp/tests/test_tvb_ir_unit.cpp
       APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
     )
+    if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+      set_property(
+        SOURCE tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
+        APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
+      )
+    endif()
     if(_tvb_use_multi_isa_x86)
       set_property(
         SOURCE
@@ -991,6 +1078,7 @@ if(TVB_CPP_BUILD_TESTS)
     target_compile_options(tvb_ir_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
     set_source_files_properties(
       tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
+      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
       PROPERTIES COMPILE_OPTIONS "/O2;/GL-"
     )
     if(_tvb_use_multi_isa_x86)
@@ -1012,8 +1100,16 @@ if(TVB_CPP_BUILD_TESTS)
       if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         set_source_files_properties(
           tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
+          tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
           PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
         )
+        if(APPLE)
+          set_source_files_properties(
+            tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
+            tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
+            PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
+          )
+        endif()
       endif()
     endif()
     if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
