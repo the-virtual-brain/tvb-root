@@ -34,7 +34,7 @@ PreSigmoidal). Their forms are therefore built from each class's own traits rath
 """
 
 from tvb.basic.neotraits.api import Attr, EnumAttr, Float, Int, NArray
-from tvb.core.entities.file.simulator.view_model import MosaicCouplingFunctionsEnum, MosaicProjectionDelaysEnum
+from tvb.core.entities.file.simulator.view_model import MosaicCouplingFunctionsEnum, MosaicProjectionDelaysEnum, coupling_label
 from tvb.core.neotraits.forms import ArrayField, BoolField, Form, FloatField, IntField, Option, SelectField
 
 
@@ -52,6 +52,10 @@ class MosaicCouplingForm(Form):
             field = self._field_for(getattr(coupling_class, name))
             if field is not None:
                 setattr(self, name, field)
+
+    @property
+    def coupling_name(self):
+        return coupling_label(self.coupling_class())
 
     @staticmethod
     def _field_for(attribute):
