@@ -42,20 +42,11 @@ from tvb.basic.neotraits.api import TVBEnum
 from tvb.basic.neotraits.api import HasTraits, Attr, NArray, Final, Int, Float, narray_describe
 from tvb.basic.readers import ZipReader, try_get_absolute_path
 
-try:
-    import gdist
-except Exception:
-    class ExceptionRaisingGdistModule(object):
-        msg = "Geodesic distance module is unavailable, cannot compute gdist matrix."
+from tvb import gdist
 
-        def local_gdist_matrix(self, *args, **kwds):
-            raise RuntimeError(self.msg)
+_TVB_GDIST_MODULE = gdist
 
-        def compute_gdist(self, *args, **kwds):
-            raise RuntimeError(self.msg)
-
-
-    gdist = ExceptionRaisingGdistModule()
+if not gdist.is_available():
     msg = "Geodesic distance module is unavailable; some functionality for surfaces will be unavailable."
     warnings.warn(msg)
 
@@ -258,15 +249,27 @@ class Surface(HasTraits):
         if max_dist is not None and targets is not None:
             raise ValueError("Specifying both targets and max_dist doesn't work.")
 
-        # Cython expects data with specific dtype
-        verts = self.vertices.astype(numpy.float64)
-        tris = self.triangles.astype(numpy.int32)
-        srcs = sources.astype(numpy.int32)
+        if gdist is _TVB_GDIST_MODULE:
+            max_d = gdist.GEODESIC_INF if max_dist is None else float(max_dist)
+            return gdist.surface_compute_gdist(
+                self,
+                source_indices=sources,
+                target_indices=targets,
+                max_distance=max_d,
+            )
+
+        verts = numpy.ascontiguousarray(self.vertices, dtype=numpy.float64)
+        tris = numpy.ascontiguousarray(self.triangles, dtype=numpy.int32)
+        srcs = numpy.ascontiguousarray(sources, dtype=numpy.int32)
+        if srcs.ndim == 0:
+            srcs = srcs.reshape(1)
         kwd = {}
 
-        # handle custom args
         if targets is not None:
-            kwd['target_indices'] = targets.astype(numpy.int32)
+            trgs = numpy.ascontiguousarray(targets, dtype=numpy.int32)
+            if trgs.ndim == 0:
+                trgs = trgs.reshape(1)
+            kwd['target_indices'] = trgs
 
         if max_dist is not None:
             kwd['max_distance'] = max_dist
@@ -287,9 +290,14 @@ class Surface(HasTraits):
         value for max_dist...
 
         """
-        dist = gdist.local_gdist_matrix(self.vertices.astype(numpy.float64),
-                                        self.triangles.astype(numpy.int32),
-                                        max_distance=max_dist)
+        if gdist is _TVB_GDIST_MODULE:
+            dist = gdist.surface_local_gdist_matrix(self, max_distance=max_dist)
+        else:
+            dist = gdist.local_gdist_matrix(
+                numpy.ascontiguousarray(self.vertices, dtype=numpy.float64),
+                numpy.ascontiguousarray(self.triangles, dtype=numpy.int32),
+                max_distance=max_dist,
+            )
 
         self.geodesic_distance_matrix = dist
 
