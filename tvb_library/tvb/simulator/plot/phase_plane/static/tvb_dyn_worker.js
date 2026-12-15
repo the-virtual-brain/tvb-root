@@ -786,6 +786,26 @@ function _compileMathExpr(src, customFns) {
   return root;
 }
 
+function _parseCustomFunctionEntry(entry, fname) {
+  const trimmed = entry.trim();
+  const header = /^function\s+[A-Za-z_]\w*\s*\(([^)]*)\)\s*\{/.exec(trimmed);
+  if (!header || !trimmed.endsWith('}')) {
+    throw new Error(`Unsupported js_custom_functions format for ${fname}`);
+  }
+  const inner = trimmed.slice(header[0].length, -1).trim();
+  const retPrefix = /^return(?:\s+|(?=\())/.exec(inner);
+  if (!retPrefix || !inner.endsWith(';')) {
+    throw new Error(`Unsupported js_custom_functions format for ${fname}`);
+  }
+  const bodyExpr = inner.slice(retPrefix[0].length, -1).trim();
+  if (!bodyExpr) {
+    throw new Error(`Unsupported js_custom_functions format for ${fname}`);
+  }
+  const rawArgs = header[1].trim();
+  const vars = rawArgs ? rawArgs.split(',').map((s) => s.trim()) : [];
+  return { vars, bodyExpr };
+}
+
 /** Compile pre-lowered spec.js_equations (+ optional spec.js_custom_functions) without Nerdamer or eval/Function. */
 function _compileJsEquations(spec, stateVars, allArgNames) {
   const jsEqs = spec.js_equations;
@@ -800,10 +820,7 @@ function _compileJsEquations(spec, stateVars, allArgNames) {
       let vars = [];
       let bodyExpr = null;
       if (typeof entry === 'string') {
-        const m = /^function\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)\s*\{\s*return\s+([\s\S]+?);\s*\}$/.exec(entry.trim());
-        if (!m) throw new Error(`Unsupported js_custom_functions format for ${fname}`);
-        vars = m[1].trim() ? m[1].split(',').map((s) => s.trim()) : [];
-        bodyExpr = m[2].trim();
+        ({ vars, bodyExpr } = _parseCustomFunctionEntry(entry, fname));
       } else if (entry && typeof entry === 'object' && typeof entry.expr === 'string') {
         vars = Array.isArray(entry.vars) ? entry.vars : [];
         bodyExpr = entry.expr;
@@ -856,6 +873,16 @@ function _compileJsEquations(spec, stateVars, allArgNames) {
   return { compiledEqs, rawExprs };
 }
 
+function _extractSimpleReturnExpr(body) {
+  const retPrefix = /^return(?:\s+|(?=\())/.exec(body);
+  if (!retPrefix) return null;
+  let expr = body.slice(retPrefix[0].length).trim();
+  if (expr.endsWith(';')) {
+    expr = expr.slice(0, -1).trim();
+  }
+  return expr || null;
+}
+
 /** Lower a custom spec's equations via Nerdamer into spec.js_equations for worker transfer. */
 function lowerSpecToJsEquations(spec) {
   if (!spec || typeof spec !== 'object' || _isTvbWasmSpec(spec)) return spec;
@@ -875,8 +902,8 @@ function lowerSpecToJsEquations(spec) {
     const body = openBrace >= 0 && closeBrace > openBrace
       ? src.slice(openBrace + 1, closeBrace).trim()
       : 'return 0;';
-    const simpleReturn = /^return\s+([\s\S]+?);?$/.exec(body);
-    js_equations[name] = simpleReturn ? simpleReturn[1].trim() : `(() => { ${body} })()`;
+    const simpleExpr = _extractSimpleReturnExpr(body);
+    js_equations[name] = simpleExpr !== null ? simpleExpr : `(() => { ${body} })()`;
   }
   return { ...spec, js_equations };
 }

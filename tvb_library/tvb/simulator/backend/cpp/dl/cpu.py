@@ -44,6 +44,7 @@ Conventions
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Sequence
 
@@ -155,7 +156,7 @@ def run_cmds(
             acc = (op_flags & O.ACC) != 0
             op = op_flags & 0xFF
             if op == O.U_AFFINE:
-                if alpha == 0.0:
+                if math.isclose(float(alpha), 0.0, abs_tol=0.0):
                     r = np.full(n, beta, dtype=dt)
                 else:
                     r = alpha * arena[oa : oa + n] + beta
