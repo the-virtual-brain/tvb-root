@@ -46,24 +46,51 @@ _UNAVAILABLE_MSG = (
     "Geodesic distance module is unavailable, cannot compute gdist matrix."
 )
 
+_BACKEND_LOCK = threading.Lock()
+_BACKEND_INITIALIZED = False
 _cpp_gdist = None
 _cython_gdist = None
 _BACKEND = None
-GeodesicMesh = None
+_GeodesicMesh = None
 
-try:
-    from tvb.simulator.backend.cpp._cpp import gdist as _cpp_gdist  # type: ignore[attr-defined]
 
-    GEODESIC_INF = float(_cpp_gdist.GEODESIC_INF)
-    GeodesicMesh = _cpp_gdist.GeodesicMesh
-    _BACKEND = "cpp"
-except (ImportError, AttributeError, OSError):
-    try:
-        import gdist as _cython_gdist  # type: ignore[import-not-found]
+def _ensure_backend():
+    """Lazily load the compiled geodesic backend on first use.
 
-        _BACKEND = "cython"
-    except (ImportError, AttributeError, OSError):
-        _BACKEND = None
+    Avoids importing ``tvb.simulator.backend.cpp`` or ``_cpp`` merely when
+    importing ``tvb.gdist`` or ``tvb.datatypes.surfaces`` (required so classic
+    pure-Python ``Simulator(backend='python')`` runs never load ``_cpp``).
+    """
+    global _BACKEND_INITIALIZED, _cpp_gdist, _cython_gdist, _BACKEND, _GeodesicMesh, GEODESIC_INF
+    if _BACKEND_INITIALIZED:
+        return _BACKEND
+    with _BACKEND_LOCK:
+        if _BACKEND_INITIALIZED:
+            return _BACKEND
+        try:
+            from tvb.simulator.backend.cpp._cpp import gdist as cpp_gdist  # type: ignore[attr-defined]
+
+            _cpp_gdist = cpp_gdist
+            GEODESIC_INF = float(cpp_gdist.GEODESIC_INF)
+            _GeodesicMesh = cpp_gdist.GeodesicMesh
+            _BACKEND = "cpp"
+        except (ImportError, AttributeError, OSError):
+            try:
+                import gdist as cython_gdist  # type: ignore[import-not-found]
+
+                _cython_gdist = cython_gdist
+                _BACKEND = "cython"
+            except (ImportError, AttributeError, OSError):
+                _BACKEND = None
+        _BACKEND_INITIALIZED = True
+    return _BACKEND
+
+
+def __getattr__(name: str):
+    if name == "GeodesicMesh":
+        _ensure_backend()
+        return _GeodesicMesh
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _SURFACE_MESH_CACHE_LOCK = threading.Lock()
@@ -72,17 +99,19 @@ _SURFACE_MESH_CACHE = weakref.WeakKeyDictionary()
 
 def is_available() -> bool:
     """Return True if a compiled geodesic distance backend is available."""
-    return _BACKEND is not None
+    return _ensure_backend() is not None
 
 
 def backend_name():
     """Return active geodesic backend name: ``'cpp'``, ``'cython'``, or ``None``."""
-    return _BACKEND
+    return _ensure_backend()
 
 
-def _require_backend() -> None:
-    if _BACKEND is None:
+def _require_backend() -> str:
+    backend = _ensure_backend()
+    if backend is None:
         raise RuntimeError(_UNAVAILABLE_MSG)
+    return backend
 
 
 def _as_vertices(vertices) -> np.ndarray:
@@ -140,8 +169,8 @@ def _csc_from_tuple(data, indices, indptr, n: int) -> scipy.sparse.csc_matrix:
 
 def get_cached_surface_mesh(surface, is_one_indexed: bool = False):
     """Return a cached ``GeodesicMesh`` for ``surface``, rebuilding on mutation."""
-    if _BACKEND != "cpp":
-        _require_backend()
+    backend = _require_backend()
+    if backend != "cpp":
         raise RuntimeError(
             "GeodesicMesh cache requires the core C++ _cpp.gdist backend."
         )
@@ -182,13 +211,13 @@ def compute_gdist(
     is_one_indexed: bool = False,
 ) -> np.ndarray:
     """Compute exact geodesic distance from ``source_indices`` on a triangle mesh."""
-    _require_backend()
+    backend = _require_backend()
     verts = _as_vertices(vertices)
     tris = _as_triangles(triangles)
     srcs = None if source_indices is None else _as_indices(source_indices, "source_indices")
     trgs = None if target_indices is None else _as_indices(target_indices, "target_indices")
 
-    if _BACKEND == "cpp":
+    if backend == "cpp":
         return _cpp_gdist.compute_gdist(
             verts,
             tris,
@@ -217,12 +246,12 @@ def compute_gdist_columns(
     n_threads: int = 0,
 ) -> np.ndarray:
     """Compute geodesic distance columns for multiple single focal vertices in parallel."""
-    _require_backend()
+    backend = _require_backend()
     verts = _as_vertices(vertices)
     tris = _as_triangles(triangles)
     foci = _as_indices(focal_indices, "focal_indices")
 
-    if _BACKEND == "cpp":
+    if backend == "cpp":
         return _cpp_gdist.compute_gdist_columns(
             verts,
             tris,
@@ -253,11 +282,11 @@ def local_gdist_matrix(
     n_threads: int = 0,
 ) -> scipy.sparse.csc_matrix:
     """Compute sparse CSC matrix of geodesic distances within ``max_distance``."""
-    _require_backend()
+    backend = _require_backend()
     verts = _as_vertices(vertices)
     tris = _as_triangles(triangles)
 
-    if _BACKEND == "cpp":
+    if backend == "cpp":
         data, indices, indptr, n = _cpp_gdist.local_gdist_matrix_csc(
             verts,
             tris,
@@ -285,12 +314,12 @@ def distance_matrix_of_selected_points(
     n_threads: int = 0,
 ) -> scipy.sparse.csc_matrix:
     """Compute symmetric sparse CSC matrix of pairwise distances among ``points``."""
-    _require_backend()
+    backend = _require_backend()
     verts = _as_vertices(vertices)
     tris = _as_triangles(triangles)
     pts = _as_indices(points, "points")
 
-    if _BACKEND == "cpp":
+    if backend == "cpp":
         data, indices, indptr, n = _cpp_gdist.distance_matrix_of_selected_points_csc(
             verts,
             tris,
@@ -317,10 +346,10 @@ def surface_compute_gdist(
     max_distance: float = GEODESIC_INF,
 ) -> np.ndarray:
     """Compute geodesic distance on a TVB ``Surface`` using its cached mesh when available."""
-    _require_backend()
+    backend = _require_backend()
     srcs = None if source_indices is None else _as_indices(source_indices, "source_indices")
     trgs = None if target_indices is None else _as_indices(target_indices, "target_indices")
-    if _BACKEND == "cpp":
+    if backend == "cpp":
         mesh = get_cached_surface_mesh(surface)
         return mesh.compute_gdist(
             source_indices=srcs,
@@ -343,8 +372,8 @@ def surface_local_gdist_matrix(
     n_threads: int = 0,
 ) -> scipy.sparse.csc_matrix:
     """Compute local geodesic distance CSC matrix on a TVB ``Surface`` using its cached mesh."""
-    _require_backend()
-    if _BACKEND == "cpp":
+    backend = _require_backend()
+    if backend == "cpp":
         mesh = get_cached_surface_mesh(surface)
         data, indices, indptr, n = mesh.local_gdist_matrix_csc(
             max_distance=float(max_distance),
@@ -367,9 +396,9 @@ def surface_compute_gdist_columns(
     n_threads: int = 0,
 ) -> np.ndarray:
     """Compute geodesic distance columns on a TVB ``Surface`` using its cached mesh."""
-    _require_backend()
+    backend = _require_backend()
     foci = _as_indices(focal_indices, "focal_indices")
-    if _BACKEND == "cpp":
+    if backend == "cpp":
         mesh = get_cached_surface_mesh(surface)
         return mesh.compute_gdist_columns(
             foci,

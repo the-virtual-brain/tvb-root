@@ -28,6 +28,8 @@
 
 import copy
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -163,6 +165,24 @@ def _assert_csc_allclose(m_cpp, m_ref, rtol: float = 1e-12, atol: float = 1e-12)
 def test_cpp_backend_active():
     assert tvb_gdist.is_available()
     assert tvb_gdist.backend_name() == "cpp"
+    assert tvb_gdist.GeodesicMesh is not None
+
+
+def test_importing_gdist_and_surfaces_does_not_eagerly_import_cpp():
+    """Importing tvb.gdist or tvb.datatypes.surfaces must not load backend.cpp or _cpp."""
+    code = (
+        "import sys\n"
+        "from tvb import gdist\n"
+        "from tvb.datatypes import surfaces, local_connectivity, patterns\n"
+        "bad = [m for m in sys.modules if 'backend.cpp' in m or '._cpp' in m or m == '_cpp']\n"
+        "assert not bad, f'Unexpected eager C++ imports: {bad}'\n"
+        "assert gdist.backend_name() == 'cpp'\n"
+        "assert gdist.GeodesicMesh is not None\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
 
 def test_compute_gdist_finite_max_distance_exact_boundary_and_cutoff():

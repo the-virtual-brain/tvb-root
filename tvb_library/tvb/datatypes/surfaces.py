@@ -32,7 +32,6 @@ Surface relates DataTypes.
 .. moduleauthor:: Marmaduke Woodman <marmaduke.woodman@univ-amu.fr>
 
 """
-import warnings
 import numpy
 import scipy.sparse
 from io import BytesIO
@@ -45,10 +44,6 @@ from tvb.basic.readers import ZipReader, try_get_absolute_path
 from tvb import gdist
 
 _TVB_GDIST_MODULE = gdist
-
-if not gdist.is_available():
-    msg = "Geodesic distance module is unavailable; some functionality for surfaces will be unavailable."
-    warnings.warn(msg)
 
 
 class ValidationResult(object):
