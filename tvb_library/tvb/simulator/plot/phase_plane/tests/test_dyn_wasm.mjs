@@ -281,7 +281,7 @@ test('single-node eval_f, vector_field_2d, nullclines_2d, integrate (RK4 & seede
       u: [0.2, -1.5],
       params: PARAMS_MPR,
       ix: 0, iy: 1, x0: 0.01, x1: 3.0, y0: -4.0, y1: 2.0,
-      boundsLo: [0.0, NaN], boundsHi: [NaN, NaN],
+      boundsLo: [0.0, Number.NaN], boundsHi: [Number.NaN, Number.NaN],
       dt: 0.01, tMax: 5.0,
     },
     {
@@ -306,8 +306,8 @@ test('single-node eval_f, vector_field_2d, nullclines_2d, integrate (RK4 & seede
       u: [0.002, 0.005, 10.0, 0.0, 0.0],
       params: PARAMS_ZERLAUT1,
       ix: 0, iy: 1, x0: 0.0, x1: 0.05, y0: 0.0, y1: 0.05,
-      boundsLo: [0.0, 0.0, NaN, NaN, NaN],
-      boundsHi: [0.5, 0.5, NaN, NaN, NaN],
+      boundsLo: [0.0, 0.0, Number.NaN, Number.NaN, Number.NaN],
+      boundsHi: [0.5, 0.5, Number.NaN, Number.NaN, Number.NaN],
       dt: 0.5, tMax: 50.0,
     },
   ];

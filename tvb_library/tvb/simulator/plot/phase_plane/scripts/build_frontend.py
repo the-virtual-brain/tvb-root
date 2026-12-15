@@ -83,7 +83,10 @@ def _adapt_dyn_core_for_worker() -> str:
         '? self.location.href : "file:///")'
     )
     src = src.replace("import.meta.url", worker_url_expr)
-    src = re.sub(r"\bexport\s+default\s+Module\s*;?\s*$", "", src)
+    for suffix in ("export default Module;", "export default Module"):
+        if src.endswith(suffix):
+            src = src[: -len(suffix)].rstrip()
+            break
     src = re.sub(r"^var\s+Module\s*=", "var createTvbDynCore =", src, count=1)
     # In classic non-module workers, dynamic `await import("module")` inside
     # the Node.js branch is valid syntax in modern JS engines, and only executes

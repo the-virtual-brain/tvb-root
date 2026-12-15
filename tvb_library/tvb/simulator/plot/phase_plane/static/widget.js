@@ -12587,7 +12587,7 @@ const C2S = (function() {
         // Map from named to numbered entities.
         for (i = 0; i < items.length; i += 2) {
             entity = '&' + items[i + 1] + ';';
-            base10 = parseInt(items[i], radix);
+            base10 = Number.parseInt(items[i], radix);
             lookup[entity] = '&#'+base10+';';
         }
         //FF and IE need to create a regex from hex values ie &nbsp; == \xa0
@@ -12731,7 +12731,7 @@ const C2S = (function() {
         stop.setAttribute("offset", offset);
         if(color.indexOf("rgba") !== -1) {
             //separate alpha value, since webkit can't handle it
-            regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d?\.?\d*)\s*\)/gi;
+            regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+(?:\.\d*)?|\.\d+)\s*\)/i;
             matches = regex.exec(color);
             stop.setAttribute("stop-color", format("rgb({r},{g},{b})", {r:matches[1], g:matches[2], b:matches[3]}));
             stop.setAttribute("stop-opacity", matches[4]);
@@ -12902,7 +12902,7 @@ const C2S = (function() {
                 } else if(style.apply.indexOf(type)!==-1 && style.svg !== value) {
                     if((style.svgAttr === "stroke" || style.svgAttr === "fill") && value.indexOf("rgba") !== -1) {
                         //separate alpha value, since illustrator can't handle it
-                        regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d?\.?\d*)\s*\)/gi;
+                        regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+(?:\.\d*)?|\.\d+)\s*\)/i;
                         matches = regex.exec(value);
                         this.__currentElement.setAttribute(style.svgAttr, format("rgb({r},{g},{b})", {r:matches[1], g:matches[2], b:matches[3]}));
                         this.__currentElement.setAttribute(style.svgAttr+"-opacity", matches[4]);
@@ -13371,21 +13371,70 @@ const C2S = (function() {
 
     };
 
+    const CSS_FONT_STYLES = new Set(["italic", "oblique"]);
+    const CSS_FONT_WEIGHTS = new Set([
+        "bold", "bolder", "lighter",
+        "100", "200", "300", "400", "500", "600", "700", "800", "900"
+    ]);
+    const CSS_FONT_SIZE_KEYWORDS = new Set([
+        "xx-small", "x-small", "small", "medium",
+        "large", "x-large", "xx-large", "smaller", "larger"
+    ]);
+    const CSS_FONT_SIZE_LEN_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:%|in|[cem]m|ex|p[ctx])$/i;
+
+    function isCssFontSizeToken(tok) {
+        const base = tok.split("/")[0].toLowerCase();
+        return CSS_FONT_SIZE_KEYWORDS.has(base) || CSS_FONT_SIZE_LEN_RE.test(base);
+    }
+
+    function applyCssFontModifier(tok, data) {
+        const low = tok.toLowerCase();
+        if (CSS_FONT_STYLES.has(low)) {
+            data.style = low;
+        } else if (low === "small-caps") {
+            data.decoration = low;
+        } else if (CSS_FONT_WEIGHTS.has(low)) {
+            data.weight = low;
+        }
+    }
+
+    function parseCssFontString(fontStr) {
+        const data = {
+            style: "normal",
+            size: "10px",
+            family: "sans-serif",
+            weight: "normal",
+            decoration: "normal",
+            href: null
+        };
+        const raw = String(fontStr || "").trim();
+        const tokRe = /\S+/g;
+        let match = tokRe.exec(raw);
+        while (match !== null) {
+            const tok = match[0];
+            if (isCssFontSizeToken(tok)) {
+                const sizePart = tok.split("/")[0];
+                data.size = sizePart;
+                const afterSize = raw.slice(match.index + sizePart.length);
+                const lhMatch = /^\s*\/\s*\S+/.exec(afterSize);
+                const fam = (lhMatch ? afterSize.slice(lhMatch[0].length) : afterSize).trim();
+                if (fam) {
+                    data.family = fam;
+                }
+                return data;
+            }
+            applyCssFontModifier(tok, data);
+            match = tokRe.exec(raw);
+        }
+        return data;
+    }
+
     /**
      * Parses the font string and returns svg mapping
      * @private
      */
     ctx.prototype.__parseFont = function() {
-        var regex = /^\s*(?=(?:(?:[-a-z]+\s*){0,2}(italic|oblique))?)(?=(?:(?:[-a-z]+\s*){0,2}(small-caps))?)(?=(?:(?:[-a-z]+\s*){0,2}(bold(?:er)?|lighter|[1-9]00))?)(?:(?:normal|\1|\2|\3)\s*){0,3}((?:xx?-)?(?:small|large)|medium|smaller|larger|[.\d]+(?:\%|in|[cem]m|ex|p[ctx]))(?:\s*\/\s*(normal|[.\d]+(?:\%|in|[cem]m|ex|p[ctx])))?\s*([-,\"\sa-z]+?)\s*$/i;
-        var fontPart = regex.exec( this.font );
-        var data = {
-            style : fontPart[1] || 'normal',
-            size : fontPart[4] || '10px',
-            family : fontPart[6] || 'sans-serif',
-            weight: fontPart[3] || 'normal',
-            decoration : fontPart[2] || 'normal',
-            href : null
-        };
+        const data = parseCssFontString(this.font);
 
         //canvas doesn't support underline natively, but we can pass this attribute
         if(this.__fontUnderline === "underline") {
@@ -14464,6 +14513,26 @@ function _compileMathExpr(src, customFns) {
   return root;
 }
 
+function _parseCustomFunctionEntry(entry, fname) {
+  const trimmed = entry.trim();
+  const header = /^function\s+[A-Za-z_]\w*\s*\(([^)]*)\)\s*\{/.exec(trimmed);
+  if (!header || !trimmed.endsWith('}')) {
+    throw new Error(`Unsupported js_custom_functions format for ${fname}`);
+  }
+  const inner = trimmed.slice(header[0].length, -1).trim();
+  const retPrefix = /^return(?:\s+|(?=\())/.exec(inner);
+  if (!retPrefix || !inner.endsWith(';')) {
+    throw new Error(`Unsupported js_custom_functions format for ${fname}`);
+  }
+  const bodyExpr = inner.slice(retPrefix[0].length, -1).trim();
+  if (!bodyExpr) {
+    throw new Error(`Unsupported js_custom_functions format for ${fname}`);
+  }
+  const rawArgs = header[1].trim();
+  const vars = rawArgs ? rawArgs.split(',').map((s) => s.trim()) : [];
+  return { vars, bodyExpr };
+}
+
 /** Compile pre-lowered spec.js_equations (+ optional spec.js_custom_functions) without Nerdamer or eval/Function. */
 function _compileJsEquations(spec, stateVars, allArgNames) {
   const jsEqs = spec.js_equations;
@@ -14478,10 +14547,7 @@ function _compileJsEquations(spec, stateVars, allArgNames) {
       let vars = [];
       let bodyExpr = null;
       if (typeof entry === 'string') {
-        const m = /^function\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)\s*\{\s*return\s+([\s\S]+?);\s*\}$/.exec(entry.trim());
-        if (!m) throw new Error(`Unsupported js_custom_functions format for ${fname}`);
-        vars = m[1].trim() ? m[1].split(',').map((s) => s.trim()) : [];
-        bodyExpr = m[2].trim();
+        ({ vars, bodyExpr } = _parseCustomFunctionEntry(entry, fname));
       } else if (entry && typeof entry === 'object' && typeof entry.expr === 'string') {
         vars = Array.isArray(entry.vars) ? entry.vars : [];
         bodyExpr = entry.expr;
@@ -14534,6 +14600,16 @@ function _compileJsEquations(spec, stateVars, allArgNames) {
   return { compiledEqs, rawExprs };
 }
 
+function _extractSimpleReturnExpr(body) {
+  const retPrefix = /^return(?:\s+|(?=\())/.exec(body);
+  if (!retPrefix) return null;
+  let expr = body.slice(retPrefix[0].length).trim();
+  if (expr.endsWith(';')) {
+    expr = expr.slice(0, -1).trim();
+  }
+  return expr || null;
+}
+
 /** Lower a custom spec's equations via Nerdamer into spec.js_equations for worker transfer. */
 function lowerSpecToJsEquations(spec) {
   if (!spec || typeof spec !== 'object' || _isTvbWasmSpec(spec)) return spec;
@@ -14553,8 +14629,8 @@ function lowerSpecToJsEquations(spec) {
     const body = openBrace >= 0 && closeBrace > openBrace
       ? src.slice(openBrace + 1, closeBrace).trim()
       : 'return 0;';
-    const simpleReturn = /^return\s+([\s\S]+?);?$/.exec(body);
-    js_equations[name] = simpleReturn ? simpleReturn[1].trim() : `(() => { ${body} })()`;
+    const simpleExpr = _extractSimpleReturnExpr(body);
+    js_equations[name] = simpleExpr !== null ? simpleExpr : `(() => { ${body} })()`;
   }
   return { ...spec, js_equations };
 }
@@ -14685,7 +14761,7 @@ function _canUseWasmBatch(def, M) {
 }
 
 function _wasmMalloc(M, bytes) {
-  const ptr = M._malloc(Math.max(1, bytes | 0));
+  const ptr = M._malloc(Math.max(1, Math.trunc(bytes)));
   if (!ptr) throw new Error('WASM out of memory');
   return ptr;
 }
@@ -14831,8 +14907,8 @@ function _wasmIntegrate(M, def, state0, t0, tf, dt, params, settings) {
       const hiArr = new Float64Array(ndim);
       for (let i = 0; i < ndim; i++) {
         const b = def.bounds[i];
-        loArr[i] = b && b[0] !== null && b[0] !== undefined ? Number(b[0]) : NaN;
-        hiArr[i] = b && b[1] !== null && b[1] !== undefined ? Number(b[1]) : NaN;
+        loArr[i] = b && b[0] !== null && b[0] !== undefined ? Number(b[0]) : Number.NaN;
+        hiArr[i] = b && b[1] !== null && b[1] !== undefined ? Number(b[1]) : Number.NaN;
       }
       loPtr = _wasmAllocF64(M, loArr);
       hiPtr = _wasmAllocF64(M, hiArr);
@@ -15122,7 +15198,7 @@ function _rk4Core(modelName, y0, t0, tf, h, params) {
     y = y.map((yi, i) => yi + (dt / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]));
     t += dt;
     // Check for NaN / blow-up and abort gracefully
-    if (y.some((v) => !isFinite(v))) break;
+    if (y.some((v) => !Number.isFinite(v))) break;
     results.push([t, ...y]);
   }
   return results;
@@ -15160,16 +15236,16 @@ function rk4(modelName, y0, t0, tf, h, params) {
     if (steps >= MAX_STEPS) break;
     const dt = Math.min(h, tf - t);
     const k1 = f(t, y, params);
-    if (k1.some(v => !isFinite(v))) break;
+    if (k1.some(v => !Number.isFinite(v))) break;
     const k2 = f(t + dt / 2, clampState(y.map((yi, i) => yi + (dt / 2) * k1[i]), bounds), params);
-    if (k2.some(v => !isFinite(v))) break;
+    if (k2.some(v => !Number.isFinite(v))) break;
     const k3 = f(t + dt / 2, clampState(y.map((yi, i) => yi + (dt / 2) * k2[i]), bounds), params);
-    if (k3.some(v => !isFinite(v))) break;
+    if (k3.some(v => !Number.isFinite(v))) break;
     const k4 = f(t + dt, clampState(y.map((yi, i) => yi + dt * k3[i]), bounds), params);
-    if (k4.some(v => !isFinite(v))) break;
+    if (k4.some(v => !Number.isFinite(v))) break;
     y = clampState(y.map((yi, i) => yi + (dt / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i])), bounds);
     t += dt;
-    if (y.some((v) => !isFinite(v))) break;
+    if (y.some((v) => !Number.isFinite(v))) break;
     results.push([t, ...y]);
     steps++;
   }
@@ -15232,7 +15308,7 @@ function heun(modelName, y0, t0, tf, h, params, noiseSigma, seed = 0) {
     t += dt;
     steps++;
     // Check for NaN / blow-up and abort gracefully
-    if (y.some((v) => !isFinite(v))) break;
+    if (y.some((v) => !Number.isFinite(v))) break;
     results.push([t, ...y]);
   }
   return results;
@@ -15583,8 +15659,8 @@ function computeNullclines(f, params, xlim, ylim, nGrid = 60) {
   }
 
   const ys = linspace(ylim[0], ylim[1], nGrid);
-  const dx = Array(nGrid).fill(0).map(() => Array(nGrid).fill(0));
-  const dy = Array(nGrid).fill(0).map(() => Array(nGrid).fill(0));
+  const dx = new Array(nGrid).fill(0).map(() => new Array(nGrid).fill(0));
+  const dy = new Array(nGrid).fill(0).map(() => new Array(nGrid).fill(0));
 
   for (let i = 0; i < nGrid; i++) {
     for (let j = 0; j < nGrid; j++) {
@@ -16191,7 +16267,7 @@ function _decodeBase64ToBytes(b64) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
+    bytes[i] = bin.codePointAt(i);
   }
   return bytes;
 }
@@ -16204,7 +16280,7 @@ function _decodeUtf8(bytes) {
     return Buffer.from(bytes).toString('utf8');
   }
   let out = '';
-  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i++) out += String.fromCodePoint(bytes[i]);
   return out;
 }
 
@@ -16439,7 +16515,7 @@ function _wasmModuleCacheKey(assets) {
   if (assets.wasmBytes) {
     const b = assets.wasmBytes;
     let hash = b.byteLength >>> 0;
-    const step = Math.max(1, (b.byteLength / 64) | 0);
+    const step = Math.max(1, Math.trunc(b.byteLength / 64));
     for (let i = 0; i < b.byteLength; i += step) {
       hash = (Math.imul(hash, 31) + b[i]) >>> 0;
     }
@@ -16529,7 +16605,7 @@ async function _loadCoreFactoryFromSource(source, baseUrl = '') {
     const bytes = new TextEncoder().encode(patched);
     let bin = '';
     for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      bin += String.fromCodePoint(...bytes.subarray(i, i + 0x8000));
     }
     b64 = btoa(bin);
   } else {
@@ -17537,7 +17613,7 @@ function createExperimentController(model) {
           return null;
         }
         const [rl0, rl1] = _resolveBifurcationRange(def, model, param1, cfg.range, cfg.rl0, cfg.rl1, params[param1]);
-        let rl2Min = NaN, rl2Max = NaN;
+        let rl2Min = Number.NaN, rl2Max = Number.NaN;
         if (Array.isArray(cfg.range2) && cfg.range2.length === 2 && Number.isFinite(cfg.range2[0]) && Number.isFinite(cfg.range2[1])) {
           rl2Min = Math.min(cfg.range2[0], cfg.range2[1]);
           rl2Max = Math.max(cfg.range2[0], cfg.range2[1]);
@@ -17935,9 +18011,9 @@ function canvasSurface(canvas, scope, draw, { width = 500, ratio = 1, minHeight 
       const siblings = [...parent.children].filter(child => child !== canvas && !child.hidden);
       const occupied = siblings.reduce((sum, child) => {
         const css = view.getComputedStyle(child);
-        return sum + child.getBoundingClientRect().height + (parseFloat(css.marginTop) || 0) + (parseFloat(css.marginBottom) || 0);
+        return sum + child.getBoundingClientRect().height + (Number.parseFloat(css.marginTop) || 0) + (Number.parseFloat(css.marginBottom) || 0);
       }, 0);
-      h = Math.max(100, parent.clientHeight - occupied - parseFloat(style.paddingTop || 0) - parseFloat(style.paddingBottom || 0) - 4);
+      h = Math.max(100, parent.clientHeight - occupied - Number.parseFloat(style.paddingTop || 0) - Number.parseFloat(style.paddingBottom || 0) - 4);
     }
     const dpr = canvas.ownerDocument.defaultView.devicePixelRatio || 1;
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
@@ -18260,9 +18336,9 @@ function drawSweep(model, sweepCtx, w, h, _results = model.get('sweep_results'),
 }
 
 function bifurcationObservableValue(pt, obsKey, which = 'u') {
-  if (!pt) return NaN;
+  if (!pt) return Number.NaN;
   const vec = which === 'u_max' ? (pt.u_max || pt.u) : which === 'u_min' ? (pt.u_min || pt.u) : pt.u;
-  if (!Array.isArray(vec) || vec.length === 0) return NaN;
+  if (!Array.isArray(vec) || vec.length === 0) return Number.NaN;
   if (obsKey === 'L2' || obsKey === 'l2') {
     let sq = 0;
     for (let i = 0; i < vec.length; i++) sq += vec[i] * vec[i];
@@ -18755,7 +18831,7 @@ function mountLimits({ model, controller, document: doc }) {
     inputs.forEach((input, i) => { if (doc.activeElement !== input) input.value = values[i]; });
   }
   for (const input of inputs) scope.on(input, 'change', () => {
-    const [xmin, xmax, ymin, ymax, duration] = inputs.map(input => input.value === '' ? NaN : Number(input.value));
+    const [xmin, xmax, ymin, ymax, duration] = inputs.map(input => input.value === '' ? Number.NaN : Number(input.value));
     if (![xmin, xmax, ymin, ymax, duration].every(Number.isFinite) || xmin >= xmax || ymin >= ymax || duration <= 0) {
       message.hidden = false; message.textContent = 'Use increasing axis bounds and a positive duration'; return;
     }
@@ -18781,7 +18857,7 @@ function mountNoise({ model, controller, document: doc }) {
     if (seed.value && Number.isSafeInteger(value) && value >= -2147483648 && value <= 2147483647) controller.commit({ noise_seed: value });
     else seed.value = model.get('noise_seed') || 0;
   });
-  scope.on(element.querySelector('.ppw-resample'), 'click', () => controller.commit({ noise_seed: ((model.get('noise_seed') || 0) + 1) | 0 }));
+  scope.on(element.querySelector('.ppw-resample'), 'click', () => controller.commit({ noise_seed: Math.trunc((model.get('noise_seed') || 0) + 1) }));
   function update() {
     enable.checked = !!model.get('noise_enable'); integrator.value = model.get('integrator') || 'rk4';
     if (doc.activeElement !== seed) seed.value = model.get('noise_seed') || 0;
@@ -18960,7 +19036,7 @@ function mountSweep({ model, controller, document: doc, navigation = false }) {
   function bounds() { const info = model.get('param_info')?.[select.value]; if (info) { min.value = info[0]; max.value = info[1]; } }
   scope.on(select, 'change', bounds);
   scope.on(run, 'click', () => controller.startSweep({ parameter: select.value,
-    min: min.value === '' ? NaN : Number(min.value), max: max.value === '' ? NaN : Number(max.value), count: Number(count.value),
+    min: min.value === '' ? Number.NaN : Number(min.value), max: max.value === '' ? Number.NaN : Number(max.value), count: Number(count.value),
   }, owner));
   scope.on(cancel, 'click', () => controller.cancelSweep());
   scope.cleanup(() => controller.cancelSweep(owner));
@@ -19335,7 +19411,7 @@ export function mountBifurcation({ model, controller, document: doc, el } = {}) 
     const stab = pt.stable ? 'stable' : 'unstable';
     if (best.branch.type === 'LC') {
       const period = Number(pt.period);
-      const freq = Number.isFinite(period) && period > 0 ? 1 / period : NaN;
+      const freq = Number.isFinite(period) && period > 0 ? 1 / period : Number.NaN;
       statusOut.textContent = `p = ${Number(pt.p).toPrecision(4)} · period = ${Number.isFinite(period) ? period.toPrecision(4) : '—'} · freq = ${Number.isFinite(freq) ? freq.toPrecision(4) : '—'} · ${stab} LC`;
     } else {
       statusOut.textContent = `p = ${Number(pt.p).toPrecision(4)} · y = ${Number(best.yVal).toPrecision(4)} · ${stab} EP`;
@@ -19858,18 +19934,18 @@ function mountEditor({ model, controller, document: doc }) {
     const state_vars = {};
     editorStateTable.querySelectorAll("tr").forEach((tr) => {
       const name = tr.dataset.name;
-      const lo = parseFloat(tr.querySelector(".ppw-ed-svmin").value);
-      const hi = parseFloat(tr.querySelector(".ppw-ed-svmax").value);
+      const lo = Number.parseFloat(tr.querySelector(".ppw-ed-svmin").value);
+      const hi = Number.parseFloat(tr.querySelector(".ppw-ed-svmax").value);
       state_vars[name] = { default: (lo + hi) / 2, range: [lo, hi] };
     });
 
     const parameters = {};
     editorParamTable.querySelectorAll("tr").forEach((tr) => {
       const name = tr.dataset.name;
-      const defVal = parseFloat(tr.querySelector(".ppw-ed-pdef").value);
-      const lo = parseFloat(tr.querySelector(".ppw-ed-pmin").value);
-      const hi = parseFloat(tr.querySelector(".ppw-ed-pmax").value);
-      const step = parseFloat(tr.querySelector(".ppw-ed-pstep").value);
+      const defVal = Number.parseFloat(tr.querySelector(".ppw-ed-pdef").value);
+      const lo = Number.parseFloat(tr.querySelector(".ppw-ed-pmin").value);
+      const hi = Number.parseFloat(tr.querySelector(".ppw-ed-pmax").value);
+      const step = Number.parseFloat(tr.querySelector(".ppw-ed-pstep").value);
       parameters[name] = { default: defVal, range: [lo, hi], step };
     });
 

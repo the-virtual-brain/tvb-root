@@ -302,9 +302,9 @@ function drawSweep(model, sweepCtx, w, h, _results = model.get('sweep_results'),
 }
 
 function bifurcationObservableValue(pt, obsKey, which = 'u') {
-  if (!pt) return NaN;
+  if (!pt) return Number.NaN;
   const vec = which === 'u_max' ? (pt.u_max || pt.u) : which === 'u_min' ? (pt.u_min || pt.u) : pt.u;
-  if (!Array.isArray(vec) || vec.length === 0) return NaN;
+  if (!Array.isArray(vec) || vec.length === 0) return Number.NaN;
   if (obsKey === 'L2' || obsKey === 'l2') {
     let sq = 0;
     for (let i = 0; i < vec.length; i++) sq += vec[i] * vec[i];

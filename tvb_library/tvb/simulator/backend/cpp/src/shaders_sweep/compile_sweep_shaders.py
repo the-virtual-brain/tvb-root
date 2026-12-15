@@ -117,14 +117,18 @@ def _find_tool(name: str, explicit: str = "") -> str:
             return str(p)
         raise FileNotFoundError(f"Explicitly provided tool {name!r} not found: {explicit}")
 
-    search_dirs = [
-        Path("/tmp/tvb-wgsl-tools/bin"),
-        Path.home() / ".local" / "share" / "mamba" / "envs" / "toolchain" / "bin",
-        Path.home() / ".cargo" / "bin",
-    ]
     found = shutil.which(name)
     if found:
         return found
+    search_dirs: List[Path] = []
+    if env_dir := os.environ.get("TVB_WGSL_TOOLS_BIN", "").strip():
+        search_dirs.append(Path(env_dir))
+    search_dirs.extend(
+        [
+            Path.home() / ".local" / "share" / "mamba" / "envs" / "toolchain" / "bin",
+            Path.home() / ".cargo" / "bin",
+        ]
+    )
     for d in search_dirs:
         cand = d / name
         if cand.is_file():
@@ -627,6 +631,14 @@ def _format_dl_msl_cpp(msl_by_pid: Dict[int, Tuple[str, str]]) -> str:
     )
 
 
+def _resolve_output_path(raw: str, allowed_root: Path) -> Path:
+    root = allowed_root.resolve()
+    candidate = Path(raw).resolve()
+    if os.path.commonpath([str(root), str(candidate)]) != str(root):
+        raise ValueError(f"Output path {candidate} must stay within {root}")
+    return candidate
+
+
 def _write_text_atomic(dest: Path, text: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
     with tempfile.NamedTemporaryFile(
@@ -640,7 +652,6 @@ def _write_text_atomic(dest: Path, text: str) -> None:
         tmp_path = Path(tf.name)
         tf.write(text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
     try:
-        os.chmod(tmp_path, 0o644)  # NOSONAR(S8707) Trusted build CLI ensures readable generated outputs.
         tmp_path.replace(dest)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -650,7 +661,7 @@ def _write_text_atomic(dest: Path, text: str) -> None:
 def _write_text_if_changed(dest: Path, text: str) -> None:
     if dest.is_file():
         try:
-            if dest.read_text(encoding="utf-8") == text:
+            if dest.read_text(encoding="utf-8") == text:  # NOSONAR(S8707) Output path is anchored within tvb_library.
                 return
         except OSError:
             pass
@@ -679,7 +690,7 @@ def _write_modular_wgsl_bundle(
     manifest_path = out_wgsl_dir / "manifest.json"
     if (sweep_jobs is None or dl_jobs is None) and manifest_path.is_file():
         try:
-            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))  # NOSONAR(S8707) Output path is anchored within tvb_library.
             if isinstance(raw, dict):
                 manifest = {str(k): str(v) for k, v in raw.items()}
         except (OSError, ValueError):
@@ -696,7 +707,7 @@ def _write_modular_wgsl_bundle(
             _write_text_if_changed(common_dst_dir / cpath.name, cpath.read_text(encoding="utf-8"))
         for stale in common_dst_dir.glob("*.wgsl"):
             if stale.name not in expected_common:
-                stale.unlink()
+                stale.unlink()  # NOSONAR(S8707) Output path is anchored within tvb_library.
 
         for k in [k for k in manifest if k.isdigit()]:
             manifest.pop(k, None)
@@ -708,7 +719,7 @@ def _write_modular_wgsl_bundle(
             manifest[str(pid)] = fname
         for stale in out_wgsl_dir.glob("sweep_*.wgsl"):
             if stale.name not in expected_sweep:
-                stale.unlink()
+                stale.unlink()  # NOSONAR(S8707) Output path is anchored within tvb_library.
 
     if dl_jobs is not None and dl_root is not None:
         expected_dl_common: Set[str] = set()
@@ -717,7 +728,7 @@ def _write_modular_wgsl_bundle(
             _write_text_if_changed(out_wgsl_dir / cpath.name, cpath.read_text(encoding="utf-8"))
         for stale in out_wgsl_dir.glob("dl_common*.wgsl"):
             if stale.name not in expected_dl_common:
-                stale.unlink()
+                stale.unlink()  # NOSONAR(S8707) Output path is anchored within tvb_library.
 
         for k in [k for k in manifest if k.startswith("dl_") and k[3:].isdigit()]:
             manifest.pop(k, None)
@@ -729,7 +740,7 @@ def _write_modular_wgsl_bundle(
             manifest[f"dl_{pid}"] = fname
         for stale in out_wgsl_dir.glob("dl_[0-9][0-9]_*.wgsl"):
             if stale.name not in expected_dl:
-                stale.unlink()
+                stale.unlink()  # NOSONAR(S8707) Output path is anchored within tvb_library.
 
     ordered_manifest = {
         k: manifest[k] for k in sorted(manifest.keys(), key=_manifest_sort_key)
@@ -742,6 +753,7 @@ def _write_modular_wgsl_bundle(
 
 def main(argv: Optional[List[str]] = None) -> int:
     here = Path(__file__).resolve().parent
+    tvb_lib_root = here.parents[5]
     dl_root = here.parent / "shaders_dl"
     default_spv = here.parent / "tvb_sweep_vk_spv.cpp"
     default_msl = here.parent / "tvb_sweep_metal_msl.cpp"
@@ -752,9 +764,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Output paths are trusted local build inputs, may be absolute or "
-            "relative to the working directory, and overwrite existing files. "
-            "Do not forward untrusted paths to this CLI."
+            "Output paths are trusted local build inputs constrained to "
+            "tvb_library, may be absolute or relative to the working "
+            "directory, and overwrite existing files."
         ),
     )
     parser.add_argument(
@@ -880,10 +892,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dl_spv[pid] = spv_words
                 dl_msl[pid] = (msl_text, msl_entry)
 
-    out_wgsl_dir = Path(args.out_wgsl_dir)
+    out_wgsl_dir = _resolve_output_path(args.out_wgsl_dir, tvb_lib_root)
     if sweep_jobs is not None:
-        out_spv_path = Path(args.out_spv)
-        out_msl_path = Path(args.out_msl)
+        out_spv_path = _resolve_output_path(args.out_spv, tvb_lib_root)
+        out_msl_path = _resolve_output_path(args.out_msl, tvb_lib_root)
         _write_text_if_changed(out_spv_path, _format_spv_cpp(sweep_spv, model_pids))
         _write_text_if_changed(out_msl_path, _format_msl_cpp(sweep_msl, model_pids))
         spv_bytes = sum(len(w) * 4 for w in sweep_spv.values())
@@ -895,8 +907,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     if dl_jobs is not None:
-        out_dl_spv_path = Path(args.out_dl_spv)
-        out_dl_msl_path = Path(args.out_dl_msl)
+        out_dl_spv_path = _resolve_output_path(args.out_dl_spv, tvb_lib_root)
+        out_dl_msl_path = _resolve_output_path(args.out_dl_msl, tvb_lib_root)
         _write_text_if_changed(out_dl_spv_path, _format_dl_spv_cpp(dl_spv))
         _write_text_if_changed(out_dl_msl_path, _format_dl_msl_cpp(dl_msl))
         dl_spv_bytes = sum(len(w) * 4 for w in dl_spv.values())

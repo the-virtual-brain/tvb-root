@@ -23,7 +23,7 @@ function _decodeBase64ToBytes(b64) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
+    bytes[i] = bin.codePointAt(i);
   }
   return bytes;
 }
@@ -36,7 +36,7 @@ function _decodeUtf8(bytes) {
     return Buffer.from(bytes).toString('utf8');
   }
   let out = '';
-  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i++) out += String.fromCodePoint(bytes[i]);
   return out;
 }
 
@@ -271,7 +271,7 @@ function _wasmModuleCacheKey(assets) {
   if (assets.wasmBytes) {
     const b = assets.wasmBytes;
     let hash = b.byteLength >>> 0;
-    const step = Math.max(1, (b.byteLength / 64) | 0);
+    const step = Math.max(1, Math.trunc(b.byteLength / 64));
     for (let i = 0; i < b.byteLength; i += step) {
       hash = (Math.imul(hash, 31) + b[i]) >>> 0;
     }
@@ -361,7 +361,7 @@ async function _loadCoreFactoryFromSource(source, baseUrl = '') {
     const bytes = new TextEncoder().encode(patched);
     let bin = '';
     for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      bin += String.fromCodePoint(...bytes.subarray(i, i + 0x8000));
     }
     b64 = btoa(bin);
   } else {

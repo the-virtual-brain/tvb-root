@@ -93,7 +93,7 @@ function mountSweep({ model, controller, document: doc, navigation = false }) {
   function bounds() { const info = model.get('param_info')?.[select.value]; if (info) { min.value = info[0]; max.value = info[1]; } }
   scope.on(select, 'change', bounds);
   scope.on(run, 'click', () => controller.startSweep({ parameter: select.value,
-    min: min.value === '' ? NaN : Number(min.value), max: max.value === '' ? NaN : Number(max.value), count: Number(count.value),
+    min: min.value === '' ? Number.NaN : Number(min.value), max: max.value === '' ? Number.NaN : Number(max.value), count: Number(count.value),
   }, owner));
   scope.on(cancel, 'click', () => controller.cancelSweep());
   scope.cleanup(() => controller.cancelSweep(owner));

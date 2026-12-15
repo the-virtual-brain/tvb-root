@@ -7,7 +7,7 @@ function _canUseWasmBatch(def, M) {
 }
 
 function _wasmMalloc(M, bytes) {
-  const ptr = M._malloc(Math.max(1, bytes | 0));
+  const ptr = M._malloc(Math.max(1, Math.trunc(bytes)));
   if (!ptr) throw new Error('WASM out of memory');
   return ptr;
 }
@@ -153,8 +153,8 @@ function _wasmIntegrate(M, def, state0, t0, tf, dt, params, settings) {
       const hiArr = new Float64Array(ndim);
       for (let i = 0; i < ndim; i++) {
         const b = def.bounds[i];
-        loArr[i] = b && b[0] !== null && b[0] !== undefined ? Number(b[0]) : NaN;
-        hiArr[i] = b && b[1] !== null && b[1] !== undefined ? Number(b[1]) : NaN;
+        loArr[i] = b && b[0] !== null && b[0] !== undefined ? Number(b[0]) : Number.NaN;
+        hiArr[i] = b && b[1] !== null && b[1] !== undefined ? Number(b[1]) : Number.NaN;
       }
       loPtr = _wasmAllocF64(M, loArr);
       hiPtr = _wasmAllocF64(M, hiArr);
@@ -444,7 +444,7 @@ function _rk4Core(modelName, y0, t0, tf, h, params) {
     y = y.map((yi, i) => yi + (dt / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]));
     t += dt;
     // Check for NaN / blow-up and abort gracefully
-    if (y.some((v) => !isFinite(v))) break;
+    if (y.some((v) => !Number.isFinite(v))) break;
     results.push([t, ...y]);
   }
   return results;
@@ -482,16 +482,16 @@ function rk4(modelName, y0, t0, tf, h, params) {
     if (steps >= MAX_STEPS) break;
     const dt = Math.min(h, tf - t);
     const k1 = f(t, y, params);
-    if (k1.some(v => !isFinite(v))) break;
+    if (k1.some(v => !Number.isFinite(v))) break;
     const k2 = f(t + dt / 2, clampState(y.map((yi, i) => yi + (dt / 2) * k1[i]), bounds), params);
-    if (k2.some(v => !isFinite(v))) break;
+    if (k2.some(v => !Number.isFinite(v))) break;
     const k3 = f(t + dt / 2, clampState(y.map((yi, i) => yi + (dt / 2) * k2[i]), bounds), params);
-    if (k3.some(v => !isFinite(v))) break;
+    if (k3.some(v => !Number.isFinite(v))) break;
     const k4 = f(t + dt, clampState(y.map((yi, i) => yi + dt * k3[i]), bounds), params);
-    if (k4.some(v => !isFinite(v))) break;
+    if (k4.some(v => !Number.isFinite(v))) break;
     y = clampState(y.map((yi, i) => yi + (dt / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i])), bounds);
     t += dt;
-    if (y.some((v) => !isFinite(v))) break;
+    if (y.some((v) => !Number.isFinite(v))) break;
     results.push([t, ...y]);
     steps++;
   }
@@ -554,7 +554,7 @@ function heun(modelName, y0, t0, tf, h, params, noiseSigma, seed = 0) {
     t += dt;
     steps++;
     // Check for NaN / blow-up and abort gracefully
-    if (y.some((v) => !isFinite(v))) break;
+    if (y.some((v) => !Number.isFinite(v))) break;
     results.push([t, ...y]);
   }
   return results;
@@ -905,8 +905,8 @@ function computeNullclines(f, params, xlim, ylim, nGrid = 60) {
   }
 
   const ys = linspace(ylim[0], ylim[1], nGrid);
-  const dx = Array(nGrid).fill(0).map(() => Array(nGrid).fill(0));
-  const dy = Array(nGrid).fill(0).map(() => Array(nGrid).fill(0));
+  const dx = new Array(nGrid).fill(0).map(() => new Array(nGrid).fill(0));
+  const dy = new Array(nGrid).fill(0).map(() => new Array(nGrid).fill(0));
 
   for (let i = 0; i < nGrid; i++) {
     for (let j = 0; j < nGrid; j++) {
