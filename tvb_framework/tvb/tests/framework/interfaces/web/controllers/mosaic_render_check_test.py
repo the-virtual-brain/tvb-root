@@ -64,8 +64,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'MOSAIC_SUBNETWORKS.init(' in board_html
         assert 'mosaicSaveSubnetworks()' in board_html
 
-    def _first_subnetwork_id(self):
-        return self.mosaic_controller.context.mosaic_simulator.subnetworks[0].id
+    def _first_subnetwork_gid(self):
+        return self.mosaic_controller.context.mosaic_simulator.subnetworks[0].gid.hex
 
     def test_what_the_dynamics_endpoints_return(self):
         """
@@ -110,7 +110,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             cherrypy.request.method = "POST"
 
             # switching Subnetwork answers with the editor of the newly selected one
-            selected_html = self.mosaic_controller.select_subnetwork(subnetwork_id=self._first_subnetwork_id())
+            selected_html = self.mosaic_controller.select_subnetwork(subnetwork_gid=self._first_subnetwork_gid())
 
             # the editor as re-rendered after a class change
             cherrypy.request.method = "GET"
@@ -318,7 +318,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # nothing is stored until a Projection is added: the only one is the Subnetwork's own
             assert self.mosaic_controller.context.mosaic_simulator.projections == []
             (subnetwork,) = self.mosaic_controller.context.mosaic_simulator.subnetworks
-            key = '{0}:{0}'.format(subnetwork.id)
+            key = '{0}:{0}'.format(subnetwork.gid.hex)
 
             # the editor the step declares for the third column, answering a click on the Projection's
             # tab, and its answers to an edit

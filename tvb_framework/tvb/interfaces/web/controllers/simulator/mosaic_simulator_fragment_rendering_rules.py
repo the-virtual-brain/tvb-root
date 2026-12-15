@@ -41,7 +41,7 @@ class MosaicSimulatorFragmentRenderingRules(object):
                  previous_button_label='Previous', next_button_enabled=True, region_labels=None,
                  subnetworks=None, context_form_url=None, context_title=None, is_modified=False,
                  load_error=None, is_dynamics_summary_fragment=False, is_dynamics_save_fragment=False,
-                 selected_subnetwork=None, dynamics_by_id=None):
+                 selected_subnetwork=None, dynamics_by_gid=None):
         self.form = form
         self.form_action_url = form_action_url
         self.previous_form_action_url = previous_form_action_url
@@ -67,8 +67,8 @@ class MosaicSimulatorFragmentRenderingRules(object):
         # the closing step of the per Subnetwork sub wizard, offering Save Configuration instead of Next
         self.is_dynamics_save_fragment = is_dynamics_save_fragment
         self.selected_subnetwork = selected_subnetwork
-        # the dynamics currently being edited, keyed by Subnetwork identifier
-        self.dynamics_by_id = dynamics_by_id or {}
+        # the dynamics currently being edited, keyed by Subnetwork gid
+        self.dynamics_by_gid = dynamics_by_gid or {}
         # set on the Model parameters step, which offers the Set up region Model action
         self.include_region_model_button = False
         # Where Next posts, when that is not this step's own action url. The closing step of the
@@ -209,17 +209,17 @@ class MosaicSimulatorFragmentRenderingRules(object):
         """
         choices = []
         for subnetwork in self.subnetworks or []:
-            dynamics = self.dynamics_by_id.get(subnetwork.id) or subnetwork.dynamics
+            dynamics = self.dynamics_by_gid.get(subnetwork.gid.hex) or subnetwork.dynamics
             integrator = dynamics.integrator if dynamics else None
             noise = getattr(integrator, 'noise', None)
             choices.append({
-                'id': subnetwork.id,
+                'gid': subnetwork.gid.hex,
                 'name': subnetwork.name,
                 'count': len(subnetwork.node_indices),
                 'model': self._label_for(self.MODEL_LABELS, dynamics.model if dynamics else None),
                 'integrator': self._label_for(self.INTEGRATOR_LABELS, integrator),
                 'noise': self._label_for(self.NOISE_LABELS, noise),
-                'is_selected': subnetwork.id == self.selected_subnetwork,
+                'is_selected': subnetwork.gid.hex == self.selected_subnetwork,
                 # the draft of this Subnetwork holds something Save Configuration has not stored yet
                 'is_modified': (MosaicSimulatorService.dynamics_signature(dynamics) !=
                                 MosaicSimulatorService.dynamics_signature(subnetwork.dynamics))

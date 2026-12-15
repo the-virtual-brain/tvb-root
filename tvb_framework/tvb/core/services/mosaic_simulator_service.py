@@ -27,7 +27,7 @@
 """
 Service holding the Subnetwork grouping logic used by the Mosaic Simulator UI.
 
-The Subnetworks are kept as :class:`MosaicSubnetworkViewModel` instances, storing a stable identifier, a
+The Subnetworks are kept as :class:`MosaicSubnetworkViewModel` instances, identified by their gid, with a
 name, the assigned Connectivity node indices and the configured dynamics (Model and Integrator). The
 mapping towards ``tvb.simulator.mosaic.Subnetwork`` is done in a later step of the Mosaic Simulator
 workflow.
@@ -196,13 +196,14 @@ class MosaicSimulatorService(object):
         MosaicSubnetworkViewModel instances in place, so the draft edited on the board and the saved
         configuration must never share them, or editing the draft would also change what the wizard shows.
 
-        The identifier is carried over: it is what keeps the configured dynamics attached to the intended
-        Subnetwork across a copy. The dynamics are deep copied for the same reason the grouping is.
+        The gid is carried over: a copy is the same Subnetwork, and the gid is what keeps the configured
+        dynamics and Projections attached to it. The dynamics are deep copied for the same reason the
+        grouping is.
         """
         copies = []
         for subnetwork in subnetworks or []:
             copies.append(MosaicSubnetworkViewModel(
-                id=subnetwork.id, name=subnetwork.name, node_indices=list(subnetwork.node_indices),
+                gid=subnetwork.gid, name=subnetwork.name, node_indices=list(subnetwork.node_indices),
                 dynamics=copy.deepcopy(subnetwork.dynamics)))
         return copies
 
@@ -306,13 +307,14 @@ class MosaicSimulatorService(object):
                                'gid', 'create_date', 'random_stream')
 
     @staticmethod
-    def find_subnetwork(subnetworks, subnetwork_id):
+    def find_subnetwork(subnetworks, subnetwork_gid):
         """
-        :return: the Subnetwork carrying the given identifier
+        :param subnetwork_gid: the gid of the Subnetwork, as a hex string
+        :return: the Subnetwork carrying the given gid
         :raise MosaicSubnetworkException: when no Subnetwork carries it
         """
         for subnetwork in subnetworks or []:
-            if subnetwork.id == subnetwork_id:
+            if subnetwork.gid.hex == subnetwork_gid:
                 return subnetwork
         raise MosaicSubnetworkException("This Subnetwork is no longer part of the configuration.")
 
@@ -320,59 +322,59 @@ class MosaicSimulatorService(object):
     def prepare_dynamics_draft(cls, subnetworks, draft):
         """
         Build the dynamics draft for the given Subnetworks: the dynamics being edited, keyed by Subnetwork
-        identifier.
+        gid.
 
         Entries are seeded from the saved dynamics of every Subnetwork that has none in the draft yet, and
-        entries keyed by an identifier that no longer exists are dropped. That is what makes a Subnetwork
+        entries keyed by a gid that no longer exists are dropped. That is what makes a Subnetwork
         removal, or a regenerated grouping, discard its dynamics instead of reattaching them to whichever
         Subnetwork happens to sit on the same position.
 
-        :return: the draft, a dict of Subnetwork identifier to MosaicSubnetworkDynamics
+        :return: the draft, a dict of Subnetwork gid, as a hex string, to MosaicSubnetworkDynamics
         """
         draft = dict(draft or {})
-        known_ids = {subnetwork.id for subnetwork in subnetworks or []}
+        known_gids = {subnetwork.gid.hex for subnetwork in subnetworks or []}
 
-        for orphan_id in set(draft.keys()).difference(known_ids):
-            del draft[orphan_id]
+        for orphan_gid in set(draft.keys()).difference(known_gids):
+            del draft[orphan_gid]
 
         for subnetwork in subnetworks or []:
-            if subnetwork.id not in draft:
-                draft[subnetwork.id] = copy.deepcopy(subnetwork.dynamics)
+            if subnetwork.gid.hex not in draft:
+                draft[subnetwork.gid.hex] = copy.deepcopy(subnetwork.dynamics)
 
         return draft
 
     @classmethod
-    def apply_shared_dt(cls, dynamics_by_id, dt):
+    def apply_shared_dt(cls, dynamics_by_gid, dt):
         """
         Give every Integrator the shared step size. tvb.simulator.mosaic.Simulator refuses a NetworkSet
         whose Subnetworks disagree on dt, so it is applied uniformly here rather than being editable per
         Subnetwork.
         """
-        for dynamics in (dynamics_by_id or {}).values():
+        for dynamics in (dynamics_by_gid or {}).values():
             if dynamics.integrator is not None:
                 dynamics.integrator.dt = dt
-        return dynamics_by_id
+        return dynamics_by_gid
 
     @classmethod
-    def store_dynamics(cls, subnetworks, dynamics_by_id):
+    def store_dynamics(cls, subnetworks, dynamics_by_gid):
         """
         Write the dynamics currently being edited onto the given Subnetworks. This is the only place the
         saved dynamics change, which is what keeps the wizard summary showing the saved configuration
         rather than the one being edited.
         """
         for subnetwork in subnetworks or []:
-            dynamics = (dynamics_by_id or {}).get(subnetwork.id)
+            dynamics = (dynamics_by_gid or {}).get(subnetwork.gid.hex)
             if dynamics is not None:
                 subnetwork.dynamics = copy.deepcopy(dynamics)
         return subnetworks
 
     @classmethod
-    def same_dynamics(cls, subnetworks, dynamics_by_id):
+    def same_dynamics(cls, subnetworks, dynamics_by_gid):
         """
         :return: True when the dynamics being edited are the ones already saved on the given Subnetworks
         """
         for subnetwork in subnetworks or []:
-            dynamics = (dynamics_by_id or {}).get(subnetwork.id)
+            dynamics = (dynamics_by_gid or {}).get(subnetwork.gid.hex)
             if dynamics is None:
                 continue
             if cls.dynamics_signature(dynamics) != cls.dynamics_signature(subnetwork.dynamics):
@@ -576,7 +578,7 @@ class MosaicSimulatorService(object):
         sanitizing can collide where the display names do not ('Sub A' and 'Sub-A' both yield 'Sub_A'),
         so collisions are disambiguated here.
 
-        :return: a dict of Subnetwork identifier to the tvb_library name to use for it
+        :return: a dict of Subnetwork gid, as a hex string, to the tvb_library name to use for it
         """
         identifiers = {}
         used = set()
@@ -589,7 +591,7 @@ class MosaicSimulatorService(object):
                 unique = '{}_{}'.format(candidate, suffix)
                 suffix += 1
             used.add(unique)
-            identifiers[subnetwork.id] = unique
+            identifiers[subnetwork.gid.hex] = unique
 
         return identifiers
 
@@ -630,7 +632,7 @@ class MosaicSimulatorService(object):
             node_indices = numpy.array(sorted(subnetwork.node_indices), dtype=numpy.int_)
             built.append(LibrarySubnetwork(
                 # NetworkSet builds a namedtuple out of these, so they have to be identifiers
-                name=identifiers[subnetwork.id],
+                name=identifiers[subnetwork.gid.hex],
                 model=model,
                 scheme=scheme,
                 nnodes=len(node_indices),
@@ -670,7 +672,7 @@ class MosaicSimulatorService(object):
         """
         configurations, _ = cls.reconcile_projections(connectivity, subnetworks, copy.deepcopy(projections or []))
         built = cls.build_library_subnetworks(subnetworks, dt)
-        built_by_id = {subnetwork.id: subnet for subnetwork, subnet in zip(subnetworks, built)}
+        built_by_gid = {subnetwork.gid.hex: subnet for subnetwork, subnet in zip(subnetworks, built)}
 
         for subnet in built:
             subnet.projections = []
@@ -679,8 +681,8 @@ class MosaicSimulatorService(object):
         for configuration in configurations:
             if not configuration.included:
                 continue
-            source = built_by_id[configuration.source_id]
-            target = built_by_id[configuration.target_id]
+            source = built_by_gid[configuration.source_gid]
+            target = built_by_gid[configuration.target_gid]
             settings = dict(source_cvar=list(configuration.source_cvar),
                             target_cvar=list(configuration.target_cvar),
                             connectivity=connectivity, dt=dt, cv=configuration.cv, scale=configuration.scale,
@@ -755,7 +757,7 @@ class MosaicSimulatorService(object):
     @staticmethod
     def projection_key(projection):
         """:return: what identifies a Projection on the page: its ordered pair of Subnetworks"""
-        return '{}:{}'.format(projection.source_id, projection.target_id)
+        return '{}:{}'.format(projection.source_gid, projection.target_gid)
 
     @classmethod
     def new_projection(cls, source, target, connectivity):
@@ -765,7 +767,7 @@ class MosaicSimulatorService(object):
         part of the simulation until the user adds it.
         """
         return MosaicProjectionViewModel(
-            source_id=source.id, target_id=target.id, included=False,
+            source_gid=source.gid.hex, target_gid=target.gid.hex, included=False,
             source_cvar=[cls.coupling_variable_names(source.dynamics.model)[0]],
             target_cvar=[cls.coupling_variable_names(target.dynamics.model)[0]],
             scale=1.0, cv=cls.default_speed(connectivity), coupling=cls.default_coupling())
@@ -794,12 +796,12 @@ class MosaicSimulatorService(object):
         :return: the configurations, in the order the Projections are listed and built, and the ones whose
                  coupling variables had to be reset
         """
-        existing = {(projection.source_id, projection.target_id): projection for projection in projections or []}
+        existing = {(projection.source_gid, projection.target_gid): projection for projection in projections or []}
         reconciled = []
         reset = []
 
         for source, target in cls.projection_pairs(connectivity, subnetworks):
-            projection = existing.get((source.id, target.id))
+            projection = existing.get((source.gid.hex, target.gid.hex))
             if projection is None:
                 reconciled.append(cls.new_projection(source, target, connectivity))
                 continue
@@ -878,13 +880,13 @@ class MosaicSimulatorService(object):
         The connection counts and delays come from the Connectivity block a Projection is sliced from,
         so they are there for an excluded Projection as well.
         """
-        by_id = {subnetwork.id: subnetwork for subnetwork in subnetworks or []}
+        by_gid = {subnetwork.gid.hex: subnetwork for subnetwork in subnetworks or []}
         reset_keys = {cls.projection_key(projection) for projection in reset or ()}
         rows = []
 
         for projection in projections or []:
-            source = by_id[projection.source_id]
-            target = by_id[projection.target_id]
+            source = by_gid[projection.source_gid]
+            target = by_gid[projection.target_gid]
             block = numpy.ix_(sorted(target.node_indices), sorted(source.node_indices))
             weights = numpy.asarray(connectivity.weights)[block]
             connected = weights != 0

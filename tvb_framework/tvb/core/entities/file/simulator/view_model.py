@@ -23,7 +23,6 @@
 # https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 #
 
-import uuid
 
 from tvb.basic.neotraits.api import Attr, Float, List, EnumAttr, TupleEnum, TVBEnum
 from tvb.core.entities.file.simulator.simulation_history_h5 import SimulationHistory
@@ -450,14 +449,10 @@ class MosaicSubnetworkViewModel(ViewModel):
     Configuration of a single Mosaic Simulator Subnetwork, as gathered from the web UI: the name, the
     Connectivity nodes assigned to it and the dynamics configured for it. The corresponding
     tvb.simulator.mosaic.Subnetwork instances are built from this configuration at a later step.
-    """
 
-    id = Attr(
-        field_type=str,
-        label='Identifier',
-        doc='Generated identifier, stable across renaming, reordering and the removal of other '
-            'Subnetworks, so that the configured dynamics stay attached to the intended Subnetwork'
-    )
+    The gid identifies the Subnetwork: it is kept across renaming, reordering, the removal of other
+    Subnetworks and the copies the web UI works on, so Projections and dynamics drafts refer to it.
+    """
 
     name = Attr(
         field_type=str,
@@ -480,12 +475,6 @@ class MosaicSubnetworkViewModel(ViewModel):
 
     def __init__(self, **kwargs):
         super(MosaicSubnetworkViewModel, self).__init__(**kwargs)
-        try:
-            has_id = bool(self.id)
-        except (AttributeError, TypeError, ValueError):
-            has_id = False
-        if not has_id:
-            self.id = uuid.uuid4().hex
         if self.dynamics is None:
             self.dynamics = MosaicSubnetworkDynamics()
 
@@ -541,20 +530,21 @@ class MosaicProjectionViewModel(ViewModel):
     Subnetwork to itself, an InterProjection otherwise. Its weights and lengths are not configured here,
     they are always sliced out of the Connectivity by the Subnetwork grouping.
 
-    Subnetworks are referred to by identifier, so the configuration survives renaming them, and coupling
+    Subnetworks are referred to by gid, so the configuration survives renaming them, and coupling
     variables by name, so a change of Model can tell which of them are no longer valid.
     """
 
-    source_id = Attr(
+    # Kept as hex strings: a uuid.UUID Attr would be taken for a reference to a stored DataType
+    source_gid = Attr(
         field_type=str,
         label='Source Subnetwork',
-        doc='Identifier of the Subnetwork whose activity this Projection reads'
+        doc='Gid, as a hex string, of the Subnetwork whose activity this Projection reads'
     )
 
-    target_id = Attr(
+    target_gid = Attr(
         field_type=str,
         label='Target Subnetwork',
-        doc='Identifier of the Subnetwork this Projection delivers its coupling to'
+        doc='Gid, as a hex string, of the Subnetwork this Projection delivers its coupling to'
     )
 
     included = Attr(
@@ -607,7 +597,7 @@ class MosaicProjectionViewModel(ViewModel):
 
     @property
     def is_intra(self):
-        return self.source_id == self.target_id
+        return self.source_gid == self.target_gid
 
 
 class MosaicSimulatorAdapterModel(ViewModel):

@@ -54,7 +54,7 @@
                             aria-selected="{{ 'true' if choice.is_selected else 'false' }}"
                             class="mosaic-subnetwork-tab {{ 'is-selected' if choice.is_selected else '' }} {{ 'is-modified' if choice.is_modified else '' }}"
                             title="{{ choice.name }}: {{ choice.count }} region{{ 's' if choice.count != 1 else '' }}, {{ choice.model }}, {{ choice.integrator }}{% if choice.noise %} with {{ choice.noise }} noise{% endif %}{{ ' (unsaved changes)' if choice.is_modified else '' }}"
-                            onclick="mosaicSelectSubnetwork('{{ choice.id }}')">
+                            onclick="mosaicSelectSubnetwork('{{ choice.gid }}')">
                         <span class="mosaic-tab-name">{{ choice.name }}</span>
                         {%- if choice.is_modified %}
                             <span class="mosaic-tab-modified" aria-label="unsaved changes"></span>

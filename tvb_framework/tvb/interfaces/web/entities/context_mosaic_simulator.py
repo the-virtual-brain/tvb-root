@@ -35,17 +35,17 @@ class MosaicSimulatorContext(object):
     # Mosaic Simulator configuration so that the wizard keeps showing the last saved grouping until
     # the user explicitly saves the one on the board.
     KEY_SUBNETWORKS_DRAFT = 'mosaic_simulator_subnetworks_draft'
-    # The Model/Integrator configuration being edited, keyed by Subnetwork identifier. Held apart from
+    # The Model/Integrator configuration being edited, keyed by Subnetwork gid. Held apart from
     # the Mosaic Simulator configuration for the same reason the grouping draft is: the wizard step keeps
     # summarising the saved dynamics until the user explicitly saves the ones being edited.
     KEY_DYNAMICS_DRAFT = 'mosaic_simulator_dynamics_draft'
-    # Identifier of the Subnetwork whose dynamics the contextual column is currently configuring
+    # Gid, as a hex string, of the Subnetwork whose dynamics the contextual column is currently configuring
     KEY_SELECTED_SUBNETWORK = 'mosaic_simulator_selected_subnetwork'
     # Which saved Dynamic is placed on which region, per Subnetwork, for the Region Model panel. Kept
     # next to the dynamics draft rather than derived from the Model, since the parameter arrays alone
     # cannot say which Dynamic produced them.
     KEY_REGION_MODEL = 'mosaic_simulator_region_model'
-    # The Projection the contextual column is editing, by its ordered pair of Subnetwork identifiers
+    # The Projection the contextual column is editing, by its ordered pair of Subnetwork gids
     KEY_SELECTED_PROJECTION = 'mosaic_simulator_selected_projection'
     # The last Projection of each kind opened, which the Intra and Inter tabs point at while the other
     # kind is selected
@@ -124,8 +124,8 @@ class MosaicSimulatorContext(object):
         common.remove_from_session(MosaicSimulatorContext.KEY_REGION_MODEL)
 
     @staticmethod
-    def set_selected_subnetwork(subnetwork_id):
-        common.add2session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK, subnetwork_id)
+    def set_selected_subnetwork(subnetwork_gid):
+        common.add2session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK, subnetwork_gid)
 
     @staticmethod
     def set_selected_projection(projection_key):

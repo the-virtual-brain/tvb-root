@@ -27,6 +27,7 @@
 import pytest
 
 import json
+import uuid
 from unittest.mock import patch
 
 import numpy
@@ -273,19 +274,19 @@ class TestMosaicSimulatorService(object):
 
     # ---------------------------------------------------------------- Subnetwork dynamics
 
-    def test_every_subnetwork_gets_its_own_identifier_and_dynamics(self):
+    def test_every_subnetwork_gets_its_own_gid_and_dynamics(self):
         subnetworks = self.service.add_subnetwork(self.subnetworks)
 
-        assert subnetworks[0].id != subnetworks[1].id
+        assert subnetworks[0].gid.hex != subnetworks[1].gid.hex
         # a trait default would be one shared instance, and the parameter forms edit these in place
         assert subnetworks[0].dynamics is not subnetworks[1].dynamics
         assert subnetworks[0].model is not subnetworks[1].model
         assert subnetworks[0].integrator is not subnetworks[1].integrator
 
-    def test_copy_keeps_the_identifier_and_detaches_the_dynamics(self):
+    def test_copy_keeps_the_gid_and_detaches_the_dynamics(self):
         copied = self.service.copy_subnetworks(self.subnetworks)
 
-        assert copied[0].id == self.subnetworks[0].id
+        assert copied[0].gid.hex == self.subnetworks[0].gid.hex
         assert copied[0].dynamics is not self.subnetworks[0].dynamics
 
         copied[0].model.a = numpy.array([9.0])
@@ -294,47 +295,47 @@ class TestMosaicSimulatorService(object):
     def test_dynamics_draft_is_seeded_from_the_saved_dynamics(self):
         draft = self.service.prepare_dynamics_draft(self.subnetworks, None)
 
-        assert set(draft.keys()) == {self.subnetworks[0].id}
+        assert set(draft.keys()) == {self.subnetworks[0].gid.hex}
         assert self.service.same_dynamics(self.subnetworks, draft)
         # and it is a copy, so editing it leaves the saved configuration alone
-        assert draft[self.subnetworks[0].id] is not self.subnetworks[0].dynamics
+        assert draft[self.subnetworks[0].gid.hex] is not self.subnetworks[0].dynamics
 
     def test_dynamics_draft_reports_an_edit(self):
         draft = self.service.prepare_dynamics_draft(self.subnetworks, None)
-        draft[self.subnetworks[0].id].model.a = numpy.array([9.0])
+        draft[self.subnetworks[0].gid.hex].model.a = numpy.array([9.0])
 
         assert not self.service.same_dynamics(self.subnetworks, draft)
 
     def test_dynamics_draft_drops_entries_of_subnetworks_that_are_gone(self):
         subnetworks = self.service.add_subnetwork(self.subnetworks)
         draft = self.service.prepare_dynamics_draft(subnetworks, None)
-        removed_id = subnetworks[1].id
+        removed_gid = subnetworks[1].gid.hex
 
         remaining = self.service.remove_subnetwork(subnetworks, 1)
         draft = self.service.prepare_dynamics_draft(remaining, draft)
 
-        assert removed_id not in draft
-        assert set(draft.keys()) == {remaining[0].id}
+        assert removed_gid not in draft
+        assert set(draft.keys()) == {remaining[0].gid.hex}
 
     def test_dynamics_draft_survives_a_rename(self):
         draft = self.service.prepare_dynamics_draft(self.subnetworks, None)
-        draft[self.subnetworks[0].id].model.a = numpy.array([9.0])
+        draft[self.subnetworks[0].gid.hex].model.a = numpy.array([9.0])
 
         renamed = self.service.rename_subnetwork(self.subnetworks, 0, 'Cortex')
         draft = self.service.prepare_dynamics_draft(renamed, draft)
 
-        assert list(draft[renamed[0].id].model.a) == [9.0]
+        assert list(draft[renamed[0].gid.hex].model.a) == [9.0]
 
     def test_store_dynamics_writes_the_draft_onto_the_subnetworks(self):
         draft = self.service.prepare_dynamics_draft(self.subnetworks, None)
-        draft[self.subnetworks[0].id].model.a = numpy.array([9.0])
+        draft[self.subnetworks[0].gid.hex].model.a = numpy.array([9.0])
 
         self.service.store_dynamics(self.subnetworks, draft)
 
         assert list(self.subnetworks[0].model.a) == [9.0]
         assert self.service.same_dynamics(self.subnetworks, draft)
         # stored as a copy, so continuing to edit the draft does not change what was saved
-        draft[self.subnetworks[0].id].model.a = numpy.array([3.0])
+        draft[self.subnetworks[0].gid.hex].model.a = numpy.array([3.0])
         assert list(self.subnetworks[0].model.a) == [9.0]
 
     def test_shared_dt_reaches_every_integrator(self):
@@ -345,11 +346,11 @@ class TestMosaicSimulatorService(object):
 
         assert [dynamics.integrator.dt for dynamics in draft.values()] == [0.5, 0.5]
 
-    def test_find_subnetwork_refuses_an_unknown_identifier(self):
+    def test_find_subnetwork_refuses_an_unknown_gid(self):
         with pytest.raises(MosaicSubnetworkException):
-            self.service.find_subnetwork(self.subnetworks, 'not-an-identifier')
+            self.service.find_subnetwork(self.subnetworks, uuid.uuid4().hex)
 
-        assert self.service.find_subnetwork(self.subnetworks, self.subnetworks[0].id) is self.subnetworks[0]
+        assert self.service.find_subnetwork(self.subnetworks, self.subnetworks[0].gid.hex) is self.subnetworks[0]
 
     # ---------------------------------------------------------------- Model parameter shapes
 
@@ -380,8 +381,8 @@ class TestMosaicSimulatorService(object):
         identifiers = self.service.to_identifiers(subnetworks)
 
         # NetworkSet builds a namedtuple out of these, so each one has to be a valid identifier
-        assert identifiers[subnetworks[0].id] == 'Subnetwork_A'
-        assert identifiers[subnetworks[0].id].isidentifier()
+        assert identifiers[subnetworks[0].gid.hex] == 'Subnetwork_A'
+        assert identifiers[subnetworks[0].gid.hex].isidentifier()
 
     def test_names_sanitizing_to_the_same_identifier_are_disambiguated(self):
         subnetworks = self.service.rename_subnetwork(self.subnetworks, 0, 'Sub A')
@@ -398,7 +399,7 @@ class TestMosaicSimulatorService(object):
         subnetworks = self.service.rename_subnetwork(self.subnetworks, 0, '2nd network!')
         identifiers = self.service.to_identifiers(subnetworks)
 
-        identifier = identifiers[subnetworks[0].id]
+        identifier = identifiers[subnetworks[0].gid.hex]
         assert identifier.isidentifier(), identifier
         assert not identifier[0].isdigit()
 
@@ -759,8 +760,8 @@ class TestMosaicSimulatorService(object):
 
     @staticmethod
     def _by_pair(projections, subnetworks):
-        names = {subnetwork.id: subnetwork.name for subnetwork in subnetworks}
-        return {(names[projection.source_id], names[projection.target_id]): projection
+        names = {subnetwork.gid.hex: subnetwork.name for subnetwork in subnetworks}
+        return {(names[projection.source_gid], names[projection.target_gid]): projection
                 for projection in projections}
 
     def test_only_the_added_projections_are_kept(self):
@@ -1076,15 +1077,15 @@ class TestMosaicSimulatorService(object):
 
         assert loaded.connectivity == connectivity.gid
         assert (loaded.dt, loaded.simulation_length) == (0.05, 50.0)
-        assert [(s.id, s.name, list(s.node_indices)) for s in loaded.subnetworks] == \
-               [(s.id, s.name, list(s.node_indices)) for s in subnetworks]
+        assert [(s.gid.hex, s.name, list(s.node_indices)) for s in loaded.subnetworks] == \
+               [(s.gid.hex, s.name, list(s.node_indices)) for s in subnetworks]
         numpy.testing.assert_array_equal(loaded.subnetworks[0].dynamics.model.a, [1.0, 2.0, 3.0, 4.0])
         assert type(loaded.subnetworks[1].dynamics.model) is ReducedWongWang
         assert type(loaded.subnetworks[1].dynamics.integrator) is HeunStochasticViewModel
         assert loaded.subnetworks[1].dynamics.integrator.noise is not None
         projection, = loaded.projections
-        assert (projection.source_id, projection.target_id, projection.included, projection.scale,
-                projection.delays) == (projections[2].source_id, projections[2].target_id, True, 2.5,
+        assert (projection.source_gid, projection.target_gid, projection.included, projection.scale,
+                projection.delays) == (projections[2].source_gid, projections[2].target_gid, True, 2.5,
                                        MosaicProjectionDelaysEnum.NONE)
         assert list(projection.source_cvar) == list(projections[2].source_cvar)
         assert type(projection.coupling) is mosaic_coupling.Sigmoidal

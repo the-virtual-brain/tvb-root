@@ -58,7 +58,7 @@
                         <select id="mosaic-inter-source" tabindex="1" onclick="event.stopPropagation()"
                                 onchange="mosaicSelectInterProjection()">
                             {% for source in renderer.inter_sources %}
-                                <option value="{{ source.id }}" {{ 'selected' if source.is_selected else '' }}
+                                <option value="{{ source.gid }}" {{ 'selected' if source.is_selected else '' }}
                                         {{ '' if source.is_connected else 'disabled' }}>{{ source.name }}{{ '' if source.is_connected else ' (no connections)' }}</option>
                             {% endfor %}
                         </select>
@@ -67,7 +67,7 @@
                         <select id="mosaic-inter-target" tabindex="1" onclick="event.stopPropagation()"
                                 onchange="mosaicSelectInterProjection()">
                             {% for target in renderer.inter_targets %}
-                                <option value="{{ target.id }}" {{ 'selected' if target.is_selected else '' }}
+                                <option value="{{ target.gid }}" {{ 'selected' if target.is_selected else '' }}
                                         {{ '' if target.is_connected else 'disabled' }}>{{ target.name }}{{ '' if target.is_connected else ' (no connections)' }}</option>
                             {% endfor %}
                         </select>

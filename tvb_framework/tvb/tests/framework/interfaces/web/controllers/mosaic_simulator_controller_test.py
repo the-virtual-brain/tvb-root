@@ -692,8 +692,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         for subnetwork in saved:
             assert subnetwork.dynamics.model is not None
             assert subnetwork.dynamics.integrator is not None
-            assert draft[subnetwork.id].model is not None
-            assert draft[subnetwork.id].integrator is not None
+            assert draft[subnetwork.gid.hex].model is not None
+            assert draft[subnetwork.gid.hex].integrator is not None
 
     def _edit_step_size(self, dt):
         """Change the integration step size on the Integrator of the selected Subnetwork."""
@@ -729,7 +729,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             # and the other Subnetwork's Integrator shows it too
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             shown_on_the_other = self._integrator_params_dt()
 
         assert mosaic_simulator.dt == 0.5
@@ -746,7 +746,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             self._edit_step_size('0.5')
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             self._edit_step_size('0.2')
             draft = self._dynamics_draft()
             saved_dts = [subnetwork.dynamics.integrator.dt for subnetwork in self._saved_subnetworks()]
@@ -768,7 +768,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
 
         # switching class does not bring back the new class's default step size
-        assert draft[saved[0].id].integrator.dt == 0.5
+        assert draft[saved[0].gid.hex].integrator.dt == 0.5
 
     def test_editing_the_step_size_is_not_reported_as_an_unsaved_change(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -814,7 +814,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
             saved = self._saved_subnetworks()
 
-        assert draft[saved[0].id].integrator.dt == 0.25
+        assert draft[saved[0].gid.hex].integrator.dt == 0.25
 
     def test_resubmitting_the_same_integrator_class_keeps_its_edited_params(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -827,12 +827,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
             self.mosaic_controller.set_subnetwork_integrator_params(noise='Additive')
             self.mosaic_controller.set_subnetwork_noise_params(nsig='[7.0]', ntau='0.0', noise_seed='42')
-            edited = self._dynamics_draft()[saved[0].id].integrator.noise.nsig
+            edited = self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig
 
             # the same class again: SimulatorIntegratorFragment.fill_trait would have replaced the
             # instance and thrown the edited value away
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
-            after = self._dynamics_draft()[saved[0].id].integrator.noise.nsig
+            after = self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig
 
         assert list(edited) == [7.0]
         assert list(after) == [7.0]
@@ -850,7 +850,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.set_subnetwork_noise_params(nsig='[7.0]', ntau='0.0', noise_seed='42')
 
             self.mosaic_controller.set_subnetwork_integrator(integrator='Euler-Maruyama')
-            reset = self._dynamics_draft()[saved[0].id].integrator
+            reset = self._dynamics_draft()[saved[0].gid.hex].integrator
 
         assert type(reset).__name__ == 'EulerStochasticViewModel'
         assert list(reset.noise.nsig) != [7.0]
@@ -901,25 +901,25 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
     def test_configuring_one_subnetwork_leaves_the_other_alone(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved = self._two_subnetworks()
-            first_id, second_id = saved[0].id, saved[1].id
+            first_gid, second_gid = saved[0].gid.hex, saved[1].gid.hex
             self._open_dynamics_step()
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
 
-            self.mosaic_controller.select_subnetwork(subnetwork_id=second_id)
-            second_before = type(self._dynamics_draft()[second_id].integrator).__name__
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=second_gid)
+            second_before = type(self._dynamics_draft()[second_gid].integrator).__name__
 
             self.mosaic_controller.set_subnetwork_model(model='Kuramoto Oscillator')
             draft = self._dynamics_draft()
 
         assert second_before == 'HeunDeterministicViewModel'
         # the Integrator was changed for the first Subnetwork, the Model for the second one
-        assert type(draft[first_id].integrator).__name__ == 'HeunStochasticViewModel'
-        assert type(draft[first_id].model).__name__ == 'Generic2dOscillator'
-        assert type(draft[second_id].integrator).__name__ == 'HeunDeterministicViewModel'
-        assert type(draft[second_id].model).__name__ == 'Kuramoto'
+        assert type(draft[first_gid].integrator).__name__ == 'HeunStochasticViewModel'
+        assert type(draft[first_gid].model).__name__ == 'Generic2dOscillator'
+        assert type(draft[second_gid].integrator).__name__ == 'HeunDeterministicViewModel'
+        assert type(draft[second_gid].model).__name__ == 'Kuramoto'
 
     @staticmethod
     def _editor_urls(rendering_rules):
@@ -936,7 +936,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
 
         # every section of that Subnetwork's dynamics, in order, closed by the row of actions
         assert rendering_rules['renderer'].is_subnetwork_editor
@@ -955,7 +955,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
 
         sections = rendering_rules['renderer'].editor_sections
         # nothing arrives read only: the whole configuration is edited at once
@@ -1024,7 +1024,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
                 nsig='[7.0]', ntau='0.0', noise_seed='42')
         else:
             rendering_rules = self.mosaic_controller.set_subnetwork_noise_equation_params()
-        return rendering_rules, self._dynamics_draft()[saved[0].id].integrator
+        return rendering_rules, self._dynamics_draft()[saved[0].gid.hex].integrator
 
     @pytest.mark.parametrize('integrator, noise, section', [
         ('Heun', None, MosaicSimulatorURLs.SET_SUBNETWORK_NOISE_PARAMS_URL),
@@ -1080,7 +1080,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             self.mosaic_controller.set_subnetwork_model(model='Kuramoto Oscillator')
             edited = self._dynamics_step()['renderer'].subnetwork_choices
 
@@ -1103,11 +1103,11 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
             self.mosaic_controller.set_subnetwork_integrator_params(noise='Additive')
             self.mosaic_controller.set_subnetwork_noise_params(nsig='[7.0]', ntau='0.0', noise_seed='42')
-            before = list(self._dynamics_draft()[saved[0].id].integrator.noise.nsig)
+            before = list(self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig)
 
             # showing the configuration must not be able to alter it
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[0].id)
-            after = list(self._dynamics_draft()[saved[0].id].integrator.noise.nsig)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[0].gid.hex)
+            after = list(self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig)
 
         assert before == [7.0]
         assert after == [7.0]
@@ -1119,11 +1119,11 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             dynamics_step = self._dynamics_step()
 
         selector = dynamics_step['renderer']
-        assert selector.selected_subnetwork == saved[1].id
+        assert selector.selected_subnetwork == saved[1].gid.hex
         selected = [choice for choice in selector.subnetwork_choices if choice['is_selected']]
         assert len(selected) == 1
         assert selected[0]['name'] == saved[1].name
@@ -1141,17 +1141,17 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
 
         # the identifier is what keeps the configuration attached across a rename
-        assert type(draft[saved[0].id].model).__name__ == 'Kuramoto'
+        assert type(draft[saved[0].gid.hex].model).__name__ == 'Kuramoto'
 
     def test_dynamics_are_dropped_together_with_their_subnetwork(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved = self._two_subnetworks()
-            removed_id = saved[1].id
+            removed_gid = saved[1].gid.hex
             self._open_dynamics_step()
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=removed_id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=removed_gid)
             self.mosaic_controller.set_subnetwork_model(model='Kuramoto Oscillator')
 
             self.mosaic_controller.remove_subnetwork(subnetwork_index='1')
@@ -1160,7 +1160,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
             selected = self.mosaic_controller.context.selected_subnetwork
 
-        assert removed_id not in draft
+        assert removed_gid not in draft
         # and the selection falls back to a Subnetwork that still exists
         assert selected in draft
 
@@ -1273,7 +1273,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             saved = self._saved_subnetworks()
 
             answer = self._apply_region_model(self.dynamic_fast.id, [0, 1])
-            model_a = list(self._dynamics_draft()[saved[0].id].model.a)
+            model_a = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
 
         assert answer['status'] == 'ok'
         assert answer['unassigned'] == self.connectivity.number_of_regions - 2
@@ -1294,10 +1294,10 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             self._apply_region_model(self.dynamic_fast.id, every_region)
             answer = self._apply_region_model(self.dynamic_slow.id, every_region[:2])
-            before_submit = list(self._dynamics_draft()[saved[0].id].model.a)
+            before_submit = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
 
             rendering_rules = self._submit_region_model()
-            model = self._dynamics_draft()[saved[0].id].model
+            model = self._dynamics_draft()[saved[0].gid.hex].model
 
         assert answer['unassigned'] == 0
         # placing only records where each configuration goes, Submit is what writes it
@@ -1323,7 +1323,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             self._apply_region_model(self.dynamic_slow.id, [0, 1])
             rendering_rules = self._submit_region_model()
-            model_a = list(self._dynamics_draft()[saved[0].id].model.a)
+            model_a = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
 
         # a Model parameter needs a value for every node, so nothing is written
         assert model_a == [-2.0]
@@ -1866,27 +1866,27 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             first, second = saved[0], saved[1]
             opened = self._projections_editor()
             cherrypy.request.method = "POST"
-            chosen = self.mosaic_controller.select_inter_projection(source_id=second.id, target_id=first.id)
+            chosen = self.mosaic_controller.select_inter_projection(source_gid=second.gid.hex, target_gid=first.gid.hex)
             # a source alone, with a target it has no InterProjection towards, opens its first one
-            fallback = self.mosaic_controller.select_inter_projection(source_id=second.id, target_id=second.id)
+            fallback = self.mosaic_controller.select_inter_projection(source_gid=second.gid.hex, target_gid=second.gid.hex)
 
         # while an IntraProjection is selected, the Inter tab points at the first InterProjection
         assert opened.projection_row['kind'] == 'Intra'
-        assert opened.inter_projection == '{}:{}'.format(first.id, second.id)
+        assert opened.inter_projection == '{}:{}'.format(first.gid.hex, second.gid.hex)
         assert [source['name'] for source in opened.inter_sources] == [first.name, second.name]
         assert [target['name'] for target in opened.inter_targets] == [second.name]
         assert opened.inter_total == 2 and opened.inter_added == 0
 
         # and the Intra tab offers one IntraProjection per Subnetwork, pointing at the selected one
         assert [option['name'] for option in opened.intra_options] == [first.name, second.name]
-        assert opened.intra_projection == '{}:{}'.format(first.id, first.id) == opened.selected_projection
+        assert opened.intra_projection == '{}:{}'.format(first.gid.hex, first.gid.hex) == opened.selected_projection
         assert opened.intra_added == 0
 
         for answer in (chosen, fallback):
             renderer = answer['renderer']
             # while an InterProjection is selected, the Intra tab keeps pointing at the last one opened
-            assert renderer.intra_projection == '{}:{}'.format(first.id, first.id)
-            assert renderer.selected_projection == '{}:{}'.format(second.id, first.id)
+            assert renderer.intra_projection == '{}:{}'.format(first.gid.hex, first.gid.hex)
+            assert renderer.selected_projection == '{}:{}'.format(second.gid.hex, first.gid.hex)
             assert renderer.projection_row['kind'] == 'Inter'
             assert renderer.inter_projection == renderer.selected_projection
             assert [source['is_selected'] for source in renderer.inter_sources] == [False, True]
@@ -1911,7 +1911,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             def connected(connectivity, source, target):
                 # no weight from the second Subnetwork to the first, nor any out of the third
-                if (source.id, target.id) == (second.id, first.id) or source.id == third.id:
+                if (source.gid.hex, target.gid.hex) == (second.gid.hex, first.gid.hex) or source.gid.hex == third.gid.hex:
                     return False
                 return are_connected(connectivity, source, target)
 
@@ -1919,7 +1919,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
                 self._reach_projections()
                 cherrypy.request.method = "POST"
                 from_second = self.mosaic_controller.select_inter_projection(
-                    source_id=second.id, target_id=third.id)['renderer']
+                    source_gid=second.gid.hex, target_gid=third.gid.hex)['renderer']
 
         # every Subnetwork is a source, the third one disabled since it reaches no other
         assert [(source['name'], source['is_connected']) for source in from_second.inter_sources] == \
@@ -1927,33 +1927,33 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         # and every other Subnetwork a target, the unconnected one listed but disabled
         assert [(target['name'], target['is_connected']) for target in from_second.inter_targets] == \
                [(first.name, False), (third.name, True)]
-        assert from_second.selected_projection == '{}:{}'.format(second.id, third.id)
+        assert from_second.selected_projection == '{}:{}'.format(second.gid.hex, third.gid.hex)
 
     def test_each_tab_points_at_the_last_projection_it_opened(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved, _ = self._two_saved_subnetworks_at_the_projections()
             first, second = saved[0], saved[1]
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_projection(projection_key='{}:{}'.format(second.id, second.id))
-            self.mosaic_controller.select_inter_projection(source_id=second.id, target_id=first.id)
+            self.mosaic_controller.select_projection(projection_key='{}:{}'.format(second.gid.hex, second.gid.hex))
+            self.mosaic_controller.select_inter_projection(source_gid=second.gid.hex, target_gid=first.gid.hex)
             back_to_intra = self.mosaic_controller.select_projection(
-                projection_key='{}:{}'.format(first.id, first.id))['renderer']
+                projection_key='{}:{}'.format(first.gid.hex, first.gid.hex))['renderer']
             inter_open = self.mosaic_controller.select_inter_projection(
-                source_id=first.id, target_id=second.id)['renderer']
+                source_gid=first.gid.hex, target_gid=second.gid.hex)['renderer']
 
         # the Inter tab still points at the pair opened last, while an IntraProjection is selected
-        assert back_to_intra.inter_projection == '{}:{}'.format(second.id, first.id)
+        assert back_to_intra.inter_projection == '{}:{}'.format(second.gid.hex, first.gid.hex)
         # and the Intra tab at the Subnetwork opened last, while an InterProjection is selected
-        assert inter_open.intra_projection == '{}:{}'.format(first.id, first.id)
+        assert inter_open.intra_projection == '{}:{}'.format(first.gid.hex, first.gid.hex)
 
     def test_the_inter_tab_is_rendered_with_its_pickers(self):
         with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
                 patch('cherrypy.session', self.sess_mock, create=True):
             saved, _ = self._two_saved_subnetworks_at_the_projections()
             cherrypy.request.method = "POST"
-            inter_key = '{}:{}'.format(saved[0].id, saved[1].id)
+            inter_key = '{}:{}'.format(saved[0].gid.hex, saved[1].gid.hex)
             self.mosaic_controller.set_projection_included(projection_key=inter_key, included='true')
-            html = self.mosaic_controller.select_inter_projection(source_id=saved[0].id, target_id=saved[1].id)
+            html = self.mosaic_controller.select_inter_projection(source_gid=saved[0].gid.hex, target_gid=saved[1].gid.hex)
 
         # the InterProjections share one tab, selected and in the Inter colour, with its From and To
         inter_tab = re.search(r'<div role="tab"[^>]*mosaic-inter-tab[^>]*>', html).group(0)

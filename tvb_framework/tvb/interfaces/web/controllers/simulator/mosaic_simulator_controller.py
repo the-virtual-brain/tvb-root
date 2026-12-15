@@ -322,18 +322,18 @@ class MosaicSimulatorController(BurstBaseController):
         return self._dynamics_step_rules(form, subnetworks, draft).to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
-    def select_subnetwork(self, subnetwork_id=None, **data):
+    def select_subnetwork(self, subnetwork_gid=None, **data):
         """
         Configure another Subnetwork: answers with its editor, every section editable at once. What was
         edited for the Subnetwork being left is kept, since the draft holds every Subnetwork at once.
         """
         try:
             _, _, subnetworks, _ = self._load_subnetworks_configuration()
-            self.mosaic_simulator_service.find_subnetwork(subnetworks, subnetwork_id)
+            self.mosaic_simulator_service.find_subnetwork(subnetworks, subnetwork_gid)
         except MosaicSubnetworkException as excep:
             return self._editor_error_rules(str(excep)).to_dict()
 
-        self.context.set_selected_subnetwork(subnetwork_id)
+        self.context.set_selected_subnetwork(subnetwork_gid)
         return self._selected_subnetwork_editor().to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
@@ -680,14 +680,14 @@ class MosaicSimulatorController(BurstBaseController):
         It points at the selected IntraProjection or, while an InterProjection is selected, at the last
         IntraProjection opened - the first one before any was.
         """
-        names = {subnetwork.id: subnetwork.name for subnetwork in subnetworks}
+        names = {subnetwork.gid.hex: subnetwork.name for subnetwork in subnetworks}
         intra = [projection for projection in projections if projection.is_intra]
         rules.intra_added = len([projection for projection in intra if projection.included])
         if not intra:
             return
         keys = [self.mosaic_simulator_service.projection_key(projection) for projection in intra]
         rules.intra_projection = next((key for key in (rules.selected_projection, last_key) if key in keys), keys[0])
-        rules.intra_options = [{'key': key, 'name': names[projection.source_id],
+        rules.intra_options = [{'key': key, 'name': names[projection.source_gid],
                                 'is_selected': key == rules.intra_projection}
                                for key, projection in zip(keys, intra)]
 
@@ -698,7 +698,7 @@ class MosaicSimulatorController(BurstBaseController):
         InterProjection or, while an IntraProjection is selected, at the last InterProjection opened -
         the first one before any was.
         """
-        names = {subnetwork.id: subnetwork.name for subnetwork in subnetworks}
+        names = {subnetwork.gid.hex: subnetwork.name for subnetwork in subnetworks}
         inter = [projection for projection in projections if not projection.is_intra]
         rules.inter_total = len(inter)
         rules.inter_added = len([projection for projection in inter if projection.included])
@@ -711,19 +711,20 @@ class MosaicSimulatorController(BurstBaseController):
 
         # Every Subnetwork is offered on both sides, so the pickers show every combination. A pair the
         # Connectivity holds no weight for has no InterProjection: it is listed, but can not be chosen.
-        sources = {projection.source_id for projection in inter}
-        rules.inter_sources = [{'id': subnetwork.id, 'name': subnetwork.name,
-                                'is_connected': subnetwork.id in sources,
-                                'is_selected': subnetwork.id == current.source_id} for subnetwork in subnetworks]
-        from_source = {projection.target_id: projection for projection in inter
-                       if projection.source_id == current.source_id}
-        rules.inter_targets = [{'id': subnetwork.id, 'name': names[subnetwork.id],
-                                'is_connected': subnetwork.id in from_source,
-                                'is_selected': subnetwork.id == current.target_id}
-                               for subnetwork in subnetworks if subnetwork.id != current.source_id]
+        sources = {projection.source_gid for projection in inter}
+        rules.inter_sources = [{'gid': subnetwork.gid.hex, 'name': subnetwork.name,
+                                'is_connected': subnetwork.gid.hex in sources,
+                                'is_selected': subnetwork.gid.hex == current.source_gid}
+                               for subnetwork in subnetworks]
+        from_source = {projection.target_gid: projection for projection in inter
+                       if projection.source_gid == current.source_gid}
+        rules.inter_targets = [{'gid': subnetwork.gid.hex, 'name': names[subnetwork.gid.hex],
+                                'is_connected': subnetwork.gid.hex in from_source,
+                                'is_selected': subnetwork.gid.hex == current.target_gid}
+                               for subnetwork in subnetworks if subnetwork.gid.hex != current.source_gid]
 
     @expose_fragment('burst/mosaic_projections_editor')
-    def select_inter_projection(self, source_id=None, target_id=None, **data):
+    def select_inter_projection(self, source_gid=None, target_gid=None, **data):
         """
         Edit the InterProjection the Inter tab's pickers point at. A source without an InterProjection
         towards the chosen target - which is what changing the source alone leads to - opens that
@@ -735,8 +736,8 @@ class MosaicSimulatorController(BurstBaseController):
             return self._projections_editor_error(str(excep))
 
         from_source = [projection for projection in projections
-                       if not projection.is_intra and projection.source_id == source_id]
-        chosen = [projection for projection in from_source if projection.target_id == target_id]
+                       if not projection.is_intra and projection.source_gid == source_gid]
+        chosen = [projection for projection in from_source if projection.target_gid == target_gid]
         if chosen or from_source:
             self.context.set_selected_projection(
                 self.mosaic_simulator_service.projection_key((chosen or from_source)[0]))
@@ -961,11 +962,11 @@ class MosaicSimulatorController(BurstBaseController):
             return False
 
     def _projection_forms(self, subnetworks, projection):
-        by_id = {subnetwork.id: subnetwork for subnetwork in subnetworks}
+        by_gid = {subnetwork.gid.hex: subnetwork for subnetwork in subnetworks}
         source_names = self.mosaic_simulator_service.coupling_variable_names(
-            by_id[projection.source_id].dynamics.model)
+            by_gid[projection.source_gid].dynamics.model)
         target_names = self.mosaic_simulator_service.coupling_variable_names(
-            by_id[projection.target_id].dynamics.model)
+            by_gid[projection.target_gid].dynamics.model)
         return (MosaicProjectionForm(source_names, target_names),
                 MosaicCouplingForm(type(projection.coupling)) if projection.coupling is not None else None)
 
@@ -1389,12 +1390,12 @@ class MosaicSimulatorController(BurstBaseController):
 
         # the panel edits the draft Model, so the existing Save Configuration is what commits it
         subnetwork = self.mosaic_simulator_service.copy_subnetworks([selected])[0]
-        subnetwork.dynamics = draft[selected.id]
+        subnetwork.dynamics = draft[selected.gid.hex]
 
         dynamics = self.mosaic_simulator_service.dynamics_for_model(
             dao.get_dynamics_for_user(self.context.logged_user.id), subnetwork.dynamics.model)
 
-        assignment = (self.context.region_model or {}).get(selected.id, {})
+        assignment = (self.context.region_model or {}).get(selected.gid.hex, {})
         # a regrouping may have taken regions away from this Subnetwork since this was last edited
         assignment = self.mosaic_simulator_service.restrict_assignment(assignment, subnetwork.node_indices)
 
@@ -1402,7 +1403,7 @@ class MosaicSimulatorController(BurstBaseController):
 
     def _store_region_model(self, subnetwork, assignment):
         region_model = dict(self.context.region_model or {})
-        region_model[subnetwork.id] = assignment
+        region_model[subnetwork.gid.hex] = assignment
         self.context.set_region_model(region_model)
 
     def _region_model_rules(self):
@@ -1457,7 +1458,7 @@ class MosaicSimulatorController(BurstBaseController):
         # the moment it is edited, on any Subnetwork's Integrator, so the saved Integrators get it too.
         # Leaving them behind would report a pending change that the user cannot save away.
         self.mosaic_simulator_service.apply_shared_dt(
-            {subnetwork.id: subnetwork.dynamics for subnetwork in subnetworks or []}, dt)
+            {subnetwork.gid.hex: subnetwork.dynamics for subnetwork in subnetworks or []}, dt)
         self.context.set_dynamics_draft(draft)
         return draft
 
@@ -1469,7 +1470,7 @@ class MosaicSimulatorController(BurstBaseController):
         try:
             return self.mosaic_simulator_service.find_subnetwork(subnetworks, self.context.selected_subnetwork)
         except MosaicSubnetworkException:
-            self.context.set_selected_subnetwork(subnetworks[0].id)
+            self.context.set_selected_subnetwork(subnetworks[0].gid.hex)
             return subnetworks[0]
 
     def _selected_dynamics(self):
@@ -1480,7 +1481,7 @@ class MosaicSimulatorController(BurstBaseController):
         mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
         draft = self._prepare_dynamics_draft(subnetworks, mosaic_simulator.dt)
         selected = self._selected_subnetwork(subnetworks)
-        return draft[selected.id], mosaic_simulator
+        return draft[selected.gid.hex], mosaic_simulator
 
     def _dynamics_step_rules(self, form, subnetworks, draft, error_message=None):
         rules = MosaicSimulatorFragmentRenderingRules(
@@ -1488,7 +1489,7 @@ class MosaicSimulatorController(BurstBaseController):
             is_dynamics_summary_fragment=True, fragment_title="Subnetwork dynamics", subnetworks=subnetworks,
             # No context_form_url: the Model and Integrator of each Subnetwork are configured in this
             # column, under this step, so the third column is handed back to the Results view here.
-            dynamics_by_id=draft, selected_subnetwork=self._selected_subnetwork(subnetworks).id,
+            dynamics_by_gid=draft, selected_subnetwork=self._selected_subnetwork(subnetworks).gid.hex,
             is_modified=not self.mosaic_simulator_service.same_dynamics(subnetworks, draft))
         rules.error_message = error_message
         rules.next_step_url = MosaicSimulatorURLs.SUBNETWORK_EDITOR_URL
@@ -1515,7 +1516,7 @@ class MosaicSimulatorController(BurstBaseController):
             return self._editor_error_rules(str(excep))
         draft = self._prepare_dynamics_draft(subnetworks, mosaic_simulator.dt)
         selected = self._selected_subnetwork(subnetworks)
-        return self._subnetwork_editor_rules(selected.name, draft[selected.id])
+        return self._subnetwork_editor_rules(selected.name, draft[selected.gid.hex])
 
     @staticmethod
     def _editor_error_rules(message):
