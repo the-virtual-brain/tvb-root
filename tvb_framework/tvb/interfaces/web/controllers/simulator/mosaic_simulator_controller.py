@@ -867,6 +867,9 @@ class MosaicSimulatorController(BurstBaseController):
             candidate.scale = form.scale.data
             candidate.cv = form.cv.data
             candidate.delays = form.delays.data
+
+        # read even when another field was refused, so the editor keeps the function chosen and its parameters
+        if form.coupling.validate():
             # no coupling function at all is a choice too: the weighted sum is passed on unchanged
             coupling_class = form.coupling.data.value if form.coupling.data is not None else None
             if coupling_class is None:
@@ -879,7 +882,8 @@ class MosaicSimulatorController(BurstBaseController):
                 coupling_form = MosaicCouplingForm(coupling_class)
                 if parameters_for == coupling_class.__name__:
                     coupling_form.fill_from_post(data)
-                    is_valid = coupling_form.validate() and self._fill_coupling(coupling_form, candidate.coupling)
+                    if not (coupling_form.validate() and self._fill_coupling(coupling_form, candidate.coupling)):
+                        is_valid = False
                 else:
                     coupling_form.fill_from_trait(candidate.coupling)
 
