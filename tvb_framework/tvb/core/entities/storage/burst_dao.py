@@ -30,6 +30,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.orm.exc import NoResultFound
 from tvb.core.entities.model.model_burst import BurstConfiguration
 from tvb.core.entities.model.model_datatype import DataType
+from tvb.core.entities.model.model_operation import Operation
 from tvb.core.entities.storage.root_dao import RootDAO, DEFAULT_PAGE_SIZE
 
 
@@ -38,12 +39,24 @@ class BurstDAO(RootDAO):
     DAO layer for Burst entities.
     """
 
-    def get_bursts_for_project(self, project_id, page_start=0, page_size=DEFAULT_PAGE_SIZE, count=False):
-        """Get latest 50 BurstConfiguration entities for the current project"""
+    def get_bursts_for_project(self, project_id, page_start=0, page_size=DEFAULT_PAGE_SIZE, count=False,
+                               algorithm_id=None, exclude_algorithm=False):
+        """
+        Get latest 50 BurstConfiguration entities for the current project.
+
+        :param algorithm_id: when given, only the bursts whose simulation Operation runs this Algorithm, or,
+                             with ``exclude_algorithm``, every burst but those (bursts without a simulation
+                             Operation included)
+        """
         try:
-            bursts = self.session.query(BurstConfiguration
-                                        ).filter_by(fk_project=project_id
-                                                    ).order_by(desc(BurstConfiguration.start_time))
+            bursts = self.session.query(BurstConfiguration).filter_by(fk_project=project_id)
+            if algorithm_id is not None:
+                bursts = bursts.outerjoin(Operation, Operation.id == BurstConfiguration.fk_simulation)
+                if exclude_algorithm:
+                    bursts = bursts.filter(or_(Operation.id.is_(None), Operation.fk_from_algo != algorithm_id))
+                else:
+                    bursts = bursts.filter(Operation.fk_from_algo == algorithm_id)
+            bursts = bursts.order_by(desc(BurstConfiguration.start_time))
             if count:
                 return bursts.count()
             if page_size is not None:

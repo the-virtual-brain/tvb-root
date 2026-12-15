@@ -26,6 +26,7 @@
 
 import copy
 import json
+import threading
 
 import cherrypy
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
@@ -41,6 +42,8 @@ from tvb.adapters.forms.integrator_forms import get_form_for_integrator
 from tvb.adapters.forms.model_forms import get_form_for_model
 from tvb.adapters.forms.noise_forms import get_form_for_noise
 from tvb.adapters.forms.simulator_fragments import SimulatorIntegratorFragment, SimulatorModelFragment
+from tvb.adapters.simulator.mosaic_simulator_adapter import MosaicSimulatorAdapter
+from tvb.core.adapters.exceptions import LaunchException
 from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
     IntegratorStochasticViewModel, MultiplicativeNoiseViewModel, RawViewModel, coupling_label, \
     MosaicProjectionDelaysEnum
@@ -76,9 +79,8 @@ class MosaicSimulatorController(BurstBaseController):
         self.burst_service = BurstService()
         self.mosaic_simulator_service = MosaicSimulatorService()
 
-    @staticmethod
-    def get_available_mosaic_bursts(project_id):
-        return []
+    def get_available_mosaic_bursts(self, project_id):
+        return self.burst_service.get_available_mosaic_bursts(project_id)
 
     def _prepare_connectivity_form(self):
         self.context.set_mosaic_simulator()
@@ -1235,8 +1237,10 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_json
     def launch_simulation(self, **data):
         """
-        Check the length and name asked on the last step. Storing and launching the Mosaic simulation is
-        not available yet, so a valid configuration is answered with that.
+        Check the length and name asked on the last step, then store the Mosaic simulation and launch it on
+        its own thread.
+
+        :return: the id of the simulation's burst, which the history and the Results tree are pointed at
         """
         try:
             mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
@@ -1259,12 +1263,26 @@ class MosaicSimulatorController(BurstBaseController):
             # the Monitors were checked
             self.mosaic_simulator_service.validate_sampling_periods(mosaic_simulator.monitors, mosaic_simulator.dt)
             self.mosaic_simulator_service.validate_recording_within(mosaic_simulator.monitors, simulation_length)
+            self.mosaic_simulator_service.validate_monitors_for_layout(mosaic_simulator.subnetworks,
+                                                                       mosaic_simulator.monitors)
         except MosaicSubnetworkException as excep:
             return {'error': str(excep)}
         mosaic_simulator.simulation_length = simulation_length
         self.context.set_mosaic_simulator(mosaic_simulator)
 
-        return {'error': 'Launching Mosaic simulations is not available yet.'}
+        try:
+            if not self.simulator_service.operation_service.fits_max_operation_size(
+                    MosaicSimulatorAdapter(), mosaic_simulator, self.context.project.id):
+                return {'error': self.MAX_SIZE_ERROR_MSG}
+            burst, operation = self.mosaic_simulator_service.prepare_simulation(
+                self.context.logged_user.id, self.context.project, form.simulation_name.value, mosaic_simulator)
+        except (LaunchException, MosaicSubnetworkException) as excep:
+            return {'error': str(excep)}
+
+        thread = threading.Thread(target=self.mosaic_simulator_service.async_launch_simulation,
+                                  kwargs={'burst': burst, 'operation': operation})
+        thread.start()
+        return {'id': burst.id}
 
     # ---------------------------------------------------------------- Region Model
 

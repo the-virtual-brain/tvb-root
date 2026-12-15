@@ -27,12 +27,22 @@
 import pytest
 
 import json
+from unittest.mock import patch
 
 import numpy
 
-from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
-    MosaicSubnetworkViewModel, RawViewModel, TemporalAverageViewModel
+from tvb.config import MOSAIC_SIMULATOR_CLASS
+from tvb.core.entities.file.simulator.view_model import BoldViewModel, EEGViewModel, MosaicSimulatorAdapterModel, \
+    MosaicSubnetworkViewModel, RawViewModel, SpatialAverageViewModel, TemporalAverageViewModel
+from tvb.core.entities.model.model_burst import BurstConfiguration
+from tvb.core.entities.storage import dao
+from tvb.core.neocom import h5
+from tvb.core.services.burst_service import BurstService
 from tvb.core.services.mosaic_simulator_service import MosaicSimulatorService, MosaicSubnetworkException
+from tvb.core.services.operation_service import OperationService
+from tvb.storage.storage_interface import StorageInterface
+from tvb.tests.framework.core.base_testcase import TransactionalTestCase
+from tvb.tests.framework.core.factory import TestFactory
 
 
 class TestMosaicSimulatorService(object):
@@ -1020,3 +1030,153 @@ class TestMosaicSimulatorService(object):
         assert rows[2]['coupling'] == 'Linear'
         # 10 mm tracts at 3 mm/ms
         assert abs(rows[2]['max_delay'] - 10.0 / 3.0) < 1e-9
+
+    # ---------------------------------------------------------------- Launch preparation
+
+    def test_matrix_monitors_are_refused_when_the_output_is_not_region_ordered(self):
+        subnetworks = self._two_blocks()
+        monitors = [TemporalAverageViewModel(), SpatialAverageViewModel(), EEGViewModel()]
+        # the same number of variables everywhere: region ordered, so every Monitor is fine
+        self.service.validate_monitors_for_layout(subnetworks, monitors)
+
+        subnetworks[0].dynamics.model.variables_of_interest = ('V', 'W')
+        self.service.validate_monitors_for_layout(subnetworks, [TemporalAverageViewModel(), RawViewModel()])
+        for monitor in monitors[1:]:
+            with pytest.raises(MosaicSubnetworkException, match=self.service.monitor_name(monitor)):
+                self.service.validate_monitors_for_layout(subnetworks, [monitor])
+
+    def test_the_configuration_survives_its_h5_storage(self, tmpdir):
+        """
+        The Operation runs from the configuration stored in its folder, so what the page configured has to
+        come back from H5 whole: Subnetworks with their dynamics, Projections and Monitors.
+        """
+        from tvb.core.entities.file.simulator.view_model import HeunStochasticViewModel, \
+            MosaicProjectionDelaysEnum
+        from tvb.simulator.models import ReducedWongWang
+        from tvb.simulator.mosaic import coupling as mosaic_coupling
+
+        connectivity = self._connectivity()
+        subnetworks = self._two_blocks()
+        subnetworks[0].dynamics.model.a = numpy.array([1.0, 2.0, 3.0, 4.0])
+        subnetworks[1].dynamics.model = ReducedWongWang()
+        subnetworks[1].dynamics.integrator = HeunStochasticViewModel()
+        projections = self._projections(connectivity, subnetworks)
+        projections[2].included = True
+        projections[2].scale = 2.5
+        projections[2].delays = MosaicProjectionDelaysEnum.NONE
+        projections[2].coupling = mosaic_coupling.Sigmoidal(cmax=numpy.array([0.5]))
+
+        configuration = MosaicSimulatorAdapterModel(connectivity=connectivity.gid, subnetworks=subnetworks,
+                                                    projections=[projections[2]], dt=0.05,
+                                                    simulation_length=50.0)
+        configuration.monitors = [RawViewModel(), TemporalAverageViewModel(period=2.0)]
+
+        h5.store_view_model(configuration, str(tmpdir))
+        loaded = h5.load_view_model(configuration.gid, str(tmpdir))
+
+        assert loaded.connectivity == connectivity.gid
+        assert (loaded.dt, loaded.simulation_length) == (0.05, 50.0)
+        assert [(s.id, s.name, list(s.node_indices)) for s in loaded.subnetworks] == \
+               [(s.id, s.name, list(s.node_indices)) for s in subnetworks]
+        numpy.testing.assert_array_equal(loaded.subnetworks[0].dynamics.model.a, [1.0, 2.0, 3.0, 4.0])
+        assert type(loaded.subnetworks[1].dynamics.model) is ReducedWongWang
+        assert type(loaded.subnetworks[1].dynamics.integrator) is HeunStochasticViewModel
+        assert loaded.subnetworks[1].dynamics.integrator.noise is not None
+        projection, = loaded.projections
+        assert (projection.source_id, projection.target_id, projection.included, projection.scale,
+                projection.delays) == (projections[2].source_id, projections[2].target_id, True, 2.5,
+                                       MosaicProjectionDelaysEnum.NONE)
+        assert list(projection.source_cvar) == list(projections[2].source_cvar)
+        assert type(projection.coupling) is mosaic_coupling.Sigmoidal
+        numpy.testing.assert_array_equal(projection.coupling.cmax, [0.5])
+        assert [type(monitor) for monitor in loaded.monitors] == [RawViewModel, TemporalAverageViewModel]
+        assert loaded.monitors[1].period == 2.0
+        # and it still builds the same NetworkSet
+        assert self.service.describe_network_set(self.service.build_network_set(
+            connectivity, loaded.subnetworks, loaded.dt, loaded.projections)) == \
+            self.service.describe_network_set(self.service.build_network_set(
+                connectivity, subnetworks, 0.05, [projections[2]]))
+
+
+class TestMosaicSimulatorLaunch(TransactionalTestCase):
+    """
+    Storing and launching a Mosaic simulation: its burst and Operation, and where its burst is listed.
+    """
+
+    def transactional_setup_method(self):
+        self.service = MosaicSimulatorService()
+        self.burst_service = BurstService()
+        self.test_user = TestFactory.create_user("Mosaic_Launch_User")
+        self.test_project = TestFactory.create_project(self.test_user, "Mosaic_Launch_Project")
+
+    def _configuration(self, connectivity_index_factory):
+        connectivity_index = connectivity_index_factory(4)
+        configuration = MosaicSimulatorAdapterModel(connectivity=connectivity_index.gid)
+        configuration.subnetworks = self.service.create_default_subnetworks(4)
+        return configuration
+
+    def test_prepare_simulation_stores_the_burst_and_its_operation(self, connectivity_index_factory):
+        configuration = self._configuration(connectivity_index_factory)
+
+        burst, operation = self.service.prepare_simulation(self.test_user.id, self.test_project, 'mosaic run',
+                                                           configuration)
+
+        stored_burst = dao.get_burst_by_id(burst.id)
+        stored_operation = dao.get_operation_by_id(operation.id)
+        assert stored_burst.name == 'mosaic run'
+        assert stored_burst.status == BurstConfiguration.BURST_RUNNING
+        assert stored_burst.fk_simulation == operation.id
+        assert stored_operation.algorithm.classname == MOSAIC_SIMULATOR_CLASS
+        # the Operation runs a copy of its own, the page keeps editing the session configuration
+        assert stored_burst.simulator_gid != configuration.gid.hex
+        assert stored_operation.view_model_gid == stored_burst.simulator_gid
+        stored = h5.load_view_model(stored_burst.simulator_gid,
+                                    StorageInterface().get_project_folder(self.test_project.name,
+                                                                          str(operation.id)))
+        assert isinstance(stored, MosaicSimulatorAdapterModel)
+        assert stored.generic_attributes.parent_burst == burst.gid
+
+    def test_a_simulation_that_can_not_be_prepared_leaves_no_burst(self, connectivity_index_factory):
+        configuration = self._configuration(connectivity_index_factory)
+        bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
+
+        with patch.object(self.service.operation_service, 'prepare_operation', side_effect=Exception('no disk')):
+            with pytest.raises(MosaicSubnetworkException, match='no disk'):
+                self.service.prepare_simulation(self.test_user.id, self.test_project, 'mosaic run', configuration)
+
+        assert dao.get_bursts_for_project(self.test_project.id, count=True) == bursts_before
+
+    def test_async_launch_launches_the_operation(self, connectivity_index_factory):
+        burst, operation = self.service.prepare_simulation(self.test_user.id, self.test_project, 'mosaic run',
+                                                           self._configuration(connectivity_index_factory))
+
+        with patch.object(OperationService, 'launch_operation') as launch:
+            self.service.async_launch_simulation(burst, operation)
+
+        launch.assert_called_once_with(operation.id, True)
+        assert dao.get_burst_by_id(burst.id).status == BurstConfiguration.BURST_RUNNING
+
+    def test_a_launch_failing_marks_the_burst_failed(self, connectivity_index_factory):
+        burst, operation = self.service.prepare_simulation(self.test_user.id, self.test_project, 'mosaic run',
+                                                           self._configuration(connectivity_index_factory))
+
+        with patch.object(OperationService, 'launch_operation', side_effect=Exception('cluster down')):
+            self.service.async_launch_simulation(burst, operation)
+
+        stored_burst = dao.get_burst_by_id(burst.id)
+        assert stored_burst.status == BurstConfiguration.BURST_ERROR
+        assert 'cluster down' in stored_burst.error_message
+
+    def test_mosaic_and_classic_bursts_are_listed_apart(self, connectivity_index_factory, operation_factory):
+        mosaic_burst, _ = self.service.prepare_simulation(self.test_user.id, self.test_project, 'mosaic run',
+                                                          self._configuration(connectivity_index_factory))
+        classic_operation = operation_factory(test_user=self.test_user, test_project=self.test_project)
+        classic_burst = TestFactory.store_burst(self.test_project.id, classic_operation)
+        # a classic burst whose Operation was never prepared
+        unlaunched_burst = TestFactory.store_burst(self.test_project.id)
+
+        mosaic_ids = [burst.id for burst in self.burst_service.get_available_mosaic_bursts(self.test_project.id)]
+        classic_ids = [burst.id for burst in self.burst_service.get_available_bursts(self.test_project.id)]
+
+        assert mosaic_ids == [mosaic_burst.id]
+        assert sorted(classic_ids) == sorted([classic_burst.id, unlaunched_burst.id])

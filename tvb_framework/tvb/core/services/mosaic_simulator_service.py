@@ -39,17 +39,25 @@ import copy
 import json
 import keyword
 import re
+import uuid
+from datetime import datetime
+
 import numpy
 from scipy import sparse
 
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.basic.logger.builder import get_logger
+from tvb.config import MOSAIC_SIMULATOR_CLASS, MOSAIC_SIMULATOR_MODULE
 from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum, MosaicProjectionViewModel, \
     MosaicSubnetworkDynamics, MosaicSubnetworkViewModel, coupling_label
 from tvb.core.entities.load import load_entity_by_gid
+from tvb.core.entities.model.model_burst import BurstConfiguration
+from tvb.core.entities.storage import dao
 from tvb.core.neocom import h5
+from tvb.core.services.burst_service import BurstService
 from tvb.core.services.burst_config_serialization import SerializationManager
 from tvb.core.services.exceptions import ServicesBaseException
+from tvb.core.services.operation_service import OperationService
 from tvb.simulator.mosaic import NetworkSet
 from tvb.simulator.mosaic import Subnetwork as LibrarySubnetwork
 from tvb.simulator.coupling import Linear as ClassicLinear
@@ -83,6 +91,8 @@ class MosaicSimulatorService(object):
 
     def __init__(self):
         self.logger = get_logger(self.__class__.__module__)
+        self.burst_service = BurstService()
+        self.operation_service = OperationService()
 
     # ---------------------------------------------------------------- Connectivity accessors
 
@@ -1037,12 +1047,80 @@ class MosaicSimulatorService(object):
                     "record nothing. Shorten its sampling period or lengthen the simulation."
                     .format(cls.monitor_name(monitor), period, simulation_length))
 
+    @classmethod
+    def validate_monitors_for_layout(cls, subnetworks, monitors):
+        """
+        Refuse the Monitors mapping the nodes through a matrix in Connectivity order - Spatial average,
+        EEG, MEG and iEEG - when the output is not in Connectivity order, which is the case when the
+        Subnetworks watch different numbers of variables (see ``output_layout``).
+
+        :raise MosaicSubnetworkException: naming the Monitor and what to change
+        """
+        if cls.output_layout(subnetworks)['is_merged']:
+            return
+        for monitor in monitors or []:
+            if isinstance(monitor, (SpatialAverage, Projection)):
+                raise MosaicSubnetworkException(
+                    "The {} Monitor needs every Subnetwork to watch the same number of variables, so the "
+                    "output is in region order. Give every Subnetwork as many variables of interest, or "
+                    "choose another Monitor.".format(cls.monitor_name(monitor)))
+
     @staticmethod
     def monitor_name(monitor):
         """
         :return: the Monitor class name without the view model suffix, for a message or a summary
         """
         return type(monitor).__name__.replace('ViewModel', '')
+
+    # ---------------------------------------------------------------- Launch
+
+    @staticmethod
+    def get_mosaic_simulator_algorithm():
+        """:return: the Algorithm row of the MosaicSimulatorAdapter, which runs every Mosaic simulation"""
+        return dao.get_algorithm_by_module(MOSAIC_SIMULATOR_MODULE, MOSAIC_SIMULATOR_CLASS)
+
+    def prepare_simulation(self, user_id, project, simulation_name, mosaic_simulator):
+        """
+        Store what a Mosaic simulation is launched with: a BurstConfiguration carrying its name and status,
+        and the Operation running the MosaicSimulatorAdapter, linked to each other. The configuration is
+        copied under a new GID first, since the page keeps editing the session one and every launch has to
+        store its own.
+
+        Both are prepared here, before anything runs, so a Mosaic burst always points at its Operation;
+        when they can not be, the burst is removed again rather than left behind without one.
+
+        :return: the stored burst and the prepared Operation
+        :raises MosaicSubnetworkException: when the simulation could not be prepared
+        """
+        configuration = copy.deepcopy(mosaic_simulator)
+        configuration.gid = uuid.uuid4()
+
+        burst = BurstConfiguration(project.id, name=simulation_name)
+        burst.start_time = datetime.now()
+        burst = self.burst_service.store_burst(burst)
+        try:
+            operation = self.operation_service.prepare_operation(user_id, project,
+                                                                 self.get_mosaic_simulator_algorithm(),
+                                                                 view_model=configuration, burst_gid=burst.gid)
+            burst = self.burst_service.update_simulation_fields(burst, operation.id, configuration.gid)
+            self.burst_service.store_burst_configuration(burst)
+        except Exception as excep:
+            self.logger.exception(excep)
+            dao.remove_entity(BurstConfiguration, burst.id)
+            raise MosaicSubnetworkException("The Mosaic simulation could not be prepared: {}".format(excep))
+        return burst, operation
+
+    def async_launch_simulation(self, burst, operation):
+        """
+        Launch the prepared Operation. Meant to run on its own thread: the Operation then runs on its own,
+        and marks the burst finished, or failed, when it ends. A launch failing before it gets there marks
+        the burst failed here.
+        """
+        try:
+            OperationService().launch_operation(operation.id, True)
+        except Exception as excep:
+            self.logger.error(excep)
+            self.burst_service.mark_burst_finished(burst, error_message=str(excep))
 
     # ---------------------------------------------------------------- Helpers
 

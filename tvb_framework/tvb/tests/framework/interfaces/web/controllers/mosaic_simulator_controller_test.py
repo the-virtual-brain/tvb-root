@@ -38,7 +38,7 @@ from cherrypy.lib.sessions import RamSession
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.basic.profile import TvbProfile
 from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
-    TemporalAverageViewModel
+    MosaicSubnetworkViewModel, SpatialAverageViewModel, TemporalAverageViewModel
 from tvb.core.entities.model.model_burst import Dynamic
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.core.entities.model.model_burst import BurstConfiguration
@@ -2491,28 +2491,55 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         self._choose_monitors(['Temporal average'], simulation_length=simulation_length)
         return self._submit_monitor_params('TemporalAverageViewModel', period='1.0')
 
-    def test_a_valid_launch_is_answered_as_not_available_yet(self):
+    def test_a_valid_launch_stores_the_simulation_and_launches_it(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()
-            bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
-            with patch.object(self.mosaic_controller.simulator_service,
-                              'async_launch_and_prepare_simulation') as launch:
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
                 # the endpoint answers the browser, so what comes back is serialized JSON
                 answer = json.loads(self.mosaic_controller.launch_simulation(
                     simulation_length='30.0', input_simulation_name_id='my mosaic run'))
-            simulation_length = self.mosaic_controller.context.mosaic_simulator.simulation_length
+            mosaic_simulator = self.mosaic_controller.context.mosaic_simulator
+            history = self.mosaic_controller.load_mosaic_history()['burst_list']
 
-        assert 'not available yet' in answer['error']
+        assert 'error' not in answer, answer
+        burst = dao.get_burst_by_id(answer['id'])
+        assert burst.name == 'my mosaic run'
+        launch.assert_called_once()
+        assert launch.call_args.kwargs['burst'].id == burst.id
+        assert launch.call_args.kwargs['operation'].id == burst.fk_simulation
+        # the length given with the launch is kept on the configuration, which the launch copied
+        assert mosaic_simulator.simulation_length == 30.0
+        assert burst.simulator_gid != mosaic_simulator.gid.hex
+        # the Mosaic history lists it, the classic one does not
+        assert [listed.id for listed in history] == [burst.id]
+        assert burst.id not in [listed.id for listed in
+                                self.mosaic_controller.burst_service.get_available_bursts(self.test_project.id)]
+
+    def test_a_matrix_monitor_is_refused_at_launch_when_the_output_is_not_region_ordered(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._reach_the_launch_step()
+            mosaic_simulator = self.mosaic_controller.context.mosaic_simulator
+            mosaic_simulator.subnetworks[0].dynamics.model.variables_of_interest = ('V', 'W')
+            mosaic_simulator.subnetworks.append(MosaicSubnetworkViewModel(
+                name='Subnetwork B', node_indices=[mosaic_simulator.subnetworks[0].node_indices.pop()]))
+            mosaic_simulator.monitors = [SpatialAverageViewModel(period=1.0)]
+            self.mosaic_controller.context.set_mosaic_simulator(mosaic_simulator)
+            bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
+                answer = json.loads(self.mosaic_controller.launch_simulation(
+                    simulation_length='20.0', input_simulation_name_id='a mosaic run'))
+
+        assert 'same number of variables' in answer['error']
         assert not launch.called
         assert dao.get_bursts_for_project(self.test_project.id, count=True) == bursts_before
-        # the length given with the launch is still kept on the configuration
-        assert simulation_length == 30.0
 
     def test_a_simulation_length_the_monitors_can_not_record_is_refused_at_launch(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()
-            with patch.object(self.mosaic_controller.simulator_service,
-                              'async_launch_and_prepare_simulation') as launch:
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
                 answers = [json.loads(self.mosaic_controller.launch_simulation(
                                simulation_length=length, input_simulation_name_id='a mosaic run'))
                            for length in ('0', '-5', '0.5')]
@@ -2528,8 +2555,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
     def test_an_unusable_simulation_name_is_refused(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()
-            with patch.object(self.mosaic_controller.simulator_service,
-                              'async_launch_and_prepare_simulation'):
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation'):
                 answer = json.loads(self.mosaic_controller.launch_simulation(
                     simulation_length='20.0', input_simulation_name_id='bad/name'))
 
