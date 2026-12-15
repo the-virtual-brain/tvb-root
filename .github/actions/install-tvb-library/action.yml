@@ -1,0 +1,37 @@
+name: Install tvb_library (with cached _cpp extension)
+description: >-
+  Installs tvb_library from the live checkout while caching the compiled _cpp
+  nanobind extension across workflow runs keyed on C++/model sources and ABI.
+inputs:
+  copy-to-checkout:
+    description: Also copy compiled _cpp extension into tvb_library/tvb/simulator/backend/cpp/
+    required: false
+    default: 'false'
+  no-deps:
+    description: Pass --no-deps to pip install (when requirements are already installed)
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Compute _cpp cache metadata
+      id: meta
+      shell: bash
+      run: python "${{ github.action_path }}/install.py" meta
+
+    - name: Cache compiled _cpp extension
+      id: cpp-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.meta.outputs.cache-dir }}
+        key: tvb-cpp-ext-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.abi }}-${{ hashFiles('tvb_library/CMakeLists.txt', 'tvb_library/pyproject.toml', 'tvb_library/tvb/simulator/backend/cpp/**', '!tvb_library/tvb/simulator/backend/cpp/*.so', '!tvb_library/tvb/simulator/backend/cpp/*.pyd', 'tvb_library/tvb/simulator/models/**') }}
+
+    - name: Install tvb_library (reusing cached _cpp or compiling on miss)
+      shell: bash
+      env:
+        TVB_CPP_CACHE_HIT: ${{ steps.cpp-cache.outputs.cache-hit }}
+        TVB_CPP_CACHE_DIR: ${{ steps.meta.outputs.cache-dir }}
+        TVB_CPP_COPY_TO_CHECKOUT: ${{ inputs.copy-to-checkout }}
+        TVB_CPP_NO_DEPS: ${{ inputs.no-deps }}
+      run: python "${{ github.action_path }}/install.py" install

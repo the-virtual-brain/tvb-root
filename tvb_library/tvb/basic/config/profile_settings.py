@@ -128,14 +128,9 @@ class BaseSettingsProfile(object):
         """
         Make sure tvb folders are created.
         """
-        if not os.path.exists(self.TVB_LOG_FOLDER):
-            os.makedirs(self.TVB_LOG_FOLDER)
-
-        if not os.path.exists(self.TVB_TEMP_FOLDER):
-            os.makedirs(self.TVB_TEMP_FOLDER)
-
-        if not os.path.exists(self.TVB_STORAGE):
-            os.makedirs(self.TVB_STORAGE)
+        os.makedirs(self.TVB_LOG_FOLDER, exist_ok=True)
+        os.makedirs(self.TVB_TEMP_FOLDER, exist_ok=True)
+        os.makedirs(self.TVB_STORAGE, exist_ok=True)
 
     def initialize_for_deployment(self):
 

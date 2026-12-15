@@ -26,30 +26,43 @@
 
 import os
 import sys
+import time
 import nbformat
-from nbconvert.preprocessors import ExecutePreprocessor
-from multiprocessing.pool import ThreadPool
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from multiprocessing import cpu_count
+from nbconvert.preprocessors import ExecutePreprocessor
 
 
 def execute_notebook(notebook):
+    t0 = time.monotonic()
     with open(notebook, encoding='utf-8') as f:
         nb = nbformat.read(f, as_version=4)
         ep = ExecutePreprocessor(timeout=None)
         ep.preprocess(nb)
 
+    elapsed = time.monotonic() - t0
     # with open(notebook, 'w+', encoding='utf-8') as f: # for debug only
     #     nbformat.write(nb, f)
-    print(notebook + " - successful execution")
+    print(f"{notebook} - successful execution ({elapsed:.1f}s)", flush=True)
+    return notebook, elapsed
 
 
 if __name__ == '__main__':
+    # Prevent BLAS/OpenMP thread oversubscription when running multiple
+    # notebook kernels concurrently in one CI job.
+    for _env_var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ.setdefault(_env_var, "1")
 
-    if len(sys.argv) < 1:
+    if len(sys.argv) < 2:
         raise AttributeError("please insert the input path")
     in_path = sys.argv[1]
 
-    if len(sys.argv) >= 2:
+    if len(sys.argv) >= 3:
         sub_folders = sys.argv[2:]
         # compute relative paths
         sub_folders = [os.path.join(in_path, folder) for folder in sub_folders]
@@ -72,16 +85,41 @@ if __name__ == '__main__':
         'interacting_with_Allen.ipynb'
     ]
 
-    notebooks = [os.path.join(in_path, file) for file in os.listdir(in_path) if
-                 file[-6:] == ".ipynb" and file not in skipped_notebooks]
+    notebooks = sorted(
+        os.path.join(in_path, file) for file in os.listdir(in_path)
+        if file[-6:] == ".ipynb" and file not in skipped_notebooks
+    )
     for folder in sub_folders:
-        notebooks += [os.path.join(folder, file) for file in os.listdir(folder) if
-                      file[-6:] == ".ipynb" and file not in skipped_notebooks]
+        notebooks += sorted(
+            os.path.join(folder, file) for file in os.listdir(folder)
+            if file[-6:] == ".ipynb" and file not in skipped_notebooks
+        )
 
+    timings = []
     first_notebook = os.path.join(in_path, 'exploring_time_series_interactive.ipynb')
     if os.path.exists(first_notebook):
-        execute_notebook(first_notebook)
+        timings.append(execute_notebook(first_notebook))
 
-    # start as many threads as logical CPUs
-    with ThreadPool(cpu_count()) as pool:
-        pool.map(lambda notebook: execute_notebook(notebook), notebooks)
+    default_workers = min(3, max(1, cpu_count()))
+    workers = int(os.environ.get("TVB_NOTEBOOK_WORKERS", str(default_workers)))
+    print(f"Running {len(notebooks)} notebooks with {workers} parallel workers", flush=True)
+
+    failures = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_to_nb = {pool.submit(execute_notebook, nb): nb for nb in notebooks}
+        for fut in as_completed(future_to_nb):
+            nb = future_to_nb[fut]
+            try:
+                timings.append(fut.result())
+            except Exception as exc:
+                print(f"{nb} - FAILED: {exc}", flush=True)
+                failures.append((nb, exc))
+
+    timings.sort(key=lambda item: item[1], reverse=True)
+    print("\nSlowest 15 notebooks:", flush=True)
+    for nb, secs in timings[:15]:
+        print(f"  {secs:7.1f}s  {nb}", flush=True)
+
+    if failures:
+        failed_list = ", ".join(nb for nb, _ in failures)
+        raise RuntimeError(f"{len(failures)} notebook(s) failed: {failed_list}") from failures[0][1]

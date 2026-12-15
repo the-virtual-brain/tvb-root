@@ -1,5 +1,19 @@
 name: Test Win
-on: [push]
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: win-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
@@ -7,60 +21,73 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
+      - uses: actions/checkout@v4
 
-      - name: set up Python
-        uses: actions/setup-python@v4
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tvb_build/docker/requirements_group
 
-      - name: put ~/.local/bin on $PATH
-        run: echo "PATH=$HOME/.local/bin:$PATH" >> $GITHUB_ENV
-
-      - name: cache ~/.local for pip deps
-        id: cache-local
-        uses: actions/cache@v3
-        with:
-          path: ~/.local
-          key: pip-${{ hashFiles('tvb_build/docker/requirements_group') }}
-
-      - name: install tools and dependencies
-        if: steps.cache-local.outputs.cache-hit != 'true'
+      - name: Install tools and dependencies
+        shell: pwsh
         run: |
           python -m pip install --upgrade setuptools pip wheel
-          pip install -U numpy cython "scikit-build-core>=0.10" "nanobind>=2.0" "cmake>=3.24" ninja pytest
-          python3 -m pip install cryptography
-          python3 -m pip install lockfile
-          python3 -m pip install --no-build-isolation syncrypto
-          python3 -m pip install -r tvb_build/docker/requirements_group --verbose
-          pip install --no-build-isolation tvb-gdist
+          python -m pip install -U numpy cython pytest cryptography lockfile
+          python -m pip install --no-build-isolation syncrypto
+          python -m pip install -r tvb_build/docker/requirements_group
+          python -m pip install --no-build-isolation tvb-gdist
 
-      - name: cache data
+      - name: Install tvb_library (cached _cpp extension)
+        uses: ./.github/actions/install-tvb-library
+
+      - name: Setup TVB packages
+        shell: pwsh
+        env:
+          TVB_SKIP_LIBRARY_INSTALL: "1"
+        run: |
+          Push-Location tvb_build
+          cmd /c "install_full_tvb.bat"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+      - name: Cache tvb_data
         id: cache-data
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
-          path: tvb_data
-          key: tvbdata
+          path: C:\tvb_data
+          key: win-tvb-data-14992335
 
-      - name: download data
+      - name: Download tvb_data
         if: steps.cache-data.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          Invoke-WebRequest -OutFile C:\\TEMP\\tvb_data.zip -Uri "https://zenodo.org/record/14992335/files/tvb_data.zip?download=1"
-          Expand-Archive 'C:\\TEMP\\tvb_data.zip' C:\\tvb_data
-          del C:\\TEMP\\tvb_data.zip
-          cd C:\\tvb_data
-          pip install -e .
+          New-Item -ItemType Directory -Force -Path C:\TEMP | Out-Null
+          Invoke-WebRequest -OutFile C:\TEMP\tvb_data.zip -Uri "https://zenodo.org/record/14992335/files/tvb_data.zip?download=1"
+          Expand-Archive -Force 'C:\TEMP\tvb_data.zip' 'C:\tvb_data'
+          Remove-Item -Force 'C:\TEMP\tvb_data.zip'
 
-      - name: run framework tests
+      - name: Setup tvb_data
         shell: pwsh
+        run: python -m pip install -e C:\tvb_data
+
+      - name: Cache siibra KG downloads
+        uses: actions/cache@v4
+        with:
+          path: C:\siibra_cache
+          key: Windows-siibra-v2-fw-${{ hashFiles('tvb_build/docker/requirements_group') }}
+          restore-keys: |
+            Windows-siibra-v2-fw-
+
+      - name: Run framework tests
+        shell: pwsh
+        env:
+          SIIBRA_CACHEDIR: C:\siibra_cache
+          SIIBRA_NG_VOL_USE_CACHE: "1"
+          SIIBRA_CACHE_SIZE_GIB: "5"
+          SKIP_CACHEINIT_MAINTENANCE: "1"
         run: |
-          cd tvb_build
-          cmd /c "install_full_tvb.bat"
-          cd ../tvb_framework
+          New-Item -ItemType Directory -Force -Path C:\siibra_cache | Out-Null
+          Set-Location tvb_framework
           pytest tvb/tests/framework
-
-
-

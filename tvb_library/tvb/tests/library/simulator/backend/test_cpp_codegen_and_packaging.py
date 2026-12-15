@@ -2239,7 +2239,10 @@ def test_cmake_and_ci_distribution_hygiene():
 
     wf_txt = workflow_path.read_text(encoding="utf-8")
     required_jobs = (
-        "build-test",
+        "cpp-asan-ubsan",
+        "cpp-tsan",
+        "cpp-editable-and-isa-hygiene",
+        "cpp-pytest",
         "wasm32-smoke",
         "sdist-pregen-wheel",
         "pure-python-no-ext",
