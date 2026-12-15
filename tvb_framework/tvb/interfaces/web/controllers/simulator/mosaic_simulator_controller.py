@@ -115,6 +115,8 @@ class MosaicSimulatorController(BurstBaseController):
         template_specification['burst_list'] = self.get_available_mosaic_bursts(self.context.project.id)
         # the step the user was configuring, up to which the page brings the steps back after a reload
         template_specification['last_form_url'] = self._last_step_on_screen()
+        # a launched simulation being reviewed is shown read-only again after a reload
+        template_specification['reviewed_burst'] = self.context.reviewed_burst
         template_specification.update(**rendering_rules.to_dict())
 
         cherrypy.response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
@@ -148,6 +150,29 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_fragment('burst/mosaic_burst_history')
     def load_mosaic_history(self):
         return {'burst_list': self.get_available_mosaic_bursts(self.context.project.id)}
+
+    @expose_json
+    def load_mosaic_simulation(self, burst_id=None, **data):
+        """
+        Put the configuration a Mosaic simulation was launched with in place of the one being edited, so
+        the page can show it, read-only, step by step. New is what puts an editable configuration back.
+
+        :return: the step the page shows the configuration up to, and the simulation's name
+        """
+        try:
+            burst, mosaic_simulator = self.mosaic_simulator_service.load_simulation(int(burst_id),
+                                                                                    self.context.project)
+        except (TypeError, ValueError):
+            return {'error': "This Mosaic simulation is no longer available."}
+        except MosaicSubnetworkException as excep:
+            return {'error': str(excep)}
+
+        self.context.reset_mosaic_simulator()
+        self.context.set_mosaic_simulator(mosaic_simulator)
+        reviewed = {'id': burst.id, 'name': burst.name}
+        self.context.set_reviewed_burst(reviewed)
+        self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)
+        return dict(reviewed, last_form_url=MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)
 
     @expose_json
     def get_mosaic_history_status(self, burst_ids='[]', **data):
@@ -1239,6 +1264,10 @@ class MosaicSimulatorController(BurstBaseController):
         """
         The name this simulation is offered, numbered the way the classic Cockpit numbers its own.
         """
+        reviewed = self.context.reviewed_burst
+        if reviewed:
+            # the step shows what the reviewed simulation was launched as
+            return reviewed['name']
         name, _ = self.burst_service.prepare_simulation_name(
             BurstConfiguration(self.context.project.id), self.context.project.id)
         return name
@@ -1251,6 +1280,8 @@ class MosaicSimulatorController(BurstBaseController):
 
         :return: the id of the simulation's burst, which the history and the Results tree are pointed at
         """
+        if self.context.reviewed_burst:
+            return {'error': "This configuration was already launched. Press New to configure another one."}
         try:
             mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
         except MosaicSubnetworkException as excep:

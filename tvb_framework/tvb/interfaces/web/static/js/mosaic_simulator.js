@@ -385,13 +385,22 @@ function _mosaicStepIn(element) {
  * Bring back on screen, after a page reload, the wizard steps up to the one the user was configuring.
  * The page itself only renders the first step; each step names the one after it, which is followed
  * until the last one is reached, the way renderAllSimulatorForms does it for the classic Cockpit.
+ *
+ * @param onDone optional, called once the steps are all back on screen
  */
-function restoreMosaicWizard(lastStepUrl) {
+function restoreMosaicWizard(lastStepUrl, onDone) {
     const container = _mosaicFormsDiv();
+
+    function done() {
+        _afterMosaicRender();
+        if (typeof onDone === "function") {
+            onDone();
+        }
+    }
 
     function loadAfter(step) {
         if (step === null || step.url === lastStepUrl || step.nextUrl === "") {
-            _afterMosaicRender();
+            done();
             return;
         }
         doAjaxCall({
@@ -406,7 +415,7 @@ function restoreMosaicWizard(lastStepUrl) {
                 if (earlierForm !== null) {
                     _dropMosaicStepsAfter(earlierForm);
                     earlierForm.replaceWith(fragment);
-                    _afterMosaicRender();
+                    done();
                     _showMosaicError(document.getElementById(nextStep.url));
                     return;
                 }
@@ -428,6 +437,7 @@ function resetToNewMosaicSimulator() {
         type: "POST",
         url: "/burst/mosaic/reset_mosaic_simulator_configuration/",
         success: function (response) {
+            _leaveMosaicReview();
             _clearMosaicResultsColumn();
             _replaceMosaicFragments(response);
             displayMessage("New mosaic simulator configuration loaded!");
@@ -446,12 +456,86 @@ function loadMosaicBurstHistory() {
         success: function (response) {
             const historyElem = $("#section-view-history");
             renderWithMathjax(historyElem, response, true);
+            _markMosaicReview();
             scheduleMosaicHistoryUpdate();
         },
         error: function () {
             displayMessage("Mosaic simulator history could not be loaded.", "errorMessage");
         }
     });
+}
+
+// ---------------------------------------------------------------- reviewing a launched simulation
+
+// The launched simulation whose configuration the wizard shows, read-only: {id, name}, or null
+let MOSAIC_REVIEWED_BURST = null;
+
+/**
+ * Show what a simulation of the History column was launched with: every step of the wizard, read-only,
+ * and its results in the third column. New is what brings back a configuration that can be edited.
+ */
+function loadMosaicSimulation(burstId) {
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/mosaic/load_mosaic_simulation/",
+        data: {burst_id: burstId},
+        showBlockerOverlay: true,
+        success: function (response) {
+            const result = $.parseJSON(response);
+            if ("error" in result) {
+                displayMessage(result.error, "errorMessage");
+                return;
+            }
+            _clearMosaicResultsColumn();
+            doAjaxCall({
+                type: "GET",
+                url: MOSAIC_WIZARD_STEPS[0],
+                success: function (firstStep) {
+                    renderWithMathjax($(_mosaicFormsDiv()), _asFragment(firstStep), true);
+                    showMosaicReview({id: result.id, name: result.name}, result.last_form_url);
+                },
+                error: function () {
+                    displayMessage("The configuration of this Mosaic simulation could not be loaded.", "errorMessage");
+                }
+            });
+        },
+        error: function () {
+            displayMessage("The configuration of this Mosaic simulation could not be loaded.", "errorMessage");
+        }
+    });
+}
+
+/**
+ * Bring back every step of the reviewed simulation under the first one, already on screen, and lock
+ * them all. Also what a page reload does while a simulation is reviewed.
+ */
+function showMosaicReview(reviewed, lastStepUrl) {
+    MOSAIC_REVIEWED_BURST = reviewed;
+    restoreMosaicWizard(lastStepUrl, function () {
+        _mosaicForms().forEach(_lockMosaicForm);
+        _clearMosaicContextColumn();
+        _markMosaicReview();
+        displayMosaicResultsTree(reviewed.id);
+        displayMessage("The configuration of " + reviewed.name + " was loaded for you to review.");
+    });
+}
+
+/** The title and the History entry telling which simulation is being reviewed, if any. */
+function _markMosaicReview() {
+    const title = $("#title-simulation");
+    $("#mosaic-burst-history").find("li").removeClass("burst-active");
+    if (MOSAIC_REVIEWED_BURST === null) {
+        title.html("<mark>Configure</mark> Mosaic simulation");
+        return;
+    }
+    title.empty().append($("<mark>").text("Review"))
+        .append(document.createTextNode(" Mosaic simulation configuration for " + MOSAIC_REVIEWED_BURST.name));
+    $("#mosaic_burst_id_" + MOSAIC_REVIEWED_BURST.id).addClass("burst-active");
+}
+
+function _leaveMosaicReview() {
+    MOSAIC_REVIEWED_BURST = null;
+    _markMosaicReview();
 }
 
 const MOSAIC_HISTORY_POLL_MS = 5000;

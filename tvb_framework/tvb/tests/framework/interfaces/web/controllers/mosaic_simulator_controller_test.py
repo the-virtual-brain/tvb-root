@@ -2534,6 +2534,76 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert burst.id not in [listed.id for listed in
                                 self.mosaic_controller.burst_service.get_available_bursts(self.test_project.id)]
 
+    def _launched_simulation(self):
+        """Walk the whole wizard and launch, without running it. :return: the launched simulation's burst"""
+        self._reach_the_launch_step()
+        with patch.object(self.mosaic_controller.mosaic_simulator_service, 'async_launch_simulation'):
+            answer = json.loads(self.mosaic_controller.launch_simulation(
+                simulation_length='30.0', input_simulation_name_id='reviewed run'))
+        return dao.get_burst_by_id(answer['id'])
+
+    def test_a_launched_simulation_is_loaded_for_review(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            burst = self._launched_simulation()
+            # what is edited afterwards is not what is reviewed
+            self.mosaic_controller.reset_mosaic_simulator_configuration()
+
+            answer = json.loads(self.mosaic_controller.load_mosaic_simulation(burst_id=str(burst.id)))
+            reviewed = self.mosaic_controller.context.mosaic_simulator
+
+            # every step renders from the reviewed configuration, up to the closing one
+            cherrypy.request.method = "GET"
+            steps = [self.mosaic_controller.set_connectivity(), self.mosaic_controller.set_subnetworks(),
+                     self.mosaic_controller.set_subnetwork_dynamics(), self.mosaic_controller.set_projections(),
+                     self.mosaic_controller.set_monitors(), self.mosaic_controller.set_simulation_summary()]
+            with patch('tvb.interfaces.web.controllers.decorators.TvbProfile.is_first_run', return_value=False):
+                index = self.mosaic_controller.index()
+
+        assert answer == {'id': burst.id, 'name': 'reviewed run',
+                          'last_form_url': MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL}
+        assert reviewed.gid.hex == burst.simulator_gid
+        assert reviewed.simulation_length == 30.0
+        assert [type(monitor).__name__ for monitor in reviewed.monitors] == ['TemporalAverageViewModel']
+        assert [step['renderer'].form_action_url for step in steps] == [
+            MosaicSimulatorURLs.SET_CONNECTIVITY_URL, MosaicSimulatorURLs.SET_SUBNETWORKS_URL,
+            MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL, MosaicSimulatorURLs.SET_PROJECTIONS_URL,
+            MosaicSimulatorURLs.SET_MONITORS_URL, MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL]
+        # the closing step shows what the simulation was launched as, not a new name
+        assert steps[-1]['renderer'].form.simulation_name.value == 'reviewed run'
+        # a reload shows it read-only again
+        assert index['reviewed_burst'] == {'id': burst.id, 'name': 'reviewed run'}
+
+    def test_a_reviewed_simulation_is_not_launched_again_and_new_ends_the_review(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            burst = self._launched_simulation()
+            self.mosaic_controller.load_mosaic_simulation(burst_id=str(burst.id))
+            bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
+                answer = json.loads(self.mosaic_controller.launch_simulation(
+                    simulation_length='30.0', input_simulation_name_id='again'))
+
+            self.mosaic_controller.reset_mosaic_simulator_configuration()
+            after_new = self.mosaic_controller.context.reviewed_burst
+            configuration = self.mosaic_controller.context.mosaic_simulator
+
+        assert 'already launched' in answer['error']
+        assert not launch.called
+        assert dao.get_bursts_for_project(self.test_project.id, count=True) == bursts_before
+        assert after_new is None
+        assert configuration.gid.hex != burst.simulator_gid
+
+    def test_only_a_mosaic_simulation_of_the_project_is_loaded_for_review(self):
+        classic_burst = dao.store_entity(BurstConfiguration(self.test_project.id, name='classic_burst'))
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            answers = [json.loads(self.mosaic_controller.load_mosaic_simulation(burst_id=burst_id))
+                       for burst_id in (str(classic_burst.id), '-1', 'not a number')]
+            reviewed = self.mosaic_controller.context.reviewed_burst
+
+        assert [answer['error'] for answer in answers] == ["This Mosaic simulation is no longer available."] * 3
+        assert reviewed is None
+
     def test_a_matrix_monitor_is_refused_at_launch_when_the_output_is_not_region_ordered(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()

@@ -50,6 +50,8 @@ class MosaicSimulatorContext(object):
     # The last Projection of each kind opened, which the Intra and Inter tabs point at while the other
     # kind is selected
     KEY_LAST_PROJECTION_BY_KIND = 'mosaic_simulator_last_projection_by_kind'
+    # The launched simulation whose configuration is shown, read-only, instead of one being edited
+    KEY_REVIEWED_BURST = 'mosaic_simulator_reviewed_burst'
 
     @property
     def project(self):
@@ -90,6 +92,14 @@ class MosaicSimulatorContext(object):
     @property
     def last_projection_by_kind(self):
         return common.get_from_session(self.KEY_LAST_PROJECTION_BY_KIND) or {}
+
+    @property
+    def reviewed_burst(self):
+        return common.get_from_session(self.KEY_REVIEWED_BURST)
+
+    @staticmethod
+    def set_reviewed_burst(burst):
+        common.add2session(MosaicSimulatorContext.KEY_REVIEWED_BURST, burst)
 
     @staticmethod
     def set_last_projection_by_kind(last_by_kind):
@@ -137,6 +147,7 @@ class MosaicSimulatorContext(object):
         self.clear_dynamics_draft()
         common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_PROJECTION)
         common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
+        common.remove_from_session(MosaicSimulatorContext.KEY_REVIEWED_BURST)
 
     @staticmethod
     def add_last_loaded_form_url_to_session(last_loaded_form_url):
@@ -152,3 +163,4 @@ class MosaicSimulatorContext(object):
         common.remove_from_session(MosaicSimulatorContext.KEY_REGION_MODEL)
         common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_PROJECTION)
         common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
+        common.remove_from_session(MosaicSimulatorContext.KEY_REVIEWED_BURST)

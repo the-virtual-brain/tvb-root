@@ -66,6 +66,7 @@ from tvb.simulator.mosaic.projection_utils import create_inter_projection, creat
     extract_connectivity_subset
 from tvb.simulator.monitors import Projection, Raw, SpatialAverage
 from tvb.storage.h5.file.exceptions import FileStorageException
+from tvb.storage.storage_interface import StorageInterface
 
 
 class MosaicSubnetworkException(ServicesBaseException):
@@ -1123,6 +1124,29 @@ class MosaicSimulatorService(object):
         except Exception as excep:
             self.logger.error(excep)
             self.burst_service.mark_burst_finished(burst, error_message=str(excep))
+
+    def load_simulation(self, burst_id, project):
+        """
+        Load what a Mosaic simulation of the given project was launched with, from its Operation folder.
+
+        :return: the simulation's burst and its MosaicSimulatorAdapterModel
+        :raises MosaicSubnetworkException: when there is no such Mosaic simulation in the project, or its
+                                           configuration can not be read
+        """
+        burst = self.burst_service.load_burst_configuration(burst_id)
+        operation = dao.get_operation_by_id(burst.fk_simulation) \
+            if burst is not None and burst.fk_project == project.id and burst.fk_simulation is not None else None
+        algorithm = self.get_mosaic_simulator_algorithm()
+        if operation is None or algorithm is None or operation.fk_from_algo != algorithm.id:
+            raise MosaicSubnetworkException("This Mosaic simulation is no longer available.")
+
+        try:
+            storage_path = StorageInterface().get_project_folder(project.name, str(burst.fk_simulation))
+            mosaic_simulator = h5.load_view_model(burst.simulator_gid, storage_path)
+        except Exception as excep:
+            self.logger.exception(excep)
+            raise MosaicSubnetworkException("The configuration of this Mosaic simulation could not be read.")
+        return burst, mosaic_simulator
 
     # ---------------------------------------------------------------- Helpers
 
