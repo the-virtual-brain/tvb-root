@@ -56,5 +56,7 @@
 <script type="text/javascript">
     $(document).ready(function () {
         restoreMosaicWizard('{{ last_form_url }}');
+        // simulations launched before the page was opened may still be running
+        scheduleMosaicHistoryUpdate();
     });
 </script>

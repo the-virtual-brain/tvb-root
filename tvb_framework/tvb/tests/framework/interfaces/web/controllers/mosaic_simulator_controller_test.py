@@ -25,6 +25,7 @@
 #
 
 import copy
+import datetime
 import json
 import os
 import re
@@ -2236,6 +2237,23 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             result = self.mosaic_controller.load_mosaic_history()
 
         assert result['burst_list'] == []
+
+    def test_mosaic_history_status_reports_running_and_ended_simulations(self):
+        running = BurstConfiguration(self.test_project.id, name='running_burst')
+        running.start_time = datetime.datetime.now()
+        running = dao.store_entity(running)
+        ended = BurstConfiguration(self.test_project.id, name='ended_burst')
+        ended.start_time = datetime.datetime.now()
+        ended.status = BurstConfiguration.BURST_FINISHED
+        ended.finish_time = ended.start_time + datetime.timedelta(seconds=3)
+        ended = dao.store_entity(ended)
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            result = json.loads(self.mosaic_controller.get_mosaic_history_status(
+                burst_ids=json.dumps([running.id, ended.id, -1])))
+
+        # a simulation that is no longer there, removed by the user meanwhile, is left out
+        assert [(entry[0], entry[1]) for entry in result] == [(running.id, 'running'), (ended.id, 'finished')]
 
     def test_classic_simulator_index_is_unchanged(self):
         cherrypy.request.method = "GET"

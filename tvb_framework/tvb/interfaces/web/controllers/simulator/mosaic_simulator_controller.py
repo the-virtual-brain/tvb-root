@@ -149,6 +149,14 @@ class MosaicSimulatorController(BurstBaseController):
     def load_mosaic_history(self):
         return {'burst_list': self.get_available_mosaic_bursts(self.context.project.id)}
 
+    @expose_json
+    def get_mosaic_history_status(self, burst_ids='[]', **data):
+        """
+        The current status of the given Mosaic simulations, which the History column polls for while any
+        of them is running: one [id, status, is_group, message, running time] entry per simulation found.
+        """
+        return self.burst_service.update_history_status(json.loads(burst_ids))
+
     @expose_fragment('mosaic_simulator_fragment')
     def reset_mosaic_simulator_configuration(self):
         self.context.reset_mosaic_simulator()

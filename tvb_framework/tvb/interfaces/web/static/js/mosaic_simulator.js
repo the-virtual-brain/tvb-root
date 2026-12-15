@@ -434,9 +434,73 @@ function loadMosaicBurstHistory() {
         success: function (response) {
             const historyElem = $("#section-view-history");
             renderWithMathjax(historyElem, response, true);
+            scheduleMosaicHistoryUpdate();
         },
         error: function () {
             displayMessage("Mosaic simulator history could not be loaded.", "errorMessage");
+        }
+    });
+}
+
+const MOSAIC_HISTORY_POLL_MS = 5000;
+let MOSAIC_HISTORY_TIMER = null;
+
+/**
+ * The ids of the Mosaic simulations the History column still shows as running.
+ */
+function _runningMosaicBurstIds() {
+    return $("#mosaic-burst-history").find("li.burst-started").map(function () {
+        return this.id.replace("mosaic_burst_id_", "");
+    }).get();
+}
+
+/**
+ * Check again for status changes in a few seconds, as long as any simulation in the History column is
+ * running. A single check is pending at any time, however often this is called.
+ */
+function scheduleMosaicHistoryUpdate() {
+    if (MOSAIC_HISTORY_TIMER !== null) {
+        clearTimeout(MOSAIC_HISTORY_TIMER);
+        MOSAIC_HISTORY_TIMER = null;
+    }
+    if (_runningMosaicBurstIds().length > 0) {
+        MOSAIC_HISTORY_TIMER = setTimeout(updateMosaicHistoryStatus, MOSAIC_HISTORY_POLL_MS);
+    }
+}
+
+/**
+ * Ask for the status of the running simulations. Once any of them has ended, the History column is
+ * reloaded to show it, and the results tree is refreshed when it is the simulation it shows.
+ */
+function updateMosaicHistoryStatus() {
+    MOSAIC_HISTORY_TIMER = null;
+    const burstIds = _runningMosaicBurstIds();
+    if (burstIds.length === 0) {
+        return;
+    }
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/mosaic/get_mosaic_history_status/",
+        data: {burst_ids: JSON.stringify(burstIds)},
+        success: function (response) {
+            const ended = $.parseJSON(response).filter(function (entry) {
+                return entry[1] !== "running";
+            });
+            if (ended.length === 0) {
+                scheduleMosaicHistoryUpdate();
+                return;
+            }
+            loadMosaicBurstHistory();
+            const showsEnded = ended.some(function (entry) {
+                return String(entry[0]) === String(MOSAIC_RESULTS_BURST_ID);
+            });
+            if (showsEnded && $("#div-burst-tree").is(":visible")) {
+                displayMosaicResultsTree();
+            }
+        },
+        error: function () {
+            displayMessage("The Mosaic simulation status could not be updated.", "errorMessage");
+            scheduleMosaicHistoryUpdate();
         }
     });
 }
