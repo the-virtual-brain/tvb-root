@@ -1781,6 +1781,24 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert list(edited['renderer'].coupling_form.a.data) == [0.3]
         assert type(projection.coupling) is Kuramoto and list(projection.coupling.a) == [0.3]
 
+    def test_an_empty_field_keeps_the_coupling_function_and_its_parameters(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            difference = {'coupling': 'Difference', 'a': '[0.7]', 'coupling_parameters_for': 'Difference'}
+            kept = [self._post_projection(inter_key, **difference, **empty)['renderer']
+                    for empty in ({'scale': ''}, {'cv': ''})]
+            # another function chosen while Scale is empty
+            changed = self._post_projection(inter_key, scale='', coupling='Kuramoto',
+                                            coupling_parameters_for='Linear')['renderer']
+
+        for renderer in kept:
+            assert not renderer.projection_applied
+            assert renderer.coupling_parameters_for == 'Difference'
+            assert list(renderer.coupling_form.a.data) == [0.7]
+        assert not changed.projection_applied
+        assert changed.coupling_parameters_for == 'Kuramoto'
+
     def test_the_inter_tab_picks_among_the_inter_projections(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved, _ = self._two_saved_subnetworks_at_the_projections()
