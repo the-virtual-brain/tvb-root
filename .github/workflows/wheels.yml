@@ -1,11 +1,10 @@
-name: Wheels
+name: Release Wheels
 
+# PR and master wheel builds run in .github/workflows/cpp-backend.yml.
+# This workflow builds and publishes distributions to PyPI on GitHub releases
+# or manual dispatch.
 on:
   workflow_dispatch:
-  pull_request:
-  push:
-    branches:
-     - master
   release:
     types:
       - published

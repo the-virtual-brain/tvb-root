@@ -1,27 +1,27 @@
 name: cpp-backend
 
-# Branch-specific CI for the tvbkh development branch: build and test the
-# nanobind C++ simulator extension. Every workflow is enabled on tvbkh:
-# the full-tree "Test Py" run (build.yml) and the demo-notebook sweep
-# (notebooks.yml) also run here, and this job is the dedicated, attributable
-# C++ gate.
+# CI for the nanobind C++ simulator extension: parallel sanitizer/hygiene jobs,
+# WASM32/sdist/pure-Python verification, cross-OS wheel builds, and pytest
+# reusing the prebuilt portable Linux wheel.
 
 on:
   push:
     branches:
-      - tvbkh
       - master
       - main
   pull_request:
     branches:
-      - tvbkh
       - master
       - main
   workflow_dispatch:
 
+concurrency:
+  group: cpp-backend-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
 jobs:
-  build-test:
-    name: Build & test cpp backend (ubuntu)
+  cpp-asan-ubsan:
+    name: C++ Unit Tests (ASan/UBSan)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,40 +30,136 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install build toolchain and test fixtures
-        # matplotlib runs the demo-notebook smoke step below; h5py runs H5 round-trip tests
-        run: pip install nanobind scikit-build-core numpy scipy numba six pytest cmake ninja tvb-data matplotlib h5py
-
-      - name: Install Vulkan loader & Lavapipe software driver
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - name: Install build tools & Vulkan Lavapipe driver
+        run: |
+          pip install numpy cmake ninja
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
 
       - name: Build and run pure-C++ unit tests (CTest + ASan/UBSan)
         run: |
-          cmake -S tvb_library -B build_ctest \
+          cmake -G Ninja -S tvb_library -B build_ctest \
             -DTVB_CPP_BUILD_EXTENSION=OFF \
             -DTVB_CPP_BUILD_TESTS=ON \
             -DTVB_CPP_SANITIZERS=ON
-          cmake --build build_ctest
+          cmake --build build_ctest --parallel 2
           # Mesa Lavapipe ICD performs a one-time pthread_once allocation inside
           # libvulkan's vkEnumeratePhysicalDevices that is not freed on dlclose.
           printf 'leak:libvulkan.so.1\nleak:vkEnumeratePhysicalDevices\n' > build_ctest/lsan.supp
           LSAN_OPTIONS="suppressions=$PWD/build_ctest/lsan.supp" \
-            ctest --test-dir build_ctest --output-on-failure
+            ctest --test-dir build_ctest --output-on-failure -j2
+
+  cpp-tsan:
+    name: C++ IR Unit Tests (ThreadSanitizer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: pip install numpy cmake ninja
 
       - name: Build and run pure-C++ IR unit tests (CTest + ThreadSanitizer)
         run: |
-          cmake -S tvb_library -B build_ctest_tsan \
+          cmake -G Ninja -S tvb_library -B build_ctest_tsan \
             -DTVB_CPP_BUILD_EXTENSION=OFF \
             -DTVB_CPP_BUILD_TESTS=ON \
             -DTVB_CPP_SANITIZERS=OFF \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-          cmake --build build_ctest_tsan --target tvb_ir_unit_tests
+          cmake --build build_ctest_tsan --target tvb_ir_unit_tests --parallel 2
           ./build_ctest_tsan/tvb_ir_unit_tests
 
-      - name: Editable install of tvb-library (builds the extension)
+  cpp-editable-and-isa-hygiene:
+    name: C++ Editable Rebuild & Multi-ISA Symbol Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build toolchain
+        run: pip install nanobind scikit-build-core numpy scipy numba six cmake ninja
+
+      - name: Verify portable x86_64 multi-ISA object symbol hygiene (nm)
+        run: |
+          cmake -G Ninja -S tvb_library -B build_isa_hygiene \
+            -DTVB_CPP_BUILD_EXTENSION=OFF \
+            -DTVB_CPP_BUILD_TESTS=ON \
+            -DTVB_CPP_NATIVE_ARCH=OFF \
+            -DTVB_CPP_MULTI_ISA=ON
+          ISA_TARGETS=$(ninja -C build_isa_hygiene -t targets all | grep -E 'tvb_ir_unit_tests\.dir/.*tvb_isa_(sse42|avx2)\.cpp\.o:' | cut -d: -f1)
+          test -n "$ISA_TARGETS"
+          ninja -C build_isa_hygiene $ISA_TARGETS
+          python - <<'PY'
+          import glob
+          import subprocess
+
+          for isa in ("sse42", "avx2"):
+              objs = glob.glob(f"build_isa_hygiene/**/tvb_isa_{isa}.cpp.o", recursive=True)
+              assert objs, f"Missing object file for tvb_isa_{isa}.cpp"
+              out = subprocess.check_output(
+                  ["nm", "--defined-only", "--extern-only", objs[0]],
+                  text=True,
+              )
+              syms = [line.split()[-1] for line in out.splitlines() if line.strip()]
+              bad = [s for s in syms if not s.endswith(f"_{isa}")]
+              assert not bad, f"Unexpected external/weak symbols in tvb_isa_{isa}.cpp.o: {bad}"
+              print(f"Symbol hygiene OK for tvb_isa_{isa}.cpp.o ({len(syms)} symbols)")
+          PY
+
+      - name: Editable install & auto-rebuild smoke test (touch src/nb_ir.cpp, fresh import)
         working-directory: tvb_library
-        run: pip install -e . --no-build-isolation -Ceditable.rebuild=true
+        run: |
+          pip install -e . --no-build-isolation -Ceditable.rebuild=true
+          touch tvb/simulator/backend/cpp/src/nb_ir.cpp
+          python -c "import tvb.simulator.backend.cpp; print('rebuilt + import OK')"
+
+      - name: Isolated editable install smoke test (default editable.rebuild=false)
+        run: |
+          mkdir -p "${{ runner.temp }}/ed-smoke-src"
+          git archive HEAD tvb_library | tar -x -C "${{ runner.temp }}/ed-smoke-src"
+          python -m venv "${{ runner.temp }}/ed-smoke-venv"
+          "${{ runner.temp }}/ed-smoke-venv/bin/pip" install -e "${{ runner.temp }}/ed-smoke-src/tvb_library"
+          "${{ runner.temp }}/ed-smoke-venv/bin/python" -c "import tvb.simulator.lab as lab; import tvb.simulator.backend.cpp._cpp as m; assert m.cpp_executor_supported(); print('isolated editable import OK:', lab.simulator.Simulator, m.__file__)"
+
+  cpp-pytest:
+    name: C++ Backend Pytest & Portable Wheel Verification (ubuntu)
+    needs: [build_wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-ubuntu-latest
+          path: ${{ runner.temp }}/wheels
+
+      - name: Install Vulkan loader & Lavapipe software driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+
+      - name: Install test fixtures and prebuilt wheel (zero C++ recompile)
+        # matplotlib runs the demo-notebook smoke step below; h5py runs H5 round-trip tests
+        run: |
+          pip install "${{ runner.temp }}/wheels/"tvb_library-*-cp312-abi3-*.whl numba pytest tvb-data matplotlib h5py
+          python - <<'PY'
+          import os
+          import shutil
+          import tvb.simulator.backend.cpp._cpp as m
+
+          dst_dir = os.path.join("tvb_library", "tvb", "simulator", "backend", "cpp")
+          dst = os.path.join(dst_dir, os.path.basename(m.__file__))
+          shutil.copy2(m.__file__, dst)
+          print("Copied prebuilt extension into checkout:", dst)
+          PY
 
       - name: Verify the extension imports and binds
         run: |
@@ -110,31 +206,6 @@ jobs:
             tvb_library/tvb/tests/library/simulator/backend/test_cpp_framework_h5_persistence.py \
             -q -p no:cacheprovider
 
-      - name: Verify portable x86_64 multi-ISA object symbol hygiene (nm)
-        run: |
-          cmake -S tvb_library -B build_isa_hygiene \
-            -DTVB_CPP_BUILD_EXTENSION=OFF \
-            -DTVB_CPP_BUILD_TESTS=ON \
-            -DTVB_CPP_NATIVE_ARCH=OFF \
-            -DTVB_CPP_MULTI_ISA=ON
-          cmake --build build_isa_hygiene --target tvb_ir_unit_tests
-          python - <<'PY'
-          import glob
-          import subprocess
-
-          for isa in ("sse42", "avx2"):
-              objs = glob.glob(f"build_isa_hygiene/**/tvb_isa_{isa}.cpp.o", recursive=True)
-              assert objs, f"Missing object file for tvb_isa_{isa}.cpp"
-              out = subprocess.check_output(
-                  ["nm", "--defined-only", "--extern-only", objs[0]],
-                  text=True,
-              )
-              syms = [line.split()[-1] for line in out.splitlines() if line.strip()]
-              bad = [s for s in syms if not s.endswith(f"_{isa}")]
-              assert not bad, f"Unexpected external/weak symbols in tvb_isa_{isa}.cpp.o: {bad}"
-              print(f"Symbol hygiene OK for tvb_isa_{isa}.cpp.o ({len(syms)} symbols)")
-          PY
-
       # The dedicated complete-window and Balloon-Windkessel suites. The broad
       # "Test Py" workflow (build.yml) also runs them: it collects the whole
       # tvb_library tree on 3.11/3.12/3.13 (all three build the C++ extension,
@@ -156,28 +227,8 @@ jobs:
       - name: Run the public regional Balloon-Windkessel demo
         run: python tvb_documentation/demos/cpp_balloon_windkessel.py
 
-      - name: Auto-rebuild smoke test (touch src/nb_ir.cpp, fresh import)
-        working-directory: tvb_library
-        run: |
-          touch tvb/simulator/backend/cpp/src/nb_ir.cpp
-          python -c "import tvb.simulator.backend.cpp; print('rebuilt + import OK')"
-
-      - name: Isolated editable install smoke test (default editable.rebuild=false)
-        run: |
-          mkdir -p "${{ runner.temp }}/ed-smoke-src"
-          git archive HEAD tvb_library | tar -x -C "${{ runner.temp }}/ed-smoke-src"
-          python -m venv "${{ runner.temp }}/ed-smoke-venv"
-          "${{ runner.temp }}/ed-smoke-venv/bin/pip" install -e "${{ runner.temp }}/ed-smoke-src/tvb_library"
-          "${{ runner.temp }}/ed-smoke-venv/bin/python" -c "import tvb.simulator.lab as lab; import tvb.simulator.backend.cpp._cpp as m; assert m.cpp_executor_supported(); print('isolated editable import OK:', lab.simulator.Simulator, m.__file__)"
-
-      - name: Build wheel (contains the compiled extension)
-        working-directory: tvb_library
-        run: |
-          pip wheel . --no-deps --no-build-isolation -w dist
-          python -c "import zipfile,glob; z=zipfile.ZipFile(glob.glob('dist/tvb_library*.whl')[0]); ext=[n for n in z.namelist() if n.endswith('.so')]; assert ext, 'extension missing from wheel'; print('wheel contains:', ext)"
-
       # The permanent guarantee that a shipped wheel carries the build-time
-      # generated dfuns: install the wheel built above into a throwaway venv
+      # generated dfuns: install the prebuilt wheel into a throwaway venv
       # (nothing from the checkout on sys.path) and check the extension's
       # built-in generic model table, then run a generic-route model with the
       # runtime generator made unable to run.  If the wheel's extension had no
@@ -186,7 +237,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           python -m venv wheel-venv
-          ./wheel-venv/bin/pip install "$GITHUB_WORKSPACE/tvb_library/dist/"tvb_library-*.whl pytest
+          ./wheel-venv/bin/pip install "${{ runner.temp }}/wheels/"tvb_library-*-cp312-abi3-*.whl pytest
           ./wheel-venv/bin/python - <<'PY'
           import numpy as np
           import tvb
@@ -579,13 +630,14 @@ jobs:
 
       - name: Configure and build pure-C++ unit tests for wasm32 (-msimd128)
         run: |
-          emcmake cmake -S tvb_library -B build_wasm_ctest \
+          pip install ninja
+          emcmake cmake -G Ninja -S tvb_library -B build_wasm_ctest \
             -DTVB_CPP_BUILD_EXTENSION=OFF \
             -DTVB_CPP_BUILD_TESTS=ON \
             -DTVB_CPP_USE_PREGENERATED=ON \
             -DPython_EXECUTABLE="$(which python)" 2>&1 | tee "${{ runner.temp }}/wasm_cfg.log"
           grep -q "Using bundled pre-generated dfuns" "${{ runner.temp }}/wasm_cfg.log"
-          cmake --build build_wasm_ctest
+          cmake --build build_wasm_ctest --parallel
 
       - name: Run wasm32 unit tests under Node.js
         run: |
@@ -1268,7 +1320,7 @@ jobs:
 
   collect:
     name: Collect wheel artifacts
-    needs: [build-test, wasm32-smoke, sdist-pregen-wheel, pure-python-no-ext, pure-python-py310, build_sdist, build_wheels, wheel-py313-smoke]
+    needs: [cpp-asan-ubsan, cpp-tsan, cpp-editable-and-isa-hygiene, cpp-pytest, wasm32-smoke, sdist-pregen-wheel, pure-python-no-ext, pure-python-py310, build_sdist, build_wheels, wheel-py313-smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

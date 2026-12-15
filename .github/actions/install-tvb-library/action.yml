@@ -1,0 +1,115 @@
+name: Install tvb_library (with cached _cpp extension)
+description: >-
+  Installs tvb_library from the live checkout while caching the compiled _cpp
+  nanobind extension across workflow runs keyed on C++/model sources and ABI.
+inputs:
+  copy-to-checkout:
+    description: Also copy compiled _cpp extension into tvb_library/tvb/simulator/backend/cpp/
+    required: false
+    default: 'false'
+  no-deps:
+    description: Pass --no-deps to pip install (when requirements are already installed)
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Compute _cpp cache metadata
+      id: meta
+      shell: bash
+      run: |
+        python - <<'PY'
+        import os
+        import sys
+
+        abi = (
+            "cp312-abi3"
+            if sys.version_info >= (3, 12)
+            else f"cp{sys.version_info.major}{sys.version_info.minor}"
+        )
+        cache_dir = os.path.join(os.environ["RUNNER_TEMP"], "tvb-cpp-ext-cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"abi={abi}\n")
+            f.write(f"cache-dir={cache_dir}\n")
+        PY
+
+    - name: Cache compiled _cpp extension
+      id: cpp-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.meta.outputs.cache-dir }}
+        key: tvb-cpp-ext-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.abi }}-${{ hashFiles('tvb_library/CMakeLists.txt', 'tvb_library/pyproject.toml', 'tvb_library/tvb/simulator/backend/cpp/**', '!tvb_library/tvb/simulator/backend/cpp/*.so', '!tvb_library/tvb/simulator/backend/cpp/*.pyd', 'tvb_library/tvb/simulator/models/**') }}
+
+    - name: Install tvb_library (reusing cached _cpp or compiling on miss)
+      shell: bash
+      env:
+        TVB_CPP_CACHE_HIT: ${{ steps.cpp-cache.outputs.cache-hit }}
+        TVB_CPP_CACHE_DIR: ${{ steps.meta.outputs.cache-dir }}
+        TVB_CPP_COPY_TO_CHECKOUT: ${{ inputs.copy-to-checkout }}
+        TVB_CPP_NO_DEPS: ${{ inputs.no-deps }}
+      run: |
+        set -euo pipefail
+        PIP_EXTRA=""
+        if [ "$TVB_CPP_NO_DEPS" = "true" ]; then
+          PIP_EXTRA="--no-deps"
+        fi
+
+        if [ "$TVB_CPP_CACHE_HIT" = "true" ] && python -c "import glob, os, sys; sys.exit(0 if glob.glob(os.path.join(os.environ['TVB_CPP_CACHE_DIR'], '_cpp*')) else 1)"; then
+          echo "Cache hit: installing live tvb_library Python files + restoring cached _cpp extension"
+          python -m pip install "scikit-build-core>=0.10" "cmake>=3.24" ninja
+          python -m pip install $PIP_EXTRA --no-build-isolation \
+            -Ccmake.define.TVB_CPP_BUILD_EXTENSION=OFF \
+            -Ccmake.define.TVB_CPP_GENERATE_MODELS=OFF \
+            ./tvb_library
+          python - <<'PY'
+        import glob
+        import importlib.util
+        import os
+        import shutil
+
+        cached = sorted(glob.glob(os.path.join(os.environ["TVB_CPP_CACHE_DIR"], "_cpp*")))
+        assert len(cached) == 1, f"Expected 1 cached _cpp binary, found {cached}"
+        src = cached[0]
+        spec = importlib.util.find_spec("tvb")
+        assert spec and spec.submodule_search_locations, "tvb package not found after install"
+        candidates = [
+            os.path.join(loc, "simulator", "backend", "cpp")
+            for loc in spec.submodule_search_locations
+            if os.path.isdir(os.path.join(loc, "simulator", "backend", "cpp"))
+        ]
+        assert candidates, f"tvb/simulator/backend/cpp not found in {list(spec.submodule_search_locations)}"
+        dst_dir = candidates[0]
+        dst = os.path.join(dst_dir, os.path.basename(src))
+        shutil.copy2(src, dst)
+        print("Restored cached _cpp into site-packages:", dst)
+        if os.environ["TVB_CPP_COPY_TO_CHECKOUT"] == "true":
+            co_dst = os.path.join("tvb_library", "tvb", "simulator", "backend", "cpp", os.path.basename(src))
+            if os.path.abspath(dst) != os.path.abspath(co_dst):
+                shutil.copy2(src, co_dst)
+                print("Copied cached _cpp into checkout:", co_dst)
+        PY
+        else
+          echo "Cache miss: compiling tvb_library _cpp extension"
+          python -m pip install "scikit-build-core>=0.10" "nanobind>=2.0" "cmake>=3.24" ninja "numpy>=1.24"
+          python -m pip install $PIP_EXTRA --no-build-isolation ./tvb_library
+          python - <<'PY'
+        import os
+        import shutil
+        import tvb.simulator.backend.cpp._cpp as m
+
+        cache_dir = os.environ["TVB_CPP_CACHE_DIR"]
+        os.makedirs(cache_dir, exist_ok=True)
+        cached_path = os.path.join(cache_dir, os.path.basename(m.__file__))
+        shutil.copy2(m.__file__, cached_path)
+        print("Saved _cpp to cache:", cached_path)
+        if os.environ["TVB_CPP_COPY_TO_CHECKOUT"] == "true":
+            co_dst = os.path.join("tvb_library", "tvb", "simulator", "backend", "cpp", os.path.basename(m.__file__))
+            if os.path.abspath(m.__file__) != os.path.abspath(co_dst):
+                shutil.copy2(m.__file__, co_dst)
+                print("Copied compiled _cpp into checkout:", co_dst)
+        PY
+        fi
+
+        python -c "import tvb.simulator.backend.cpp._cpp as m; print('Verified _cpp:', m.__file__)"

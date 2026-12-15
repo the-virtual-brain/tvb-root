@@ -1,111 +1,206 @@
 name: Test Py
-on: [push, pull_request]
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
 
 jobs:
-  build:
-    name: Test and Inspect
+  test-library-storage:
+    name: Library & Storage Tests (Py ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        python-version: [ "3.11", "3.12", "3.13" ]
-
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
+      - uses: actions/checkout@v4
 
-      - name: set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v4
-        id: setPy
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: tvb_build/docker/requirements_group
 
-      - name: put ~/.local/bin on $PATH
-        run: echo "PATH=$HOME/.local/bin:$PATH" >> $GITHUB_ENV
+      - name: Put ~/.local/bin on $PATH
+        run: echo "PATH=$HOME/.local/bin:$PATH" >> "$GITHUB_ENV"
 
-#      - name: cache ~/.local for pip deps
-#        id: cache-local
-#        uses: actions/cache@v3
-#        with:
-#          path: ~/.local
-#          key: pip-${{ steps.setPy.outputs.version }}-${{ hashFiles('tvb_build/docker/requirements_group') }}
-
-      - name: install tools and dependencies
-#        if: steps.cache-local.outputs.cache-hit != 'true'
+      - name: Install system & Python dependencies
         run: |
           sudo apt-get update
-          sudo apt install libbz2-dev libhdf5-serial-dev liblzo2-dev
-          python3 -m pip install --upgrade setuptools pip wheel
-          python3 -m pip install cryptography
-          python3 -m pip install lockfile
-          python3 -m pip install --no-build-isolation syncrypto
-          # toolchain for tvb_library's editable install: it compiles the
-          # nanobind extension into the source tree, which the library test
-          # run needs (pytest runs against the checkout, shadowing
-          # site-packages) and the editable rebuild hook re-runs at import
-          python3 -m pip install nanobind scikit-build-core cmake ninja
-          python3 -m pip install -r tvb_build/docker/requirements_group
-          pip3 install --user --no-build-isolation tvb-gdist
+          sudo apt-get install -y --no-install-recommends libbz2-dev libhdf5-serial-dev liblzo2-dev
+          python -m pip install --upgrade setuptools pip wheel
+          python -m pip install cryptography lockfile
+          python -m pip install --no-build-isolation syncrypto
+          python -m pip install -r tvb_build/docker/requirements_group
+          pip install --user --no-build-isolation tvb-gdist
 
-      - name: setup tvb
-        run: |
-          cd tvb_build
-          bash install_full_tvb.sh
+      - name: Install tvb_library (cached _cpp extension)
+        uses: ./.github/actions/install-tvb-library
+        with:
+          copy-to-checkout: 'true'
 
-      - name: cache data
+      - name: Setup TVB packages
+        env:
+          TVB_SKIP_LIBRARY_INSTALL: "1"
+        run: cd tvb_build && bash install_full_tvb.sh
+
+      - name: Cache tvb_data
         id: cache-data
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: tvb_data
-          key: tvb-data
+          key: tvb-data-14992335
 
-      - name: download data
+      - name: Download tvb_data
         if: steps.cache-data.outputs.cache-hit != 'true'
         run: |
           wget -q https://zenodo.org/record/14992335/files/tvb_data.zip?download=1 -O tvb_data.zip
-          mkdir tvb_data
-          unzip tvb_data.zip -d tvb_data
+          mkdir -p tvb_data
+          unzip -q tvb_data.zip -d tvb_data
           rm tvb_data.zip
 
-      - name: setup data
+      - name: Setup tvb_data
+        run: cd tvb_data && pip install -e .
+
+      - name: Run tvb_library tests (parallel xdist)
         run: |
-          cd tvb_data
-          pip install -e .
+          python -c "from tvb.basic.profile import TvbProfile; TvbProfile.set_profile(TvbProfile.LIBRARY_PROFILE)"
+          pytest -v -n auto tvb_library --cov --cov-report=xml && mv coverage.xml coverage-library.xml
 
-      # the library tests run against the checkout (pytest from the repo
-      # root shadows site-packages), so the compiled extension must live in
-      # the source tree: overlay the script's plain install with an editable
-      # one (Python >= 3.11 builds `_cpp` — non-SABI on 3.11, `abi3` on
-      # >= 3.12; on Python < 3.11 CMake skips the extension and this degrades
-      # to a pure-Python editable install where C++ backend tests are
-      # collection-ignored)
-      - name: editable tvb_library (compiles the extension into the checkout)
-        # --no-build-isolation: with isolation, build.ninja records the
-        # TEMPORARY build env's cmake binary, which pip deletes afterwards -
-        # every later editable rebuild hook then fails with exit 127
-        # (cmake: not found).  The build requirements are installed above.
-        run: pip install -e tvb_library --no-deps --no-build-isolation
+      - name: Run tvb_storage tests
+        run: pytest -v tvb_storage --cov --cov-report=xml && mv coverage.xml coverage-storage.xml
 
-      - name: run library tests
-        run: pytest -v tvb_library --cov --cov-report=xml && mv coverage.xml coverage-library.xml
+      - name: Upload coverage for SonarCloud (3.12)
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-py312-lib-storage
+          path: |
+            coverage-library.xml
+            coverage-storage.xml
 
-      - name: run framework tests
+  test-framework:
+    name: Framework Tests (Py ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: tvb_build/docker/requirements_group
+
+      - name: Put ~/.local/bin on $PATH
+        run: echo "PATH=$HOME/.local/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Install system & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libbz2-dev libhdf5-serial-dev liblzo2-dev
+          python -m pip install --upgrade setuptools pip wheel
+          python -m pip install cryptography lockfile
+          python -m pip install --no-build-isolation syncrypto
+          python -m pip install -r tvb_build/docker/requirements_group
+          pip install --user --no-build-isolation tvb-gdist
+
+      - name: Install tvb_library (cached _cpp extension)
+        uses: ./.github/actions/install-tvb-library
+
+      - name: Setup TVB packages
+        env:
+          TVB_SKIP_LIBRARY_INSTALL: "1"
+        run: cd tvb_build && bash install_full_tvb.sh
+
+      - name: Cache tvb_data
+        id: cache-data
+        uses: actions/cache@v4
+        with:
+          path: tvb_data
+          key: tvb-data-14992335
+
+      - name: Download tvb_data
+        if: steps.cache-data.outputs.cache-hit != 'true'
+        run: |
+          wget -q https://zenodo.org/record/14992335/files/tvb_data.zip?download=1 -O tvb_data.zip
+          mkdir -p tvb_data
+          unzip -q tvb_data.zip -d tvb_data
+          rm tvb_data.zip
+
+      - name: Setup tvb_data
+        run: cd tvb_data && pip install -e .
+
+      - name: Cache siibra KG downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/siibra
+          key: Linux-siibra-v2-fw-${{ hashFiles('tvb_build/docker/requirements_group') }}
+          restore-keys: |
+            Linux-siibra-v2-fw-
+
+      - name: Run tvb_framework tests
         env:
           KEYCLOAK_CLIENT_ID: ${{ secrets.KEYCLOAK_CLIENT_ID }} # KEYCLOAK_CLIENT_ID & SECRET have priority in tests
           KEYCLOAK_CLIENT_SECRET: ${{ secrets.KEYCLOAK_CLIENT_SECRET }}
-        run: pytest -v tvb_framework  --cov --cov-report=xml --ignore=tvb_framework/tvb/interfaces/rest/client/tests/rest_test.py && mv coverage.xml coverage-framework.xml
+          SIIBRA_NG_VOL_USE_CACHE: "1"
+          SIIBRA_CACHE_SIZE_GIB: "5"
+          SKIP_CACHEINIT_MAINTENANCE: "1"
+        run: |
+          mkdir -p "$HOME/.cache/siibra"
+          export SIIBRA_CACHEDIR="$HOME/.cache/siibra"
+          pytest -v tvb_framework --cov --cov-report=xml \
+            --ignore=tvb_framework/tvb/interfaces/rest/client/tests/rest_test.py \
+            && mv coverage.xml coverage-framework.xml
 
-      - name: run storage tests
-        run: pytest -v tvb_storage  --cov --cov-report=xml && mv coverage.xml coverage-storage.xml
+      - name: Upload coverage for SonarCloud (3.12)
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-py312-framework
+          path: coverage-framework.xml
+
+  sonarcloud:
+    name: SonarCloud Scan
+    needs: [test-library-storage, test-framework]
+    if: ${{ github.repository == 'the-virtual-brain/tvb-root' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-py312-lib-storage
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-py312-framework
+          path: .
 
       - name: Prepare PATH for Sonar
-        run: |
-          echo "PATH=$PATH:/opt/sonar-scanner/bin:/opt/nodejs/bin" >> $GITHUB_ENV
+        run: echo "PATH=$PATH:/opt/sonar-scanner/bin:/opt/nodejs/bin" >> "$GITHUB_ENV"
 
       - name: SonarCloud Scan
-        if: ${{ github.repository == 'the-virtual-brain/tvb-root' }}
         uses: SonarSource/sonarcloud-github-action@master
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
