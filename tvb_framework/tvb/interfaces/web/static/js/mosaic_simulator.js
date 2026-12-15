@@ -207,6 +207,17 @@ function displayMosaicResultsTree(burstId) {
 }
 
 /**
+ * Empty the third column: no configuration panel, and no Results tree until a simulation is chosen
+ * from the History column or launched again.
+ */
+function _clearMosaicResultsColumn() {
+    MOSAIC_RESULTS_BURST_ID = null;
+    _clearMosaicContextColumn();
+    $("#treeOverlay").empty();
+    $("#div-burst-tree").hide();
+}
+
+/**
  * Launch the configured Mosaic simulation. The answer carries the new simulation's id, which is what
  * the history and the results tree are then pointed at - the simulation itself runs on the server.
  */
@@ -417,6 +428,7 @@ function resetToNewMosaicSimulator() {
         type: "POST",
         url: "/burst/mosaic/reset_mosaic_simulator_configuration/",
         success: function (response) {
+            _clearMosaicResultsColumn();
             _replaceMosaicFragments(response);
             displayMessage("New mosaic simulator configuration loaded!");
         },
