@@ -1799,6 +1799,15 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert not changed.projection_applied
         assert changed.coupling_parameters_for == 'Kuramoto'
 
+    def test_the_parameters_title_names_the_selected_coupling_function(self):
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            refused_html = self._post_projection(self._inter_key(), cv='-4', coupling='Kuramoto')
+
+        assert 'The conduction speed has to be positive.' in refused_html
+        assert 'Kuramoto parameters</h5>' in refused_html
+
     def test_the_inter_tab_picks_among_the_inter_projections(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved, _ = self._two_saved_subnetworks_at_the_projections()

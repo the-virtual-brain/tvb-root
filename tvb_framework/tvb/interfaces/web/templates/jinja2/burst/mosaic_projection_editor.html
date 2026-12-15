@@ -66,7 +66,7 @@
         coupling function there is nothing to set: the weighted sum is passed on unchanged. -#}
     {% if editor.coupling_form %}
     <div class="mosaic-editor-level-1">
-        <h5 class="mosaic-editor-group">{{ row.coupling }} parameters</h5>
+        <h5 class="mosaic-editor-group">{{ editor.coupling_form.coupling_name }} parameters</h5>
         {#- the function these parameters belong to, which is not stored for a Projection not added yet -#}
         <input type="hidden" name="coupling_parameters_for"
                value="{{ editor.coupling_parameters_for }}"/>
