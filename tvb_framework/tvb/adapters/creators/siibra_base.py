@@ -223,10 +223,71 @@ def get_regions_positions(regions):
     LOGGER.info(f'Computing positions for regions')
     positions = []
 
+    # Prefer MNI152 so all human regions share one consistent stereotaxic space
+    # (r.supported_spaces[0] otherwise mixes MNI152 and 20um BigBrain histology
+    # across regions of the same parcellation and triggers massive BigBrain
+    # volume downloads).
+    try:
+        mni152 = siibra.spaces['mni152']
+    except Exception:
+        mni152 = None
+
+    try:
+        from siibra.commons import MapType, connected_components
+    except Exception:
+        MapType = None
+        connected_components = None
+
+    # Fetch each labelled parcellation map fragment once instead of reloading
+    # and running whole-brain connected components once per region.
+    pmap_cache = {}
+    frag_cache = {}
+
     for r in regions:
-        space = r.supported_spaces[0]  # choose first space that is available for that region
-        centroid = r.spatial_props(space=space)[0].centroid
-        positions.append(centroid.coordinate)
+        supported = r.supported_spaces
+        space = mni152 if (mni152 is not None and mni152 in supported) else supported[0]
+
+        coord = None
+        if MapType is not None and connected_components is not None:
+            try:
+                parc = r.parcellation
+                pkey = (parc.id, space.id)
+                if pkey not in pmap_cache:
+                    pmap_cache[pkey] = parc.get_map(space=space, maptype=MapType.LABELLED)
+                pmap = pmap_cache[pkey]
+                indices = pmap.find_indices(r)
+                if indices:
+                    by_frag = {}
+                    for idx in indices:
+                        by_frag.setdefault(idx.fragment, []).append(idx.label)
+                    best_count = -1
+                    best_coord = None
+                    for frag, labels in by_frag.items():
+                        fkey = (pkey, frag)
+                        if fkey not in frag_cache:
+                            img = pmap.fetch(fragment=frag)
+                            frag_cache[fkey] = (np.asanyarray(img.dataobj), img.affine)
+                        arr, affine = frag_cache[fkey]
+                        mask = (arr == labels[0]) if len(labels) == 1 else np.isin(arr, labels)
+                        nz = np.nonzero(mask)
+                        if len(nz[0]) == 0:
+                            continue
+                        mins = np.array([c.min() for c in nz])
+                        maxs = np.array([c.max() + 1 for c in nz])
+                        sub = mask[mins[0]:maxs[0], mins[1]:maxs[1], mins[2]:maxs[2]]
+                        for _, comp in connected_components(sub, connectivity=None):
+                            pts = np.c_[np.nonzero(comp)]
+                            if pts.shape[0] > best_count:
+                                best_count = pts.shape[0]
+                                best_coord = tuple(np.dot(affine, np.r_[pts.mean(0) + mins, 1])[:3])
+                    coord = best_coord
+            except Exception:
+                coord = None
+
+        if coord is None:
+            centroid = r.spatial_props(space=space)[0].centroid
+            coord = centroid.coordinate
+        positions.append(coord)
 
     return positions
 
