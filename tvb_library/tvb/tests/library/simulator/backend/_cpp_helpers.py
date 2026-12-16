@@ -149,21 +149,22 @@ def make_n_node_connectivity(n_nodes: int, *, delays: bool = True):
 
 
 def install_euclidean_geodesic_fallback(surf) -> None:
-    """Attach a Euclidean geodesic fallback if ``gdist`` is unavailable."""
-    try:
-        import gdist as _gdist  # noqa: F401
-    except ImportError:
+    """Attach a Euclidean geodesic fallback if ``tvb.gdist`` is unavailable."""
+    from tvb import gdist as _tvb_gdist
 
-        def _euclid_geodesic(sources, max_distance=None, targets=None):
-            src_pts = surf.vertices[np.asarray(sources, dtype=np.intp)]
-            dists = np.linalg.norm(
-                surf.vertices[:, None, :] - src_pts[None, :, :], axis=2
-            ).min(axis=1)
-            if targets is not None:
-                dists = dists[np.asarray(targets, dtype=np.intp)]
-            return dists.astype(np.float64)
+    if _tvb_gdist.is_available():
+        return
 
-        surf.geodesic_distance = _euclid_geodesic
+    def _euclid_geodesic(sources, max_distance=None, targets=None):
+        src_pts = surf.vertices[np.asarray(sources, dtype=np.intp)]
+        dists = np.linalg.norm(
+            surf.vertices[:, None, :] - src_pts[None, :, :], axis=2
+        ).min(axis=1)
+        if targets is not None:
+            dists = dists[np.asarray(targets, dtype=np.intp)]
+        return dists.astype(np.float64)
+
+    surf.geodesic_distance = _euclid_geodesic
 
 
 def make_manifold_surface_6():

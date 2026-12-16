@@ -145,6 +145,7 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     NB_STATIC NOMINSIZE
     tvb/simulator/backend/cpp/src/nb_ir.cpp
     tvb/simulator/backend/cpp/src/nb_cde.cpp
+    tvb/simulator/backend/cpp/src/nb_gdist.cpp
   )
 
   target_compile_options(_cpp PRIVATE
@@ -198,6 +199,7 @@ else()
       STABLE_ABI NB_STATIC LTO NOMINSIZE
       tvb/simulator/backend/cpp/src/nb_ir.cpp
       tvb/simulator/backend/cpp/src/nb_cde.cpp
+      tvb/simulator/backend/cpp/src/nb_gdist.cpp
       tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
       tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
     )
@@ -806,6 +808,13 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_linalg.hpp
   tvb/simulator/backend/cpp/src/tvb_cde.hpp
   tvb/simulator/backend/cpp/src/tvb_infer.hpp
+  tvb/simulator/backend/cpp/src/tvb_gdist.hpp
+  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_constants.hpp
+  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_memory.hpp
+  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_mesh_elements.hpp
+  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_mesh.hpp
+  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_algorithm_exact_elements.hpp
+  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_algorithm_exact.hpp
 )
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
     list(APPEND _tvb_cpp_headers "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
@@ -816,6 +825,7 @@ if(_tvb_cpp_headers)
   set_source_files_properties(
     tvb/simulator/backend/cpp/src/nb_ir.cpp
     tvb/simulator/backend/cpp/src/nb_cde.cpp
+    tvb/simulator/backend/cpp/src/nb_gdist.cpp
     PROPERTIES OBJECT_DEPENDS "${_tvb_cpp_headers}"
   )
   if(_tvb_use_multi_isa_x86)
@@ -1174,4 +1184,42 @@ if(TVB_CPP_BUILD_TESTS)
     endif()
   endif()
   add_test(NAME tvb_cde_unit_tests COMMAND tvb_cde_unit_tests)
+
+  add_executable(tvb_gdist_unit_tests
+    tvb/simulator/backend/cpp/tests/test_tvb_gdist_unit.cpp
+  )
+  set_target_properties(tvb_gdist_unit_tests PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+  )
+  target_include_directories(tvb_gdist_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
+  )
+  if(TARGET Threads::Threads)
+    target_link_libraries(tvb_gdist_unit_tests PRIVATE Threads::Threads)
+  endif()
+  if(MSVC)
+    target_compile_options(tvb_gdist_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
+  else()
+    target_compile_options(tvb_gdist_unit_tests PRIVATE
+      -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+      target_compile_options(tvb_gdist_unit_tests PRIVATE -Werror=c++20-extensions)
+    endif()
+    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+      target_compile_options(tvb_gdist_unit_tests PRIVATE -msimd128 -fexceptions)
+      target_link_options(tvb_gdist_unit_tests PRIVATE -fexceptions)
+    endif()
+    if(TVB_CPP_SANITIZERS)
+      target_compile_options(tvb_gdist_unit_tests PRIVATE
+        -fsanitize=address,undefined -fno-omit-frame-pointer
+      )
+      target_link_options(tvb_gdist_unit_tests PRIVATE
+        -fsanitize=address,undefined
+      )
+    endif()
+  endif()
+  add_test(NAME tvb_gdist_unit_tests COMMAND tvb_gdist_unit_tests)
 endif()

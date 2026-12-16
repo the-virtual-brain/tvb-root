@@ -63,23 +63,35 @@ class LocalConnectivity(HasTraits):
 
         # Start with data being geodesic_distance_matrix, then map it through equation
         # Then replace original data with result...
-        self.matrix_gdist.data = self.equation.evaluate(self.matrix_gdist.data)
+        if not isinstance(self.matrix_gdist, scipy.sparse.csc_matrix):
+            self.matrix_gdist = self.matrix_gdist.tocsc()
+        if not self.matrix_gdist.has_canonical_format:
+            self.matrix_gdist.sum_duplicates()
+        evaluated = numpy.asarray(
+            self.equation.evaluate(self.matrix_gdist.data), dtype=numpy.float64
+        )
+        if not evaluated.flags.writeable:
+            evaluated = evaluated.copy()
+        self.matrix_gdist.data = evaluated
 
         # Homogenise spatial discretisation effects across the surface
         nv = self.matrix_gdist.shape[0]
-        ind = numpy.arange(nv, dtype=int)
-        pos_mask = self.matrix_gdist.data > 0.0
-        neg_mask = self.matrix_gdist.data < 0.0
-        pos_con = self.matrix_gdist.copy()
-        neg_con = self.matrix_gdist.copy()
-        pos_con.data[neg_mask] = 0.0
-        neg_con.data[pos_mask] = 0.0
-        pos_contrib = pos_con.sum(axis=1)
-        pos_contrib = numpy.array(pos_contrib).squeeze()
-        neg_contrib = neg_con.sum(axis=1)
-        neg_contrib = numpy.array(neg_contrib).squeeze()
-        pos_mean = pos_contrib.mean()
-        neg_mean = neg_contrib.mean()
+        data = self.matrix_gdist.data
+        indices = self.matrix_gdist.indices
+        pos_mask = data > 0.0
+        neg_mask = data < 0.0
+        pos_contrib = (
+            numpy.bincount(indices[pos_mask], weights=data[pos_mask], minlength=nv)
+            if numpy.any(pos_mask)
+            else numpy.zeros(nv, dtype=numpy.float64)
+        )
+        neg_contrib = (
+            numpy.bincount(indices[neg_mask], weights=data[neg_mask], minlength=nv)
+            if numpy.any(neg_mask)
+            else numpy.zeros(nv, dtype=numpy.float64)
+        )
+        pos_mean = pos_contrib.mean() if nv > 0 else 0.0
+        neg_mean = neg_contrib.mean() if nv > 0 else 0.0
         if ((pos_mean != 0.0 and any(pos_contrib == 0.0)) or
                 (neg_mean != 0.0 and any(neg_contrib == 0.0))):
             msg = "Cortical mesh is too coarse for requested LocalConnectivity."
@@ -90,19 +102,19 @@ class LocalConnectivity(HasTraits):
             if neg_mean != 0.0:
                 bad_verts = bad_verts + numpy.nonzero(neg_contrib == 0.0)
             self.log.debug("Problem vertices are: %s" % str(bad_verts))
-        pos_hf = numpy.zeros(shape=pos_contrib.shape)
+        pos_hf = numpy.zeros(shape=pos_contrib.shape, dtype=numpy.float64)
         pos_hf[pos_contrib != 0] = pos_mean / pos_contrib[pos_contrib != 0]
-        neg_hf = numpy.zeros(shape=neg_contrib.shape)
+        neg_hf = numpy.zeros(shape=neg_contrib.shape, dtype=numpy.float64)
         neg_hf[neg_contrib != 0] = neg_mean / neg_contrib[neg_contrib != 0]
-        pos_hf_diag = scipy.sparse.csc_matrix((pos_hf, (ind, ind)), shape=(nv, nv))
-        neg_hf_diag = scipy.sparse.csc_matrix((neg_hf, (ind, ind)), shape=(nv, nv))
-        homogenious_conn = (pos_hf_diag * pos_con) + (neg_hf_diag * neg_con)
+        data[pos_mask] *= pos_hf[indices[pos_mask]]
+        data[neg_mask] *= neg_hf[indices[neg_mask]]
+        self.matrix_gdist.eliminate_zeros()
 
         # Then replace unhomogenised result with the spatially homogeneous one...
-        if not homogenious_conn.has_sorted_indices:
-            homogenious_conn.sort_indices()
+        if not self.matrix_gdist.has_sorted_indices:
+            self.matrix_gdist.sort_indices()
 
-        self.matrix = homogenious_conn
+        self.matrix = self.matrix_gdist
 
     @staticmethod
     def from_file(source_file="local_connectivity_16384.mat"):
@@ -133,10 +145,15 @@ class LocalConnectivity(HasTraits):
         if self.surface is None:
             raise AttributeError('Require surface to compute local connectivity.')
 
-        self.matrix_gdist = surfaces.gdist.local_gdist_matrix(
-            self.surface.vertices.astype(numpy.float64),
-            self.surface.triangles.astype(numpy.int32),
-            max_distance=self.cutoff)
+        if surfaces.gdist is getattr(surfaces, "_TVB_GDIST_MODULE", None):
+            self.matrix_gdist = surfaces.gdist.surface_local_gdist_matrix(
+                self.surface, max_distance=self.cutoff
+            )
+        else:
+            self.matrix_gdist = surfaces.gdist.local_gdist_matrix(
+                numpy.ascontiguousarray(self.surface.vertices, dtype=numpy.float64),
+                numpy.ascontiguousarray(self.surface.triangles, dtype=numpy.int32),
+                max_distance=self.cutoff)
 
         self.compute()
         # Avoid having a large data-set in memory.
