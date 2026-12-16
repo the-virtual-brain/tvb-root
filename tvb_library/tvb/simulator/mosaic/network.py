@@ -1295,4 +1295,16 @@ class NetworkSet(t.HasTraits):
 
         return acc
 
+    def to_pyrates(self, *, initial_conditions=None, name=None, path=None, simulation_length=None):
+        """Export this Mosaic ``NetworkSet`` to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates
+
+        return to_pyrates(
+            self,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+            simulation_length=simulation_length,
+        )
+
 
