@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, 
 
 import numpy as np
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from ._ext import HAS_CPP, _cpp
 
 from .params import FitParameter, ParamLayout
@@ -33,7 +34,7 @@ else:
     _HEMODYNAMIC_MONITOR_KINDS = frozenset()
 
 
-class ShootingProblem:
+class ShootingProblem(ReprHTMLMixin):
     """Multiple-shooting solver splitting long series into ``n_windows`` chunks.
 
     Each window ``w = 0..W-1`` owns its unconstrained initial state block
@@ -575,3 +576,51 @@ class ShootingProblem:
         from .params import available_fit_params
 
         return available_fit_params(self)
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {
+            "n_windows": self.n_windows,
+            "emit_per_window": self.emit_per_window,
+            "continuity_weight": format_value(self.continuity_weight),
+            "loss_kind": self.loss_kind,
+            "freeze_x0": self.freeze_x0,
+            "anchor_x0_weight": format_value(self.anchor_x0_weight),
+            "monitor_idx": self.monitor_idx,
+            "target_data": format_value(self.target_data),
+        }
+        subtitle = (
+            f"{self.n_windows} windows \u00d7 {self.emit_per_window} emits, "
+            f"loss={self.loss_kind}"
+        )
+
+        bottom_items: List[Any] = [self.layout]
+        if self.priors:
+            bottom_items.append(
+                VisualBlock(
+                    "serial",
+                    self.priors,
+                    title=f"Priors ({len(self.priors)})",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+
+        serial_children: List[Any] = []
+        source = getattr(self.base_problem, "source", None)
+        if source is not None:
+            serial_children.append(source)
+        if bottom_items:
+            serial_children.append(
+                VisualBlock("parallel", bottom_items, dash_wrapped=False)
+            )
+
+        return VisualBlock(
+            "serial",
+            serial_children,
+            title="ShootingProblem",
+            subtitles=subtitle,
+            details=details,
+            status=("ready", "Compiled"),
+            dash_wrapped=True,
+        )

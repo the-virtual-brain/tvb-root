@@ -9,6 +9,7 @@ from typing import Any, Iterable, Optional, Tuple, Union
 import numpy as np
 from scipy import sparse as sp_sparse
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from ._ext import _cpp
 
 _cpp_fit = _cpp.fit
@@ -25,13 +26,33 @@ def _as_f64(arr: Union[float, Iterable[float], np.ndarray], size: int) -> np.nda
     return np.ascontiguousarray(a, dtype=np.float64)
 
 
-class BasePrior:
+class BasePrior(ReprHTMLMixin):
     """Base class for parameter priors returning ``(nll, grad_theta)``."""
 
     def nll_and_grad(
         self, theta_slice: np.ndarray, extra_aux: Optional[np.ndarray] = None
     ) -> Tuple[float, np.ndarray, Optional[np.ndarray]]:
         raise NotImplementedError
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        param = getattr(self, "param", None)
+        title = f"{type(self).__name__}({param})" if param else type(self).__name__
+        details = {}
+        for k, v in self.__dict__.items():
+            if k.startswith("_"):
+                continue
+            details[k] = format_value(v)
+        weight = getattr(self, "weight", None)
+        subtitle = f"w={format_value(weight)}" if weight is not None else None
+        return VisualBlock(
+            "single",
+            (),
+            names=title,
+            subtitles=subtitle,
+            details=details or None,
+            status="neutral",
+        )
 
 
 @dataclass

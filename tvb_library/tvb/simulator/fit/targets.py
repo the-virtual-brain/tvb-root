@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from ._ext import _cpp
 from tvb.simulator.backend.feature_schema import (
     canonicalize_feature_name,
@@ -362,7 +363,7 @@ def _build_feature_options(
     )
 
 
-class BaseTarget:
+class BaseTarget(ReprHTMLMixin):
     """Base objective target mapping one monitor array -> ``(loss, cotan_f32)``."""
 
     monitor_idx: int = 0
@@ -372,6 +373,21 @@ class BaseTarget:
         self, times: np.ndarray, data: np.ndarray, *, compute_grad: bool = True
     ) -> Tuple[float, Optional[np.ndarray]]:
         raise NotImplementedError
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {
+            "monitor_idx": self.monitor_idx,
+            "weight": format_value(self.weight),
+        }
+        return VisualBlock(
+            "single",
+            (),
+            names=type(self).__name__,
+            subtitles=f"mon={self.monitor_idx}, w={format_value(self.weight)}",
+            details=details,
+            status="neutral",
+        )
 
 
 @dataclass
@@ -463,6 +479,30 @@ class TrajectoryTarget(BaseTarget):
         if not compute_grad:
             return float(l_val), None
         return float(l_val), np.asarray(cot, dtype=np.float32)
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        arr = np.asarray(self.target_data)
+        details: Dict[str, Any] = {
+            "loss": self.loss,
+            "weight": format_value(self.weight),
+            "monitor_idx": self.monitor_idx,
+            "target_shape": str(arr.shape),
+        }
+        if self.voi is not None:
+            details["voi"] = self.voi
+        if self.mode is not None:
+            details["mode"] = self.mode
+        if self.weights is not None:
+            details["weights"] = format_value(self.weights)
+        return VisualBlock(
+            "single",
+            (),
+            names="TrajectoryTarget",
+            subtitles=f"{self.loss}, {arr.shape}, mon={self.monitor_idx}",
+            details=details,
+            status="neutral",
+        )
 
 
 def _eff_space_count(sr: Optional[str], n_space: int, roi_indices: Optional[Sequence[int]]) -> int:
@@ -1059,6 +1099,31 @@ class FeatureTarget(BaseTarget):
             )
         return _apply_seq_weights(out_targets)
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        arr = np.asarray(self.target_value)
+        details: Dict[str, Any] = {
+            "feature": self.feature,
+            "loss": self.loss,
+            "weight": format_value(self.weight),
+            "monitor_idx": self.monitor_idx,
+            "target_shape": str(arr.shape),
+        }
+        if self.voi is not None:
+            details["voi"] = format_value(self.voi)
+        if self.mode is not None:
+            details["mode"] = self.mode
+        if self.options:
+            details["options"] = format_value(self.options)
+        return VisualBlock(
+            "single",
+            (),
+            names=f"FeatureTarget({self.feature})",
+            subtitles=f"{self.loss}, {arr.shape}, mon={self.monitor_idx}",
+            details=details,
+            status="neutral",
+        )
+
 
 @dataclass
 class CustomTarget(BaseTarget):
@@ -1088,3 +1153,20 @@ class CustomTarget(BaseTarget):
             raise ValueError("CustomTarget gradient contains non-finite values")
         cot = np.ascontiguousarray(float(self.weight) * g_arr, dtype=np.float32)
         return float(self.weight) * float(l_val), cot
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        fn_name = getattr(self.fn, "__name__", type(self.fn).__name__)
+        details: Dict[str, Any] = {
+            "fn": fn_name,
+            "monitor_idx": self.monitor_idx,
+            "weight": format_value(self.weight),
+        }
+        return VisualBlock(
+            "single",
+            (),
+            names=f"CustomTarget({fn_name})",
+            subtitles=f"mon={self.monitor_idx}, w={format_value(self.weight)}",
+            details=details,
+            status="neutral",
+        )

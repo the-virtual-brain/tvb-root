@@ -566,6 +566,48 @@ class SimulationBank(_InferenceDataType):
         summary.update(narray_summary_info(self.valid_mask, ar_name="valid_mask", condensed=True))
         return summary
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value
+
+        n_sims = int(self.n_sims or 0)
+        n_valid = int(self.n_valid or 0)
+        status = (
+            ("ready", f"{n_valid}/{n_sims} valid")
+            if n_valid > 0
+            else ("unready", "Empty")
+        )
+        details = {
+            "n_valid": n_valid,
+            "n_sims": n_sims,
+            "seed": int(self.seed),
+        }
+        if self.param_names:
+            details["param_names"] = format_value(list(self.param_names))
+        if self.feature_names:
+            details["n_features"] = len(self.feature_names)
+        if self.theta is not None:
+            details["theta"] = format_value(self.theta)
+        if self.features is not None:
+            details["features"] = format_value(self.features)
+        if self.simulator_gid:
+            details["simulator_gid"] = self.simulator_gid
+
+        sub_parts = [f"{n_valid}/{n_sims} valid"]
+        if self.theta is not None and len(self.theta.shape) == 2:
+            sub_parts.append(f"D={self.theta.shape[1]}")
+        if self.features is not None and len(self.features.shape) >= 2:
+            sub_parts.append(f"features={self.features.shape[1:]}")
+
+        return VisualBlock(
+            "single",
+            (),
+            names="SimulationBank",
+            subtitles=", ".join(sub_parts),
+            details=details,
+            status=status,
+        )
+
 
 class AmortizedPosterior(_InferenceDataType):
     """Trained amortized conditional density posterior (TVBN v1 or NumPy state)."""
@@ -666,6 +708,37 @@ class AmortizedPosterior(_InferenceDataType):
         )
         return summary
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value
+
+        n_bytes = int(self.tvbn_blob.nbytes) if self.tvbn_blob is not None else 0
+        status = ("ready", f"{n_bytes:,} B") if n_bytes > 0 else ("unready", "Empty")
+        details = {
+            "estimator_kind": self.estimator_kind,
+            "backend_kind": self.backend_kind,
+            "ensemble_size": int(self.ensemble_size),
+            "blob_bytes": f"{n_bytes:,} B",
+        }
+        if self.param_names:
+            details["param_names"] = format_value(list(self.param_names))
+        if self.feature_names:
+            details["n_features"] = len(self.feature_names)
+        if self.loss_history is not None and self.loss_history.size > 0:
+            details["final_train_loss"] = format_value(float(np.ravel(self.loss_history)[-1]))
+        if self.val_loss_history is not None and self.val_loss_history.size > 0:
+            details["final_val_loss"] = format_value(float(np.ravel(self.val_loss_history)[-1]))
+
+        subtitle = f"{self.estimator_kind}, K={int(self.ensemble_size)}, {self.backend_kind}"
+        return VisualBlock(
+            "single",
+            (),
+            names="AmortizedPosterior",
+            subtitles=subtitle,
+            details=details,
+            status=status,
+        )
+
 
 class PosteriorCalibrationReport(_InferenceDataType):
     """Calibration report containing SBC ranks, coverage, shrinkage, z-scores, and KS p-values."""
@@ -741,6 +814,72 @@ class PosteriorCalibrationReport(_InferenceDataType):
         summary.update(narray_summary_info(self.hpd_coverage, ar_name="hpd_coverage", condensed=True))
         summary.update(narray_summary_info(self.ks_pvalues, ar_name="ks_pvalues", condensed=True))
         return summary
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import DetailTable, VisualBlock, format_value
+
+        n_cal = int(self.n_calibration or 0)
+        n_samp = int(self.n_posterior_samples or 0)
+        status = ("ready", f"{n_cal} cases") if n_cal > 0 else ("unready", "Empty")
+
+        details = {
+            "n_calibration": n_cal,
+            "n_posterior_samples": n_samp,
+        }
+        if self.coverage_levels is not None and self.coverage_levels.size > 0:
+            details["coverage_levels"] = format_value(self.coverage_levels)
+        if self.hpd_coverage is not None and self.hpd_coverage.size > 0:
+            details["hpd_coverage"] = format_value(self.hpd_coverage)
+
+        ks_flat = np.ravel(self.ks_pvalues) if self.ks_pvalues is not None else None
+        pnames = list(self.param_names) if self.param_names else []
+        n_dim = len(pnames)
+        if n_dim == 0 and ks_flat is not None and ks_flat.size > 0:
+            n_dim = int(ks_flat.size)
+            pnames = [f"p{i}" for i in range(n_dim)]
+
+        def _safe_col_mean(arr, col_idx, take_abs=False):
+            if arr is None or arr.ndim != 2 or col_idx >= arr.shape[1] or arr.shape[0] == 0:
+                return "-"
+            col = np.asarray(arr[:, col_idx], dtype=np.float64)
+            valid = col[~np.isnan(col)]
+            if valid.size == 0:
+                return "NaN"
+            if take_abs:
+                valid = np.abs(valid)
+            return format_value(float(np.mean(valid)))
+
+        if n_dim > 0 and (
+            ks_flat is not None
+            or self.shrinkage is not None
+            or self.zscore is not None
+        ):
+            rows = []
+            for j, nm in enumerate(pnames):
+                ks = (
+                    format_value(float(ks_flat[j]))
+                    if ks_flat is not None and j < ks_flat.size
+                    else "-"
+                )
+                sh = _safe_col_mean(self.shrinkage, j, take_abs=False)
+                zs = _safe_col_mean(self.zscore, j, take_abs=True)
+                rows.append((nm, ks, sh, zs))
+            details["per_param"] = DetailTable(
+                headers=("parameter", "KS p-value", "mean shrinkage", "mean |z|"),
+                rows=tuple(rows),
+                caption="Calibration Diagnostics",
+            )
+
+        subtitle = f"{n_cal} cases, {n_samp} samples/case" if n_cal > 0 else "No calibration runs"
+        return VisualBlock(
+            "single",
+            (),
+            names="PosteriorCalibrationReport",
+            subtitles=subtitle,
+            details=details,
+            status=status,
+        )
 
 
 class PosteriorResult(_InferenceDataType):
@@ -840,6 +979,91 @@ class PosteriorResult(_InferenceDataType):
             narray_summary_info(self.active_eigenvalues, ar_name="active_eigenvalues", condensed=True)
         )
         return summary
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import DetailTable, VisualBlock, format_value
+
+        n_samples = (
+            int(self.samples.shape[0])
+            if self.samples is not None and self.samples.ndim >= 1 and self.samples.size > 0
+            else 0
+        )
+        status = ("ready", f"{n_samples} samples") if n_samples > 0 else ("unready", "Empty")
+
+        details = {"n_samples": n_samples}
+        if self.x_obs is not None:
+            details["x_obs"] = format_value(self.x_obs)
+        if self.active_eigenvalues is not None and self.active_eigenvalues.size > 0:
+            details["active_eigenvalues"] = format_value(self.active_eigenvalues)
+        if self.simulator_gid:
+            details["simulator_gid"] = self.simulator_gid
+
+        map_flat = np.ravel(self.map_estimate) if self.map_estimate is not None else None
+        mean_flat = np.ravel(self.posterior_mean) if self.posterior_mean is not None else None
+        std_flat = np.ravel(self.posterior_std) if self.posterior_std is not None else None
+        q05_flat = np.ravel(self.posterior_q05) if self.posterior_q05 is not None else None
+        q95_flat = np.ravel(self.posterior_q95) if self.posterior_q95 is not None else None
+
+        pnames = list(self.param_names) if self.param_names else []
+        n_dim = len(pnames)
+        if n_dim == 0:
+            for vec in (mean_flat, map_flat, q05_flat):
+                if vec is not None and vec.size > 0:
+                    n_dim = int(vec.size)
+                    pnames = [f"p{i}" for i in range(n_dim)]
+                    break
+
+        if n_dim > 0 and (
+            map_flat is not None
+            or mean_flat is not None
+            or q05_flat is not None
+        ):
+            rows = []
+            for j, nm in enumerate(pnames):
+                map_v = (
+                    format_value(float(map_flat[j]))
+                    if map_flat is not None and j < map_flat.size
+                    else "-"
+                )
+                if (
+                    mean_flat is not None
+                    and j < mean_flat.size
+                    and std_flat is not None
+                    and j < std_flat.size
+                ):
+                    ms_v = f"{format_value(float(mean_flat[j]))} \u00b1 {format_value(float(std_flat[j]))}"
+                elif mean_flat is not None and j < mean_flat.size:
+                    ms_v = format_value(float(mean_flat[j]))
+                else:
+                    ms_v = "-"
+                if (
+                    q05_flat is not None
+                    and j < q05_flat.size
+                    and q95_flat is not None
+                    and j < q95_flat.size
+                ):
+                    ci_v = f"[{format_value(float(q05_flat[j]))}, {format_value(float(q95_flat[j]))}]"
+                else:
+                    ci_v = "-"
+                rows.append((nm, map_v, ms_v, ci_v))
+            details["summary"] = DetailTable(
+                headers=("parameter", "MAP", "mean \u00b1 std", "5%\u201395% CI"),
+                rows=tuple(rows),
+                caption="Posterior Summary",
+            )
+
+        sub_parts = [f"{n_samples} samples"]
+        if n_dim > 0:
+            sub_parts.append(f"D={n_dim}")
+        return VisualBlock(
+            "single",
+            (),
+            names="PosteriorResult",
+            subtitles=", ".join(sub_parts),
+            details=details,
+            status=status,
+        )
 
 
 _DATATYPE_REGISTRY = {

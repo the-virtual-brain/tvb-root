@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from tvb.datatypes.inference import AmortizedPosterior, PosteriorResult, SimulationBank
 from tvb.inference.cde import (
     AttnMAFEstimator,
@@ -126,7 +127,7 @@ def _make_serializable_kwargs(kw: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-class Standardizer:
+class Standardizer(ReprHTMLMixin):
     """Feature / parameter mean-std standardizer supporting vector and token shapes."""
 
     def __init__(
@@ -178,6 +179,31 @@ class Standardizer:
             mean=np.asarray(d["mean"], dtype=np.float64),
             std=np.asarray(d["std"], dtype=np.float64),
             eps=float(d.get("eps", 1e-8)),
+        )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        fitted = getattr(self, "mean", None) is not None and getattr(self, "std", None) is not None
+        status = ("ready", "Fitted") if fitted else ("unready", "Unfitted")
+        details: Dict[str, Any] = {}
+        eps = getattr(self, "eps", None)
+        if eps is not None:
+            details["eps"] = format_value(eps)
+        subtitle = None
+        if fitted:
+            mean_arr = np.asarray(self.mean)
+            std_arr = np.asarray(self.std)
+            details["shape"] = str(mean_arr.shape)
+            details["mean"] = format_value(mean_arr)
+            details["std"] = format_value(std_arr)
+            subtitle = f"dim={mean_arr.size}"
+        return VisualBlock(
+            "single",
+            (),
+            names="Standardizer",
+            subtitles=subtitle,
+            details=details,
+            status=status,
         )
 
 
@@ -233,7 +259,7 @@ def _reconstruct_prior_from_cpp(cpp_prior: Any) -> Any:
     return ProductPrior(margs, names=names)
 
 
-class NPE:
+class NPE(ReprHTMLMixin):
     """
     Neural Posterior Estimation with unconstrained prior bijection, input/output
     standardization, optional deep ensemble averaging, and dual C++ / NumPy backends.
@@ -1020,6 +1046,123 @@ class NPE:
         if dt.param_names and hasattr(npe.prior, "names"):
             npe.prior.names = list(dt.param_names)
         return npe
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        trained = self.is_trained
+        status = ("ready", "Trained") if trained else ("unready", "Untrained")
+
+        top_details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind,
+            "ensemble_size": self.ensemble_size,
+            "backend": self.backend,
+            "token_mode": self.is_token_mode,
+        }
+        if self._param_dim:
+            top_details["param_dim"] = self._param_dim
+        if self._feature_dim:
+            top_details["feature_dim"] = self._feature_dim
+        if self._is_token_mode and (self._seq_len or self._token_dim):
+            top_details["token_shape"] = f"({self._seq_len}, {self._token_dim})"
+        if self._n_train:
+            top_details["n_train"] = self._n_train
+
+        cde_details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind,
+            "ensemble_size": self.ensemble_size,
+            "backend": self.backend,
+        }
+        if self._param_dim:
+            cde_details["param_dim"] = self._param_dim
+        if self._feature_dim:
+            cde_details["feature_dim"] = self._feature_dim
+        if self._is_token_mode and (self._seq_len or self._token_dim):
+            cde_details["seq_len"] = self._seq_len
+            cde_details["token_dim"] = self._token_dim
+        if self._n_train:
+            cde_details["n_train"] = self._n_train
+        if self.estimator_kwargs:
+            filtered_kw = {
+                k: v
+                for k, v in self.estimator_kwargs.items()
+                if k != "attn_bias"
+            }
+            if filtered_kw:
+                cde_details["estimator_kwargs"] = format_value(filtered_kw)
+
+        final_train = None
+        final_val = None
+        if trained:
+            try:
+                lhs = self.loss_histories
+                if lhs:
+                    ends = [float(h[-1]) for h in lhs if len(h) > 0]
+                    if ends:
+                        final_train = float(np.mean(ends))
+                        cde_details["final_train_loss"] = format_value(final_train)
+                vhs = self.val_loss_histories
+                if vhs:
+                    vends = [float(h[-1]) for h in vhs if len(h) > 0]
+                    if vends:
+                        final_val = float(np.mean(vends))
+                        cde_details["final_val_loss"] = format_value(final_val)
+            except Exception:
+                pass
+
+        cde_sub_parts = [f"ensemble={self.ensemble_size}", f"backend={self.backend}"]
+        if final_val is not None:
+            cde_sub_parts.append(f"val={format_value(final_val)}")
+        elif final_train is not None:
+            cde_sub_parts.append(f"loss={format_value(final_train)}")
+
+        cde_block = VisualBlock(
+            "single",
+            (),
+            names=f"{self.estimator_kind} Ensemble" if self.ensemble_size > 1 else self.estimator_kind,
+            subtitles=", ".join(cde_sub_parts),
+            details=cde_details,
+            status=status,
+        )
+
+        serial_children: List[Any] = []
+        if self.prior is not None:
+            serial_children.append(self.prior)
+
+        std_items = []
+        std_names = []
+        if self._u_std is not None:
+            std_items.append(self._u_std)
+            std_names.append("u_std")
+        if self._x_std is not None:
+            std_items.append(self._x_std)
+            std_names.append("x_std")
+        if std_items:
+            serial_children.append(
+                VisualBlock(
+                    "parallel",
+                    std_items,
+                    names=std_names,
+                    title="Standardizers",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+
+        serial_children.append(cde_block)
+
+        sub_parts = [self.estimator_kind, f"K={self.ensemble_size}", self.backend]
+        if self._n_train:
+            sub_parts.append(f"n_train={self._n_train}")
+
+        return VisualBlock(
+            "serial",
+            serial_children,
+            title="NPE",
+            subtitles=", ".join(sub_parts),
+            details=top_details,
+            status=status,
+            dash_wrapped=True,
+        )
 
 
 # ---------------------------------------------------------------------------

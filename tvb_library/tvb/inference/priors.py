@@ -42,7 +42,9 @@ from __future__ import annotations
 
 import math
 import sys
-from typing import Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+from tvb.basic.repr_html import DetailTable, ReprHTMLMixin, VisualBlock, format_value
 
 import numpy as np
 from scipy import special, stats
@@ -307,7 +309,7 @@ def _clamp_strict_open(x: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.n
     return np.clip(x, lo_next, hi_next)
 
 
-class _PriorBase:
+class _PriorBase(ReprHTMLMixin):
     """
     Base interface shared by 1D (``Prior1D``) and heterogeneous ``ProductPrior``.
 
@@ -579,6 +581,42 @@ class _PriorBase:
     def from_dict(cls, data: dict):
         """Reconstruct a prior from :meth:`to_dict` output."""
         return prior_from_dict(data)
+
+    def _prior_param_summary(self) -> Tuple[str, Dict[str, Any]]:
+        """Build compact (subtitle, details) for 1D or vector prior instances."""
+        cls_name = type(self).__name__
+        details: Dict[str, Any] = {
+            "distribution": cls_name,
+            "dim": int(self.dim),
+            "names": format_value(self.names),
+        }
+        param_parts = []
+        for attr in ("low", "high", "mu", "sigma", "shape", "rate"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                fval = format_value(val)
+                details[attr] = fval
+                param_parts.append(f"{attr}={fval}")
+        transforms = list(getattr(self, "transforms", ()))
+        if transforms:
+            details["transforms"] = format_value(transforms)
+        if self.dim == 1 and self.names:
+            sub = f"{self.names[0]}: {', '.join(param_parts)}" if param_parts else self.names[0]
+        else:
+            sub = f"dim={self.dim}" + (f", {', '.join(param_parts[:2])}" if param_parts else "")
+        return sub, details
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        subtitle, details = self._prior_param_summary()
+        return VisualBlock(
+            "single",
+            (),
+            names=type(self).__name__,
+            subtitles=subtitle,
+            details=details,
+            status="neutral",
+        )
 
 
 class BoxUniform(_PriorBase):
@@ -1415,6 +1453,48 @@ class ProductPrior(_PriorBase):
                 d["transform"] = str(self.transforms[j])
                 out.append(d)
         return out
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {
+            "dim": int(self.dim),
+            "names": format_value(self.names),
+        }
+        non_id = [t for t in self.transforms if t != "identity"]
+        if non_id:
+            details["transforms"] = format_value(self.transforms)
+
+        if self.dim <= 8:
+            return VisualBlock(
+                "parallel",
+                list(self.marginals),
+                title="ProductPrior",
+                subtitles=f"dim={self.dim}",
+                details=details,
+                status="neutral",
+                dash_wrapped=True,
+            )
+
+        rows = []
+        for nm, m, tk in zip(self.names, self.marginals, self.transforms):
+            p_parts = []
+            for attr in ("low", "high", "mu", "sigma", "shape", "rate"):
+                val = getattr(m, attr, None)
+                if val is not None:
+                    p_parts.append(f"{attr}={format_value(val)}")
+            rows.append((str(nm), type(m).__name__, ", ".join(p_parts), str(tk)))
+        details["marginals"] = DetailTable(
+            headers=("name", "distribution", "params", "transform"),
+            rows=tuple(rows),
+        )
+        return VisualBlock(
+            "single",
+            (),
+            names="ProductPrior",
+            subtitles=f"dim={self.dim} marginals",
+            details=details,
+            status="neutral",
+        )
 
 
 def _prior_1d_from_spec_dict(d: dict) -> _PriorBase:

@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 import numpy as np
 from scipy import optimize as sp_optimize
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from ._ext import _cpp
 
 from .result import FitResult
@@ -30,7 +31,7 @@ def _resolve_init_z(
     return np.ascontiguousarray(z0, dtype=np.float64).copy()
 
 
-class AdamWOptimizer:
+class AdamWOptimizer(ReprHTMLMixin):
     """First-class non-JAX optimizer wrapping GIL-free C++ ``CppAdamW``."""
 
     def __init__(
@@ -250,8 +251,34 @@ class AdamWOptimizer:
             elapsed_seconds=elapsed,
         )
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {
+            "lr": format_value(self.lr),
+            "beta1": format_value(self.beta1),
+            "beta2": format_value(self.beta2),
+            "eps": format_value(self.eps),
+            "weight_decay": format_value(self.weight_decay),
+            "max_grad_norm": format_value(self.max_grad_norm),
+            "warmup_steps": self.warmup_steps,
+            "restore_best": self.restore_best,
+            "tol": format_value(self.tol),
+        }
+        if self.total_steps is not None:
+            details["total_steps"] = self.total_steps
+        if self.lr_multipliers:
+            details["lr_multipliers"] = format_value(self.lr_multipliers)
+        return VisualBlock(
+            "single",
+            (),
+            names="AdamWOptimizer",
+            subtitles=f"lr={format_value(self.lr)}, wd={format_value(self.weight_decay)}",
+            details=details,
+            status="neutral",
+        )
 
-class ScipyOptimizer:
+
+class ScipyOptimizer(ReprHTMLMixin):
     """First-class non-JAX SciPy optimizer (``L-BFGS-B`` and ``least_squares``)."""
 
     def __init__(
@@ -543,4 +570,23 @@ class ScipyOptimizer:
             history_grad_norm=history_gnorm,
             outputs=ev.outputs,
             elapsed_seconds=time.perf_counter() - t0,
+        )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {
+            "method": self.method,
+            "maxiter": self.maxiter,
+            "ftol": format_value(self.ftol),
+            "gtol": format_value(self.gtol),
+        }
+        if self.diff_step is not None:
+            details["diff_step"] = format_value(self.diff_step)
+        return VisualBlock(
+            "single",
+            (),
+            names=f"ScipyOptimizer({self.method})",
+            subtitles=f"maxiter={self.maxiter}, ftol={format_value(self.ftol)}",
+            details=details,
+            status="neutral",
         )

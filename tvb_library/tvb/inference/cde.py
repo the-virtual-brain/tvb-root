@@ -43,6 +43,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
+
 __all__ = [
     "ConditionalDensityEstimator",
     "MDNEstimator",
@@ -2090,7 +2092,7 @@ def _deserialize_numpy_cde(blob: bytes) -> Any:
 # ---------------------------------------------------------------------------
 
 
-class ConditionalDensityEstimator(abc.ABC):
+class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
     """Unified interface over C++17 (``_cpp.cde``) and pure-NumPy CDEs."""
 
     estimator_kind: str = ""
@@ -2289,6 +2291,60 @@ class ConditionalDensityEstimator(abc.ABC):
     @classmethod
     def from_bytes(cls, blob: bytes, backend: str = "auto") -> "ConditionalDensityEstimator":
         return estimator_from_bytes(blob, backend=backend, expected_cls=cls)
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        trained = self.is_trained
+        status = ("ready", "Trained") if trained else ("unready", "Untrained")
+
+        details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind or type(self).__name__,
+            "param_dim": self.param_dim,
+            "feature_dim": self.feature_dim,
+            "backend": self.backend,
+        }
+        for attr in (
+            "n_components",
+            "n_blocks",
+            "flow_blocks",
+            "enc_blocks",
+            "seq_len",
+            "token_dim",
+            "d_model",
+            "n_heads",
+            "ffn_mult",
+            "attn_type",
+            "hidden_dims",
+            "context_units",
+            "n_bins",
+            "tail_bound",
+            "permute",
+        ):
+            val = getattr(self, attr, None)
+            if val is not None:
+                details[attr] = format_value(val)
+
+        sub_parts = [f"p={self.param_dim}", f"x={self.feature_dim}", self.backend]
+        if trained and self._impl is not None:
+            try:
+                lh = self.loss_history
+                if lh.size > 0:
+                    details["final_train_loss"] = format_value(float(lh[-1]))
+                    sub_parts.append(f"loss={format_value(float(lh[-1]))}")
+                vh = self.val_loss_history
+                if vh.size > 0:
+                    details["final_val_loss"] = format_value(float(vh[-1]))
+            except Exception:
+                pass
+
+        return VisualBlock(
+            "single",
+            (),
+            names=type(self).__name__,
+            subtitles=", ".join(sub_parts),
+            details=details,
+            status=status,
+        )
 
 
 class MDNEstimator(ConditionalDensityEstimator):

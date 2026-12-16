@@ -1,0 +1,597 @@
+/*
+ * TheVirtualBrain-Scientific Package. This package holds all simulators, and
+ * analysers necessary to run brain-simulations. You can use it stand alone or
+ * in conjunction with TheVirtualBrain-Framework Package. See content of the
+ * documentation-folder for more details. See also http://www.thevirtualbrain.org
+ *
+ * (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+ *
+ * This program is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software Foundation,
+ * either version 3 of the License, or (at your option) any later version.
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ * PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+ * You should have received a copy of the GNU General Public License along with this
+ * program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ * CITATION:
+ * When using The Virtual Brain for scientific publications, please cite it as explained here:
+ * https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+ */
+
+#tvb-root-id {
+  /* Base surface & text colors (JupyterLab, VS Code, Sphinx, standalone) */
+  --tvb-color-text: var(--jp-content-font-color1, var(--vscode-editor-foreground, #1f2937));
+  --tvb-color-text-muted: var(--jp-content-font-color2, var(--vscode-descriptionForeground, #52606d));
+  --tvb-color-bg: var(--jp-layout-color0, var(--theme-background, var(--vscode-editor-background, #ffffff)));
+  --tvb-color-surface: var(--jp-layout-color1, var(--vscode-sideBar-background, #f8fafc));
+  --tvb-color-line: var(--jp-border-color1, var(--vscode-panel-border, #cbd5e1));
+  --tvb-color-border: var(--jp-border-color0, var(--vscode-widget-border, #94a3b8));
+  --tvb-status-icon-fg: #ffffff;
+
+  /* Neutral palette (cool slate) */
+  --tvb-neutral-header-bg: #eef2f7;
+  --tvb-neutral-header-hover: #e2e8f0;
+  --tvb-neutral-border: #94a3b8;
+  --tvb-neutral-accent: #475569;
+  --tvb-neutral-badge-bg: #e2e8f0;
+  --tvb-neutral-badge-fg: #334155;
+
+  /* Ready palette (cool blue) */
+  --tvb-ready-header-bg: #dbeafe;
+  --tvb-ready-header-hover: #bfdbfe;
+  --tvb-ready-border: #3b82f6;
+  --tvb-ready-accent: #1d4ed8;
+  --tvb-ready-badge-bg: #bfdbfe;
+  --tvb-ready-badge-fg: #1e40af;
+
+  /* Unready palette (warm amber) */
+  --tvb-unready-header-bg: #fef3c7;
+  --tvb-unready-header-hover: #fde68a;
+  --tvb-unready-border: #d97706;
+  --tvb-unready-accent: #b45309;
+  --tvb-unready-badge-bg: #fde68a;
+  --tvb-unready-badge-fg: #92400e;
+
+  --tvb-radius: 6px;
+  --tvb-font-sans: var(--jp-ui-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif);
+  --tvb-font-mono: var(--jp-code-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+
+  font-family: var(--tvb-font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--tvb-color-text);
+  box-sizing: border-box;
+  margin: 4px 0;
+}
+
+/* Dark mode via OS preference or JupyterLab/VS Code dark theme attributes */
+@media (prefers-color-scheme: dark) {
+  #tvb-root-id {
+    --tvb-color-text: var(--jp-content-font-color1, var(--vscode-editor-foreground, #e5e7eb));
+    --tvb-color-text-muted: var(--jp-content-font-color2, var(--vscode-descriptionForeground, #9ca3af));
+    --tvb-color-bg: var(--jp-layout-color0, var(--theme-background, var(--vscode-editor-background, #1e1e1e)));
+    --tvb-color-surface: var(--jp-layout-color1, var(--vscode-sideBar-background, #262930));
+    --tvb-color-line: var(--jp-border-color1, var(--vscode-panel-border, #4b5563));
+    --tvb-color-border: var(--jp-border-color0, var(--vscode-widget-border, #64748b));
+    --tvb-status-icon-fg: #111827;
+
+    --tvb-neutral-header-bg: #2d3542;
+    --tvb-neutral-header-hover: #374151;
+    --tvb-neutral-border: #64748b;
+    --tvb-neutral-accent: #cbd5e1;
+    --tvb-neutral-badge-bg: #374151;
+    --tvb-neutral-badge-fg: #e2e8f0;
+
+    --tvb-ready-header-bg: #1e3a5f;
+    --tvb-ready-header-hover: #1e4b80;
+    --tvb-ready-border: #60a5fa;
+    --tvb-ready-accent: #93c5fd;
+    --tvb-ready-badge-bg: #1d4ed8;
+    --tvb-ready-badge-fg: #dbeafe;
+
+    --tvb-unready-header-bg: #4a3210;
+    --tvb-unready-header-hover: #5c3d12;
+    --tvb-unready-border: #f59e0b;
+    --tvb-unready-accent: #fcd34d;
+    --tvb-unready-badge-bg: #78350f;
+    --tvb-unready-badge-fg: #fef3c7;
+  }
+}
+
+body[data-jp-theme-light="false"] #tvb-root-id,
+body.vscode-dark #tvb-root-id,
+html[data-theme="dark"] #tvb-root-id {
+  --tvb-color-text: var(--jp-content-font-color1, var(--vscode-editor-foreground, #e5e7eb));
+  --tvb-color-text-muted: var(--jp-content-font-color2, var(--vscode-descriptionForeground, #9ca3af));
+  --tvb-color-bg: var(--jp-layout-color0, var(--theme-background, var(--vscode-editor-background, #1e1e1e)));
+  --tvb-color-surface: var(--jp-layout-color1, var(--vscode-sideBar-background, #262930));
+  --tvb-color-line: var(--jp-border-color1, var(--vscode-panel-border, #4b5563));
+  --tvb-color-border: var(--jp-border-color0, var(--vscode-widget-border, #64748b));
+  --tvb-status-icon-fg: #111827;
+
+  --tvb-neutral-header-bg: #2d3542;
+  --tvb-neutral-header-hover: #374151;
+  --tvb-neutral-border: #64748b;
+  --tvb-neutral-accent: #cbd5e1;
+  --tvb-neutral-badge-bg: #374151;
+  --tvb-neutral-badge-fg: #e2e8f0;
+
+  --tvb-ready-header-bg: #1e3a5f;
+  --tvb-ready-header-hover: #1e4b80;
+  --tvb-ready-border: #60a5fa;
+  --tvb-ready-accent: #93c5fd;
+  --tvb-ready-badge-bg: #1d4ed8;
+  --tvb-ready-badge-fg: #dbeafe;
+
+  --tvb-unready-header-bg: #4a3210;
+  --tvb-unready-header-hover: #5c3d12;
+  --tvb-unready-border: #f59e0b;
+  --tvb-unready-accent: #fcd34d;
+  --tvb-unready-badge-bg: #78350f;
+  --tvb-unready-badge-fg: #fef3c7;
+}
+
+/* Explicit light theme override when host app is light on a dark OS */
+body[data-jp-theme-light="true"] #tvb-root-id,
+body.vscode-light #tvb-root-id,
+html[data-theme="light"] #tvb-root-id {
+  --tvb-color-text: var(--jp-content-font-color1, var(--vscode-editor-foreground, #1f2937));
+  --tvb-color-text-muted: var(--jp-content-font-color2, var(--vscode-descriptionForeground, #52606d));
+  --tvb-color-bg: var(--jp-layout-color0, var(--theme-background, var(--vscode-editor-background, #ffffff)));
+  --tvb-color-surface: var(--jp-layout-color1, var(--vscode-sideBar-background, #f8fafc));
+  --tvb-color-line: var(--jp-border-color1, var(--vscode-panel-border, #cbd5e1));
+  --tvb-color-border: var(--jp-border-color0, var(--vscode-widget-border, #94a3b8));
+  --tvb-status-icon-fg: #ffffff;
+
+  --tvb-neutral-header-bg: #eef2f7;
+  --tvb-neutral-header-hover: #e2e8f0;
+  --tvb-neutral-border: #94a3b8;
+  --tvb-neutral-accent: #475569;
+  --tvb-neutral-badge-bg: #e2e8f0;
+  --tvb-neutral-badge-fg: #334155;
+
+  --tvb-ready-header-bg: #dbeafe;
+  --tvb-ready-header-hover: #bfdbfe;
+  --tvb-ready-border: #3b82f6;
+  --tvb-ready-accent: #1d4ed8;
+  --tvb-ready-badge-bg: #bfdbfe;
+  --tvb-ready-badge-fg: #1e40af;
+
+  --tvb-unready-header-bg: #fef3c7;
+  --tvb-unready-header-hover: #fde68a;
+  --tvb-unready-border: #d97706;
+  --tvb-unready-accent: #b45309;
+  --tvb-unready-badge-bg: #fde68a;
+  --tvb-unready-badge-fg: #92400e;
+}
+
+/* Untrusted notebook / GitHub fallback swap */
+#tvb-root-id div.tvb-text-repr-fallback {
+  display: none;
+}
+
+#tvb-root-id div.tvb-container {
+  display: inline-block;
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 6px 4px;
+  vertical-align: top;
+}
+
+#tvb-root-id * {
+  box-sizing: border-box;
+}
+
+/* State-themed variables per block */
+#tvb-root-id .tvb-state-neutral {
+  --tvb-block-header-bg: var(--tvb-neutral-header-bg);
+  --tvb-block-header-hover: var(--tvb-neutral-header-hover);
+  --tvb-block-border: var(--tvb-neutral-border);
+  --tvb-block-accent: var(--tvb-neutral-accent);
+  --tvb-badge-bg: var(--tvb-neutral-badge-bg);
+  --tvb-badge-fg: var(--tvb-neutral-badge-fg);
+}
+
+#tvb-root-id .tvb-state-ready {
+  --tvb-block-header-bg: var(--tvb-ready-header-bg);
+  --tvb-block-header-hover: var(--tvb-ready-header-hover);
+  --tvb-block-border: var(--tvb-ready-border);
+  --tvb-block-accent: var(--tvb-ready-accent);
+  --tvb-badge-bg: var(--tvb-ready-badge-bg);
+  --tvb-badge-fg: var(--tvb-ready-badge-fg);
+}
+
+#tvb-root-id .tvb-state-unready {
+  --tvb-block-header-bg: var(--tvb-unready-header-bg);
+  --tvb-block-header-hover: var(--tvb-unready-header-hover);
+  --tvb-block-border: var(--tvb-unready-border);
+  --tvb-block-accent: var(--tvb-unready-accent);
+  --tvb-badge-bg: var(--tvb-unready-badge-bg);
+  --tvb-badge-fg: var(--tvb-unready-badge-fg);
+}
+
+/* Role prefix label above a child when provided by parent */
+#tvb-root-id .tvb-role-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+#tvb-root-id .tvb-role-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--tvb-color-text-muted);
+  margin-bottom: 3px;
+  white-space: nowrap;
+}
+
+/* Card & container chrome */
+#tvb-root-id .tvb-block {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  border-radius: var(--tvb-radius);
+  background-color: var(--tvb-color-bg);
+  border: 1px solid var(--tvb-block-border);
+  min-width: 100px;
+  text-align: left;
+}
+
+#tvb-root-id .tvb-block.tvb-dashed {
+  border-style: dashed;
+  background-color: var(--tvb-color-surface);
+}
+
+/* Pure-CSS collapsible toggle */
+#tvb-root-id input.tvb-toggle {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+#tvb-root-id input.tvb-toggle:focus-visible + label.tvb-header {
+  outline: 2px solid var(--tvb-block-accent);
+  outline-offset: -2px;
+}
+
+#tvb-root-id .tvb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background-color: var(--tvb-block-header-bg);
+  border-radius: calc(var(--tvb-radius) - 1px);
+  color: var(--tvb-color-text);
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+
+#tvb-root-id label.tvb-header {
+  cursor: pointer;
+}
+
+#tvb-root-id label.tvb-header:hover {
+  background-color: var(--tvb-block-header-hover);
+}
+
+#tvb-root-id .tvb-block.tvb-has-body > .tvb-header,
+#tvb-root-id input.tvb-toggle:checked + label.tvb-header {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+#tvb-root-id .tvb-header-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+#tvb-root-id .tvb-header-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+#tvb-root-id .tvb-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--tvb-color-text);
+  white-space: nowrap;
+}
+
+#tvb-root-id .tvb-subtitle {
+  font-size: 11px;
+  color: var(--tvb-color-text-muted);
+  white-space: nowrap;
+}
+
+/* Collapsible caret */
+#tvb-root-id label.tvb-header .tvb-caret::before {
+  content: "\25B8";
+  display: inline-block;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--tvb-block-accent);
+  width: 13px;
+  text-align: center;
+}
+
+#tvb-root-id input.tvb-toggle:checked + label.tvb-header .tvb-caret::before {
+  content: "\25BE";
+}
+
+/* Status info badge */
+#tvb-root-id .tvb-status-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--tvb-badge-bg);
+  color: var(--tvb-badge-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#tvb-root-id .tvb-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background-color: var(--tvb-block-accent);
+  color: var(--tvb-status-icon-fg);
+  font-style: italic;
+  font-family: Georgia, serif;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* Collapsible details panel */
+#tvb-root-id .tvb-details {
+  display: none;
+  padding: 8px 10px;
+  background-color: var(--tvb-color-bg);
+  border-top: 1px solid var(--tvb-color-line);
+  border-bottom-left-radius: calc(var(--tvb-radius) - 1px);
+  border-bottom-right-radius: calc(var(--tvb-radius) - 1px);
+  font-size: 12px;
+}
+
+#tvb-root-id .tvb-details.tvb-details-always {
+  display: block;
+  border-top: none;
+  border-radius: calc(var(--tvb-radius) - 1px);
+}
+
+#tvb-root-id input.tvb-toggle:checked + label.tvb-header + .tvb-details {
+  display: block;
+}
+
+#tvb-root-id .tvb-block.tvb-has-body > .tvb-details {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  border-bottom: 1px solid var(--tvb-color-line);
+}
+
+/* Key-value parameter table */
+#tvb-root-id table.tvb-kv-table {
+  border-collapse: collapse;
+  table-layout: auto;
+  width: auto;
+  margin: 0;
+  font-size: 12px;
+}
+
+#tvb-root-id table.tvb-kv-table tr {
+  border-bottom: 1px solid var(--tvb-color-line);
+  background: transparent;
+}
+
+#tvb-root-id table.tvb-kv-table tr:last-child {
+  border-bottom: none;
+}
+
+#tvb-root-id table.tvb-kv-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--tvb-color-text-muted);
+  padding: 3px 16px 3px 2px;
+  white-space: nowrap;
+  vertical-align: top;
+  border: none;
+  background: transparent;
+}
+
+#tvb-root-id table.tvb-kv-table td {
+  text-align: left;
+  font-family: var(--tvb-font-mono);
+  font-size: 11.5px;
+  color: var(--tvb-color-text);
+  padding: 3px 2px;
+  word-break: break-word;
+  vertical-align: top;
+  border: none;
+  background: transparent;
+}
+
+/* Structured multi-column detail tables */
+#tvb-root-id .tvb-subtable-wrap {
+  margin-top: 6px;
+  overflow-x: auto;
+}
+
+#tvb-root-id .tvb-subtable-wrap:first-child {
+  margin-top: 0;
+}
+
+#tvb-root-id .tvb-subtable-caption {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tvb-color-text-muted);
+  margin-bottom: 3px;
+}
+
+#tvb-root-id table.tvb-data-table {
+  border-collapse: collapse;
+  table-layout: auto;
+  width: auto;
+  margin: 0;
+  font-size: 11.5px;
+  font-family: var(--tvb-font-mono);
+}
+
+#tvb-root-id table.tvb-data-table thead th {
+  text-align: left;
+  font-family: var(--tvb-font-sans);
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--tvb-color-text-muted);
+  padding: 3px 8px 4px 4px;
+  border-top: none;
+  border-left: none;
+  border-right: none;
+  border-bottom: 1px solid var(--tvb-color-border);
+  white-space: nowrap;
+  background: transparent;
+}
+
+#tvb-root-id table.tvb-data-table tbody td {
+  text-align: left;
+  padding: 2.5px 8px 2.5px 4px;
+  border-top: none;
+  border-left: none;
+  border-right: none;
+  border-bottom: 1px solid var(--tvb-color-line);
+  white-space: nowrap;
+  color: var(--tvb-color-text);
+  background: transparent;
+}
+
+#tvb-root-id table.tvb-data-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+#tvb-root-id pre.tvb-detail-pre {
+  margin: 0;
+  padding: 0;
+  font-family: var(--tvb-font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  background: transparent;
+  color: var(--tvb-color-text);
+}
+
+/* Container body holding serial/parallel children */
+#tvb-root-id .tvb-body {
+  padding: 10px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* Serial vertical stack with centered connector line */
+#tvb-root-id .tvb-serial {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+}
+
+#tvb-root-id .tvb-serial-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+}
+
+#tvb-root-id .tvb-serial-item + .tvb-serial-item {
+  padding-top: 18px;
+}
+
+#tvb-root-id .tvb-serial-item + .tvb-serial-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 2px;
+  height: 18px;
+  margin-left: -1px;
+  background-color: var(--tvb-color-border);
+}
+
+/* Parallel horizontal row with bus connector rails */
+#tvb-root-id .tvb-parallel {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: center;
+  position: relative;
+}
+
+#tvb-root-id .tvb-parallel-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+  padding: 10px 6px 0 6px;
+}
+
+/* Vertical stems to top horizontal bus rail */
+#tvb-root-id .tvb-parallel-multi > .tvb-parallel-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 2px;
+  height: 10px;
+  margin-left: -1px;
+  background-color: var(--tvb-color-border);
+}
+
+#tvb-root-id .tvb-parallel-multi > .tvb-parallel-item::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background-color: var(--tvb-color-border);
+}
+
+#tvb-root-id .tvb-parallel-multi > .tvb-parallel-item:first-child::after {
+  left: 50%;
+}
+
+#tvb-root-id .tvb-parallel-multi > .tvb-parallel-item:last-child::after {
+  right: 50%;
+}
+
+/* Cycle reference pill */
+#tvb-root-id .tvb-cycle-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--tvb-radius);
+  border: 1px dashed var(--tvb-color-border);
+  background-color: var(--tvb-color-surface);
+  color: var(--tvb-color-text-muted);
+  font-size: 12px;
+  font-style: italic;
+  white-space: nowrap;
+}

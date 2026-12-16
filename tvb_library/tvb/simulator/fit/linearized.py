@@ -10,6 +10,7 @@ from scipy import linalg as sp_linalg
 from scipy import optimize as sp_optimize
 from scipy import sparse as sp_sparse
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from ._ext import _cpp
 
 _ir = _cpp.ir
@@ -807,7 +808,7 @@ def warmstart_fc(
     }
 
 
-class LinearizedMoments:
+class LinearizedMoments(ReprHTMLMixin):
     """Backwards-compatible namespace grouping linearized Phase-0 helpers.
 
     All five helpers are available directly as module functions in
@@ -820,3 +821,27 @@ class LinearizedMoments:
     lyapunov_fc = staticmethod(lyapunov_fc)
     analytical_psd = staticmethod(analytical_psd)
     warmstart_fc = staticmethod(warmstart_fc)
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details = {
+            "helpers": "find_fixed_point, network_jacobian, lyapunov_fc, analytical_psd, warmstart_fc"
+        }
+        for attr in ("n_nodes", "n_var", "max_real_eig", "stable"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                details[attr] = format_value(val)
+        sub_parts = []
+        if getattr(self, "n_nodes", None) is not None:
+            sub_parts.append(f"n_nodes={self.n_nodes}")
+        if getattr(self, "n_var", None) is not None:
+            sub_parts.append(f"n_var={self.n_var}")
+        subtitle = ", ".join(sub_parts) if sub_parts else "Phase-0 linearized moments"
+        return VisualBlock(
+            "single",
+            (),
+            names="LinearizedMoments",
+            subtitles=subtitle,
+            details=details,
+            status="neutral",
+        )

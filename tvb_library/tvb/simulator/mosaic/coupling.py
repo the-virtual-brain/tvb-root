@@ -165,6 +165,33 @@ class Coupling(t.HasTraits):
         """
         return x
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        details = {}
+        inline_parts = []
+        for attr_name in type(self).declarative_attrs:
+            if attr_name in ("gid", "title"):
+                continue
+            val = peek_trait(self, attr_name)
+            if val is None:
+                continue
+            formatted = format_value(val)
+            details[attr_name] = formatted
+            if len(inline_parts) < 3 and len(formatted) <= 16:
+                inline_parts.append(f"{attr_name}={formatted}")
+
+        subtitle = ", ".join(inline_parts) if inline_parts else None
+        return VisualBlock(
+            "single",
+            (),
+            names=type(self).__name__,
+            subtitles=subtitle,
+            details=details or None,
+            status="neutral",
+        )
+
 
 class Linear(Coupling):
     """Linear coupling function: a * x + b.

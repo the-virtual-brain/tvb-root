@@ -437,3 +437,49 @@ class LocalConnectivityProjection(t.HasTraits):
         proj = cls(**kwargs)
         proj.configure(n_nodes=n_nodes)
         return proj
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        eff = getattr(self, "_effective_matrix", None)
+        is_configured = eff is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        matrix = peek_trait(self, "matrix")
+        n_vertices = peek_trait(self, "n_vertices", 0) or 0
+        n_rois = peek_trait(self, "n_rois", 0) or 0
+        coupling_strength = peek_trait(self, "coupling_strength")
+        region_mapping = peek_trait(self, "region_mapping")
+
+        subtitle = None
+        if matrix is not None and hasattr(matrix, "shape"):
+            shape = matrix.shape
+            nnz = getattr(matrix, "nnz", None)
+            if len(shape) == 2:
+                subtitle = f"{shape[0]}\u00d7{shape[1]}"
+                if nnz is not None:
+                    subtitle += f", nnz={nnz}"
+
+        details = {}
+        if matrix is not None:
+            details["matrix"] = format_value(matrix)
+        if n_vertices:
+            details["n_vertices"] = n_vertices
+        if n_rois:
+            details["n_rois"] = n_rois
+        if coupling_strength is not None:
+            details["coupling_strength"] = format_value(coupling_strength)
+        if region_mapping is not None:
+            details["region_mapping"] = format_value(region_mapping)
+        if eff is not None:
+            details["effective_matrix"] = format_value(eff)
+
+        return VisualBlock(
+            "single",
+            (),
+            names="LocalConnectivityProjection",
+            subtitles=subtitle,
+            details=details,
+            status=status,
+        )

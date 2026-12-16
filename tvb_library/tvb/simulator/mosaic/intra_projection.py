@@ -288,3 +288,27 @@ class IntraProjection(BaseProjection):
             tgt, t, identity_map, x_i=x_i,
             target_state_cvar=target_state_cvar,
         )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, peek_trait
+
+        is_configured = getattr(self, "_history_buffer", None) is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        src_c = self._format_cvar_label(
+            peek_trait(self, "source_cvar"), getattr(self, "_pending_source_cvar", None)
+        )
+        tgt_c = self._format_cvar_label(
+            peek_trait(self, "target_cvar"), getattr(self, "_pending_target_cvar", None)
+        )
+        cvar_label = f"{src_c} \u2192 {tgt_c}" if src_c != tgt_c else src_c
+
+        return VisualBlock(
+            "single",
+            (),
+            names=f"intra[{cvar_label}]",
+            subtitles=self._projection_subtitle(),
+            details=self._projection_visual_details(),
+            status=status,
+        )

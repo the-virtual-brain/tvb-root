@@ -294,3 +294,34 @@ class InterProjection(BaseProjection):
             tgt, step, self.mode_map, x_i=x_i,
             target_state_cvar=target_state_cvar,
         )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        is_configured = getattr(self, "_history_buffer", None) is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        src = peek_trait(self, "source")
+        tgt = peek_trait(self, "target")
+        src_name = (peek_trait(src, "name") if src is not None else None) or "?"
+        tgt_name = (peek_trait(tgt, "name") if tgt is not None else None) or "?"
+        src_c = self._format_cvar_label(
+            peek_trait(self, "source_cvar"), getattr(self, "_pending_source_cvar", None)
+        )
+        tgt_c = self._format_cvar_label(
+            peek_trait(self, "target_cvar"), getattr(self, "_pending_target_cvar", None)
+        )
+        details = self._projection_visual_details()
+        mode_map = peek_trait(self, "mode_map")
+        if mode_map is not None:
+            details["mode_map"] = format_value(mode_map)
+
+        return VisualBlock(
+            "single",
+            (),
+            names=f"{src_name}[{src_c}] \u2192 {tgt_name}[{tgt_c}]",
+            subtitles=self._projection_subtitle(),
+            details=details,
+            status=status,
+        )

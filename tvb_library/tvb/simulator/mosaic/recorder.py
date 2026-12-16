@@ -193,3 +193,40 @@ class Recorder(t.HasTraits):
                 np.zeros((0,) + (self._empty_sample_shape or ()), dtype=np.float32),
             )
         return self.times[: self._current_idx], self.samples[: self._current_idx]
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        mon = peek_trait(self, "monitor")
+        mon_name = type(mon).__name__ if mon is not None else "None"
+        title = f"Recorder({mon_name})"
+
+        period = peek_trait(mon, "period") if mon is not None else None
+        subtitle = f"period={format_value(period)} ms" if period is not None else None
+
+        if self.samples is not None and self._current_idx > 0:
+            status = ("ready", f"{self._current_idx} samples")
+        elif self.num_samples is not None:
+            status = ("ready", "Configured")
+        else:
+            status = "neutral"
+
+        details = {"monitor": mon_name}
+        if period is not None:
+            details["period"] = f"{format_value(period)} ms"
+        if self.num_samples is not None:
+            details["capacity"] = self.num_samples
+        if self._current_idx > 0:
+            details["recorded_samples"] = self._current_idx
+        if self.samples is not None:
+            details["samples_shape"] = str(self.samples.shape)
+
+        return VisualBlock(
+            "single",
+            (),
+            names=title,
+            subtitles=subtitle,
+            details=details,
+            status=status,
+        )

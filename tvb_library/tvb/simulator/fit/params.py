@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 import numpy as np
 
+from tvb.basic.repr_html import DetailTable, ReprHTMLMixin, VisualBlock, format_value
 from ._ext import HAS_CPP, _cpp
 from tvb.simulator.backend.cpp.ir_adapters import _BW_PARAM_DEFAULTS, _IR_CFUN_ATTR_TO_IDX
 from tvb.simulator.backend.mosaic_common import _NAMED_PARAM_ALIASES
@@ -462,7 +463,7 @@ def _sanitize_gain_base(ms: Any, compiled_plan: Optional[Any], mi: int) -> np.nd
 
 
 @dataclass
-class FitParameter:
+class FitParameter(ReprHTMLMixin):
     """Specification of a single differentiable parameter or block in ``FitProblem``.
 
     Supported paths:
@@ -498,6 +499,48 @@ class FitParameter:
             return Softplus()
         return Identity()
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        try:
+            bij = self.resolve_bijector()
+            bij_name = type(bij).__name__
+        except Exception:
+            bij_name = "InvalidBounds"
+        sub_parts = [bij_name]
+        if self.bounds is not None and len(self.bounds) == 2:
+            sub_parts.append(f"[{format_value(self.bounds[0])}, {format_value(self.bounds[1])}]")
+        if self.per_node:
+            sub_parts.append("per_node")
+
+        details: Dict[str, Any] = {
+            "path": self.path,
+            "bijector": bij_name,
+        }
+        if self.bounds is not None:
+            if len(self.bounds) == 2:
+                details["bounds"] = f"[{format_value(self.bounds[0])}, {format_value(self.bounds[1])}]"
+            else:
+                details["bounds"] = format_value(self.bounds)
+        if self.positive:
+            details["positive"] = True
+        if self.per_node:
+            details["per_node"] = True
+        if self.weight_mode != "additive":
+            details["weight_mode"] = self.weight_mode
+        if self.cv_min is not None:
+            details["cv_min"] = format_value(self.cv_min)
+        if self.initial is not None:
+            details["initial"] = format_value(self.initial)
+
+        return VisualBlock(
+            "single",
+            (),
+            names=f"FitParameter({self.path})",
+            subtitles=", ".join(sub_parts),
+            details=details,
+            status="neutral",
+        )
+
 
 @dataclass
 class _ResolvedSlot:
@@ -514,7 +557,7 @@ class _ResolvedSlot:
     proj_indices: Tuple[int, ...] = ()
 
 
-class ParamLayout:
+class ParamLayout(ReprHTMLMixin):
     """Resolves unified parameter paths against ``(NetworkSpec, MonitorSpec list)``."""
 
     def __init__(
@@ -1979,6 +2022,37 @@ class ParamLayout:
                 val.reshape(sl.shape).copy() if sl.shape != (1,) else val.copy()
             )
         return out
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        rows = []
+        for sl in self.slots:
+            rows.append(
+                (
+                    sl.spec.path,
+                    sl.kind,
+                    str(sl.shape),
+                    type(sl.bijector).__name__,
+                    f"[{sl.z_start}:{sl.z_stop}]",
+                )
+            )
+        slot_table = DetailTable(
+            headers=("path", "kind", "shape", "bijector", "z-slice"),
+            rows=tuple(rows),
+        )
+        details: Dict[str, Any] = {
+            "dim(z)": self.dim,
+            "slots": len(self.slots),
+            "resolved_slots": slot_table,
+        }
+        return VisualBlock(
+            "single",
+            (),
+            names="ParamLayout",
+            subtitles=f"dim={self.dim}, {len(self.slots)} slots",
+            details=details,
+            status="neutral",
+        )
 
 
 class FitParamsCatalog(ParamsCatalog):

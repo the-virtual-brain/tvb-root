@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, 
 
 import numpy as np
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from ._ext import _cpp
 from tvb.simulator.backend.cpp.ir_adapters import (
     lower_mosaic_network,
@@ -129,7 +130,7 @@ def _is_mosaic_simulator(obj: Any) -> bool:
     return isinstance(obj, MosaicSimulator)
 
 
-class FitProblem:
+class FitProblem(ReprHTMLMixin):
     """First-class non-JAX differentiable fitting problem backed by ``_cpp``.
 
     Accepts either a classic :class:`tvb.simulator.simulator.Simulator`, a
@@ -1341,6 +1342,64 @@ class FitProblem:
                 phys_val = np.array([float(th[sl.z_start])], dtype=np.float64)
                 out[r_i, d_i] = float(_invert_prior_transform_1d(tk, phys_val)[0])
         return out[0] if was_1d else out
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        burn_in_ms = float(self.burn_in_steps) * float(self.dt0)
+        details: Dict[str, Any] = {
+            "n_steps": self.n_steps,
+            "dt0": f"{format_value(self.dt0)} ms",
+            "dim(z)": self.dim,
+            "burn_in": f"{self.burn_in_steps} steps ({format_value(burn_in_ms)} ms)",
+        }
+        if self.segment_length:
+            details["segment_length"] = self.segment_length
+        if self.seeds is not None:
+            details["seeds"] = format_value(self.seeds)
+        if self._frozen_indices:
+            details["frozen_indices"] = len(self._frozen_indices)
+
+        subtitle = f"dim(z)={self.dim}, {self.n_steps} steps, dt={format_value(self.dt0)} ms"
+
+        bottom_items: List[Any] = [self.layout]
+        if self.targets:
+            bottom_items.append(
+                VisualBlock(
+                    "serial",
+                    self.targets,
+                    title=f"Targets ({len(self.targets)})",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+        if self.priors:
+            bottom_items.append(
+                VisualBlock(
+                    "serial",
+                    self.priors,
+                    title=f"Priors ({len(self.priors)})",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+
+        serial_children: List[Any] = []
+        if self.source is not None:
+            serial_children.append(self.source)
+        if bottom_items:
+            serial_children.append(
+                VisualBlock("parallel", bottom_items, dash_wrapped=False)
+            )
+
+        return VisualBlock(
+            "serial",
+            serial_children,
+            title="FitProblem",
+            subtitles=subtitle,
+            details=details,
+            status=("ready", "Compiled"),
+            dash_wrapped=True,
+        )
 
 
 def simulate(

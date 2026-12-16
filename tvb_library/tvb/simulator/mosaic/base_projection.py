@@ -848,3 +848,85 @@ class BaseProjection(t.HasTraits):
                 f"to {self.target_cvar.size} target cvars. "
                 f"Requires M=1, N=1, or M=N."
             )
+
+    @staticmethod
+    def _format_cvar_label(cvar, pending=None) -> str:
+        val = pending if pending is not None else cvar
+        if val is None:
+            return "?"
+        if isinstance(val, (str, np.str_)):
+            return str(val)
+        if isinstance(val, np.ndarray):
+            elems = val.ravel().tolist()
+            return ",".join(str(x) for x in elems) if elems else "?"
+        if isinstance(val, (list, tuple)):
+            return ",".join(str(x) for x in val) if val else "?"
+        return str(val)
+
+    def _projection_visual_details(self) -> dict:
+        from tvb.basic.repr_html import format_value, peek_trait
+
+        details = {}
+        weights = peek_trait(self, "weights")
+        lengths = peek_trait(self, "lengths")
+        cv = peek_trait(self, "cv")
+        dt = peek_trait(self, "dt")
+        max_delay = peek_trait(self, "max_delay")
+        scale = peek_trait(self, "scale", 1.0)
+        target_scales = peek_trait(self, "target_scales")
+        cfun = peek_trait(self, "cfun")
+
+        if weights is not None:
+            details["weights"] = format_value(weights)
+        if lengths is not None:
+            details["lengths"] = format_value(lengths)
+        if cv is not None:
+            details["cv"] = f"{format_value(cv)} mm/ms"
+        if dt is not None:
+            details["dt"] = f"{format_value(dt)} ms"
+        if max_delay is not None:
+            details["max_delay"] = f"{max_delay} steps"
+        details["scale"] = format_value(scale)
+        if target_scales is not None:
+            details["target_scales"] = format_value(target_scales)
+        details["cfun"] = type(cfun).__name__ if cfun is not None else "Identity"
+        return details
+
+    def _projection_subtitle(self):
+        from tvb.basic.repr_html import peek_trait
+
+        parts = []
+        weights = peek_trait(self, "weights")
+        cfun = peek_trait(self, "cfun")
+        if weights is not None and hasattr(weights, "shape"):
+            shape = weights.shape
+            nnz = getattr(weights, "nnz", None)
+            if len(shape) == 2:
+                w_str = f"{shape[0]}\u00d7{shape[1]}"
+                if nnz is not None:
+                    w_str += f", nnz={nnz}"
+                parts.append(w_str)
+        if cfun is not None:
+            parts.append(type(cfun).__name__)
+        return " | ".join(parts) if parts else None
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, peek_trait
+
+        is_configured = getattr(self, "_history_buffer", None) is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+        src_c = self._format_cvar_label(
+            peek_trait(self, "source_cvar"), getattr(self, "_pending_source_cvar", None)
+        )
+        tgt_c = self._format_cvar_label(
+            peek_trait(self, "target_cvar"), getattr(self, "_pending_target_cvar", None)
+        )
+        return VisualBlock(
+            "single",
+            (),
+            names=f"{type(self).__name__}[{src_c} \u2192 {tgt_c}]",
+            subtitles=self._projection_subtitle(),
+            details=self._projection_visual_details(),
+            status=status,
+        )

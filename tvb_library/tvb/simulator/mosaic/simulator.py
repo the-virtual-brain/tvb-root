@@ -845,5 +845,52 @@ class Simulator(t.HasTraits):
             simulation_length=simulation_length,
         )
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        is_configured = bool(getattr(self, "_configured", False))
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        sim_len = peek_trait(self, "simulation_length", 0.0)
+        backend = peek_trait(self, "backend", "auto")
+        rng_mode = peek_trait(self, "rng_mode", "numpy")
+        nets = peek_trait(self, "nets")
+        mon_list = list(peek_trait(self, "monitors") or ())
+
+        details = {
+            "simulation_length": f"{format_value(sim_len)} ms",
+            "backend": backend,
+            "rng_mode": rng_mode,
+        }
+        if mon_list:
+            details["global_monitors"] = len(mon_list)
+
+        subtitle = f"backend={backend}, {format_value(sim_len)} ms"
+
+        children = []
+        if nets is not None:
+            children.append(nets)
+        if mon_list:
+            children.append(
+                VisualBlock(
+                    "parallel",
+                    mon_list,
+                    title="Global Monitors",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+
+        return VisualBlock(
+            "serial",
+            children,
+            title="Mosaic Simulator",
+            subtitles=subtitle,
+            details=details,
+            status=status,
+            dash_wrapped=True,
+        )
+
 
 MosaicSimulator = Simulator

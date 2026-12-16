@@ -237,6 +237,12 @@ class HasTraits(object):
         return trait_object_str(self)
 
     def _repr_html_(self):
+        if hasattr(self, "_tvb_visual_block_"):
+            try:
+                from tvb.basic.repr_html import html_repr
+                return html_repr(self)
+            except Exception:
+                return trait_object_repr_html(self)
         return trait_object_repr_html(self)
 
     def set_title(self):

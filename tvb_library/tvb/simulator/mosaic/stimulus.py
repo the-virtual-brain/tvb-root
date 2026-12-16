@@ -259,3 +259,52 @@ class Stim(t.HasTraits):
         coupling = np.tile(scaled_value, (n_cvar, 1, 1))
 
         return coupling
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        stim_pat = peek_trait(self, "stimulus")
+        pat_name = type(stim_pat).__name__ if stim_pat is not None else None
+        title = f"Stim({pat_name})" if pat_name else "Stim"
+        is_configured = peek_trait(self, "time") is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        tgt = peek_trait(self, "target")
+        tgt_name = peek_trait(tgt, "name") if tgt is not None else None
+        target_cvar = peek_trait(self, "target_cvar")
+        cvar = format_value(target_cvar) if target_cvar is not None else None
+        subtitle = None
+        if tgt_name and cvar is not None:
+            subtitle = f"\u2192 {tgt_name}[{cvar}]"
+        elif tgt_name:
+            subtitle = f"\u2192 {tgt_name}"
+
+        details = {}
+        if pat_name:
+            details["pattern"] = pat_name
+        temporal = peek_trait(stim_pat, "temporal") if stim_pat is not None else None
+        if temporal is not None:
+            details["temporal"] = (
+                temporal.__name__ if isinstance(temporal, type) else type(temporal).__name__
+            )
+        if tgt_name:
+            details["target"] = tgt_name
+        if target_cvar is not None:
+            details["target_cvar"] = format_value(target_cvar)
+        details["projection_scale"] = format_value(peek_trait(self, "projection_scale", 1.0))
+        weights = peek_trait(self, "weights")
+        if weights is not None:
+            details["weights"] = format_value(weights)
+        dt = peek_trait(self, "dt")
+        if dt is not None:
+            details["dt"] = f"{format_value(dt)} ms"
+
+        return VisualBlock(
+            "single",
+            (),
+            names=title,
+            subtitles=subtitle,
+            details=details,
+            status=status,
+        )
