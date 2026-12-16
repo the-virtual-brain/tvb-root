@@ -160,6 +160,51 @@ def _resolve_cvar_indices(
     return out
 
 
+def _resolve_local_coupling_sources(
+    model_name: str,
+    n_lc_channels: int,
+    cvar_indices: Sequence[int],
+    n_svar: int,
+) -> List[Tuple[str, int, int]]:
+    """Return local-coupling source specs ``(kind, svar_a, svar_b)`` matching TVB / C++ IR."""
+    if n_lc_channels <= 0:
+        return []
+    if model_name == "JansenRit":
+        return [("diff", 1, 2)]
+    if model_name == "ZetterbergJansen":
+        return [("svar", 10, -1)]
+    if model_name == "LarterBreakspear":
+        return [("lb_qv", 0, -1)]
+    if model_name in (
+        "WilsonCowan",
+        "ZerlautAdaptationFirstOrder",
+        "ZerlautAdaptationSecondOrder",
+    ):
+        return [("svar", 0, -1), ("svar", 1, -1)][:n_lc_channels]
+    if model_name == "EpileptorRestingState":
+        return [("svar", 0, -1), ("svar", 6, -1)][:n_lc_channels]
+    sources: List[Tuple[str, int, int]] = []
+    for q in range(n_lc_channels):
+        sv = cvar_indices[q] if q < len(cvar_indices) else (q if q < n_svar else 0)
+        sources.append(("svar", int(sv), -1))
+    return sources
+
+
+def _larter_breakspear_qv_and_deriv(
+    v: np.ndarray, info: Any, p_arr: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Evaluate LarterBreakspear local-coupling sigmoid ``QV(V)`` and ``dQV/dV``."""
+    pnames = list(info.parm_names)
+    vt = p_arr[:, pnames.index("VT")]
+    d_v = p_arr[:, pnames.index("d_V")]
+    qv_max = p_arr[:, pnames.index("QV_max")]
+    arg = (v - vt) / d_v
+    th = np.tanh(arg)
+    qv = 0.5 * qv_max * (1.0 + th)
+    dqv_dv = 0.5 * qv_max * (1.0 - th * th) / d_v
+    return qv, dqv_dv
+
+
 def _build_c_lc_arrays(
     x_cur: np.ndarray,
     info: Any,
@@ -169,8 +214,9 @@ def _build_c_lc_arrays(
     coupling_a: float,
     coupling_scale: float,
     coupling_b: float,
+    p_arr: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    n_nodes = int(x_cur.shape[1])
+    n_svar, n_nodes = int(x_cur.shape[0]), int(x_cur.shape[1])
     n_cvar = int(info.n_cvar)
     if n_cvar == 0:
         c_arr = None
@@ -183,9 +229,18 @@ def _build_c_lc_arrays(
     lc_arr = None
     n_lc = int(info.n_lc_channels)
     if lc_mat is not None and n_lc > 0:
+        lc_sources = _resolve_local_coupling_sources(
+            str(info.name), n_lc, cvar_indices, n_svar
+        )
         lc_arr = np.zeros((n_lc, n_nodes, 1), dtype=np.float64)
-        for q in range(min(len(cvar_indices), n_lc)):
-            lc_arr[q, :, 0] = lc_mat @ x_cur[cvar_indices[q], :, 0]
+        for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
+            if kind == "diff":
+                src = x_cur[sv_a, :, 0] - x_cur[sv_b, :, 0]
+            elif kind == "lb_qv" and p_arr is not None:
+                src, _ = _larter_breakspear_qv_and_deriv(x_cur[sv_a, :, 0], info, p_arr)
+            else:
+                src = x_cur[sv_a, :, 0]
+            lc_arr[q, :, 0] = lc_mat @ src
     return c_arr, lc_arr
 
 
@@ -199,6 +254,10 @@ def _assemble_network_jacobians(
     coupling_a: float,
     coupling_scale: float,
     n_lc_channels: int,
+    *,
+    info: Optional[Any] = None,
+    x_cur: Optional[np.ndarray] = None,
+    p_arr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     Jx = np.asarray(res["J_x"], dtype=np.float64)
     if Jx.ndim == 3 and Jx.shape == (n_nodes, n_svar, n_svar):
@@ -224,11 +283,20 @@ def _assemble_network_jacobians(
     A0 = np.zeros((dim, dim), dtype=np.float64)
     Ac = np.zeros((dim, dim), dtype=np.float64)
     n_c_active = min(len(cvar_indices), int(Jc.shape[3]))
-    n_lc_active = (
-        min(len(cvar_indices), int(n_lc_channels), int(Jlc.shape[3]))
-        if Jlc is not None and lc_mat is not None
-        else 0
-    )
+    lc_sources: List[Tuple[str, int, int]] = []
+    lb_dqv_dv: Optional[np.ndarray] = None
+    if Jlc is not None and lc_mat is not None:
+        n_lc_active = min(int(n_lc_channels), int(Jlc.shape[3]))
+        lc_sources = _resolve_local_coupling_sources(
+            str(info.name) if info is not None else "", n_lc_active, cvar_indices, n_svar
+        )
+        if (
+            any(k == "lb_qv" for k, _, _ in lc_sources)
+            and info is not None
+            and x_cur is not None
+            and p_arr is not None
+        ):
+            _, lb_dqv_dv = _larter_breakspear_qv_and_deriv(x_cur[0, :, 0], info, p_arr)
     for j in range(n_nodes):
         for r in range(n_svar):
             row_idx = r * n_nodes + j
@@ -242,11 +310,23 @@ def _assemble_network_jacobians(
                         jc_val * w_mat[j, :]
                     )
             if Jlc is not None and lc_mat is not None:
-                for q in range(n_lc_active):
+                for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
                     jlc_val = float(Jlc[j, 0, r, q])
-                    if abs(jlc_val) > 0.0:
-                        sv_q = cvar_indices[q]
-                        A0[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += (
+                    if abs(jlc_val) == 0.0:
+                        continue
+                    if kind == "diff":
+                        A0[row_idx, sv_a * n_nodes : (sv_a + 1) * n_nodes] += (
+                            jlc_val * lc_mat[j, :]
+                        )
+                        A0[row_idx, sv_b * n_nodes : (sv_b + 1) * n_nodes] -= (
+                            jlc_val * lc_mat[j, :]
+                        )
+                    elif kind == "lb_qv" and lb_dqv_dv is not None:
+                        A0[row_idx, sv_a * n_nodes : (sv_a + 1) * n_nodes] += (
+                            jlc_val * (lc_mat[j, :] * lb_dqv_dv)
+                        )
+                    else:
+                        A0[row_idx, sv_a * n_nodes : (sv_a + 1) * n_nodes] += (
                             jlc_val * lc_mat[j, :]
                         )
     return A0, Ac
@@ -351,7 +431,15 @@ def find_fixed_point(
             x_cand[:, :, 0] += alpha * step.reshape(n_svar, n_nodes)
             x_cand = _clip_state(x_cand)
             c_cand, lc_cand = _build_c_lc_arrays(
-                x_cand, info, w_mat, lc_mat, cvar_indices, coupling_a, coupling_scale, coupling_b
+                x_cand,
+                info,
+                w_mat,
+                lc_mat,
+                cvar_indices,
+                coupling_a,
+                coupling_scale,
+                coupling_b,
+                p_arr=p_arr,
             )
             r_c = _ir.eval_model_jacobian(
                 mname_eff, x_cand, c_cand, p_arr, lc=lc_cand, wrt="state", dtype="float64", **rs_kwargs
@@ -365,7 +453,15 @@ def find_fixed_point(
     x = _clip_state(x)
     for _ in range(max_iter):
         c_arr, lc_arr = _build_c_lc_arrays(
-            x, info, w_mat, lc_mat, cvar_indices, coupling_a, coupling_scale, coupling_b
+            x,
+            info,
+            w_mat,
+            lc_mat,
+            cvar_indices,
+            coupling_a,
+            coupling_scale,
+            coupling_b,
+            p_arr=p_arr,
         )
         res = _ir.eval_model_jacobian(
             mname_eff, x, c_arr, p_arr, lc=lc_arr, wrt="all", dtype="float64", **rs_kwargs
@@ -387,6 +483,9 @@ def find_fixed_point(
             coupling_a,
             coupling_scale,
             int(info.n_lc_channels),
+            info=info,
+            x_cur=x,
+            p_arr=p_arr,
         )
         A = A0 + Ac
 
@@ -467,7 +566,15 @@ def network_jacobian(
     rs_kwargs = _model_rs_kwargs(model_name, mname_eff, p_arr, 1)
 
     c_arr, lc_arr = _build_c_lc_arrays(
-        x, info, w_mat, lc_mat, cvar_indices, coupling_a, coupling_scale, coupling_b
+        x,
+        info,
+        w_mat,
+        lc_mat,
+        cvar_indices,
+        coupling_a,
+        coupling_scale,
+        coupling_b,
+        p_arr=p_arr,
     )
     res = _ir.eval_model_jacobian(
         mname_eff, x, c_arr, p_arr, lc=lc_arr, wrt="all", dtype="float64", **rs_kwargs
@@ -482,6 +589,9 @@ def network_jacobian(
         coupling_a,
         coupling_scale,
         int(info.n_lc_channels),
+        info=info,
+        x_cur=x,
+        p_arr=p_arr,
     )
 
 

@@ -4558,3 +4558,72 @@ def test_compute_features_indices_not_double_applied_in_python_fallback():
 
     res_cb = dict(feat.compute_features(ts, ["fc_tril", _custom_sum], indices=idx, use_cpp=False))
     np.testing.assert_allclose(res_cb[_custom_sum].reshape(-1), ts[:, idx].sum(axis=0), rtol=1e-12, atol=1e-12)
+
+
+def test_sweep_multi_dt_windowed_spectrum_stats_and_moments_parity():
+    """Multi-dt rescaling of windowed spectrum_stats and spectrum_moments must scale the component axis, not n_windows."""
+    sn_fast = Subnetwork(
+        name="fast",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    )
+    sn_slow = Subnetwork(
+        name="slow",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=1.0),
+        nnodes=2,
+    )
+    net = NetworkSet(subnets=[sn_fast, sn_slow], projections=[])
+
+    # Case 1: n_windows=2 must not raise IndexError on spectrum_stats rescaling
+    wins2 = [(0.0, 20.0), (20.0, 40.0)]
+    res2 = run_ir_sweep_result(
+        net,
+        nstep=80,
+        param_grid={"slow.a": np.array([-2.0])},
+        features=["spectrum_stats"],
+        feature_params={"windows_ms": wins2},
+    )
+    ref2 = dict(
+        feat.compute_features(
+            res2.raw["slow"][0].astype(np.float64),
+            ["spectrum_stats"],
+            fs=1.0,
+            windows_ms=wins2,
+            times_ms=res2.raw_times_by_subnet["slow"],
+        )
+    )
+    np.testing.assert_allclose(
+        res2.online_features["slow"]["spectrum_stats"][0],
+        ref2["spectrum_stats"][..., 0],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+    # Case 2: n_windows=3 must rescale components along axis 2, not windows along axis 1
+    wins3 = [(0.0, 15.0), (15.0, 30.0), (30.0, 45.0)]
+    res3 = run_ir_sweep_result(
+        net,
+        nstep=90,
+        param_grid={"slow.a": np.array([-2.0])},
+        features=["spectrum_stats", "spectrum_moments"],
+        feature_params={"windows_ms": wins3},
+    )
+    ref3 = dict(
+        feat.compute_features(
+            res3.raw["slow"][0].astype(np.float64),
+            ["spectrum_stats", "spectrum_moments"],
+            fs=1.0,
+            windows_ms=wins3,
+            times_ms=res3.raw_times_by_subnet["slow"],
+        )
+    )
+    for fn in ("spectrum_stats", "spectrum_moments"):
+        np.testing.assert_allclose(
+            res3.online_features["slow"][fn][0],
+            ref3[fn][..., 0],
+            rtol=1e-4,
+            atol=1e-5,
+        )
+

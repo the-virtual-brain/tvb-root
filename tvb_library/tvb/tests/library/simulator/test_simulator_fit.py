@@ -2145,3 +2145,98 @@ def test_fit_problem_mon_gain_parameter_init_and_grad():
     assert np.isfinite(ev.loss)
     fd = _fd_grad_array(lambda zv: prob.evaluate(zv, compute_grad=False).loss, z0, eps=1e-4)
     np.testing.assert_allclose(ev.grad_z, fd, rtol=1e-3, atol=1e-4)
+
+
+def test_fit_linearized_local_coupling_sources_match_model_dfun():
+    """network_jacobian and find_fixed_point must use each model's true local-coupling source channels."""
+    from scipy import sparse
+    from tvb.simulator import models as sim_models
+    from tvb.simulator.fit import find_fixed_point, network_jacobian
+
+    n_nodes = 3
+    w = np.array([[0.0, 0.2, 0.1], [0.3, 0.0, 0.2], [0.1, 0.4, 0.0]])
+    lc = np.array([[0.0, 0.5, 0.2], [0.5, 0.0, 0.3], [0.2, 0.3, 0.0]])
+    lc_sp = sparse.csc_matrix(lc)
+    eps = 1e-6
+
+    def _fd_jac(model, x):
+        cvar = [int(i) for i in np.atleast_1d(model.cvar).ravel()]
+
+        def f(xa):
+            c = np.zeros((len(cvar), n_nodes, 1))
+            for q, sv in enumerate(cvar):
+                c[q, :, 0] = w @ xa[sv, :, 0]
+            return model.dfun(xa, c, local_coupling=lc_sp)
+
+        dim = x.shape[0] * n_nodes
+        jac = np.zeros((dim, dim))
+        for k in range(dim):
+            sv, j = divmod(k, n_nodes)
+            xp, xm = x.copy(), x.copy()
+            xp[sv, j, 0] += eps
+            xm[sv, j, 0] -= eps
+            jac[:, k] = (f(xp)[:, :, 0].ravel() - f(xm)[:, :, 0].ravel()) / (2.0 * eps)
+        return f, jac
+
+    # 1. JansenRit: local coupling is LC @ (y1 - y2)
+    m_jr = sim_models.JansenRit()
+    x_jr = np.array(
+        [
+            [0.1, 0.2, 0.15],
+            [10.0, 12.0, 11.0],
+            [5.0, 6.0, 4.0],
+            [0.01, -0.02, 0.03],
+            [0.1, 0.05, -0.1],
+            [-0.05, 0.02, 0.01],
+        ]
+    )[:, :, None]
+    f_jr, j_jr_fd = _fd_jac(m_jr, x_jr)
+    a0_jr, ac_jr = network_jacobian(m_jr, x_jr, weights=w, local_coupling=lc)
+    np.testing.assert_allclose(a0_jr + ac_jr, j_jr_fd, rtol=1e-5, atol=1e-5)
+
+    xs_jr, ok_jr = find_fixed_point(m_jr, x_jr, weights=w, local_coupling=lc)
+    assert ok_jr
+    assert np.linalg.norm(f_jr(xs_jr)) < 1e-6
+
+    # 2. EpileptorRestingState: lc channels are x[0] and x[6], not cvar[1]=x[3]
+    m_ers = sim_models.EpileptorRestingState()
+    x_ers = np.array(
+        [
+            [-1.5, -1.4, -1.6],
+            [-5.0, -4.8, -5.2],
+            [3.0, 3.1, 2.9],
+            [-0.1, 0.05, -0.05],
+            [0.2, 0.1, 0.15],
+            [0.0, 0.0, 0.0],
+            [0.3, 0.5, 0.2],
+            [-0.2, 0.1, 0.05],
+        ]
+    )[:, :, None]
+    _, j_ers_fd = _fd_jac(m_ers, x_ers)
+    a0_ers, ac_ers = network_jacobian(m_ers, x_ers, weights=w, local_coupling=lc)
+    np.testing.assert_allclose(a0_ers + ac_ers, j_ers_fd, rtol=1e-5, atol=1e-5)
+
+    # 3. LarterBreakspear: nonlinear local coupling LC @ QV(V)
+    m_lb = sim_models.LarterBreakspear()
+    x_lb = np.array([[0.05, -0.1, 0.12], [0.1, 0.2, 0.15], [0.02, -0.05, 0.08]])[:, :, None]
+    _, j_lb_fd = _fd_jac(m_lb, x_lb)
+    a0_lb, ac_lb = network_jacobian(m_lb, x_lb, weights=w, local_coupling=lc)
+    np.testing.assert_allclose(a0_lb + ac_lb, j_lb_fd, rtol=1e-5, atol=1e-5)
+
+    # 4. ZerlautAdaptationFirstOrder: lc channels are E (x[0]) and I (x[1])
+    m_z = sim_models.ZerlautAdaptationFirstOrder(
+        K_ext_i=np.array([100]), external_input_ex_ex=np.array([0.005])
+    )
+    x_z = np.array(
+        [
+            [0.01, 0.012, 0.009],
+            [0.02, 0.025, 0.018],
+            [0.01, 0.02, 0.015],
+            [0.01, 0.01, 0.01],
+            [0.0, 0.0, 0.0],
+        ]
+    )[:, :, None]
+    _, j_z_fd = _fd_jac(m_z, x_z)
+    a0_z, ac_z = network_jacobian(m_z, x_z, weights=w, local_coupling=lc)
+    np.testing.assert_allclose(a0_z + ac_z, j_z_fd, rtol=1e-4, atol=1e-5)
+

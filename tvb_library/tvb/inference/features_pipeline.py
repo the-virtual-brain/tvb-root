@@ -1997,9 +1997,10 @@ def compile_simulator_for_mc(
         subnet_monitors=subnet_monitors,
     )
 
+    has_py_monitors = eff_monitors is not None or subnet_monitors is not None
     mon_reg = _build_monitor_registry(
-        monitors=(eff_monitors if eff_monitors is not None else mon_specs),
-        subnet_monitors=(subnet_monitors if eff_monitors is not None else None),
+        monitors=(eff_monitors if has_py_monitors else mon_specs),
+        subnet_monitors=(subnet_monitors if has_py_monitors else None),
         network_set=net,
     )
     mc_feature_specs = feature_pipeline.compile_mc_specs(

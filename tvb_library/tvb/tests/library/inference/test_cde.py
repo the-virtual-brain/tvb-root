@@ -754,3 +754,65 @@ def test_cde_decoupled_adamw_weight_decay_weights_only():
         est.fit(th, x, n_epochs=3, batch_size=8, learning_rate=1e-2, weight_decay=0.1, seed=0)
         lp = est.log_prob(th[:4], x[:4])
         assert np.all(np.isfinite(lp))
+
+
+def test_cde_attn_maf_softmax_backward_zero_grad_on_all_neginf_row():
+    """AttnMAF softmax backward must zero d_logits on fully-masked (-inf) rows on both C++ and NumPy."""
+    from tvb.simulator.backend.cpp import _cpp
+
+    rng = np.random.default_rng(0)
+    n, d, seq_len, token_dim = 24, 2, 4, 3
+    theta = rng.standard_normal((n, d))
+    x_seq = rng.standard_normal((n, seq_len, token_dim))
+    th_t, x_t = theta[:2].copy(), x_seq[:2].copy()
+
+    # 1. C++ backend: isolated (-inf) row gradient wrt x must match central finite differences
+    bias_iso = np.zeros((seq_len, seq_len), dtype=np.float64)
+    bias_iso[2, :] = -np.inf
+    est_cpp = _cpp.cde.AttnMAFEstimator(
+        d,
+        seq_len,
+        token_dim,
+        d_model=8,
+        n_heads=2,
+        enc_blocks=1,
+        flow_blocks=2,
+        hidden_dims=[8],
+        attn_type="softmax",
+        attn_bias=bias_iso,
+    )
+    est_cpp.fit(theta, x_seq, _cpp.cde.TrainConfig(n_epochs=3, batch_size=12, seed=1))
+    _, _, gx = est_cpp.log_prob_and_grad_theta_x(th_t, x_t)
+
+    eps = 1e-3
+    gx_fd = np.zeros_like(gx)
+    for ti in range(seq_len):
+        for fi in range(token_dim):
+            xp, xm = x_t.copy(), x_t.copy()
+            xp[:, ti, fi] += eps
+            xm[:, ti, fi] -= eps
+            gx_fd[:, ti, fi] = (est_cpp.log_prob(th_t, xp) - est_cpp.log_prob(th_t, xm)) / (2.0 * eps)
+    np.testing.assert_allclose(gx, gx_fd, rtol=1e-2, atol=5e-4)
+
+    # 2. NumPy backend: all-(-inf) bias makes probs identically 1/T independent of W_q, W_k,
+    #    so training with weight_decay=0 must leave W_q and W_k unchanged.
+    bias_all = np.full((seq_len, seq_len), -np.inf, dtype=np.float64)
+    est_np = AttnMAFEstimator(
+        d,
+        seq_len,
+        token_dim,
+        d_model=8,
+        n_heads=2,
+        enc_blocks=1,
+        flow_blocks=2,
+        hidden_dims=(8,),
+        attn_type="softmax",
+        attn_bias=bias_all,
+        backend="numpy",
+    )
+    wq_before = est_np._impl.encoder.blocks[0].w_q.copy()
+    wk_before = est_np._impl.encoder.blocks[0].w_k.copy()
+    est_np.fit(theta, x_seq, n_epochs=2, batch_size=12, learning_rate=1e-2, weight_decay=0.0, seed=1)
+    np.testing.assert_allclose(est_np._impl.encoder.blocks[0].w_q, wq_before, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(est_np._impl.encoder.blocks[0].w_k, wk_before, rtol=0.0, atol=1e-12)
+

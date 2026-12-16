@@ -1021,7 +1021,7 @@ class Bold(Monitor):
         self._stock_steps = numpy.ceil(required_history_length).astype(int)
         stock_time_max = magic_number / 1000.0  # [s]
         stock_time_step = stock_time_max / self._stock_steps  # [s]
-        self._stock_time = numpy.arange(0.0, stock_time_max, stock_time_step)  # [s]
+        self._stock_time = numpy.arange(self._stock_steps, dtype=float) * stock_time_step  # [s]
         self.log.debug("Bold requires %d steps for HRF kernel convolution", self._stock_steps)
         # Compute the HRF kernel
         G = self.hrf_kernel.evaluate(self._stock_time)

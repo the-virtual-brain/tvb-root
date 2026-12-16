@@ -119,3 +119,34 @@ class TestSpectral(BaseTestCase):
         assert dt.array_data.shape, (10 == 10)
         assert dt.source is not None
         assert dt.windowing_function is not None
+
+
+def test_analyzers_calculate_cross_coherence_averages_before_normalizing():
+    """calculate_cross_coherence must average cross- and auto-spectra across windows before normalizing."""
+    from scipy.signal import coherence as sp_coherence
+    from tvb.analyzers.node_coherence import calculate_cross_coherence, _hamming
+
+    rng = numpy.random.default_rng(0)
+    nt, nfft = 4096, 256
+    t = numpy.arange(nt) / 1000.0
+    data = numpy.zeros((nt, 1, 3, 1))
+    data[:, 0, 0, 0] = numpy.sin(2.0 * numpy.pi * 50.0 * t) + 0.5 * rng.standard_normal(nt)
+    data[:, 0, 1, 0] = numpy.sin(2.0 * numpy.pi * 50.0 * t + 0.7) + 0.5 * rng.standard_normal(nt)
+    data[:, 0, 2, 0] = rng.standard_normal(nt)
+
+    ts = time_series.TimeSeries(data=data, sample_period=1.0, sample_period_unit="ms")
+    spec = calculate_cross_coherence(ts, nfft=nfft)
+
+    for i, j in [(0, 1), (0, 2)]:
+        tvb_c = spec.array_data[:, i, j, 0, 0]
+        _, sp_c = sp_coherence(
+            data[:, 0, i, 0],
+            data[:, 0, j, 0],
+            fs=ts.sample_rate,
+            window=_hamming(nfft),
+            nperseg=nfft,
+            noverlap=0,
+            detrend=False,
+        )
+        numpy.testing.assert_allclose(tvb_c, sp_c[1:-1], rtol=1e-10, atol=1e-12)
+
