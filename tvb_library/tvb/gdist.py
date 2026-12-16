@@ -158,6 +158,44 @@ def _as_indices(indices, name: str) -> np.ndarray:
     return arr
 
 
+def _check_fallback_inputs(verts, tris, is_one_indexed, **indices):
+    """Check inputs before calling the external ``gdist`` fallback.
+
+    The C++ backend rejects out-of-range indices, degenerate triangles and
+    non-manifold meshes, but the external ``gdist`` package does not check
+    them and can crash the Python process.
+    """
+    offset = 1 if is_one_indexed else 0
+    _check_vertex_indices(tris, verts.shape[0], "triangles", offset)
+    for name, arr in indices.items():
+        _check_vertex_indices(arr, verts.shape[0], name)
+    _check_mesh_topology(tris - offset)
+
+
+def _check_vertex_indices(arr, n_vertices, name, offset=0):
+    if arr is None or arr.size == 0:
+        return
+    if int(arr.min()) < offset or int(arr.max()) >= n_vertices + offset:
+        raise IndexError(f"{name} vertex index out of bounds")
+
+
+def _check_mesh_topology(faces):
+    if faces.size == 0:
+        return
+    a, b, c = faces[:, 0], faces[:, 1], faces[:, 2]
+    if np.any((a == b) | (b == c) | (a == c)):
+        raise ValueError(
+            "triangles contain a degenerate triangle with repeated vertices"
+        )
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    edges = np.sort(edges, axis=1)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    if counts.max() > 2:
+        raise ValueError(
+            "mesh is non-manifold: edge shared by more than 2 triangles"
+        )
+
+
 def _csc_from_tuple(data, indices, indptr, n: int) -> scipy.sparse.csc_matrix:
     mat = scipy.sparse.csc_matrix(
         (data, indices, indptr), shape=(n, n), copy=False
@@ -227,6 +265,9 @@ def compute_gdist(
             is_one_indexed=bool(is_one_indexed),
         )
 
+    _check_fallback_inputs(
+        verts, tris, is_one_indexed, source_indices=srcs, target_indices=trgs
+    )
     kwd = {
         "source_indices": srcs,
         "target_indices": trgs,
@@ -261,6 +302,7 @@ def compute_gdist_columns(
             n_threads=int(n_threads),
         )
 
+    _check_fallback_inputs(verts, tris, is_one_indexed, focal_indices=foci)
     out = np.zeros((verts.shape[0], foci.shape[0]), dtype=np.float64)
     for k, focal in enumerate(foci):
         out[:, k] = _cython_gdist.compute_gdist(
@@ -296,6 +338,7 @@ def local_gdist_matrix(
         )
         return _csc_from_tuple(data, indices, indptr, n)
 
+    _check_fallback_inputs(verts, tris, is_one_indexed)
     return _cython_gdist.local_gdist_matrix(
         verts,
         tris,
@@ -330,6 +373,7 @@ def distance_matrix_of_selected_points(
         )
         return _csc_from_tuple(data, indices, indptr, n)
 
+    _check_fallback_inputs(verts, tris, is_one_indexed, points=pts)
     return _cython_gdist.distance_matrix_of_selected_points(
         verts,
         tris,
