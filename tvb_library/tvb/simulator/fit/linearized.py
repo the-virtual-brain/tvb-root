@@ -185,7 +185,12 @@ def _resolve_local_coupling_sources(
         return [("svar", 0, -1), ("svar", 6, -1)][:n_lc_channels]
     sources: List[Tuple[str, int, int]] = []
     for q in range(n_lc_channels):
-        sv = cvar_indices[q] if q < len(cvar_indices) else (q if q < n_svar else 0)
+        if q < len(cvar_indices):
+            sv = cvar_indices[q]
+        elif q < n_svar:
+            sv = q
+        else:
+            sv = 0
         sources.append(("svar", int(sv), -1))
     return sources
 
@@ -263,7 +268,7 @@ def _add_local_coupling_row(
 ) -> None:
     for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
         jlc_val = float(jlc_row[q])
-        if jlc_val == 0.0:
+        if abs(jlc_val) <= 0.0:
             continue
         if kind == "diff":
             a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * lc_row
@@ -275,7 +280,7 @@ def _add_local_coupling_row(
 
 
 def _prepare_lc_jacobian_meta(
-    Jlc: Optional[np.ndarray],
+    j_lc: Optional[np.ndarray],
     lc_mat: Optional[np.ndarray],
     n_lc_channels: int,
     cvar_indices: Sequence[int],
@@ -284,9 +289,9 @@ def _prepare_lc_jacobian_meta(
     x_cur: Optional[np.ndarray],
     p_arr: Optional[np.ndarray],
 ) -> Tuple[List[Tuple[str, int, int]], Optional[np.ndarray]]:
-    if Jlc is None or lc_mat is None:
+    if j_lc is None or lc_mat is None:
         return [], None
-    n_lc_active = min(int(n_lc_channels), int(Jlc.shape[3]))
+    n_lc_active = min(int(n_lc_channels), int(j_lc.shape[3]))
     mname = str(info.name) if info is not None else ""
     lc_sources = _resolve_local_coupling_sources(mname, n_lc_active, cvar_indices, n_svar)
     if any(k == "lb_qv" for k, _, _ in lc_sources) and info is not None and x_cur is not None and p_arr is not None:
@@ -310,36 +315,36 @@ def _assemble_network_jacobians(
     x_cur: Optional[np.ndarray] = None,
     p_arr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    Jx = _normalize_4d_jac(res["J_x"], n_nodes, n_svar, "J_x")
-    Jc = _normalize_4d_jac(res["J_c"], n_nodes, n_svar, "J_c")
-    Jlc = (
+    j_x = _normalize_4d_jac(res["J_x"], n_nodes, n_svar, "J_x")
+    j_c = _normalize_4d_jac(res["J_c"], n_nodes, n_svar, "J_c")
+    j_lc = (
         np.asarray(res["J_lc"], dtype=np.float64)
         if "J_lc" in res and lc_mat is not None
         else None
     )
 
     dim = n_svar * n_nodes
-    A0 = np.zeros((dim, dim), dtype=np.float64)
-    Ac = np.zeros((dim, dim), dtype=np.float64)
-    n_c_active = min(len(cvar_indices), int(Jc.shape[3]))
+    a0 = np.zeros((dim, dim), dtype=np.float64)
+    ac = np.zeros((dim, dim), dtype=np.float64)
+    n_c_active = min(len(cvar_indices), int(j_c.shape[3]))
     lc_sources, lb_dqv_dv = _prepare_lc_jacobian_meta(
-        Jlc, lc_mat, n_lc_channels, cvar_indices, n_svar, info, x_cur, p_arr
+        j_lc, lc_mat, n_lc_channels, cvar_indices, n_svar, info, x_cur, p_arr
     )
     c_scale = coupling_scale * coupling_a
     for j in range(n_nodes):
         for r in range(n_svar):
             row_idx = r * n_nodes + j
-            A0[row_idx, j::n_nodes] = Jx[j, 0, r, :]
+            a0[row_idx, j::n_nodes] = j_x[j, 0, r, :]
             for q in range(n_c_active):
-                jc_val = float(Jc[j, 0, r, q]) * c_scale
-                if jc_val != 0.0:
+                jc_val = float(j_c[j, 0, r, q]) * c_scale
+                if abs(jc_val) > 0.0:
                     sv_q = cvar_indices[q]
-                    Ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += jc_val * w_mat[j, :]
+                    ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += jc_val * w_mat[j, :]
             if lc_sources:
                 _add_local_coupling_row(
-                    A0[row_idx], Jlc[j, 0, r, :], lc_mat[j, :], lc_sources, lb_dqv_dv, n_nodes
+                    a0[row_idx], j_lc[j, 0, r, :], lc_mat[j, :], lc_sources, lb_dqv_dv, n_nodes
                 )
-    return A0, Ac
+    return a0, ac
 
 
 def model_jacobian(
