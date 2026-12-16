@@ -313,6 +313,29 @@ def _coerce_theta_with_bijector(
                 stacklevel=3,
             )
             init_theta = np.maximum(init_theta, 1e-3)
+    elif isinstance(bij, Simplex):
+        if init_theta.size < 2:
+            raise ValueError(
+                f"Simplex parameter {path!r} requires at least 2 entries, got {init_theta.size}"
+            )
+        th_sum = float(np.sum(init_theta))
+        if has_explicit and (
+            np.any(init_theta < 0.0) or not np.isfinite(th_sum) or th_sum <= 0.0 or abs(th_sum - 1.0) > 1e-3
+        ):
+            raise ValueError(
+                f"Initial value for {path!r} must lie on the unit simplex "
+                "(non-negative entries summing to 1)"
+            )
+        if np.any(init_theta <= 1e-12) or not np.isfinite(th_sum) or abs(th_sum - 1.0) > 1e-9:
+            if np.any(init_theta <= 1e-12):
+                warnings.warn(
+                    f"Initial value for {path!r} sits on Simplex boundary; "
+                    "nudging inward into the interior and renormalizing.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            init_theta = np.maximum(init_theta, 1e-6)
+            init_theta = init_theta / np.sum(init_theta)
     return init_theta
 
 
@@ -342,6 +365,15 @@ def _clamp_theta_for_bijector(
             was_clamped = True
         if np.any(th_use <= 1e-12):
             th_use = np.maximum(th_use, 1e-3)
+    elif isinstance(bij, Simplex):
+        if th_use.size < 2:
+            raise ValueError(f"Simplex requires at least 2 entries, got {th_use.size}")
+        th_sum = float(np.sum(th_use))
+        if np.any(th_use < 0.0) or not np.isfinite(th_sum) or th_sum <= 0.0 or abs(th_sum - 1.0) > 1e-3:
+            was_clamped = True
+        if np.any(th_use <= 1e-12) or not np.isfinite(th_sum) or abs(th_sum - 1.0) > 1e-9:
+            th_use = np.maximum(th_use, 1e-6)
+            th_use = th_use / np.sum(th_use)
     return th_use, was_clamped
 
 

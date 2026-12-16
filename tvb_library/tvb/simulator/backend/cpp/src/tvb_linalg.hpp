@@ -269,7 +269,11 @@ inline void gemm_nt(int M, int N, int K, const T *A, const T *B, T *C,
 // in O(D^2). Supports in-place x == rhs.
 template <typename T>
 inline void trsv_upper(int D, const T *L, int ldl, const T *rhs, T *x) {
-  if (D <= 0) return;
+  if (D < 0) throw std::invalid_argument("trsv_upper: D must be >= 0");
+  if (D == 0) return;
+  if (ldl < D || L == nullptr || rhs == nullptr || x == nullptr) {
+    throw std::invalid_argument("trsv_upper: invalid stride or null buffer");
+  }
   for (int i = D - 1; i >= 0; --i) {
     const T *row = L + static_cast<size_t>(i) * ldl;
     T acc = rhs[i];
@@ -287,6 +291,230 @@ inline void trsv_upper(int D, const T *L, int ldl, const T *rhs, T *x) {
 template <typename T>
 inline void trsv_upper(int D, const T *L, const T *rhs, T *x) {
   trsv_upper<T>(D, L, D, rhs, x);
+}
+
+// Forward substitution solving L * x = rhs for D x D lower-triangular L
+// in O(D^2). Supports in-place x == rhs.
+template <typename T>
+inline void trsv_lower(int D, const T *L, int ldl, const T *rhs, T *x) {
+  if (D < 0) throw std::invalid_argument("trsv_lower: D must be >= 0");
+  if (D == 0) return;
+  if (ldl < D || L == nullptr || rhs == nullptr || x == nullptr) {
+    throw std::invalid_argument("trsv_lower: invalid stride or null buffer");
+  }
+  for (int i = 0; i < D; ++i) {
+    const T *row = L + static_cast<size_t>(i) * ldl;
+    T acc = rhs[i];
+    for (int j = 0; j < i; ++j) {
+      acc -= row[j] * x[j];
+    }
+    const T diag = row[i];
+    if (diag == T(0) || !std::isfinite(diag)) {
+      throw std::runtime_error("trsv_lower: singular or non-finite diagonal");
+    }
+    x[i] = acc / diag;
+  }
+}
+
+template <typename T>
+inline void trsv_lower(int D, const T *L, const T *rhs, T *x) {
+  trsv_lower<T>(D, L, D, rhs, x);
+}
+
+// Symmetric Cholesky decomposition A = L * L^T for D x D SPD matrix A.
+// L_out receives lower-triangular L (upper triangle zeroed); returns false
+// without throwing if A is not positive-definite or has non-finite values.
+inline bool llt_cholesky(int D, const double *A, int lda, double *L_out,
+                         int ldl) {
+  if (D < 0) return false;
+  if (D == 0) return true;
+  if (A == nullptr || L_out == nullptr || lda < D || ldl < D) return false;
+
+  for (int i = 0; i < D; ++i) {
+    double *l_row = L_out + static_cast<size_t>(i) * ldl;
+    for (int j = 0; j < i; ++j) {
+      const double aij = A[static_cast<size_t>(i) * lda + j];
+      const double aji = A[static_cast<size_t>(j) * lda + i];
+      if (!std::isfinite(aij) || !std::isfinite(aji)) return false;
+      double sum = 0.5 * (aij + aji);
+      const double *lj_row = L_out + static_cast<size_t>(j) * ldl;
+      for (int k = 0; k < j; ++k) {
+        sum -= l_row[k] * lj_row[k];
+      }
+      l_row[j] = sum / lj_row[j];
+    }
+    double diag = A[static_cast<size_t>(i) * lda + i];
+    if (!std::isfinite(diag)) return false;
+    for (int k = 0; k < i; ++k) {
+      diag -= l_row[k] * l_row[k];
+    }
+    if (!std::isfinite(diag) || !(diag > 0.0)) return false;
+    l_row[i] = std::sqrt(diag);
+    for (int j = i + 1; j < D; ++j) {
+      l_row[j] = 0.0;
+    }
+  }
+  return true;
+}
+
+inline bool llt_cholesky(int D, const double *A, double *L_out) {
+  return llt_cholesky(D, A, D, L_out, D);
+}
+
+// Cholesky decomposition with adaptive diagonal jitter fallback on near-SPD
+// matrices (tries eps * max(1e-12, mean_diag) for eps in 1e-10..1e-2).
+inline bool llt_cholesky_regularized(int D, const double *A, double *L_out,
+                                     double *jitter_used_out = nullptr) {
+  if (jitter_used_out != nullptr) *jitter_used_out = 0.0;
+  if (D < 0) return false;
+  if (D == 0) return true;
+  if (A == nullptr || L_out == nullptr) return false;
+  if (llt_cholesky(D, A, D, L_out, D)) return true;
+
+  double mean_diag = 0.0;
+  for (int i = 0; i < D; ++i) {
+    const double d = A[static_cast<size_t>(i) * D + i];
+    if (!std::isfinite(d)) return false;
+    mean_diag += d / static_cast<double>(D);
+  }
+  const double base = std::max(1e-12, mean_diag);
+  const size_t dd = static_cast<size_t>(D) * static_cast<size_t>(D);
+  std::vector<double> reg_A(dd);
+  static constexpr double kEpsilons[5] = {1e-10, 1e-8, 1e-6, 1e-4, 1e-2};
+  for (double eps : kEpsilons) {
+    const double jit = eps * base;
+    for (int i = 0; i < D; ++i) {
+      for (int j = 0; j < D; ++j) {
+        const size_t idx = static_cast<size_t>(i) * D + j;
+        if (!std::isfinite(A[idx])) return false;
+        reg_A[idx] = A[idx] + (i == j ? jit : 0.0);
+      }
+    }
+    if (llt_cholesky(D, reg_A.data(), D, L_out, D)) {
+      if (jitter_used_out != nullptr) *jitter_used_out = jit;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Thin Householder QR decomposition of row-major M x N matrix A = Q_out * R_out,
+// with K = min(M, N), Q_out [M, K] column-orthonormal (Q^T Q = I_K),
+// and R_out [K, N] upper triangular (R_{ij} = 0 for i > j).
+inline void householder_qr_thin(int M, int N, const double *A, double *Q_out,
+                                double *R_out) {
+  if (M < 0 || N < 0) {
+    throw std::invalid_argument("householder_qr_thin: M and N must be >= 0");
+  }
+  if (M == 0 || N == 0) return;
+  if (A == nullptr || Q_out == nullptr || R_out == nullptr) {
+    throw std::invalid_argument("householder_qr_thin: null matrix pointer");
+  }
+
+  const int K = std::min(M, N);
+  const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
+  for (size_t i = 0u; i < mn; ++i) {
+    if (!std::isfinite(A[i])) {
+      throw std::invalid_argument(
+          "householder_qr_thin: input matrix contains non-finite values");
+    }
+  }
+
+  std::vector<double> W(A, A + mn);
+  std::vector<double> V(static_cast<size_t>(K) * static_cast<size_t>(M), 0.0);
+  std::vector<double> beta(static_cast<size_t>(K), 0.0);
+
+  for (int k = 0; k < K; ++k) {
+    const int m_tail = M - k;
+    if (m_tail <= 1) {
+      beta[static_cast<size_t>(k)] = 0.0;
+      continue;
+    }
+    double max_abs = 0.0;
+    double tail_max = 0.0;
+    for (int i = 0; i < m_tail; ++i) {
+      const double av =
+          std::fabs(W[static_cast<size_t>(k + i) * static_cast<size_t>(N) + k]);
+      if (av > max_abs) max_abs = av;
+      if (i > 0 && av > tail_max) tail_max = av;
+    }
+    if (tail_max == 0.0 || max_abs == 0.0) {
+      beta[static_cast<size_t>(k)] = 0.0;
+      continue;
+    }
+
+    double scaled_sq = 0.0;
+    for (int i = 0; i < m_tail; ++i) {
+      const double q =
+          W[static_cast<size_t>(k + i) * static_cast<size_t>(N) + k] / max_abs;
+      scaled_sq += q * q;
+    }
+    const double sigma = max_abs * std::sqrt(scaled_sq);
+    const double x0 = W[static_cast<size_t>(k) * static_cast<size_t>(N) + k];
+    const double r_kk = (x0 >= 0.0) ? -sigma : sigma;
+    const double v0 = x0 - r_kk;
+
+    double *vk = V.data() + static_cast<size_t>(k) * static_cast<size_t>(M);
+    vk[0] = 1.0;
+    double v_sq = 1.0;
+    for (int i = 1; i < m_tail; ++i) {
+      const double vi =
+          W[static_cast<size_t>(k + i) * static_cast<size_t>(N) + k] / v0;
+      vk[i] = vi;
+      v_sq += vi * vi;
+    }
+    const double bk = 2.0 / v_sq;
+    beta[static_cast<size_t>(k)] = bk;
+
+    W[static_cast<size_t>(k) * static_cast<size_t>(N) + k] = r_kk;
+    for (int i = 1; i < m_tail; ++i) {
+      W[static_cast<size_t>(k + i) * static_cast<size_t>(N) + k] = 0.0;
+    }
+    for (int j = k + 1; j < N; ++j) {
+      double dot = 0.0;
+      for (int i = 0; i < m_tail; ++i) {
+        dot += vk[i] * W[static_cast<size_t>(k + i) * static_cast<size_t>(N) + j];
+      }
+      const double sc = bk * dot;
+      for (int i = 0; i < m_tail; ++i) {
+        W[static_cast<size_t>(k + i) * static_cast<size_t>(N) + j] -=
+            sc * vk[i];
+      }
+    }
+  }
+
+  for (int i = 0; i < K; ++i) {
+    for (int j = 0; j < N; ++j) {
+      R_out[static_cast<size_t>(i) * static_cast<size_t>(N) + j] =
+          (j < i) ? 0.0
+                  : W[static_cast<size_t>(i) * static_cast<size_t>(N) + j];
+    }
+  }
+
+  std::fill(Q_out,
+            Q_out + static_cast<size_t>(M) * static_cast<size_t>(K), 0.0);
+  for (int j = 0; j < K; ++j) {
+    Q_out[static_cast<size_t>(j) * static_cast<size_t>(K) + j] = 1.0;
+  }
+  for (int k = K - 1; k >= 0; --k) {
+    const double bk = beta[static_cast<size_t>(k)];
+    if (bk == 0.0) continue;
+    const int m_tail = M - k;
+    const double *vk =
+        V.data() + static_cast<size_t>(k) * static_cast<size_t>(M);
+    for (int j = k; j < K; ++j) {
+      double dot = 0.0;
+      for (int i = 0; i < m_tail; ++i) {
+        dot += vk[i] *
+               Q_out[static_cast<size_t>(k + i) * static_cast<size_t>(K) + j];
+      }
+      const double sc = bk * dot;
+      for (int i = 0; i < m_tail; ++i) {
+        Q_out[static_cast<size_t>(k + i) * static_cast<size_t>(K) + j] -=
+            sc * vk[i];
+      }
+    }
+  }
 }
 
 template <typename T>
@@ -669,7 +897,16 @@ inline void symmetric_jacobi_eigen_desc(int D, const double *A_sym,
   for (size_t k = 0; k < dd; ++k) {
     scale = std::max(scale, std::fabs(A[k]));
   }
-  const double tol = 1e-13 * std::max(1.0, scale);
+  if (scale == 0.0) {
+    for (int i = 0; i < D; ++i) {
+      evals_desc[i] = 0.0;
+      for (int r = 0; r < D; ++r) {
+        evecs_col_desc[static_cast<size_t>(r) * D + i] = (r == i) ? 1.0 : 0.0;
+      }
+    }
+    return;
+  }
+  const double tol = 1e-13 * scale;
   constexpr int kMaxSweeps = 128;
 
   for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
@@ -684,10 +921,11 @@ inline void symmetric_jacobi_eigen_desc(int D, const double *A_sym,
         const double app = A[static_cast<size_t>(p) * D + p];
         const double aqq = A[static_cast<size_t>(q) * D + q];
         const double tau = (aqq - app) / (2.0 * apq);
+        const double hypot_tau = std::hypot(1.0, tau);
         const double t =
             (tau >= 0.0)
-                ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                ? (1.0 / (tau + hypot_tau))
+                : (-1.0 / (-tau + hypot_tau));
         const double c = 1.0 / std::sqrt(1.0 + t * t);
         const double s = t * c;
         const double s_tau = s / (1.0 + c);

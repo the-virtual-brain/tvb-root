@@ -194,6 +194,13 @@ exclude = [
 # `packages = ["tvb"]` equivalent); the compiled extension is added by the
 # CMake `install(TARGETS _cpp ...)` rule.
 packages = ["tvb"]
+license-files = [
+    "LICEN[CS]E*",
+    "COPYING*",
+    "NOTICE*",
+    "AUTHORS*",
+    "tvb/simulator/backend/cpp/third_party/*/THIRD_PARTY_LICENSES.md",
+]
 # Exclude build artifacts and internal design/review/milestone working docs from wheels.
 # Note: `[tool.scikit-build.wheel] exclude` also filters files staged by CMake
 # `install(TARGETS _cpp ...)`, so compiled extension patterns (`*.so`/
@@ -237,6 +244,8 @@ exclude = [
     "tvb/simulator/backend/cpp/third_party/auto2000/**",
     "tvb/simulator/backend/cpp/third_party/geodesic",
     "tvb/simulator/backend/cpp/third_party/geodesic/**",
+    "tvb/simulator/backend/cpp/tests",
+    "tvb/simulator/backend/cpp/tests/**",
     "tvb/tests/library/simulator/mosaic/classic_cpp_trajectories_notes.md",
     "tvb/simulator/plot/phase_plane/frontend",
     "tvb/simulator/plot/phase_plane/frontend/**",

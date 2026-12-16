@@ -130,6 +130,239 @@ inline void bijector_forward_vec(const double *z, const BijectorSpec *specs,
   }
 }
 
+inline void bijector_inverse_vec(const double *theta, const BijectorSpec *specs,
+                                 size_t n, double *z_out) {
+  if (n > 0u && (theta == nullptr || specs == nullptr || z_out == nullptr)) {
+    throw std::invalid_argument("bijector_inverse: null buffer");
+  }
+  for (size_t i = 0u; i < n; ++i) {
+    const BijectorSpec &b = specs[i];
+    const double ti = theta[i];
+    if (!std::isfinite(ti)) {
+      throw std::invalid_argument("bijector_inverse: theta must be finite");
+    }
+    switch (b.kind) {
+      case BijectorKind::Identity:
+        z_out[i] = ti;
+        break;
+      case BijectorKind::Log: {
+        constexpr double kEps = 1e-12;
+        z_out[i] = std::log(std::max(ti, kEps));
+        break;
+      }
+      case BijectorKind::Softplus: {
+        if (!std::isfinite(b.lo)) {
+          throw std::invalid_argument(
+              "bijector_inverse: Softplus lo must be finite");
+        }
+        const double y = std::max(ti - b.lo, 1e-8);
+        z_out[i] = inv_softplus_stable(y);
+        break;
+      }
+      case BijectorKind::SigmoidBox: {
+        const double span = b.hi - b.lo;
+        if (!std::isfinite(b.lo) || !std::isfinite(b.hi) ||
+            !std::isfinite(span) || !(span > 0.0)) {
+          throw std::invalid_argument(
+              "bijector_inverse: SigmoidBox requires finite lo < hi and finite span");
+        }
+        constexpr double kEps = 1e-7;
+        const double u = std::clamp((ti - b.lo) / span, kEps, 1.0 - kEps);
+        z_out[i] = std::log(u / (1.0 - u));
+        break;
+      }
+      case BijectorKind::SoftplusSigma: {
+        if (!std::isfinite(b.lo) || !(b.scale > 0.0 && std::isfinite(b.scale))) {
+          throw std::invalid_argument(
+              "bijector_inverse: SoftplusSigma requires finite lo and scale > 0");
+        }
+        const double y = std::max((ti - b.lo) / b.scale, 1e-8);
+        z_out[i] = inv_softplus_stable(y);
+        break;
+      }
+      default:
+        throw std::invalid_argument("bijector_inverse: unknown BijectorKind");
+    }
+  }
+}
+
+// Compute sum_i log |dtheta_i / dz_i| and optional gradient d(ladj)/dz_i.
+inline double bijector_log_abs_det_jac_and_grad(const double *z,
+                                                 const BijectorSpec *specs,
+                                                 size_t n,
+                                                 double *grad_z_out) {
+  if (n > 0u && (z == nullptr || specs == nullptr)) {
+    throw std::invalid_argument(
+        "bijector_log_abs_det_jac_and_grad: null buffer");
+  }
+  constexpr double kLogMin = -80.0;
+  constexpr double kLogMax = 80.0;
+  double ladj = 0.0;
+  bool out_of_range = false;
+  for (size_t i = 0u; i < n; ++i) {
+    const BijectorSpec &b = specs[i];
+    const double zi = z[i];
+    if (!std::isfinite(zi)) {
+      throw std::invalid_argument(
+          "bijector_log_abs_det_jac_and_grad: z must be finite");
+    }
+    switch (b.kind) {
+      case BijectorKind::Identity:
+        if (grad_z_out) grad_z_out[i] = 0.0;
+        break;
+      case BijectorKind::Log: {
+        if (zi < kLogMin || zi > kLogMax) {
+          out_of_range = true;
+          if (grad_z_out) grad_z_out[i] = 0.0;
+        } else {
+          ladj += zi;
+          if (grad_z_out) grad_z_out[i] = 1.0;
+        }
+        break;
+      }
+      case BijectorKind::Softplus: {
+        if (!std::isfinite(b.lo)) {
+          throw std::invalid_argument(
+              "bijector_log_abs_det_jac_and_grad: Softplus lo must be finite");
+        }
+        ladj += -softplus_stable(-zi);
+        if (grad_z_out) grad_z_out[i] = sigmoid_stable(-zi);
+        break;
+      }
+      case BijectorKind::SigmoidBox: {
+        const double span = b.hi - b.lo;
+        if (!std::isfinite(b.lo) || !std::isfinite(b.hi) ||
+            !std::isfinite(span) || !(span > 0.0)) {
+          throw std::invalid_argument(
+              "bijector_log_abs_det_jac_and_grad: SigmoidBox requires finite lo < hi and finite span");
+        }
+        ladj += std::log(span) - softplus_stable(-zi) - softplus_stable(zi);
+        if (grad_z_out) grad_z_out[i] = 1.0 - 2.0 * sigmoid_stable(zi);
+        break;
+      }
+      case BijectorKind::SoftplusSigma: {
+        if (!std::isfinite(b.lo) || !(b.scale > 0.0 && std::isfinite(b.scale))) {
+          throw std::invalid_argument(
+              "bijector_log_abs_det_jac_and_grad: SoftplusSigma requires finite lo and scale > 0");
+        }
+        ladj += std::log(b.scale) - softplus_stable(-zi);
+        if (grad_z_out) grad_z_out[i] = sigmoid_stable(-zi);
+        break;
+      }
+      default:
+        throw std::invalid_argument(
+            "bijector_log_abs_det_jac_and_grad: unknown BijectorKind");
+    }
+  }
+  if (out_of_range) {
+    if (grad_z_out != nullptr) std::fill(grad_z_out, grad_z_out + n, 0.0);
+    return -std::numeric_limits<double>::infinity();
+  }
+  return ladj;
+}
+
+// Ported from Stan Math (stan-dev/math, BSD-3-Clause):
+// stan/math/prim/fun/simplex_constrain.hpp (stick-breaking logit transform).
+// Stick-breaking simplex transform: u in R^{K-1} <-> theta in Delta^{K-1} (K >= 2).
+inline void stick_breaking_simplex_forward(const double *u, size_t K,
+                                           double *theta_out,
+                                           double *z_stick_out = nullptr) {
+  if (K < 2u || u == nullptr || theta_out == nullptr) {
+    throw std::invalid_argument(
+        "stick_breaking_simplex_forward: require K >= 2 and non-null buffers");
+  }
+  double r = 1.0;
+  for (size_t k = 0u; k < K - 1u; ++k) {
+    const double uk = u[k];
+    if (!std::isfinite(uk)) {
+      throw std::invalid_argument(
+          "stick_breaking_simplex_forward: u must be finite");
+    }
+    const double mk = static_cast<double>(K - 1u - k);
+    const double vk = uk - std::log(mk);
+    const double zk = sigmoid_stable(vk);
+    if (z_stick_out != nullptr) z_stick_out[k] = zk;
+    theta_out[k] = r * zk;
+    r *= (1.0 - zk);
+  }
+  theta_out[K - 1u] = r;
+}
+
+inline void stick_breaking_simplex_inverse(const double *theta, size_t K,
+                                           double *u_out,
+                                           double eps = 1e-12) {
+  if (K < 2u || theta == nullptr || u_out == nullptr ||
+      !(eps > 0.0 && eps < 0.5 && std::isfinite(eps))) {
+    throw std::invalid_argument(
+        "stick_breaking_simplex_inverse: require K >= 2, valid eps, and non-null buffers");
+  }
+  double sum = 0.0;
+  std::vector<double> p(K);
+  for (size_t k = 0u; k < K; ++k) {
+    if (!std::isfinite(theta[k]) || theta[k] < 0.0) {
+      throw std::invalid_argument(
+          "stick_breaking_simplex_inverse: theta entries must be finite >= 0");
+    }
+    p[k] = std::max(theta[k], eps);
+    sum += p[k];
+  }
+  if (!(sum > 0.0 && std::isfinite(sum))) {
+    throw std::invalid_argument(
+        "stick_breaking_simplex_inverse: simplex sum must be > 0");
+  }
+  for (size_t k = 0u; k < K; ++k) p[k] /= sum;
+
+  double r = 1.0;
+  for (size_t k = 0u; k < K - 1u; ++k) {
+    const double mk = static_cast<double>(K - 1u - k);
+    const double zk = std::clamp(p[k] / std::max(r, eps), eps, 1.0 - eps);
+    u_out[k] = std::log(zk) - std::log(1.0 - zk) + std::log(mk);
+    r = std::max(r - p[k], eps);
+  }
+}
+
+inline void stick_breaking_simplex_vjp(const double *theta,
+                                       const double *z_stick,
+                                       const double *grad_theta, size_t K,
+                                       double *grad_u_out) {
+  if (K < 2u || theta == nullptr || z_stick == nullptr ||
+      grad_theta == nullptr || grad_u_out == nullptr) {
+    throw std::invalid_argument(
+        "stick_breaking_simplex_vjp: require K >= 2 and non-null buffers");
+  }
+  double r_bar = grad_theta[K - 1u];
+  for (size_t k = K - 1u; k-- > 0u;) {
+    const double zk = z_stick[k];
+    const double gk = grad_theta[k];
+    grad_u_out[k] = theta[k] * (1.0 - zk) * (gk - r_bar);
+    r_bar = gk * zk + r_bar * (1.0 - zk);
+  }
+}
+
+inline double stick_breaking_simplex_log_abs_det_jac_and_grad(
+    const double *u, size_t K, double *grad_u_out) {
+  if (K < 2u || u == nullptr) {
+    throw std::invalid_argument(
+        "stick_breaking_simplex_log_abs_det_jac_and_grad: require K >= 2 and non-null u");
+  }
+  double ladj = 0.0;
+  for (size_t k = 0u; k < K - 1u; ++k) {
+    const double uk = u[k];
+    if (!std::isfinite(uk)) {
+      throw std::invalid_argument(
+          "stick_breaking_simplex_log_abs_det_jac_and_grad: u must be finite");
+    }
+    const double mk = static_cast<double>(K - 1u - k);
+    const double vk = uk - std::log(mk);
+    const double zk = sigmoid_stable(vk);
+    ladj += -softplus_stable(-vk) - mk * softplus_stable(vk);
+    if (grad_u_out != nullptr) {
+      grad_u_out[k] = 1.0 - static_cast<double>(K - k) * zk;
+    }
+  }
+  return ladj;
+}
+
 // ---------------------------------------------------------------------------
 // 2. Native Negative Log-Priors + Exact Analytical Gradients
 // ---------------------------------------------------------------------------
