@@ -1972,10 +1972,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             with_delays = self._post_projection(inter_key, delays='Connectivity tract lengths', cv='')['renderer']
 
         # added without delays, with the speed it had
-        assert added.delays == MosaicProjectionDelaysEnum.NONE and added.cv == 3.0
+        assert added.delays == MosaicProjectionDelaysEnum.NONE
+        assert added.cv == 3.0
         assert edited.projection_applied
         # with delays the speed is used, so an empty one is still refused
-        assert not with_delays.projection_applied and with_delays.projection_form.cv.errors
+        assert not with_delays.projection_applied
+        assert with_delays.projection_form.cv.errors
 
     def test_the_projection_fields_follow_the_signal(self):
         with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
