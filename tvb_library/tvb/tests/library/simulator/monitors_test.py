@@ -173,12 +173,18 @@ class TestProjectionMonitorsWithSubcorticalRegions(BaseTestCase):
 
         # test monitor properties
         lc_n_node = sim.surface.local_connectivity.matrix.shape[0]
+        n_vertices = sim.surface.number_of_vertices
         for mon in sim.monitors:
             assert mon.period == self.period
             n_sens, g_n_node = mon.gain.shape
             assert g_n_node == sim.number_of_nodes
             assert n_sens == mon.sensors.number_of_sensors
             assert lc_n_node == g_n_node
+            expected_cort = mon.projection.projection_data.copy()
+            if mon.sensors.usable is not None and not mon.sensors.usable.all():
+                expected_cort[~mon.sensors.usable] = 0.0
+            expected_cort[~numpy.isfinite(expected_cort)] = 0.0
+            numpy.testing.assert_allclose(mon.gain[:, :n_vertices], expected_cort)
 
         # check output shape
         ys = {}
@@ -355,4 +361,486 @@ def test_monitors_bold_hrf_length_matches_stock_steps():
         out = mon.sample(step, state)
     assert out is not None
     assert out[1].shape == (1, 2, 1)
+
+
+class TestProjectionConfigGainResolution(BaseTestCase):
+    """Regression tests for Projection.config_for_sim and Projection.rmap (issues #553/#556)."""
+
+    @staticmethod
+    def _make_interleaved_connectivity():
+        # 5 regions: subcortical at [0, 3], cortical at [1, 2, 4]
+        # Non-axis-aligned centres/orientations so analytic MEG/EEG/iEEG gains are finite,
+        # non-zero, and distinct per column.
+        conn = connectivity.Connectivity()
+        conn.weights = numpy.zeros((5, 5), dtype=numpy.float64)
+        conn.tract_lengths = numpy.ones((5, 5), dtype=numpy.float64)
+        conn.centres = numpy.array([
+            [0.8, 0.3, -0.2],
+            [-0.4, 0.9, 0.25],
+            [0.35, -0.5, 0.85],
+            [-0.75, -0.35, 0.4],
+            [0.5, 0.6, 0.45],
+        ], dtype=numpy.float64)
+        ori = numpy.array([
+            [0.2, 0.7, 0.68],
+            [-0.6, 0.5, 0.62],
+            [0.7, 0.3, -0.64],
+            [0.45, -0.8, 0.39],
+            [-0.3, -0.55, 0.78],
+        ], dtype=numpy.float64)
+        conn.orientations = ori / numpy.linalg.norm(ori, axis=1, keepdims=True)
+        conn.region_labels = numpy.array(["S0", "C1", "C2", "S3", "C4"])
+        conn.cortical = numpy.array([False, True, True, False, True], dtype=bool)
+        conn.configure()
+        return conn
+
+    @staticmethod
+    def _make_sensors_meg():
+        ori = numpy.array([
+            [0.3, 0.4, 0.86],
+            [0.82, -0.35, 0.45],
+            [-0.4, 0.78, 0.48],
+        ], dtype=numpy.float64)
+        return sensors.SensorsMEG(
+            labels=numpy.array(["M0", "M1", "M2"]),
+            locations=numpy.array([
+                [0.6, 0.7, 3.1],
+                [3.2, -0.5, 0.9],
+                [-0.8, 3.0, 0.7],
+            ], dtype=numpy.float64),
+            orientations=ori / numpy.linalg.norm(ori, axis=1, keepdims=True),
+        )
+
+    @staticmethod
+    def _make_sensors_eeg():
+        return sensors.SensorsEEG(
+            labels=numpy.array(["E0", "E1", "E2"]),
+            locations=numpy.array([
+                [0.6, 0.7, 3.1],
+                [3.2, -0.5, 0.9],
+                [-0.8, 3.0, 0.7],
+            ], dtype=numpy.float64),
+        )
+
+    @staticmethod
+    def _make_synthetic_cortex(conn, vertex_rm):
+        import scipy.sparse
+        from tvb.datatypes.local_connectivity import LocalConnectivity
+
+        n_vertices = len(vertex_rm)
+        surf = CorticalSurface()
+        angles = numpy.linspace(0.2, 2.0 * numpy.pi + 0.2, n_vertices, endpoint=False)
+        surf.vertices = numpy.column_stack([
+            0.9 * numpy.cos(angles) + 0.15,
+            0.85 * numpy.sin(angles) - 0.1,
+            numpy.linspace(-0.45, 0.55, n_vertices),
+        ])
+        surf.vertex_normals = surf.vertices / numpy.linalg.norm(surf.vertices, axis=1, keepdims=True)
+        surf.triangles = numpy.array([[0, 1, 2], [2, 3, 0]], dtype=numpy.int32)
+
+        rm = RegionMapping(array_data=numpy.array(vertex_rm, dtype=numpy.int32), surface=surf, connectivity=conn)
+        ctx = Cortex(region_mapping_data=rm)
+        lc = LocalConnectivity(surface=surf)
+        lc.matrix = scipy.sparse.eye(n_vertices, format='csc')
+        ctx.local_connectivity = lc
+        ctx.compute_local_connectivity = lambda: None
+        return ctx
+
+    def test_rmap_setter_updates_from_none(self):
+        mon = monitors.MEG(sensors=self._make_sensors_meg())
+        assert mon._rmap is None
+        arr = numpy.array([1, 2, 4, 0, 3], dtype=numpy.int32)
+        mon.rmap = arr
+        numpy.testing.assert_array_equal(mon.rmap, arr)
+
+    def test_surface_sim_subcortical_gain_layout_and_optional_rmap(self):
+        from tvb.datatypes.projections import ProjectionSurfaceMEG
+
+        conn = self._make_interleaved_connectivity()
+        # 6 cortical vertices: region 1 (2x), region 2 (3x), region 4 (1x -> single vertex!)
+        # Cortex.region_mapping appends unmapped subcortical regions [0, 3] at indices 6, 7.
+        ctx = self._make_synthetic_cortex(conn, [1, 1, 2, 2, 2, 4])
+        sens = self._make_sensors_meg()
+        vert_gain = numpy.arange(1, 19, dtype=numpy.float64).reshape(3, 6)
+
+        # Case 1: region_mapping omitted on monitor (optional for surface sim)
+        proj = ProjectionSurfaceMEG(projection_data=vert_gain.copy())
+        mon = monitors.MEG(sensors=sens, projection=proj)
+        sim = simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon]).configure()
+
+        expected_sub = mon.analytic(conn.centres[[0, 3]], conn.orientations[[0, 3]])
+        assert numpy.all(numpy.isfinite(expected_sub))
+        assert numpy.all(numpy.any(expected_sub != 0.0, axis=0))
+        assert not numpy.allclose(expected_sub[:, 0], expected_sub[:, 1])
+
+        assert mon.gain.shape == (3, 8)
+        assert sim.number_of_nodes == 8
+        numpy.testing.assert_allclose(mon.gain[:, :6], vert_gain)
+        numpy.testing.assert_allclose(mon.gain[:, 6:], expected_sub)
+        # Original projection_data must not be mutated
+        numpy.testing.assert_array_equal(proj.projection_data, vert_gain)
+
+        # Case 2: monitor has a different region_mapping (e.g. from_file default)
+        mon2 = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=vert_gain.copy()),
+            region_mapping=RegionMapping(array_data=numpy.array([0, 0, 1, 1, 1, 2])),
+        )
+        simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon2]).configure()
+        numpy.testing.assert_allclose(mon2.gain, mon.gain)
+
+        # Case 3: monitor has full 8-node region_mapping (like regionMapping_16k_192.txt)
+        mon3 = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=vert_gain.copy()),
+            region_mapping=RegionMapping(array_data=ctx.region_mapping.copy()),
+        )
+        simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon3]).configure()
+        numpy.testing.assert_allclose(mon3.gain, mon.gain)
+
+        # Case 4: analytic surface sim without monitor.region_mapping
+        mon_analytic = monitors.MEG(sensors=sens)
+        simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon_analytic]).configure()
+        assert mon_analytic.gain.shape == (3, 8)
+        expected_vert_analytic = mon_analytic.analytic(ctx.vertices, ctx.vertex_normals)
+        assert numpy.all(numpy.isfinite(expected_vert_analytic))
+        assert numpy.all(numpy.any(expected_vert_analytic != 0.0, axis=0))
+        numpy.testing.assert_allclose(mon_analytic.gain[:, :6], expected_vert_analytic)
+        numpy.testing.assert_allclose(mon_analytic.gain[:, 6:], expected_sub)
+
+        # Case 5: precomputed full (vertices + subcortical) projection is preserved intact
+        full_proj_data = numpy.arange(1, 25, dtype=numpy.float64).reshape(3, 8)
+        full_proj = ProjectionSurfaceMEG(projection_data=full_proj_data.copy())
+        mon_full = monitors.MEG(sensors=sens, projection=full_proj)
+        simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon_full]).configure()
+        assert mon_full.gain.shape == (3, 8)
+        numpy.testing.assert_allclose(mon_full.gain, full_proj_data)
+
+    def test_region_sim_meg_192_full_vs_zero_based_vs_vertex_only_rmap(self):
+        import pytest
+
+        conn = connectivity.Connectivity.from_file('connectivity_192.zip')
+        conn.configure()
+        cort_idx = numpy.where(conn.cortical)[0]
+
+        mon_192 = monitors.MEG.from_file(rm_f_name='regionMapping_16k_192.txt')
+        simulator.Simulator(connectivity=conn, monitors=[mon_192], simulation_length=2.0).configure()
+
+        mon_76 = monitors.MEG.from_file()  # default regionMapping_16k_76.txt (0-based cortical-only)
+        simulator.Simulator(connectivity=conn, monitors=[mon_76], simulation_length=2.0).configure()
+
+        rm_vert_only = RegionMapping.from_file('regionMapping_16k_192.txt')
+        rm_vert_only.array_data = rm_vert_only.array_data[:16384].copy()
+        mon_vert = monitors.MEG.from_file()
+        mon_vert.region_mapping = rm_vert_only
+        simulator.Simulator(connectivity=conn, monitors=[mon_vert], simulation_length=2.0).configure()
+
+        assert mon_192.gain.shape == (276, 192)
+        assert mon_76.gain.shape == (276, 192)
+        assert mon_vert.gain.shape == (276, 192)
+        # All 76 cortical columns must be populated (none silently zeroed)
+        assert numpy.all(numpy.any(mon_192.gain[:, cort_idx] != 0.0, axis=0))
+        numpy.testing.assert_allclose(mon_76.gain, mon_192.gain)
+        numpy.testing.assert_allclose(mon_vert.gain, mon_192.gain)
+
+        # Bogus projection matching only the non-colliding subset of rm_16k_76 must be rejected
+        from tvb.datatypes.projections import ProjectionSurfaceMEG
+        rm76 = RegionMapping.from_file('regionMapping_16k_76.txt')
+        sub_idx = numpy.where(~conn.cortical)[0]
+        bogus_n_cols = int(numpy.sum(~numpy.isin(rm76.array_data, sub_idx)))
+        mon_bogus = monitors.MEG(
+            sensors=mon_76.sensors,
+            projection=ProjectionSurfaceMEG(projection_data=numpy.ones((276, bogus_n_cols))),
+            region_mapping=rm76,
+        )
+        with pytest.raises(ValueError, match="Incompatible region projection gain shape"):
+            simulator.Simulator(connectivity=conn, monitors=[mon_bogus], simulation_length=2.0).configure()
+
+    def test_region_sim_precomputed_full_and_cortical_projections_preserved(self):
+        from tvb.datatypes.projections import ProjectionSurfaceMEG
+
+        conn = self._make_interleaved_connectivity()
+        sens = self._make_sensors_meg()
+        rm_full = RegionMapping(array_data=numpy.array([1, 1, 2, 2, 2, 4, 0, 3], dtype=numpy.int32))
+
+        # Precomputed full region gain (3, 5): subcortical columns preserved, projection_data not mutated
+        full_reg_data = numpy.full((3, 5), 42.0, dtype=numpy.float64)
+        proj_full_reg = ProjectionSurfaceMEG(projection_data=full_reg_data.copy())
+        mon_full_reg = monitors.MEG(sensors=sens, projection=proj_full_reg, region_mapping=rm_full)
+        simulator.Simulator(connectivity=conn, monitors=[mon_full_reg]).configure()
+        assert mon_full_reg.gain.shape == (3, 5)
+        numpy.testing.assert_allclose(mon_full_reg.gain, full_reg_data)
+        numpy.testing.assert_array_equal(proj_full_reg.projection_data, full_reg_data)
+
+        # Precomputed cortical-only region gain (3, 3): placed at [1, 2, 4], analytic subcortical at [0, 3]
+        cort_reg_data = numpy.arange(1, 10, dtype=numpy.float64).reshape(3, 3)
+        mon_cort_reg = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=cort_reg_data.copy()),
+            region_mapping=rm_full,
+        )
+        simulator.Simulator(connectivity=conn, monitors=[mon_cort_reg]).configure()
+        expected_sub = mon_cort_reg.analytic(conn.centres[[0, 3]], conn.orientations[[0, 3]])
+        assert numpy.all(numpy.isfinite(expected_sub))
+        assert numpy.all(numpy.any(expected_sub != 0.0, axis=0))
+        assert not numpy.allclose(expected_sub[:, 0], expected_sub[:, 1])
+        assert mon_cort_reg.gain.shape == (3, 5)
+        numpy.testing.assert_allclose(mon_cort_reg.gain[:, [1, 2, 4]], cort_reg_data)
+        numpy.testing.assert_allclose(mon_cort_reg.gain[:, [0, 3]], expected_sub)
+
+        # Precomputed full surface+subcortical projection (3, 8) reduced in region sim via rm_full
+        full_surf_data = numpy.arange(1, 25, dtype=numpy.float64).reshape(3, 8)
+        mon_full_surf = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=full_surf_data.copy()),
+            region_mapping=rm_full,
+        )
+        simulator.Simulator(connectivity=conn, monitors=[mon_full_surf]).configure()
+        assert mon_full_surf.gain.shape == (3, 5)
+        numpy.testing.assert_allclose(mon_full_surf.gain[:, 1], full_surf_data[:, [0, 1]].sum(axis=1))
+        numpy.testing.assert_allclose(mon_full_surf.gain[:, 2], full_surf_data[:, [2, 3, 4]].sum(axis=1))
+        numpy.testing.assert_allclose(mon_full_surf.gain[:, 4], full_surf_data[:, 5])
+        numpy.testing.assert_allclose(mon_full_surf.gain[:, 0], full_surf_data[:, 6])
+        numpy.testing.assert_allclose(mon_full_surf.gain[:, 3], full_surf_data[:, 7])
+
+    def test_region_sim_zero_based_rmap_disambiguation(self):
+        import pytest
+        from tvb.datatypes.projections import ProjectionSurfaceMEG
+
+        sens = self._make_sensors_meg()
+
+        # Global full rmap with unmapped high cortical region (max < n_cortical, subcortical count == 1):
+        # must NOT be misclassified as 0-based cortical-only!
+        conn7 = connectivity.Connectivity()
+        conn7.generate_surrogate_connectivity(7)
+        conn7.cortical = numpy.array([False, True, True, True, True, True, False], dtype=bool)
+        conn7.configure()
+        rm_global = RegionMapping(array_data=numpy.array([1, 1, 2, 2, 3, 3, 4, 0], dtype=numpy.int32))
+        proj8 = numpy.arange(1, 25, dtype=numpy.float64).reshape(3, 8)
+        mon8 = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=proj8.copy()),
+            region_mapping=rm_global,
+        )
+        simulator.Simulator(connectivity=conn7, monitors=[mon8]).configure()
+        assert mon8.gain.shape == (3, 7)
+        numpy.testing.assert_allclose(mon8.gain[:, 0], proj8[:, 7])
+        numpy.testing.assert_allclose(mon8.gain[:, 1], proj8[:, [0, 1]].sum(axis=1))
+        numpy.testing.assert_allclose(mon8.gain[:, 4], proj8[:, 6])
+        numpy.testing.assert_allclose(mon8.gain[:, 5], 0.0)
+        numpy.testing.assert_allclose(mon8.gain[:, 6], 0.0)
+
+        # Genuine 0-based cortical-only rmap: invalid colliding-subset column count must raise ValueError
+        conn5 = self._make_interleaved_connectivity()
+        rm_0based = RegionMapping(array_data=numpy.array([0, 0, 1, 1, 2, 2], dtype=numpy.int32))
+        mon_bad4 = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=numpy.ones((3, 4), dtype=numpy.float64)),
+            region_mapping=rm_0based,
+        )
+        with pytest.raises(ValueError, match="Incompatible region projection gain shape"):
+            simulator.Simulator(connectivity=conn5, monitors=[mon_bad4]).configure()
+
+        # Valid 6-column projection with 0-based rmap maps [0, 1, 2] -> cortical_indices [1, 2, 4]
+        proj6 = numpy.arange(1, 19, dtype=numpy.float64).reshape(3, 6)
+        mon_good6 = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=proj6.copy()),
+            region_mapping=rm_0based,
+        )
+        simulator.Simulator(connectivity=conn5, monitors=[mon_good6]).configure()
+        numpy.testing.assert_allclose(mon_good6.gain[:, 1], proj6[:, [0, 1]].sum(axis=1))
+        numpy.testing.assert_allclose(mon_good6.gain[:, 2], proj6[:, [2, 3]].sum(axis=1))
+        numpy.testing.assert_allclose(mon_good6.gain[:, 4], proj6[:, [4, 5]].sum(axis=1))
+
+    def test_region_sim_all_cortical_unmapped_last_region(self):
+        from tvb.datatypes.projections import ProjectionSurfaceMEG
+
+        conn = self._make_interleaved_connectivity()
+        conn.cortical = numpy.ones(5, dtype=bool)
+        sens = self._make_sensors_meg()
+        # Region 4 has no vertices mapped -> rmap.max() + 1 == 4 != 5
+        rm = RegionMapping(array_data=numpy.array([0, 0, 1, 2, 3, 3], dtype=numpy.int32))
+        vert_gain = numpy.ones((3, 6), dtype=numpy.float64)
+        mon = monitors.MEG(
+            sensors=sens,
+            projection=ProjectionSurfaceMEG(projection_data=vert_gain.copy()),
+            region_mapping=rm,
+        )
+        simulator.Simulator(connectivity=conn, monitors=[mon]).configure()
+        assert mon.gain.shape == (3, 5)
+        numpy.testing.assert_allclose(mon.gain[:, 0], 2.0)
+        numpy.testing.assert_allclose(mon.gain[:, 4], 0.0)
+
+    def test_region_sim_all_subcortical_analytic(self):
+        conn = self._make_interleaved_connectivity()
+        conn.cortical = numpy.zeros(5, dtype=bool)
+        sens = self._make_sensors_meg()
+        rm = RegionMapping(array_data=numpy.arange(5, dtype=numpy.int32))
+        mon = monitors.MEG(sensors=sens, region_mapping=rm)
+        simulator.Simulator(connectivity=conn, monitors=[mon]).configure()
+        expected = mon.analytic(conn.centres, conn.orientations)
+        assert numpy.all(numpy.isfinite(expected))
+        assert numpy.all(numpy.any(expected != 0.0, axis=0))
+        numpy.testing.assert_allclose(mon.gain, expected)
+
+    def test_region_sim_analytic_not_reordered_by_rmap(self):
+        conn = self._make_interleaved_connectivity()
+        sens = self._make_sensors_meg()
+        # Permuted rmap whose cortical subset has length 3 == n_cortical
+        rm_perm = RegionMapping(array_data=numpy.array([4, 3, 2, 0, 1], dtype=numpy.int32))
+        mon = monitors.MEG(sensors=sens, region_mapping=rm_perm)
+        simulator.Simulator(connectivity=conn, monitors=[mon]).configure()
+        expected_cort = mon.analytic(conn.centres[[1, 2, 4]], conn.orientations[[1, 2, 4]])
+        expected_sub = mon.analytic(conn.centres[[0, 3]], conn.orientations[[0, 3]])
+        assert numpy.all(numpy.isfinite(expected_cort))
+        assert numpy.all(numpy.isfinite(expected_sub))
+        assert numpy.all(numpy.any(expected_cort != 0.0, axis=0))
+        assert numpy.all(numpy.any(expected_sub != 0.0, axis=0))
+        assert not numpy.allclose(expected_cort[:, 0], expected_cort[:, 1])
+        assert not numpy.allclose(expected_sub[:, 0], expected_sub[:, 1])
+        numpy.testing.assert_allclose(mon.gain[:, [1, 2, 4]], expected_cort)
+        numpy.testing.assert_allclose(mon.gain[:, [0, 3]], expected_sub)
+
+    def test_eeg_ieeg_bare_projection_usable_and_nonfinite(self):
+        conn = self._make_interleaved_connectivity()
+        rm_full = RegionMapping(array_data=numpy.array([1, 1, 2, 2, 2, 4, 0, 3], dtype=numpy.int32))
+
+        # EEG with average reference, unusable sensor, and NaN/Inf in projection
+        sens_eeg = self._make_sensors_eeg()
+        sens_eeg.usable = numpy.array([True, False, True], dtype=bool)
+        vert_gain = numpy.arange(1, 19, dtype=numpy.float64).reshape(3, 6)
+        vert_gain[0, 0] = numpy.nan
+        vert_gain[2, 5] = numpy.inf
+        proj_eeg = ProjectionSurfaceEEG(projection_data=vert_gain.copy())
+        mon_eeg = monitors.EEG(sensors=sens_eeg, projection=proj_eeg, region_mapping=rm_full, reference="average")
+        sim_eeg = simulator.Simulator(connectivity=conn, monitors=[mon_eeg], simulation_length=2.0).configure()
+        assert mon_eeg.gain.shape == (3, 5)
+        assert numpy.all(numpy.isfinite(mon_eeg.gain))
+        numpy.testing.assert_array_equal(mon_eeg.gain[1], 0.0)
+        # Original projection_data untouched (NaN/Inf/row 1 still intact)
+        assert numpy.isnan(proj_eeg.projection_data[0, 0])
+        assert numpy.isinf(proj_eeg.projection_data[2, 5])
+        (_, y_eeg), = sim_eeg.run()
+        assert y_eeg.shape[2] == 3
+        numpy.testing.assert_allclose(y_eeg.sum(axis=2), 0.0, atol=1e-12)
+
+        # iEEG surface sim without monitor.region_mapping
+        ctx = self._make_synthetic_cortex(conn, [1, 1, 2, 2, 2, 4])
+        sens_int = SensorsInternal(
+            labels=numpy.array(["I0", "I1", "I2"]),
+            locations=numpy.array([
+                [0.2, 0.4, 0.5],
+                [-0.5, 0.1, -0.3],
+                [0.6, -0.4, 0.2],
+            ], dtype=numpy.float64),
+        )
+        mon_ieeg = monitors.iEEG(sensors=sens_int)
+        simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon_ieeg]).configure()
+        assert mon_ieeg.gain.shape == (3, 8)
+        expected_sub_ieeg = mon_ieeg.analytic(conn.centres[[0, 3]], conn.orientations[[0, 3]])
+        assert numpy.all(numpy.isfinite(expected_sub_ieeg))
+        assert numpy.all(numpy.any(expected_sub_ieeg != 0.0, axis=0))
+        numpy.testing.assert_allclose(mon_ieeg.gain[:, 6:], expected_sub_ieeg)
+
+        # Bare Projection monitor (no sensors attribute) with explicit gain
+        mon_bare = monitors.Projection(region_mapping=rm_full, obsnoise=None)
+        bare_gain = numpy.arange(1, 16, dtype=numpy.float64).reshape(3, 5)
+        mon_bare.gain = bare_gain.copy()
+        simulator.Simulator(connectivity=conn, monitors=[mon_bare]).configure()
+        numpy.testing.assert_allclose(mon_bare.gain, bare_gain)
+
+    def test_validation_errors_atomic_and_stale_cache(self):
+        import pytest
+        from tvb.datatypes.projections import ProjectionSurfaceMEG
+
+        conn = self._make_interleaved_connectivity()
+        sens = self._make_sensors_meg()
+        rm = RegionMapping(array_data=numpy.array([1, 1, 2, 2, 2, 4, 0, 3], dtype=numpy.int32))
+        bad_proj = ProjectionSurfaceMEG(projection_data=numpy.ones((3, 7), dtype=numpy.float64))
+        good_proj = ProjectionSurfaceMEG(projection_data=numpy.arange(1, 19, dtype=numpy.float64).reshape(3, 6))
+
+        # Atomic config_for_sim: failing on bad_proj must not brick monitor when projection is replaced
+        mon = monitors.MEG(sensors=sens, projection=bad_proj, region_mapping=rm)
+        with pytest.raises(ValueError, match="Incompatible region projection gain shape"):
+            simulator.Simulator(connectivity=conn, monitors=[mon]).configure()
+        assert not mon._gain_configuration_done
+        assert mon._gain is None
+        mon.projection = good_proj
+        simulator.Simulator(connectivity=conn, monitors=[mon]).configure()
+        assert mon.gain.shape == (3, 5)
+
+        # Reading mon.gain before replacing mon.projection must not use stale cached projection_data
+        mon_stale = monitors.MEG(sensors=sens, projection=bad_proj, region_mapping=rm)
+        assert mon_stale.gain is bad_proj.projection_data
+        mon_stale.projection = good_proj
+        simulator.Simulator(connectivity=conn, monitors=[mon_stale]).configure()
+        assert mon_stale.gain.shape == (3, 5)
+
+        # Surface incompatible shape
+        ctx = self._make_synthetic_cortex(conn, [1, 1, 2, 2, 2, 4])
+        mon_surf = monitors.MEG(sensors=sens, projection=bad_proj)
+        with pytest.raises(ValueError, match="Incompatible surface projection gain shape"):
+            simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon_surf]).configure()
+
+        # Sensor row mismatch
+        wrong_rows = ProjectionSurfaceMEG(projection_data=numpy.ones((2, 5), dtype=numpy.float64))
+        mon_rows = monitors.MEG(sensors=sens, projection=wrong_rows, region_mapping=rm)
+        with pytest.raises(ValueError, match="Projection gain has 2 rows, but monitor has 3 sensors"):
+            simulator.Simulator(connectivity=conn, monitors=[mon_rows]).configure()
+
+        # Usable mask shape mismatch
+        sens_bad_usable = self._make_sensors_meg()
+        sens_bad_usable.usable = numpy.array([True, False], dtype=bool)
+        mon_usable = monitors.MEG(sensors=sens_bad_usable, projection=good_proj, region_mapping=rm)
+        with pytest.raises(ValueError, match="Sensor usable mask shape"):
+            simulator.Simulator(connectivity=conn, monitors=[mon_usable]).configure()
+
+        # Negative and non-1D rmap rejected
+        rm_neg = RegionMapping(array_data=numpy.array([-1, 1, 2, 2, 4, 0, 3], dtype=numpy.int32))
+        mon_neg = monitors.MEG(sensors=sens, projection=good_proj, region_mapping=rm_neg)
+        with pytest.raises(ValueError, match="out-of-range region indices"):
+            simulator.Simulator(connectivity=conn, monitors=[mon_neg]).configure()
+
+        rm_2d = RegionMapping(array_data=numpy.array([[1], [1], [2], [2], [2], [4]], dtype=numpy.int32))
+        mon_2d = monitors.MEG(sensors=sens, projection=good_proj, region_mapping=rm_2d)
+        with pytest.raises(ValueError, match="must be 1D"):
+            simulator.Simulator(connectivity=conn, monitors=[mon_2d]).configure()
+
+        # Empty 0-column gain rejected even when cortical_rmap is empty
+        conn_sub = self._make_interleaved_connectivity()
+        conn_sub.cortical = numpy.zeros(5, dtype=bool)
+        empty_proj = ProjectionSurfaceMEG(projection_data=numpy.zeros((3, 0), dtype=numpy.float64))
+        mon_empty = monitors.MEG(sensors=sens, projection=empty_proj, region_mapping=rm)
+        with pytest.raises(ValueError, match="non-empty 2D array"):
+            simulator.Simulator(connectivity=conn_sub, monitors=[mon_empty]).configure()
+
+    def test_explicit_gain_and_preserve_explicit_gain(self):
+        import pytest
+
+        conn = self._make_interleaved_connectivity()
+        sens = self._make_sensors_meg()
+        # Colliding cortical vertex count == n_regions == 5: explicit mon.gain must NOT be reduced/overwritten!
+        rm_colliding = RegionMapping(array_data=numpy.array([1, 1, 2, 2, 4, 0, 3], dtype=numpy.int32))
+        custom_gain = numpy.arange(1, 16, dtype=numpy.float64).reshape(3, 5)
+        mon = monitors.MEG(sensors=sens, region_mapping=rm_colliding)
+        mon.gain = custom_gain.copy()
+        simulator.Simulator(connectivity=conn, monitors=[mon]).configure()
+        numpy.testing.assert_allclose(mon.gain, custom_gain)
+        assert mon._gain_is_explicit is False
+
+        # _preserve_explicit_gain=True keeps _gain_is_explicit=True and rejects unmapped vertex-only shape
+        mon_pres = monitors.MEG(sensors=sens, region_mapping=rm_colliding)
+        mon_pres.gain = custom_gain.copy()
+        mon_pres._preserve_explicit_gain = True
+        simulator.Simulator(connectivity=conn, monitors=[mon_pres]).configure()
+        numpy.testing.assert_allclose(mon_pres.gain, custom_gain)
+        assert mon_pres._gain_is_explicit is True
+
+        ctx = self._make_synthetic_cortex(conn, [1, 1, 2, 2, 2, 4])
+        mon_surf_pres = monitors.MEG(sensors=sens)
+        mon_surf_pres.gain = numpy.ones((3, 6), dtype=numpy.float64)
+        mon_surf_pres._preserve_explicit_gain = True
+        with pytest.raises(ValueError, match="Incompatible surface projection gain shape"):
+            simulator.Simulator(connectivity=conn, surface=ctx, monitors=[mon_surf_pres]).configure()
 
