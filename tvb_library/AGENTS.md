@@ -59,6 +59,7 @@ python -m build
 * Be careful with array shapes, state variables, nodes, modes, delays, and numerical precision.
 * Consider both standard and mosaic simulation paths when changing shared simulator functionality.
 * Avoid introducing unnecessary dependencies.
+* Verify complexity is not excessive with `uvx complexipy --max-complexity-allowed 15 --failed <paths>` or a similar tool.
 
 ## Configuration and secrets
 
