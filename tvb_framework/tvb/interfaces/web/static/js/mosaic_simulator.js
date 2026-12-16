@@ -1048,7 +1048,7 @@ function mosaicSetProjectionIncluded(projectionKey, included) {
         // Clicking Add takes the focus off the field being edited, so its change is sent first.
         // If that value was refused, Add is disabled by now and nothing is added.
         const toggle = document.getElementById("mosaic-projection-toggle");
-        if (included && toggle !== null && toggle.disabled) {
+        if (included && toggle?.disabled) {
             return null;
         }
         const action = $.param({projection_key: projectionKey, included: included});
