@@ -586,3 +586,75 @@ def test_review_model_ad_regressions():
             derived=np.zeros(2),
             dtype="float64",
         )
+
+
+def test_kionex_ad_kernel_clamps_nonpositive_concentrations_like_forward():
+    """Bug 1: KIonEx AD kernel must clamp non-positive concentrations via tvb_ad_pos_log_ratio."""
+    m, info, x, c, p, drv, lc = _build_inputs("KIonEx", n_nodes=1)
+    svar_names = list(m.state_variables)
+    x = np.zeros_like(x)
+    # DKi=-130 => K_i = 130 + DKi = 0; Kg=-394.8 => K_o = 4.8 - 3*DKi + Kg = 0
+    x[svar_names.index("V"), 0, 0] = -60.0
+    x[svar_names.index("n"), 0, 0] = 0.2
+    x[svar_names.index("DKi"), 0, 0] = -130.0
+    x[svar_names.index("Kg"), 0, 0] = -394.8
+    c = np.zeros_like(c)
+
+    dx_fwd = np.asarray(
+        ir.eval_model_dfun(
+            info.id,
+            x.astype(np.float32),
+            c.astype(np.float32),
+            p.astype(np.float32),
+            derived=drv.astype(np.float32) if drv is not None else None,
+            lc=lc.astype(np.float32) if lc is not None else None,
+        ),
+        dtype=np.float64,
+    )
+    jac = ir.eval_model_jacobian(
+        "KIonEx", x, c, p, derived=drv, lc=lc, wrt="state", dtype="float64"
+    )
+    dx_ad = np.asarray(jac["dx"], dtype=np.float64)
+    jx = np.asarray(jac["J_x"], dtype=np.float64)
+
+    assert np.all(np.isfinite(dx_fwd))
+    assert np.all(np.isfinite(dx_ad))
+    assert np.all(np.isfinite(jx))
+    np.testing.assert_allclose(dx_ad, dx_fwd, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "model_name", ["ReducedSetFitzHughNagumo", "ReducedSetHindmarshRose"]
+)
+def test_models_reduced_set_jvp_per_node_derived_tangents(model_name):
+    """eval_model_jvp must compute ReducedSet* derived-parameter tangents per node."""
+    cls = ModelsEnum(model_name).get_class()
+    m = cls()
+    m.configure()
+    info = ir.find_model_by_name(model_name)
+    n_nodes, n_modes = 2, info.n_modes
+    x = np.linspace(
+        -0.4, 0.4, len(m.state_variables) * n_nodes * n_modes, dtype=np.float64
+    ).reshape(len(m.state_variables), n_nodes, n_modes)
+    c = np.zeros((info.n_cvar, n_nodes, n_modes), dtype=np.float64)
+    p = _pack_model_params(m, n_nodes, model_info=info).astype(np.float64)
+    drv = np.asarray(
+        ir.recompute_reduced_set_derived(
+            model_name, p[0], n_modes, 1500, 1500, True, False
+        ),
+        dtype=np.float64,
+    )
+    mu_idx = list(info.parm_names).index("mu")
+    J_p = ir.eval_model_jacobian(
+        model_name, x, c, p, derived=drv, wrt="params", dtype="float64"
+    )["J_p"]
+
+    for active_node in (0, 1):
+        tp = np.zeros_like(p)
+        tp[active_node, mu_idx] = 1.0
+        _, tdx = ir.eval_model_jvp(
+            model_name, x, c, p, tp=tp, derived=drv, dtype="float64"
+        )
+        expected = np.einsum("nmsp,np->snm", J_p, tp)
+        np.testing.assert_allclose(tdx, expected, rtol=1e-6, atol=1e-8)
+

@@ -80,13 +80,20 @@ inline bool is_bold_monitor(MonitorKind k) {
   return k == MonitorKind::Bold || k == MonitorKind::BoldRegionROI;
 }
 
-// Half-away-from-zero integer rounding for positive values, matching
-// ReferenceBackend.iround(x).
+// Round-half-to-even integer rounding for positive values, matching Python 3's
+// round(x) and ReferenceBackend.iround(x).
 inline int iround_positive(double x, const char *ctx) {
   if (!std::isfinite(x) || x <= 0.0) {
     throw std::invalid_argument(std::string(ctx) + ": ratio must be finite and > 0");
   }
-  const double r = std::floor(x + 0.5);
+  const double fl = std::floor(x);
+  const double frac = x - fl;
+  double r = fl;
+  if (frac > 0.5) {
+    r = fl + 1.0;
+  } else if (frac == 0.5 && std::fmod(fl, 2.0) != 0.0) {
+    r = fl + 1.0;
+  }
   if (r < 1.0 || r > static_cast<double>(std::numeric_limits<int>::max())) {
     throw std::invalid_argument(std::string(ctx) + ": rounded istep out of range");
   }

@@ -601,7 +601,8 @@ class Projection(Monitor):
 
         # Classic configuration can change the source axis and does not always
         # map file data. It is not an explicit assignment of local-region gain.
-        self._gain_is_explicit = False
+        if not getattr(self, "_preserve_explicit_gain", False):
+            self._gain_is_explicit = False
         super(Projection, self).config_for_sim(simulator)
         self._sim = simulator
         if hasattr(self, 'sensors'):
@@ -671,7 +672,7 @@ class Projection(Monitor):
             self._gain = gain
 
         # append analytic sub-cortical to lead field
-        if have_subcortical:
+        if have_subcortical and not getattr(self, "_preserve_explicit_gain", False):
             # need matrix of shape (proj.shape[0], len(sc_ind))
             src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
             sub_gain = self.analytic(*src)
@@ -1020,7 +1021,7 @@ class Bold(Monitor):
         self._stock_steps = numpy.ceil(required_history_length).astype(int)
         stock_time_max = magic_number / 1000.0  # [s]
         stock_time_step = stock_time_max / self._stock_steps  # [s]
-        self._stock_time = numpy.arange(0.0, stock_time_max, stock_time_step)  # [s]
+        self._stock_time = numpy.arange(self._stock_steps, dtype=float) * stock_time_step  # [s]
         self.log.debug("Bold requires %d steps for HRF kernel convolution", self._stock_steps)
         # Compute the HRF kernel
         G = self.hrf_kernel.evaluate(self._stock_time)
@@ -1098,7 +1099,6 @@ class BoldRegionROI(Bold):
         if result:
             t, data = result
             # TODO use reduceat
-            data = data[self.voi, :]
             data = numpy.array([data[:, self.region_mapping == i, :].mean(axis=1)
                                 for i in range(self.no_regions)])
             data = numpy.swapaxes(data, 0, 1)

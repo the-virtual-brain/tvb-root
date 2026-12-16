@@ -101,7 +101,7 @@ function mountLimits({ model, controller, document: doc }) {
     inputs.forEach((input, i) => { if (doc.activeElement !== input) input.value = values[i]; });
   }
   for (const input of inputs) scope.on(input, 'change', () => {
-    const [xmin, xmax, ymin, ymax, duration] = inputs.map(input => input.value === '' ? NaN : Number(input.value));
+    const [xmin, xmax, ymin, ymax, duration] = inputs.map(input => input.value === '' ? Number.NaN : Number(input.value));
     if (![xmin, xmax, ymin, ymax, duration].every(Number.isFinite) || xmin >= xmax || ymin >= ymax || duration <= 0) {
       message.hidden = false; message.textContent = 'Use increasing axis bounds and a positive duration'; return;
     }
@@ -127,7 +127,7 @@ function mountNoise({ model, controller, document: doc }) {
     if (seed.value && Number.isSafeInteger(value) && value >= -2147483648 && value <= 2147483647) controller.commit({ noise_seed: value });
     else seed.value = model.get('noise_seed') || 0;
   });
-  scope.on(element.querySelector('.ppw-resample'), 'click', () => controller.commit({ noise_seed: ((model.get('noise_seed') || 0) + 1) | 0 }));
+  scope.on(element.querySelector('.ppw-resample'), 'click', () => controller.commit({ noise_seed: Math.trunc((model.get('noise_seed') || 0) + 1) }));
   function update() {
     enable.checked = !!model.get('noise_enable'); integrator.value = model.get('integrator') || 'rk4';
     if (doc.activeElement !== seed) seed.value = model.get('noise_seed') || 0;

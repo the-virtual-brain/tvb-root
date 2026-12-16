@@ -165,6 +165,33 @@ class Coupling(t.HasTraits):
         """
         return x
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        details = {}
+        inline_parts = []
+        for attr_name in type(self).declarative_attrs:
+            if attr_name in ("gid", "title"):
+                continue
+            val = peek_trait(self, attr_name)
+            if val is None:
+                continue
+            formatted = format_value(val)
+            details[attr_name] = formatted
+            if len(inline_parts) < 3 and len(formatted) <= 16:
+                inline_parts.append(f"{attr_name}={formatted}")
+
+        subtitle = ", ".join(inline_parts) if inline_parts else None
+        return VisualBlock(
+            "single",
+            (),
+            names=type(self).__name__,
+            subtitles=subtitle,
+            details=details or None,
+            status="neutral",
+        )
+
 
 class Linear(Coupling):
     """Linear coupling function: a * x + b.
@@ -461,6 +488,19 @@ class Sigmoidal(Coupling):
         )
 
 
+def _coerce_array_params(pairs):
+    """Convert scalar or sequence parameter overrides into 1-D float arrays for NArray traits."""
+    converted = {}
+    for name, val in pairs:
+        if val is not None:
+            if not isinstance(val, np.ndarray):
+                val = np.atleast_1d(np.asarray(val, dtype=float))
+            elif val.ndim == 0:
+                val = np.atleast_1d(val.astype(float))
+            converted[name] = val
+    return converted
+
+
 class Kuramoto(Coupling):
     """Kuramoto (phase) coupling function.
 
@@ -532,6 +572,10 @@ class Kuramoto(Coupling):
         domain=t.Range(lo=0.0, hi=10.0, step=0.01),
         doc="Coupling strength for the sine function.",
     )
+
+    def __init__(self, a=None, **kwargs):
+        """Initialize Kuramoto coupling with scalar or array parameters."""
+        super().__init__(**_coerce_array_params([('a', a)]), **kwargs)
 
     def pre(self, x_j, x_i=None):
         """Compute the sine of the phase difference between source and target.
@@ -652,6 +696,10 @@ class Difference(Coupling):
         domain=t.Range(lo=0.0, hi=10.0, step=0.01),
         doc="Coupling strength for diffusive coupling.",
     )
+
+    def __init__(self, a=None, **kwargs):
+        """Initialize Difference coupling with scalar or array parameters."""
+        super().__init__(**_coerce_array_params([('a', a)]), **kwargs)
 
     def pre(self, x_j, x_i=None):
         """Compute the difference between source and target activity.
@@ -979,6 +1027,16 @@ class SigmoidalJansenRit(Coupling):
         label="use_classic",
     )
 
+    def __init__(
+        self, a=None, e0=None, r=None, v0=None, cmin=None, cmax=None, midpoint=None, **kwargs
+    ):
+        """Initialize SigmoidalJansenRit coupling with scalar or array parameters."""
+        converted = _coerce_array_params([
+            ('a', a), ('e0', e0), ('r', r), ('v0', v0),
+            ('cmin', cmin), ('cmax', cmax), ('midpoint', midpoint),
+        ])
+        super().__init__(**converted, **kwargs)
+
     @property
     def n_cvar_in(self):
         """Number of source state variables required by this coupling."""
@@ -1207,6 +1265,13 @@ class PreSigmoidal(Coupling):
         doc="If True, average dynamic threshold across source nodes "
             "(global threshold). If False, use per-node threshold (local).",
     )
+
+    def __init__(self, H=None, Q=None, G=None, P=None, theta=None, **kwargs):
+        """Initialize PreSigmoidal coupling with scalar or array parameters."""
+        converted = _coerce_array_params([
+            ('H', H), ('Q', Q), ('G', G), ('P', P), ('theta', theta),
+        ])
+        super().__init__(**converted, **kwargs)
 
     @property
     def n_cvar_in(self):

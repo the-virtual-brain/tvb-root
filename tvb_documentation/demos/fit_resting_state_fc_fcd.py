@@ -1,11 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -24,19 +25,19 @@
 # Here we build a complete **two-phase fitting workflow** in pure
 # `tvb.simulator.fit` (with zero JAX dependency):
 #
-# - **Phase 0 (`LinearizedMoments`)**: Solve for the network fixed point via
-#   C++ forward-mode Jacobians (`eval_model_jacobian` in `float64`) and fit the
-#   continuous Lyapunov functional connectivity (FC) analytically in milliseconds.
+# - **Phase 0 (`warmstart_fc`)**: Solve for the network fixed point via
+#   exact forward-mode Jacobians (`float64`) and fit the continuous Lyapunov
+#   functional connectivity (FC) analytically in milliseconds.
 # - **Phase 1 (Reverse-Mode Nonlinear Simulation)**: Refine global coupling `a`
 #   and external input current `I_o` through exact `TemporalAverage` adjoints
-#   (`AdjointRunner`) jointly matching Fisher-$z$ FC, Welch log-PSD (`0–25 Hz`),
+#   jointly matching Fisher-$z$ FC, Welch log-PSD (`0–25 Hz`),
 #   sliding-window FCD Wasserstein distance ($W_2$), and regional variance (`"var"`).
 #
 # **What you'll learn**
 #
 # - How to build a stochastic 6-node `ReducedWongWang` Mosaic network
-# - How to inspect discoverable parameters with `available_sweep_params` and
-#   `available_fit_params`
+# - How to inspect discoverable parameters with `NetworkSet.available_sweep_params()`
+#   and `available_fit_params`
 # - Why smooth differentiable `FeatureTarget` statistics replace discontinuous
 #   VBI summary metrics during gradient optimization
 # - How to combine Phase-0 Lyapunov warm-starting with `AdamWOptimizer` using
@@ -49,34 +50,26 @@
 # %% [markdown]
 # ## 1. Imports and simulation constants
 #
-# We import `tvb.simulator.fit` alongside Mosaic network primitives and the
-# notebook sweep sugar (`nb`). After discarding `BURN_IN_STEPS = 80` (`80 ms`),
-# the remaining `720 ms` averaged in `20.0 ms` windows yields `36` LFP time
-# points at sampling frequency $f_s = 1000 / 20 = 50\text{ Hz}$.
+# We import `tvb.simulator.fit` alongside Mosaic network primitives. After
+# discarding `BURN_IN_STEPS = 80` (`80 ms`), the remaining `720 ms` averaged in
+# `20.0 ms` windows yields `36` LFP time points at sampling frequency
+# $f_s = 1000 / 20 = 50\text{ Hz}$.
 
 # %%
-import pathlib
 import numpy as np
-import scipy.sparse as sp
 import matplotlib.pyplot as plt
 
 from tvb.simulator import integrators, models, monitors, noise
-from tvb.simulator.backend.cpp import notebook as nb
 from tvb.simulator.fit import (
     AdamWOptimizer,
     FeatureTarget,
     FitParameter,
     FitProblem,
-    LinearizedMoments,
     available_fit_params,
-    pack_model_params,
+    simulate,
+    warmstart_fc,
 )
-from tvb.simulator.mosaic import (
-    IntraProjection,
-    NetworkSet,
-    Subnetwork,
-    coupling as mosaic_coupling,
-)
+from tvb.simulator.mosaic import Linear, NetworkSet, Subnetwork, intra
 
 # %% [markdown]
 # Next we define the time constants, synthetic ground-truth parameters
@@ -86,8 +79,6 @@ from tvb.simulator.mosaic import (
 
 # %%
 np.random.seed(7)
-_FIG_DIR = (pathlib.Path(__file__).resolve().parent / "figures") if "__file__" in globals() else pathlib.Path("figures")
-_FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 N_NODES = 6
 DT = 1.0  # ms
@@ -114,8 +105,8 @@ W_SC = np.array([
 # Mosaic `NetworkSet`:
 #
 # 1. `ReducedWongWang` with `tau_s = 25.0 ms` and external drive `I_o`.
-# 2. An `IntraProjection` carrying sparse connectivity weights, `3.0 mm` tract
-#    lengths (`cv = 3.0 mm/ms`), and `Linear(a=coupling_a)` coupling on state variable `0` ($S$).
+# 2. An `intra()` projection carrying sparse connectivity weights, `3.0 mm` tract
+#    lengths (`cv = 3.0 mm/ms`), and `Linear(a=coupling_a)` coupling on `"S"`.
 # 3. `HeunStochastic` integration (`Additive` noise amplitude `8e-4`) wired to a
 #    fixed `noise_seed` so trajectories are reproducible.
 
@@ -126,21 +117,6 @@ def make_rww_lfp_net(I_o: float, coupling_a: float, seed: int = 42):
         I_o=np.array([float(I_o)]),
         tau_s=np.array([25.0]),
     )
-    m.configure()
-
-    w_csr = sp.csr_matrix(W_SC)
-    l_csr = sp.csr_matrix(
-        (np.full(w_csr.nnz, 3.0), w_csr.indices, w_csr.indptr), shape=w_csr.shape
-    )
-    proj = IntraProjection(
-        weights=w_csr,
-        lengths=l_csr,
-        cv=3.0,
-        dt=DT,
-        cfun=mosaic_coupling.Linear(a=np.array([float(coupling_a)])),
-        source_cvar=np.r_[0],
-        target_cvar=np.r_[0],
-    )
     sn = Subnetwork(
         name="ctx",
         model=m,
@@ -149,15 +125,25 @@ def make_rww_lfp_net(I_o: float, coupling_a: float, seed: int = 42):
             noise=noise.Additive(nsig=np.array([8e-4]), noise_seed=seed),
         ),
         nnodes=N_NODES,
-        projections=[proj],
-    ).configure()
+    )
+    sn.projections = [
+        intra(
+            sn,
+            "S",
+            "S",
+            weights=W_SC,
+            lengths=3.0,
+            cv=3.0,
+            coupling=Linear(a=np.array([float(coupling_a)])),
+        )
+    ]
     return NetworkSet(subnets=[sn]).configure()
 
 # %% [markdown]
 # ## 3. Parameter discovery and ground-truth LFP synthesis
 #
 # Before writing a `FitParameter` list, inspect valid parameter keys with
-# `nb.available_sweep_params` (for forward sweeps) and `available_fit_params`
+# `nets_true.available_sweep_params()` (for forward sweeps) and `available_fit_params`
 # (for gradient fitting). Both APIs share consistent shorthand aliases such as
 # `"coupling_scale"`, `"coupling_a"`, `"model.<param>"`, and explicit paths like
 # `"ctx.I_o"` and `"ctx.intra.a"`.
@@ -166,7 +152,7 @@ def make_rww_lfp_net(I_o: float, coupling_a: float, seed: int = 42):
 nets_true = make_rww_lfp_net(TRUE_IO, TRUE_CA, seed=101)
 lfp_mon_true = monitors.TemporalAverage(period=20.0)
 
-sweep_opts = nb.available_sweep_params(nets_true)
+sweep_opts = nets_true.available_sweep_params()
 fit_opts = available_fit_params(nets_true, monitors=[lfp_mon_true])
 
 print("Sweepable coupling aliases :", sweep_opts["coupling"])
@@ -181,17 +167,14 @@ print(fit_opts)
 # gradient estimates.
 
 # %%
-p_ref = FitProblem(
+times_true, lfp_true = simulate(
     nets_true,
-    targets=[FeatureTarget("fc_fisher_z", np.zeros(N_NODES * (N_NODES - 1) // 2))],
-    params=[FitParameter("ctx.I_o"), FitParameter("ctx.intra.a")],
     monitors=[lfp_mon_true],
     n_steps=N_STEPS,
     burn_in_steps=BURN_IN_STEPS,
     initial_states=[X0],
     seed=101,
-)
-times_true, lfp_true = p_ref.predict(p_ref.initial_z())[0]
+)[0]
 print("Simulated LFP tensor shape (T, VOI, N, M):", lfp_true.shape)
 print("Output time span (ms):", float(times_true[0]), "to", float(times_true[-1]))
 
@@ -243,13 +226,14 @@ print(f"FC edges: {fc_true_tril.size} | PSD shape: {psd_true.shape} | FCD quanti
 print("True regional variance range:", np.round([var_true_vals.min(), var_true_vals.max()], 6))
 
 # %% [markdown]
-# ## 5. Phase-0 analytical warm-start (`LinearizedMoments`)
+# ## 5. Phase-0 analytical warm-start (`warmstart_fc`)
 #
-# Running nonlinear optimization from a poor guess wastes iterations. `LinearizedMoments.warmstart_fc`
-# performs an ultra-fast **linearized approximation**: at each iterate, it uses
-# Newton continuation with exact C++ `Dual` Jacobians to locate the steady state $S^*$,
-# forms the full network Jacobian, solves the continuous Lyapunov equation for steady-state
-# covariance, and minimizes FC MSE within seconds. Here `base_p[7]` corresponds to `I_o`.
+# Running nonlinear optimization from a poor guess wastes iterations. `warmstart_fc`
+# performs an ultra-fast **linearized approximation**: passing a TVB `Model` instance
+# and `optimize_params=["I_o"]`, at each iterate it uses Newton continuation with exact
+# forward-mode Jacobians to locate the steady state $S^*$, forms the full network
+# Jacobian, solves the continuous Lyapunov equation for steady-state covariance, and
+# minimizes FC MSE within milliseconds.
 
 # %%
 m0 = models.ReducedWongWang(
@@ -257,35 +241,36 @@ m0 = models.ReducedWongWang(
     tau_s=np.array([25.0]),
 )
 m0.configure()
-base_p = pack_model_params(m0, N_NODES).astype(np.float64)
 
-ws = LinearizedMoments.warmstart_fc(
-    "ReducedWongWang",
+ws = warmstart_fc(
+    m0,
     np.corrcoef(lfp_true[:, 0, :, 0], rowvar=False),
     W_SC,
-    base_p,
-    np.full((1, N_NODES, 1), 0.25),
-    optimize_param_indices=[7],  # slot 7 is I_o
+    x_guess=np.full((1, N_NODES, 1), 0.25),
+    optimize_params=["I_o"],
     fit_coupling_a=True,
     init_coupling_a=0.45,
     noise_var=6e-4,
     maxiter=45,
 )
+io_ws = float(ws["param_dict"]["I_o"])
 print(
-    f"Phase-0 warm-start -> I_o={ws['param_vector'][7]:.3f} (from 0.220), "
+    f"Phase-0 warm-start -> I_o={io_ws:.3f} (from 0.220), "
     f"coupling_a={ws['coupling_a']:.3f} (from 0.450), FC MSE={ws['fc_mse']:.4f}"
 )
 
 # %% [markdown]
 # ## 6. Configuring the nonlinear `FitProblem` and checking gradients
 #
-# We seed a fresh network `nets_fit` with the Phase-0 warm-start values and combine all
-# four `FeatureTarget` objectives into a single weighted loss. Specifying finite `bounds`
-# on `FitParameter` automatically wraps each parameter in a smooth `SigmoidBox` bijector
-# so `AdamWOptimizer` operates in unconstrained coordinates $z \in \mathbb{R}^2$.
+# We construct `prob` around the initial network and combine all four
+# `FeatureTarget` objectives into a single weighted loss, then map the Phase-0
+# warm-start values into unconstrained coordinates via `prob.z_from_params(...)`.
+# Specifying finite `bounds` on `FitParameter` automatically wraps each parameter
+# in a smooth `SigmoidBox` bijector so `AdamWOptimizer` operates in unconstrained
+# coordinates $z \in \mathbb{R}^2$.
 
 # %%
-nets_fit = make_rww_lfp_net(float(ws["param_vector"][7]), float(ws["coupling_a"]), seed=101)
+nets_init = make_rww_lfp_net(0.22, 0.45, seed=101)
 lfp_mon_fit = monitors.TemporalAverage(period=20.0)
 
 targets = [
@@ -299,7 +284,7 @@ fit_params = [
     FitParameter("ctx.intra.a", bounds=(0.1, 1.8)),
 ]
 prob = FitProblem(
-    nets_fit,
+    nets_init,
     targets=targets,
     params=fit_params,
     monitors=[lfp_mon_fit],
@@ -310,12 +295,12 @@ prob = FitProblem(
 )
 
 # %% [markdown]
-# Before launching the optimizer loop, evaluate the problem once with
-# `compute_grad=True` to verify that both loss and reverse-mode gradients are finite
-# and non-zero.
+# Before launching the optimizer loop, evaluate the problem at the warm-started
+# coordinates `z0` with `compute_grad=True` to verify that both loss and
+# reverse-mode gradients are finite and non-zero.
 
 # %%
-z0 = prob.initial_z()
+z0 = prob.z_from_params({"ctx.I_o": io_ws, "ctx.intra.a": float(ws["coupling_a"])})
 ev0 = prob.evaluate(z0, compute_grad=True)
 init_loss = ev0.loss
 print(f"Initial total loss: {init_loss:.4f} | grad_z: {np.round(ev0.grad_z, 5)}")
@@ -324,14 +309,14 @@ assert np.isfinite(init_loss) and np.all(np.isfinite(ev0.grad_z))
 # %% [markdown]
 # ## 7. Joint optimization with C++ `AdamWOptimizer`
 #
-# `AdamWOptimizer` executes its parameter updates natively in C++ (`CppAdamW`)
+# `AdamWOptimizer` executes its parameter updates natively in compiled C++
 # using cosine learning-rate decay with linear warmup (`warmup_steps=3`) and global
 # gradient clipping (`max_grad_norm=5.0`). Both `.elapsed` and `.elapsed_seconds` are
 # exposed on `FitResult` to mirror `SweepResult`.
 
 # %%
 opt = AdamWOptimizer(lr=0.12, max_grad_norm=5.0, warmup_steps=3, total_steps=35)
-res = opt.run(prob, n_steps=35)
+res = opt.run(prob, z0=z0, n_steps=35)
 
 pred_lfp = res.outputs[0][1]
 fc_pred_tril = fc_tgt_ft.extract(pred_lfp)
@@ -347,8 +332,7 @@ assert res.loss < init_loss * 0.5
 #
 # Below we verify all aspects of the fit side-by-side: the empirical vs. fitted
 # correlation matrices (`tanh`-back-transformed from Fisher-$z$), optimization loss
-# history across the `35` `CppAdamW` iterations, and the channel-0 Welch log-PSD
-# curve, then save the final figure to `figures/fit_resting_state_fc_fcd.png`.
+# history across the `35` `AdamWOptimizer` iterations, and the channel-0 Welch log-PSD curve.
 
 # %%
 def _tril_to_mat(tril_vec, n):
@@ -372,7 +356,7 @@ axes[0, 1].set_title(
 fig.colorbar(im1, ax=axes[0, 1], fraction=0.046)
 
 axes[1, 0].plot(res.history_loss, "-o", ms=3, color="#1f77b4")
-axes[1, 0].set_xlabel("CppAdamW iteration")
+axes[1, 0].set_xlabel("AdamWOptimizer iteration")
 axes[1, 0].set_ylabel("Joint FC + PSD + FCD + Var loss")
 axes[1, 0].set_title("Bounded-Memory Adjoint Convergence")
 axes[1, 0].grid(alpha=0.3)
@@ -387,13 +371,12 @@ axes[1, 1].legend()
 axes[1, 1].grid(alpha=0.3)
 
 fig.tight_layout()
-fig.savefig(_FIG_DIR / "fit_resting_state_fc_fcd.png", dpi=150)
 plt.show()
 
 # %% [markdown]
 # ## Summary & Practical Takeaways
 #
-# - **Two-stage speed**: `LinearizedMoments.warmstart_fc` finds a strong linear regime
+# - **Two-stage speed**: `warmstart_fc` finds a strong linear regime
 #   in milliseconds, leaving `AdamWOptimizer` only local nonlinear refinement.
 # - **Reproducibility vs. noise averaging**: Here we used a fixed `seed=101` for exact
 #   Common Random Numbers; for empirical resting-state fits against noisy BOLD/EEG,

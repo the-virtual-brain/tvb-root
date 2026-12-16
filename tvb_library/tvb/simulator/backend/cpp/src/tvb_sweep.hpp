@@ -244,6 +244,7 @@ struct SweepResult {
   std::string device_used = "cpu-openmp";
   std::string device_name = "CPU OpenMP";
   int gpu_batch_size = 0;
+  bool gpu_hybrid_feature_readback = false;
   bool warn_gpu_available = false;
   bool gpu_ds64 = false;
   std::string available_gpu_name;
@@ -682,6 +683,57 @@ inline uint32_t mix_mt_seed(uint64_t base_seed, uint64_t row,
   return static_cast<uint32_t>(h ^ (h >> 32));
 }
 
+inline constexpr uint64_t kCrnSharedBit = 1ull << 63;
+
+struct CrnSeedInfo {
+  uint64_t base_seed = 0ull;
+  uint64_t eff_row = 0ull;
+  bool shared = false;
+};
+
+inline bool is_crn_seed(uint64_t raw_seed) {
+  return ((raw_seed & kCrnSharedBit) != 0ull) &&
+         (((raw_seed >> 56) & 0x7Full) >= 1ull);
+}
+
+inline CrnSeedInfo decode_crn_seed(uint64_t raw_seed, uint64_t global_row,
+                                   bool cfg_shared_noise) {
+  if (is_crn_seed(raw_seed)) {
+    const uint64_t k_rep = (raw_seed >> 56) & 0x7Full;
+    return CrnSeedInfo{
+        raw_seed & 0x00FFFFFFFFFFFFFFull,
+        (k_rep <= 1ull) ? 0ull : (global_row % k_rep),
+        true,
+    };
+  }
+  return CrnSeedInfo{
+      raw_seed,
+      cfg_shared_noise ? 0ull : global_row,
+      cfg_shared_noise,
+  };
+}
+
+struct SweepRowSeed {
+  uint64_t base_seed = 0ull;
+  uint64_t eff_row = 0ull;
+  bool crn_active = false;
+};
+
+// Explicit row_seeds already carry full 64-bit per-row seeds (whose bit 63
+// may legitimately be 1), so CRN bitfield decoding applies only to cfg.seed.
+template <typename CfgT>
+inline SweepRowSeed resolve_sweep_row_seed(const CfgT &cfg, uint64_t row) {
+  if (!cfg.row_seeds.empty()) {
+    const uint64_t raw_rseed =
+        cfg.shared_noise ? cfg.row_seeds[0]
+                         : cfg.row_seeds[static_cast<size_t>(row)];
+    return SweepRowSeed{raw_rseed, 0ull, false};
+  }
+  const bool crn = is_crn_seed(cfg.seed);
+  const CrnSeedInfo csi = decode_crn_seed(cfg.seed, row, cfg.shared_noise);
+  return SweepRowSeed{csi.base_seed, csi.eff_row, crn};
+}
+
 inline bool is_tier1_feature(const std::string &name) {
   const FeatureSpec *sp = FeatureRegistry::instance().find(name);
   if (sp == nullptr || !sp->supports_online || sp->canonical_name != name) {
@@ -715,7 +767,7 @@ inline bool is_multi_component_feature(const std::string &name) {
 
 inline bool is_vulkan_gpu_feature(const std::string &name) {
   return is_tier1_feature(name) || tvb::detail::is_order_feature(name) ||
-         tvb::detail::is_welch_feature(name);
+         tvb::detail::is_welch_feature(name) || name == "fcd_summary";
 }
 
 inline std::pair<int, int> resolve_feature_window(int n_emit,
@@ -1337,6 +1389,7 @@ class SweepWorkerState {
     std::array<tvb::NumPyMT19937, W> mt_lanes;
     std::array<uint64_t, W> lane_seed{};
     std::array<uint64_t, W> lane_sweep_idx{};
+    bool group_shared_philox = false;
     double E = 0.0;
     double sqrt_1_E2 = 0.0;
     double dt_sqrt_lambda = 0.0;
@@ -1520,48 +1573,42 @@ class SweepWorkerState {
         }
 
         const bool has_row_seeds = !cfg_.row_seeds.empty();
+        const bool cfg_crn_active = sweep_detail::is_crn_seed(cfg_.seed);
+        bool all_lanes_stream0 = true;
         for (int l = 0; l < W; ++l) {
           const size_t row = (l < active_lanes)
                                  ? (base_row + static_cast<size_t>(l))
                                  : base_row;
-          if (has_row_seeds) {
-            const uint64_t rseed =
-                cfg_.shared_noise ? cfg_.row_seeds[0] : cfg_.row_seeds[row];
-            sw.lane_seed[static_cast<size_t>(l)] = rseed;
-            sw.lane_sweep_idx[static_cast<size_t>(l)] = uint64_t{0};
-            if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
+          const sweep_detail::SweepRowSeed rs =
+              sweep_detail::resolve_sweep_row_seed(
+                  cfg_, static_cast<uint64_t>(row));
+          sw.lane_seed[static_cast<size_t>(l)] = rs.base_seed;
+          sw.lane_sweep_idx[static_cast<size_t>(l)] = rs.eff_row;
+          if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
+            if (!has_row_seeds && !cfg_crn_active && !cfg_.has_seed &&
+                sn.noise.has_mt_state &&
+                (cfg_.n_sweep == 1 || cfg_.shared_noise)) {
+              sw.mt_lanes[static_cast<size_t>(l)].set_state(sn.noise.mt_state);
+            } else {
               sw.mt_lanes[static_cast<size_t>(l)].seed(
-                  sweep_detail::mix_mt_seed(rseed, 0u,
+                  sweep_detail::mix_mt_seed(rs.base_seed, rs.eff_row,
                                             static_cast<uint64_t>(s),
                                             sn.noise.seed));
             }
-          } else {
-            sw.lane_seed[static_cast<size_t>(l)] = cfg_.seed;
-            sw.lane_sweep_idx[static_cast<size_t>(l)] =
-                cfg_.shared_noise ? uint64_t{0} : static_cast<uint64_t>(row);
-            if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
-              if (!cfg_.has_seed && sn.noise.has_mt_state &&
-                  (cfg_.n_sweep == 1 || cfg_.shared_noise)) {
-                sw.mt_lanes[static_cast<size_t>(l)].set_state(
-                    sn.noise.mt_state);
-              } else {
-                const uint64_t eff_row =
-                    cfg_.shared_noise ? uint64_t{0}
-                                      : static_cast<uint64_t>(row);
-                sw.mt_lanes[static_cast<size_t>(l)].seed(
-                    sweep_detail::mix_mt_seed(cfg_.seed, eff_row,
-                                              static_cast<uint64_t>(s),
-                                              sn.noise.seed));
-              }
-            }
+          }
+          if (sw.lane_seed[static_cast<size_t>(l)] != sw.lane_seed[0] ||
+              sw.lane_sweep_idx[static_cast<size_t>(l)] != 0u) {
+            all_lanes_stream0 = false;
           }
         }
+        sw.group_shared_philox = all_lanes_stream0;
 
         if (sn.noise.ntau > 0.0) {
           const size_t int_elems = static_cast<size_t>(sn.n_int_svar) *
                                    static_cast<size_t>(sn.n_nodes) *
                                    static_cast<size_t>(sn.n_modes);
-          if (!has_row_seeds && !cfg_.has_seed && !sn.noise.init_eta.empty()) {
+          if (!has_row_seeds && !cfg_.has_seed && !cfg_crn_active &&
+              !sn.noise.init_eta.empty()) {
             for (size_t k = 0; k < int_elems; ++k) {
               const double e = sn.noise.init_eta[k];
               double *dst = sw.ou_eta.data() + k * static_cast<size_t>(W);
@@ -1577,7 +1624,7 @@ class SweepWorkerState {
                 }
               }
             } else if (sw.eff_rng_kind == RngKind::Philox4x32) {
-              if (cfg_.shared_noise) {
+              if (sw.group_shared_philox) {
                 size_t k = 0u;
                 while (k < int_elems) {
                   const auto z = tvb::philox4x32_subnet_normals(
@@ -1656,10 +1703,20 @@ class SweepWorkerState {
           const double len = static_cast<double>(p.lengths[e]);
           uint32_t *dst_d = pw.idelays_w.data() + e * static_cast<size_t>(W);
           for (int l = 0; l < W; ++l) {
-            const long long d_ll = std::llround(
+            const double raw_d =
                 len / static_cast<double>(pw.cv_w[static_cast<size_t>(l)]) *
-                inv_dt);
-            dst_d[l] = (d_ll > 0) ? static_cast<uint32_t>(d_ll) : 0u;
+                inv_dt;
+            if (raw_d > 0.0) {
+              const double fl = std::floor(raw_d);
+              const double frac = raw_d - fl;
+              const double rounded =
+                  (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0))
+                      ? (fl + 1.0)
+                      : fl;
+              dst_d[l] = static_cast<uint32_t>(rounded);
+            } else {
+              dst_d[l] = 0u;
+            }
           }
         }
       }
@@ -1689,10 +1746,17 @@ class SweepWorkerState {
                 static_cast<uint64_t>(base_row + static_cast<size_t>(l));
             const bool has_rseeds = !cfg_.row_seeds.empty();
             const bool has_cfg_seed = cfg_.has_seed;
+            const sweep_detail::SweepRowSeed rs =
+                sweep_detail::resolve_sweep_row_seed(cfg_, row);
+            const bool row_crn_active = rs.crn_active;
+            const uint64_t eff_base_seed = rs.base_seed;
+            const uint64_t eff_row_arg = rs.eff_row;
             const bool reseed_proj =
-                has_rseeds || !cfg_.shared_noise || has_cfg_seed;
+                has_rseeds || !cfg_.shared_noise || has_cfg_seed ||
+                row_crn_active;
             if (reseed_proj) {
-              const bool ignore_init_eta = has_rseeds || has_cfg_seed;
+              const bool ignore_init_eta =
+                  has_rseeds || has_cfg_seed || row_crn_active;
               auto reinit_proj_ou_eta = [&]() {
                 if (cm.obsnoise.ntau > 0.0 &&
                     (ignore_init_eta || cm.obsnoise.init_eta.empty()) &&
@@ -1716,19 +1780,11 @@ class SweepWorkerState {
                   }
                 }
               };
-              const uint64_t row_arg = cfg_.shared_noise ? uint64_t{0} : row;
               if (pm->obs_rng_kind == RngKind::Philox4x32) {
-                if (has_rseeds) {
-                  const uint64_t rseed =
-                      cfg_.shared_noise ? cfg_.row_seeds[0]
-                                        : cfg_.row_seeds[static_cast<size_t>(row)];
+                if (has_rseeds || has_cfg_seed || row_crn_active) {
                   pm->philox_key = tvb::philox4x32_sweep_key(
-                      rseed, cm.obsnoise.seed ^
-                                 (static_cast<uint64_t>(mi) << 32));
-                } else if (has_cfg_seed) {
-                  pm->philox_key = tvb::philox4x32_sweep_key(
-                      cfg_.seed,
-                      (cm.obsnoise.seed ^ row_arg) ^
+                      eff_base_seed,
+                      (cm.obsnoise.seed ^ eff_row_arg) ^
                           (static_cast<uint64_t>(mi) << 32));
                 } else {
                   pm->philox_key =
@@ -1737,18 +1793,12 @@ class SweepWorkerState {
                 pm->philox_step = 0u;
                 reinit_proj_ou_eta();
               } else if (pm->obs_rng_kind == RngKind::NumPyMT19937 &&
-                         (has_rseeds || has_cfg_seed ||
+                         (has_rseeds || has_cfg_seed || row_crn_active ||
                           !(cm.obsnoise.has_mt_state &&
                             (cfg_.n_sweep == 1 || cfg_.shared_noise)))) {
-                if (has_rseeds) {
-                  const uint64_t rseed =
-                      cfg_.shared_noise ? cfg_.row_seeds[0]
-                                        : cfg_.row_seeds[static_cast<size_t>(row)];
+                if (has_rseeds || has_cfg_seed || row_crn_active) {
                   pm->mt_rng.seed(sweep_detail::mix_mt_seed(
-                      rseed, 0u, static_cast<uint64_t>(mi), cm.obsnoise.seed));
-                } else if (has_cfg_seed) {
-                  pm->mt_rng.seed(sweep_detail::mix_mt_seed(
-                      cfg_.seed, row_arg, static_cast<uint64_t>(mi),
+                      eff_base_seed, eff_row_arg, static_cast<uint64_t>(mi),
                       cm.obsnoise.seed));
                 } else {
                   pm->mt_rng.seed(sweep_detail::mix_mt_seed(
@@ -1948,7 +1998,7 @@ class SweepWorkerState {
       const size_t n_full = total_elems >> 2;
       const size_t n_tail = total_elems & 3u;
       const size_t n_blocks = n_full + (n_tail > 0u ? 1u : 0u);
-      if (cfg_.shared_noise) {
+      if (sw.group_shared_philox) {
         const uint64_t k = tvb::philox4x32_sweep_key(sw.lane_seed[0], 0u);
         const std::array<uint32_t, 2> key = {
             static_cast<uint32_t>(k & 0xFFFFFFFFull),
@@ -2027,7 +2077,7 @@ class SweepWorkerState {
 
           if (!use_mt && (elem_idx & 3u) == 0u) {
             const uint32_t qidx = static_cast<uint32_t>(elem_idx >> 2);
-            if (cfg_.shared_noise) {
+            if (sw.group_shared_philox) {
               shared_quad = tvb::philox4x32_subnet_normals(
                   sw.lane_seed[0], 0u, static_cast<uint32_t>(s),
                   subnet_local_step, qidx);
@@ -2052,7 +2102,7 @@ class SweepWorkerState {
             double z = 0.0;
             if (use_mt) {
               z = sw.mt_lanes[static_cast<size_t>(l)].next_gauss();
-            } else if (cfg_.shared_noise) {
+            } else if (sw.group_shared_philox) {
               z = static_cast<double>(shared_quad[elem_idx & 3u]);
             } else {
               z = static_cast<double>(
@@ -4384,6 +4434,8 @@ class SweepWorkerState {
 
 #define TVB_SWEEP_HAS_PRECOMPUTED 1
 #include "tvb_sweep_vulkan.hpp"
+#include "tvb_sweep_metal.hpp"
+#include "tvb_sweep_webgpu.hpp"
 
 namespace tvb::ir {
 
@@ -4424,6 +4476,9 @@ class SweepRunner {
   const std::string &available_gpu_name() const {
     return resolved_device_.available_gpu_name;
   }
+  SweepDeviceKind available_gpu_kind() const {
+    return resolved_device_.available_gpu_kind;
+  }
 
   bool is_done() const {
     BusyGuard guard(busy_);
@@ -4452,6 +4507,7 @@ class SweepRunner {
     BusyGuard guard(busy_);
     std::fill(completed_groups_.begin(), completed_groups_.end(), uint8_t{0});
     result_.n_completed = 0;
+    result_.gpu_hybrid_feature_readback = false;
     std::fill(result_.had_non_finite.begin(), result_.had_non_finite.end(),
               uint8_t{0});
     done_.store(false, std::memory_order_release);
@@ -4773,13 +4829,28 @@ class SweepRunner {
       return 0;
     }
 
+    auto finish_gpu = [&]() {
+      done_.store(result_.n_completed == cfg_.n_sweep,
+                  std::memory_order_release);
+      return static_cast<int>(groups_to_run.size());
+    };
     if (resolved_device_.device.kind == SweepDeviceKind::Vulkan) {
       execute_vulkan_groups(*net_, *plan_, cfg_, pre_, resolved_device_,
                             groups_to_run, completed_groups_, result_,
                             check_interrupt_cb);
-      done_.store(result_.n_completed == cfg_.n_sweep,
-                  std::memory_order_release);
-      return static_cast<int>(groups_to_run.size());
+      return finish_gpu();
+    }
+    if (resolved_device_.device.kind == SweepDeviceKind::Metal) {
+      metal::execute_metal_groups(*net_, *plan_, cfg_, pre_, resolved_device_,
+                                  groups_to_run, completed_groups_, result_,
+                                  check_interrupt_cb);
+      return finish_gpu();
+    }
+    if (resolved_device_.device.kind == SweepDeviceKind::WebGPU) {
+      webgpu::execute_webgpu_groups(*net_, *plan_, cfg_, pre_, resolved_device_,
+                                    groups_to_run, completed_groups_, result_,
+                                    check_interrupt_cb);
+      return finish_gpu();
     }
 
     switch (cfg_.width) {
@@ -5622,15 +5693,58 @@ class SweepRunner {
           (norm_dev.empty() && cfg_.device_explicit)) {
         resolved_device_.device = SweepDeviceInfo{};
         resolved_device_.force_ds64 = false;
+        resolved_device_.use_ds64 = false;
         resolved_device_.device_explicit = true;
         resolved_device_.should_warn_gpu_available = false;
       } else {
-        std::string vk_reason;
-        const bool vk_ok = vulkan_supports_sweep(*net_, cfg_, &vk_reason);
-        const auto &probe = gpu_detail::cached_vulkan_probe();
+        auto ensure_neural_ode_label = [&](bool &ok, std::string &reason,
+                                           const char *backend_name) {
+          for (const auto &sn : net_->subnets) {
+            if (sn.has_neural_ode) {
+              ok = false;
+              if (reason.find("NeuralODE") == std::string::npos) {
+                const size_t pos = reason.find("neural ODE");
+                if (pos != std::string::npos) {
+                  reason.replace(pos, 10u, "NeuralODE");
+                } else {
+                  reason = "subnet '" + sn.name +
+                           "' uses a NeuralODE (not supported on " +
+                           std::string(backend_name) + " GPU sweep)";
+                }
+              }
+              break;
+            }
+          }
+        };
+
+        SweepBackendSupport sup;
+        sup.vulkan_supported =
+            vulkan_supports_sweep(*net_, cfg_, &sup.vulkan_reason);
+        ensure_neural_ode_label(sup.vulkan_supported, sup.vulkan_reason,
+                                "Vulkan");
+        sup.vulkan_probe_diag = gpu_detail::cached_vulkan_probe().diagnostic;
+
+        sup.metal_supported =
+            metal::metal_supports_sweep(*net_, cfg_, &sup.metal_reason);
+        ensure_neural_ode_label(sup.metal_supported, sup.metal_reason, "Metal");
+
+        sup.webgpu_supported =
+            webgpu::webgpu_supports_sweep(*net_, cfg_, &sup.webgpu_reason);
+        ensure_neural_ode_label(sup.webgpu_supported, sup.webgpu_reason,
+                                "WebGPU");
+        const auto wg_devs = webgpu::enumerate_webgpu_devices();
+        for (const auto &wd : wg_devs) {
+          if (!wd.diagnostic.empty()) {
+            sup.webgpu_probe_diag = wd.diagnostic;
+            break;
+          }
+        }
+        if (sup.webgpu_probe_diag.empty()) {
+          sup.webgpu_probe_diag = webgpu::probe_webgpu_diagnostic();
+        }
+
         resolved_device_ = resolve_sweep_device_from_list(
-            available_sweep_devices(), cfg_.device, cfg_.device_explicit, vk_ok,
-            vk_reason, probe.diagnostic);
+            available_sweep_devices(), cfg_.device, cfg_.device_explicit, sup);
       }
     }
 
@@ -6345,10 +6459,12 @@ class SweepRunner {
     result_.device_used = resolved_device_.device.id;
     result_.device_name = resolved_device_.device.name;
     result_.gpu_batch_size = 0;
+    result_.gpu_hybrid_feature_readback = false;
     result_.warn_gpu_available = resolved_device_.should_warn_gpu_available;
     result_.gpu_ds64 =
-        (resolved_device_.device.kind == SweepDeviceKind::Vulkan) &&
-        (!resolved_device_.device.supports_fp64 || resolved_device_.force_ds64);
+        (resolved_device_.device.kind != SweepDeviceKind::CpuOpenMP) &&
+        (resolved_device_.use_ds64 || !resolved_device_.device.supports_fp64 ||
+         resolved_device_.force_ds64);
     result_.available_gpu_name = resolved_device_.available_gpu_name;
     result_.monitor_outputs.resize(n_mon);
     for (size_t m = 0; m < n_mon; ++m) {

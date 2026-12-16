@@ -1,11 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -30,7 +31,7 @@
 #   (`cortex_to_thalamus.a`), and hemodynamic transit time
 #   (`mon.1.bw.transit_time_s`).
 # - **Part II — Parallel Multiple Shooting (`ShootingProblem`)**: Partition a
-#   trajectory across `4` concurrent shooting windows via `run_adjoint_batch`
+#   trajectory across `4` concurrent shooting windows evaluated in parallel
 #   with continuity defect penalties.
 #
 # **What you'll learn**
@@ -48,17 +49,14 @@
 # %% [markdown]
 # ## 1. Imports and multi-rate subnetwork helpers
 #
-# We import TVB `projections` and `sensors` (for `EEG`) together with `mosaic`
-# multi-rate subnetworks and `tvb.simulator.fit` optimizers. Notice how defining
-# a concise helper `_make_inter` keeps bidirectional coupling construction clean.
+# We import `make_eeg_monitor` and `simulate` from `tvb.simulator.fit` alongside
+# Mosaic multi-rate subnetworks and `ScipyOptimizer` / `ShootingProblem`. Notice how
+# defining a concise helper `_make_inter` keeps bidirectional coupling construction clean.
 
 # %%
-import pathlib
 import numpy as np
-import scipy.sparse as sp
 import matplotlib.pyplot as plt
 
-from tvb.datatypes import projections, sensors
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.fit import (
     FitParameter,
@@ -67,17 +65,13 @@ from tvb.simulator.fit import (
     ShootingProblem,
     TrajectoryTarget,
     available_fit_params,
+    make_eeg_monitor,
+    simulate,
 )
-from tvb.simulator.mosaic import (
-    InterProjection,
-    IntraProjection,
-    NetworkSet,
-    Subnetwork,
-    coupling as mosaic_coupling,
-)
+from tvb.simulator.mosaic import Linear, NetworkSet, Subnetwork, inter, intra
 
 # %% [markdown]
-# Let's define the output directory and two compact helpers:
+# Let's define two compact helpers:
 #
 # | Component | Clock `dt` | Regions (`node_indices`) | Baseline `I_o` |
 # |---|---|---|---|
@@ -90,8 +84,6 @@ from tvb.simulator.mosaic import (
 
 # %%
 np.random.seed(23)
-_FIG_DIR = (pathlib.Path(__file__).resolve().parent / "figures") if "__file__" in globals() else pathlib.Path("figures")
-_FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _rww_subnet(name: str, I_o: float, dt: float, node_idx: list[int]):
@@ -99,27 +91,25 @@ def _rww_subnet(name: str, I_o: float, dt: float, node_idx: list[int]):
         I_o=np.array([float(I_o)]),
         tau_s=np.array([20.0]),
     )
-    m.configure()
     return Subnetwork(
         name=name,
         model=m,
         scheme=integrators.HeunDeterministic(dt=dt),
         nnodes=len(node_idx),
         node_indices=np.array(node_idx),
-    ).configure()
+    )
 
 
-def _make_inter(src, tgt, w_dense, l_dense, ca: float, dt: float):
-    return InterProjection(
-        source=src,
-        target=tgt,
-        source_cvar=np.r_[0],
-        target_cvar=np.r_[0],
-        weights=sp.csr_matrix(w_dense),
-        lengths=sp.csr_matrix(l_dense),
+def _make_inter(src, tgt, w_dense, l_dense, ca: float):
+    return inter(
+        src,
+        tgt,
+        source_cvar="S",
+        target_cvar="S",
+        weights=w_dense,
+        lengths=l_dense,
         cv=2.0,
-        dt=dt,
-        cfun=mosaic_coupling.Linear(a=np.array([float(ca)])),
+        coupling=Linear(a=np.array([float(ca)])),
     )
 
 # %% [markdown]
@@ -132,8 +122,8 @@ def make_multirate_mosaic(I_o_ctx: float = 0.36, ca_c2t: float = 1.4):
     """Assemble fast cortex (dt=0.5 ms) + slow thalamus (dt=1.0 ms) NetworkSet."""
     ctx = _rww_subnet("cortex", I_o_ctx, dt=0.5, node_idx=[0, 1])
     tha = _rww_subnet("thalamus", 0.30, dt=1.0, node_idx=[2, 3])
-    p_c2t = _make_inter(ctx, tha, [[0.5, 0.2], [0.15, 0.45]], [[1.0, 1.5], [1.2, 1.0]], ca_c2t, dt=0.5)
-    p_t2c = _make_inter(tha, ctx, [[0.25, 0.1], [0.1, 0.25]], [[1.0, 1.5], [1.5, 1.0]], 0.6, dt=1.0)
+    p_c2t = _make_inter(ctx, tha, [[0.5, 0.2], [0.15, 0.45]], [[1.0, 1.5], [1.2, 1.0]], ca_c2t)
+    p_t2c = _make_inter(tha, ctx, [[0.25, 0.1], [0.1, 0.25]], [[1.0, 1.5], [1.5, 1.0]], 0.6)
     return NetworkSet(subnets=[ctx, tha], projections=[p_c2t, p_t2c]).configure()
 
 # %% [markdown]
@@ -157,18 +147,13 @@ GAIN = np.array([
 
 def make_monitors():
     """Return [EEG (period=4 ms), BalloonWindkessel (period=20 ms)] monitors."""
-    sens = sensors.SensorsEEG(
-        labels=np.array(["Fz", "Cz", "Pz"]),
-        locations=np.array([[0.0, 0.7, 0.7], [0.0, 0.0, 1.0], [0.0, -0.7, 0.7]]),
-    )
-    eeg = monitors.EEG(
+    eeg = make_eeg_monitor(
+        GAIN,
         period=4.0,
-        sensors=sens,
+        labels=["Fz", "Cz", "Pz"],
+        locations=np.array([[0.0, 0.7, 0.7], [0.0, 0.0, 1.0], [0.0, -0.7, 0.7]]),
         reference="average",
-        projection=projections.ProjectionSurfaceEEG(projection_data=GAIN),
-        obsnoise=None,
     )
-    eeg._gain = GAIN.copy()
     bw = monitors.BalloonWindkessel(period=20.0, drive_baseline=0.0, drive_scale=25.0)
     return [eeg, bw]
 
@@ -197,19 +182,13 @@ N_STEPS = 240  # 120 ms at dt0 = 0.5 ms -> 30 EEG & 6 BOLD samples
 
 TRUE_IO, TRUE_CA, TRUE_TT = 0.39, 1.65, 1.40
 
-p_ref = FitProblem(
+outs_true = simulate(
     make_multirate_mosaic(TRUE_IO, TRUE_CA),
-    targets=[TrajectoryTarget(np.zeros((30, 1, 3, 1)), monitor_idx=0)],
-    params=[
-        FitParameter("cortex.I_o"),
-        FitParameter("cortex_to_thalamus.a"),
-        FitParameter("mon.1.bw.transit_time_s", initial=TRUE_TT),
-    ],
     monitors=make_monitors(),
     n_steps=N_STEPS,
     initial_states=[X0_CTX, X0_THA],
+    params={"mon.1.bw.transit_time_s": TRUE_TT},
 )
-outs_true = p_ref.predict(p_ref.initial_z())
 eeg_true = outs_true[0][1]
 bold_true = outs_true[1][1]
 print(f"EEG shape : {eeg_true.shape} (rms={float(np.std(eeg_true)):.3e})")
@@ -240,7 +219,7 @@ prob_mm = FitProblem(
     n_steps=N_STEPS,
     initial_states=[X0_CTX, X0_THA],
 )
-mm_init = prob_mm.evaluate(prob_mm.initial_z(), compute_grad=False).loss
+mm_init = prob_mm.evaluate(compute_grad=False).loss
 res_mm = ScipyOptimizer("L-BFGS-B", maxiter=60).run(prob_mm)
 print(
     f"Multimodal loss: {mm_init:.4f} -> {res_mm.loss:.3e} in {res_mm.elapsed:.2f}s\n"
@@ -255,8 +234,8 @@ assert res_mm.loss < mm_init * 0.02
 #
 # In a single long simulation, errors early in the rollout amplify downstream and
 # produce stiff gradient landscapes. **`ShootingProblem`** breaks a `60`-step
-# recording into `n_windows = 4` `15`-step sub-trajectories evaluated concurrently on
-# C++ threads via `run_adjoint_batch`. It optimizes shared dynamics (`ctx.I_o`)
+# recording into `n_windows = 4` `15`-step sub-trajectories evaluated concurrently
+# across worker threads. It optimizes shared dynamics (`ctx.I_o`)
 # together with per-window boundary states $x_{0,w}$, adding a continuity defect
 # penalty $\|x_{\text{end},w} - x_{0,w+1}\|^2$ weighted by `continuity_weight = 10.0`.
 
@@ -267,35 +246,35 @@ def make_shoot_net(I_o: float):
         I_o=np.array([float(I_o)]),
         tau_s=np.array([15.0]),
     )
-    m.configure()
-    w_s = sp.csr_matrix([[0.0, 0.4], [0.3, 0.0]])
-    l_s = sp.csr_matrix([[0.0, 3.0], [3.0, 0.0]])
-    proj = IntraProjection(
-        weights=w_s,
-        lengths=l_s,
-        cv=2.0,
-        dt=0.5,
-        cfun=mosaic_coupling.Linear(a=np.array([1.2])),
-        source_cvar=np.r_[0],
-        target_cvar=np.r_[0],
-    )
     sn = Subnetwork(
-        name="ctx", model=m, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2, projections=[proj]
-    ).configure()
+        name="ctx", model=m, scheme=integrators.HeunDeterministic(dt=0.5), nnodes=2
+    )
+    sn.projections = [
+        intra(
+            sn,
+            "S",
+            "S",
+            weights=[[0.0, 0.4], [0.3, 0.0]],
+            lengths=[[0.0, 3.0], [3.0, 0.0]],
+            cv=2.0,
+            coupling=Linear(a=np.array([1.2])),
+        )
+    ]
     return NetworkSet(subnets=[sn]).configure()
 
 
 x0_sh = np.array([[[0.18], [0.34]]], dtype=np.float32)
-y_sh_true = FitProblem(
-    make_shoot_net(0.38), [TrajectoryTarget(np.zeros((60, 1, 2, 1)))], [FitParameter("ctx.I_o")],
-    monitors=[monitors.Raw()], n_steps=60, initial_states=[x0_sh]
-).predict()[0][1]
+y_sh_true = simulate(
+    make_shoot_net(0.38),
+    monitors=[monitors.Raw()],
+    n_steps=60,
+    initial_states=[x0_sh],
+)[0][1]
 
 # %% [markdown]
 # Now we initialize `ShootingProblem` from the mismatched input current `I_o = 0.22`
-# across `n_windows = 4` parallel shooting intervals (evaluated via the parallel C++
-# thread pool `run_adjoint_batch`) and jointly optimize `ctx.I_o` plus window
-# boundary states.
+# across `n_windows = 4` parallel shooting intervals and jointly optimize `ctx.I_o`
+# plus window boundary states.
 
 # %%
 shoot = ShootingProblem(
@@ -321,8 +300,7 @@ assert abs(res_sh.params["ctx.I_o"][0] - 0.38) < 0.02
 #
 # Left: average-referenced EEG channels across sensors `Fz`, `Cz`, `Pz`. Center:
 # regional `BalloonWindkessel` BOLD trajectories (`10^-3` scale). Right: all `4`
-# stitched shooting windows aligning seamlessly onto the continuous target curve,
-# saved to `figures/fit_multimodal_mosaic_bold_eeg.png`.
+# stitched shooting windows aligning seamlessly onto the continuous target curve.
 
 # %%
 t_eeg, eeg_fit = res_mm.outputs[0]
@@ -359,7 +337,6 @@ axes[2].legend(fontsize=8)
 axes[2].grid(alpha=0.3)
 
 fig.tight_layout()
-fig.savefig(_FIG_DIR / "fit_multimodal_mosaic_bold_eeg.png", dpi=150)
 plt.show()
 
 # %% [markdown]
@@ -369,7 +346,7 @@ plt.show()
 #   re-referencing) and stateful `BalloonWindkessel` hemodynamic parameters are
 #   exact-differentiable alongside neural mass and connectivity parameters.
 # - **Subnet monitors vs. `Subnetwork.monitors`**: You can pass per-subnet local
-#   monitors via `FitProblem(..., subnet_monitors={...})` (matching `run_ir_sweep`)
+#   monitors via `FitProblem(..., subnet_monitors={...})` (matching `sweep`)
 #   whenever monitors are not attached as `Subnetwork.monitors` recorders.
 # - **Shooting scope**: Keep `"x0"` out of `ShootingProblem(..., params=...)`
 #   because shooting automatically manages per-window initial states, and keep

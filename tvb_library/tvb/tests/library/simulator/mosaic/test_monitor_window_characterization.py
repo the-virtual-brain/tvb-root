@@ -262,8 +262,12 @@ def test_public_raw_companion_and_trailing_step(route, kind, merged, monkeypatch
             _run(route, mons, 9, monkeypatch, merged=merged)
         return
     if route != "classic" and not merged:
-        with pytest.warns(UserWarning, match="do not have node_indices"):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             raw, (times, data) = _run(route, mons, 9, monkeypatch, merged=merged)
+        assert not [w for w in caught if "do not have node_indices" in str(w.message)]
     else:
         raw, (times, data) = _run(route, mons, 9, monkeypatch, merged=merged)
     np.testing.assert_array_equal(raw[0], np.arange(1, 10) * DT)
@@ -370,9 +374,7 @@ def test_public_global_average_selected_voi(route, monkeypatch):
     sample_steps = [4, 8] if route in ("classic", "python") else [2.5, 6.5]
     time_steps = [2, 6] if route == "cpp-native" else sample_steps
     np.testing.assert_array_equal(times, np.asarray(time_steps) * DT)
-    expected = _reduce("GlobalAverage", _trajectory(sample_steps))
-    if route in ("classic", "cpp-native"):
-        expected = expected[:, [1]]
+    expected = _reduce("GlobalAverage", _trajectory(sample_steps))[:, [1]]
     assert data.shape == expected.shape
     np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 

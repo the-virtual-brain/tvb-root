@@ -51,16 +51,24 @@ try:
         balloon_windkessel_nominal_params,
         compute_features,
         cpp_executor_supported,
+        gdist,
         generic_model_table,
         ir,
     )
     from ._cpp.ir import (  # noqa: F401
         TvbGpuAvailableWarning,
         available_sweep_devices,
+        encode_crn_seed,
         has_hardware_gpu_device,
         has_metal_device,
         has_vulkan_device,
     )
+    has_webgpu_device = getattr(ir, "has_webgpu_device", None)
+    if has_webgpu_device is None:
+        def has_webgpu_device() -> bool:
+            """Return True if a browser WebGPU compute device is available."""
+            from . import webgpu_runner
+            return bool(webgpu_runner.probe_devices())
     _HAS_EXTENSION = True
 except ImportError:
     _HAS_EXTENSION = False
@@ -111,11 +119,14 @@ __all__ = [
         "balloon_windkessel_nominal_params",
         "compute_features",
         "cpp_executor_supported",
+        "encode_crn_seed",
         "eval_model_dfun",
+        "gdist",
         "generic_model_table",
         "has_hardware_gpu_device",
         "has_metal_device",
         "has_vulkan_device",
+        "has_webgpu_device",
         "ir",
         "notebook",
     ]

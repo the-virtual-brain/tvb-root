@@ -2646,3 +2646,130 @@ def test_readme_and_workflow_docs_hygiene():
         if line != line.rstrip(" \t")
     ]
     assert not trailing, f"Trailing whitespace in .github/workflows/win-tests.yml lines: {trailing}"
+
+
+def test_wgsl_model_codegen_determinism_and_manifest(tmp_path):
+    """Verify dfungen --hermetic --emit-wgsl-dir matches checked-in WGSL shaders."""
+    pytest.importorskip("scipy")
+    assert dfungen.emit_glsl_shaders is dfungen.emit_wgsl_shaders
+
+    out_dir = tmp_path / "wgsl_gen"
+    assert (
+        dfungen._main(
+            ["--strict", "--only-supported", "--hermetic", "--emit-wgsl-dir", str(out_dir)]
+        )
+        == 0
+    )
+    gen_files = sorted(out_dir.glob("model_*.wgsl"))
+    assert len(gen_files) == 27
+    by_name = {p.name: p.read_text(encoding="utf-8") for p in gen_files}
+    for fname, txt in by_name.items():
+        assert fname.endswith(".wgsl")
+        assert '// @include "common/tvb_dfun_common.wgsl"' in txt
+        assert "@compute @workgroup_size(64, 1, 1)" in txt
+        for forbidden in ("#include", "#version", "uintBitsToFloat", "floatBitsToUint", "roundEven", "FP64_CONST"):
+            assert forbidden not in txt, f"Forbidden GLSL token {forbidden!r} in {fname}"
+
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is not None:
+        checked_in_dir = (
+            tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp" / "src" / "shaders_sweep" / "models_gen"
+        )
+        if checked_in_dir.is_dir():
+            checked_files = sorted(checked_in_dir.glob("model_*.wgsl"))
+            assert len(checked_files) == 27
+            lit_re = re.compile(
+                r"^(var<private>\s+[A-Za-z0-9_]+_lit:\s+array<f32,\s*\d+>\s*=\s*array<f32,\s*\d+>\()([^)]*)(\);)$"
+            )
+            for ref_p in checked_files:
+                assert ref_p.name in by_name, f"Missing {ref_p.name} from dfungen.emit_wgsl_shaders"
+                gen_txt = by_name[ref_p.name]
+                ref_txt = ref_p.read_text(encoding="utf-8")
+                if gen_txt == ref_txt:
+                    continue
+                # Derived quadrature literals (e.g. ReducedSetFitzHughNagumo IE_i/II_i)
+                # can differ at ~1e-17 (float64 cancellation noise) across libm/SIMD
+                # implementations under --hermetic; all non-literal lines must match exactly.
+                gen_lines = gen_txt.splitlines()
+                ref_lines = ref_txt.splitlines()
+                assert len(gen_lines) == len(ref_lines), (
+                    f"Checked-in {ref_p.name} line count drifted from dfungen.emit_wgsl_shaders"
+                )
+                for lno, (gl, rl) in enumerate(zip(gen_lines, ref_lines), start=1):
+                    if gl == rl:
+                        continue
+                    gm = lit_re.match(gl)
+                    rm = lit_re.match(rl)
+                    assert gm and rm and gm.group(1) == rm.group(1) and gm.group(3) == rm.group(3), (
+                        f"Checked-in {ref_p.name}:{lno} drifted from dfungen.emit_wgsl_shaders:\n"
+                        f"  gen: {gl}\n  ref: {rl}"
+                    )
+                    gvals = np.array([float(x.strip()) for x in gm.group(2).split(",")], dtype=np.float64)
+                    rvals = np.array([float(x.strip()) for x in rm.group(2).split(",")], dtype=np.float64)
+                    np.testing.assert_allclose(
+                        gvals,
+                        rvals,
+                        rtol=1e-6,
+                        atol=1e-12,
+                        err_msg=f"Checked-in {ref_p.name}:{lno} literal array drifted",
+                    )
+        bundle_dir = tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp" / "shaders_wgsl"
+        if bundle_dir.is_dir():
+            manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+            assert len(manifest) == 72
+            for pid in range(52):
+                fname = manifest[str(pid)]
+                assert (bundle_dir / fname).is_file()
+            for dl_pid in range(20):
+                fname = manifest[f"dl_{dl_pid}"]
+                assert (bundle_dir / fname).is_file()
+
+
+def test_wgsl_validate63_dfungen_double_math_and_webgpu_guards():
+    """Verify Naga --validate 63 coverage, double dfungen algebraic rewrites, and WebGPU safety guards."""
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is None:
+        pytest.skip("Not running inside a tvb_library source checkout")
+
+    cpp_dir = tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp"
+    compiler_py = (cpp_dir / "src" / "shaders_sweep" / "compile_sweep_shaders.py").read_text(encoding="utf-8")
+    assert '"--validate", "63"' in compiler_py
+
+    # Double-precision dfungen rewrites + split fp64 literals + int() cast separation
+    lo_pair = dfungen._fmt_wgsl_fp64(1.0e-6)
+    m = re.match(r"vec2<f32>\(([^,]+),\s*([^)]+)\)", lo_pair)
+    assert m is not None and float(m.group(2)) != 0.0, lo_pair
+
+    w_logistic = dfungen._translate_wgsl("1.0 / (1.0 + exp(v))", {"v": ("x", "d")}, precision="double")
+    assert "tvb_logistic_neg_d" in w_logistic[0]
+    w_logratio = dfungen._translate_wgsl("log(a) - log(b)", {"a": ("va", "d"), "b": ("vb", "d")}, precision="double")
+    assert "tvb_log_ratio_d" in w_logratio[0]
+    w_int = dfungen._translate_wgsl("int(a)", {"a": ("va", "d")}, precision="double")
+    assert "fp64_trunc" in w_int[0]
+
+    # WebGPU runner timeout, staging unmap, and error scope guards
+    runner_txt = (cpp_dir / "webgpu_runner.py").read_text(encoding="utf-8")
+    for token in ("unmapAllStaging", "popErrorScope", "reqId"):
+        assert token in runner_txt, f"Missing {token!r} in webgpu_runner.py"
+
+    # Optional live Naga --validate 63 check across all 72 bundled WGSL shaders
+    naga_bin = shutil.which("naga") or (
+        "/tmp/tvb-wgsl-tools/bin/naga" if Path("/tmp/tvb-wgsl-tools/bin/naga").is_file() else None
+    )
+    bundle_dir = cpp_dir / "shaders_wgsl"
+    if naga_bin and bundle_dir.is_dir():
+        from tvb.simulator.backend.cpp import webgpu_runner
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for pid in range(52):
+                src = webgpu_runner.resolve_wgsl_source(pid, shader_dir=bundle_dir)
+                p = td_p / f"s_{pid:02d}.wgsl"
+                p.write_text(src, encoding="utf-8")
+                r = subprocess.run([naga_bin, "--validate", "63", str(p)], capture_output=True, text=True, check=False)
+                assert r.returncode == 0, f"naga --validate 63 failed on sweep {pid}: {r.stderr}"
+            for dl_pid in range(20):
+                src = webgpu_runner.resolve_dl_wgsl_source(dl_pid, shader_dir=bundle_dir)
+                p = td_p / f"d_{dl_pid:02d}.wgsl"
+                p.write_text(src, encoding="utf-8")
+                r = subprocess.run([naga_bin, "--validate", "63", str(p)], capture_output=True, text=True, check=False)
+                assert r.returncode == 0, f"naga --validate 63 failed on dl {dl_pid}: {r.stderr}"

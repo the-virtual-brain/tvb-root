@@ -58,8 +58,9 @@ jobs:
             -DTVB_CPP_SANITIZERS=OFF \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-          cmake --build build_ctest_tsan --target tvb_ir_unit_tests
+          cmake --build build_ctest_tsan --target tvb_ir_unit_tests tvb_gdist_unit_tests
           ./build_ctest_tsan/tvb_ir_unit_tests
+          ./build_ctest_tsan/tvb_gdist_unit_tests
 
       - name: Editable install of tvb-library (builds the extension)
         working-directory: tvb_library
@@ -96,6 +97,7 @@ jobs:
           python -m pytest tvb/tests/library/simulator/backend/test_cpp_surfaces.py \
                             tvb/tests/library/simulator/backend/test_cpp_sweeps_and_features.py \
                             tvb/tests/library/simulator/backend/test_cpp_vulkan_sweeps.py \
+                            tvb/tests/library/simulator/backend/test_cpp_dl_tape_and_fit.py \
                             tvb/tests/library/simulator/backend/test_cpp_classic_simulator.py \
                             -q -p no:cacheprovider
 
@@ -590,13 +592,17 @@ jobs:
         run: |
           node build_wasm_ctest/tvb_unit_tests.js
           node build_wasm_ctest/tvb_ir_unit_tests.js
+          node build_wasm_ctest/tvb_gdist_unit_tests.js
 
       - name: Compile & validate WASM32 Emscripten side-module (-sSIDE_MODULE=2 -msimd128)
         run: |
           cat > "${{ runner.temp }}/wasm_side_module_probe.cpp" <<'CPP'
+          #include <cmath>
+          #include <cstdint>
           #include <emscripten.h>
           #include <vector>
           #include "src/tvb_compiled_network.hpp"
+          #include "src/tvb_gdist.hpp"
           #include "src/tvb_model_registry.hpp"
           #include "src/tvb_monitor_plan.hpp"
           #include "src/tvb_runner.hpp"
@@ -645,6 +651,20 @@ jobs:
             SweepRunner sw(compiled, plan, cfg);
             const SweepResult &sres = sw.run();
             if (sres.n_completed != 4 || sres.monitor_outputs.empty()) return -3;
+
+            const double g_verts[12] = {
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0};
+            const int32_t g_tris[6] = {0, 1, 2, 0, 2, 3};
+            tvb::gdist::GeodesicMesh gmesh(g_verts, 4, g_tris, 2, false);
+            const int32_t g_src = 0;
+            const auto gd = tvb::gdist::compute_gdist(
+                gmesh, &g_src, 1, nullptr, 0, false);
+            if (gd.size() != 4u || std::fabs(gd[2] - std::sqrt(2.0)) > 1e-12) {
+              return -4;
+            }
+            const auto gcsc = tvb::gdist::local_gdist_matrix_csc(gmesh, 2.0, 4);
+            if (gcsc.data.size() != 12u) return -5;
+
             return static_cast<int>(models.size());
           }
           CPP

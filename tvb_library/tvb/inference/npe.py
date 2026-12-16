@@ -40,6 +40,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from tvb.basic.repr_html import (
+    PlotGallery,
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    svg_loss_curve,
+)
 from tvb.datatypes.inference import AmortizedPosterior, PosteriorResult, SimulationBank
 from tvb.inference.cde import (
     AttnMAFEstimator,
@@ -126,7 +133,7 @@ def _make_serializable_kwargs(kw: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-class Standardizer:
+class Standardizer(ReprHTMLMixin):
     """Feature / parameter mean-std standardizer supporting vector and token shapes."""
 
     def __init__(
@@ -178,6 +185,31 @@ class Standardizer:
             mean=np.asarray(d["mean"], dtype=np.float64),
             std=np.asarray(d["std"], dtype=np.float64),
             eps=float(d.get("eps", 1e-8)),
+        )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        fitted = getattr(self, "mean", None) is not None and getattr(self, "std", None) is not None
+        status = ("ready", "Fitted") if fitted else ("unready", "Unfitted")
+        details: Dict[str, Any] = {}
+        eps = getattr(self, "eps", None)
+        if eps is not None:
+            details["eps"] = format_value(eps)
+        subtitle = None
+        if fitted:
+            mean_arr = np.asarray(self.mean)
+            std_arr = np.asarray(self.std)
+            details["shape"] = str(mean_arr.shape)
+            details["mean"] = format_value(mean_arr)
+            details["std"] = format_value(std_arr)
+            subtitle = f"dim={mean_arr.size}"
+        return VisualBlock(
+            "single",
+            (),
+            names="Standardizer",
+            subtitles=subtitle,
+            details=details,
+            status=status,
         )
 
 
@@ -233,7 +265,7 @@ def _reconstruct_prior_from_cpp(cpp_prior: Any) -> Any:
     return ProductPrior(margs, names=names)
 
 
-class NPE:
+class NPE(ReprHTMLMixin):
     """
     Neural Posterior Estimation with unconstrained prior bijection, input/output
     standardization, optional deep ensemble averaging, and dual C++ / NumPy backends.
@@ -1021,6 +1053,112 @@ class NPE:
             npe.prior.names = list(dt.param_names)
         return npe
 
+    def _attach_visual_training_summary(self, cde_details: Dict[str, Any]):
+        final_train = None
+        final_val = None
+        if not self.is_trained:
+            return final_train, final_val
+        try:
+            lhs = self.loss_histories
+            vhs = self.val_loss_histories
+            ends = [float(h[-1]) for h in (lhs or ()) if len(h) > 0]
+            if ends:
+                final_train = float(np.mean(ends))
+                cde_details["final_train_loss"] = format_value(final_train)
+            vends = [float(h[-1]) for h in (vhs or ()) if len(h) > 0]
+            if vends:
+                final_val = float(np.mean(vends))
+                cde_details["final_val_loss"] = format_value(final_val)
+            if lhs and len(lhs[0]) >= 2:
+                val_curve = vhs[0] if (vhs and len(vhs[0]) >= 2) else None
+                lc = svg_loss_curve(lhs[0], secondary=val_curve, title="train NLL", secondary_label="val", x_label="epoch")
+                if lc is not None:
+                    cde_details["_plots"] = PlotGallery((lc,))
+        except Exception:
+            pass
+        return final_train, final_val
+
+    def _build_cde_visual_block(self, status):
+        cde_details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind,
+            "ensemble_size": self.ensemble_size,
+            "backend": self.backend,
+        }
+        for key, val in (("param_dim", self._param_dim), ("feature_dim", self._feature_dim), ("n_train", self._n_train)):
+            if val:
+                cde_details[key] = val
+        if self._is_token_mode and (self._seq_len or self._token_dim):
+            cde_details["seq_len"] = self._seq_len
+            cde_details["token_dim"] = self._token_dim
+        if self.estimator_kwargs:
+            filtered_kw = {k: v for k, v in self.estimator_kwargs.items() if k != "attn_bias"}
+            if filtered_kw:
+                cde_details["estimator_kwargs"] = format_value(filtered_kw)
+
+        final_train, final_val = self._attach_visual_training_summary(cde_details)
+        cde_sub_parts = [f"ensemble={self.ensemble_size}", f"backend={self.backend}"]
+        if final_val is not None:
+            cde_sub_parts.append(f"val={format_value(final_val)}")
+        elif final_train is not None:
+            cde_sub_parts.append(f"loss={format_value(final_train)}")
+
+        return VisualBlock(
+            "single",
+            (),
+            names=f"{self.estimator_kind} Ensemble" if self.ensemble_size > 1 else self.estimator_kind,
+            subtitles=", ".join(cde_sub_parts),
+            details=cde_details,
+            status=status,
+        )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        status = ("ready", "Trained") if self.is_trained else ("unready", "Untrained")
+
+        top_details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind,
+            "ensemble_size": self.ensemble_size,
+            "backend": self.backend,
+            "token_mode": self.is_token_mode,
+        }
+        for key, val in (("param_dim", self._param_dim), ("feature_dim", self._feature_dim), ("n_train", self._n_train)):
+            if val:
+                top_details[key] = val
+        if self._is_token_mode and (self._seq_len or self._token_dim):
+            top_details["token_shape"] = f"({self._seq_len}, {self._token_dim})"
+
+        serial_children: List[Any] = []
+        if self.prior is not None:
+            serial_children.append(self.prior)
+
+        std_pairs = [(n, s) for n, s in (("u_std", self._u_std), ("x_std", self._x_std)) if s is not None]
+        if std_pairs:
+            serial_children.append(
+                VisualBlock(
+                    "parallel",
+                    [s for _, s in std_pairs],
+                    names=[n for n, _ in std_pairs],
+                    title="Standardizers",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+        serial_children.append(self._build_cde_visual_block(status))
+
+        sub_parts = [self.estimator_kind, f"K={self.ensemble_size}", self.backend]
+        if self._n_train:
+            sub_parts.append(f"n_train={self._n_train}")
+
+        return VisualBlock(
+            "serial",
+            serial_children,
+            title="NPE",
+            subtitles=", ".join(sub_parts),
+            details=top_details,
+            status=status,
+            dash_wrapped=True,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Prior-predictive simulation & online SBI training helpers
@@ -1047,6 +1185,34 @@ def _attach_obsnoise_gfun_scaling(obsnoise_obj: Any) -> None:
 
     obsnoise_obj.generate = _scaled_generate
     obsnoise_obj._tvb_gfun_wrapped = True
+
+
+def _broadcast_nsig_for_override(
+    nsig_raw: Any,
+    n_svar: int,
+    n_nodes: int,
+    n_modes: int,
+) -> np.ndarray:
+    """Broadcast ``noise.nsig`` to ``(n_svar, n_nodes, n_modes)`` float64 for targeted overrides."""
+    target_shape = (int(n_svar), int(n_nodes), int(n_modes))
+    arr = np.asarray(nsig_raw, dtype=np.float64)
+    if arr.ndim == 0 or arr.size == 1:
+        return np.full(target_shape, float(arr.ravel()[0]), dtype=np.float64)
+    if arr.shape == target_shape:
+        return arr.copy()
+    if arr.ndim == 1:
+        if arr.size == n_svar:
+            return np.broadcast_to(arr[:, None, None], target_shape).copy()
+        if arr.size == n_nodes:
+            return np.broadcast_to(arr[None, :, None], target_shape).copy()
+    if arr.ndim == 2:
+        if arr.shape == (n_svar, 1):
+            return np.broadcast_to(arr[:, :, None], target_shape).copy()
+        if arr.shape == (n_svar, n_nodes):
+            return np.broadcast_to(arr[:, :, None], target_shape).copy()
+        if arr.shape == (1, n_nodes):
+            return np.broadcast_to(arr[:, :, None], target_shape).copy()
+    return np.broadcast_to(arr, target_shape).copy()
 
 
 def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndarray) -> bool:
@@ -1098,22 +1264,32 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
         if "[" in base_and_idx and base_and_idx.endswith("]"):
             bname, idx_str = base_and_idx[:-1].split("[", 1)
             nidx = int(idx_str)
+            if nidx < 0:
+                raise ValueError(
+                    f"Negative node index {nidx} is not supported in parameter {key!r}."
+                )
         else:
             bname, nidx = base_and_idx, -1
 
         if key == "nsig" or (len(parts) >= 2 and parts[-2] == "nsig") or bname == "nsig":
             if cur_nsig is None:
                 raise ValueError(f"Parameter {key!r} requires a stochastic integrator with noise.")
-            if cur_nsig.ndim == 0:
-                cur_nsig = np.asarray(fval, dtype=np.float64)
-            elif len(parts) >= 2 and parts[-2] == "nsig" and bname in (getattr(model, "state_variables", ()) or ()):
-                sv_idx = list(model.state_variables).index(bname)
-                if nidx < 0:
-                    cur_nsig[sv_idx, ...] = fval
+            sv_names = list(getattr(model, "state_variables", ()) or ())
+            is_svar = len(parts) >= 2 and parts[-2] == "nsig" and bname in sv_names
+            if is_svar or nidx >= 0:
+                n_svar = max(1, len(sv_names))
+                n_modes = int(getattr(model, "number_of_modes", 1))
+                cur_nsig = _broadcast_nsig_for_override(cur_nsig, n_svar, n_nodes, n_modes)
+                if is_svar:
+                    sv_idx = sv_names.index(bname)
+                    if nidx < 0:
+                        cur_nsig[sv_idx, :, :] = fval
+                    else:
+                        cur_nsig[sv_idx, nidx, :] = fval
                 else:
-                    cur_nsig[sv_idx, nidx] = fval
-            elif nidx >= 0 and cur_nsig.ndim >= 2:
-                cur_nsig[:, nidx] = fval
+                    cur_nsig[:, nidx, :] = fval
+            elif cur_nsig.ndim == 0:
+                cur_nsig = np.asarray(fval, dtype=np.float64)
             else:
                 cur_nsig[...] = fval
             noise_dirty = True
@@ -1183,12 +1359,33 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
             raise ValueError(f"Unknown classic simulator parameter {pname!r}.")
 
         arr = np.asarray(getattr(target_obj, bname), dtype=np.float64).copy()
-        if arr.ndim == 0 or arr.size == 1:
+        if nidx >= 0:
+            if arr.ndim == 0 or arr.size == 1:
+                if nidx >= n_nodes:
+                    raise IndexError(
+                        f"Node index {nidx} out of bounds for {pname!r} (n_nodes={n_nodes})."
+                    )
+                fill = float(arr.reshape(-1)[0])
+                arr = np.full((n_nodes, 1), fill, dtype=np.float64)
+                arr[nidx, 0] = fval
+                setattr(target_obj, bname, arr)
+            elif arr.shape[0] == n_nodes:
+                if nidx >= n_nodes:
+                    raise IndexError(
+                        f"Node index {nidx} out of bounds for {pname!r} (n_nodes={n_nodes})."
+                    )
+                arr[nidx] = fval
+                setattr(target_obj, bname, arr)
+            else:
+                flat = arr.reshape(-1)
+                if nidx >= flat.size:
+                    raise IndexError(
+                        f"Node index {nidx} out of bounds for {pname!r} (size={flat.size})."
+                    )
+                flat[nidx] = fval
+                setattr(target_obj, bname, flat.reshape(arr.shape))
+        elif arr.ndim == 0 or arr.size == 1:
             setattr(target_obj, bname, np.asarray([fval], dtype=np.float64))
-        elif nidx >= 0:
-            flat = arr.reshape(-1)
-            flat[nidx] = fval
-            setattr(target_obj, bname, flat.reshape(arr.shape))
         else:
             if arr.shape[0] == n_nodes or arr.ndim >= 1:
                 arr[...] = fval
@@ -1255,9 +1452,33 @@ def _apply_mosaic_overrides(
             pname, node_idx = _parse_indexed_param_name(spec["param"])
             arr = np.asarray(getattr(sn.model, pname), dtype=np.float64).copy()
             if node_idx >= 0:
-                flat = arr.reshape(-1)
-                flat[node_idx] = val
-                setattr(sn.model, pname, flat.reshape(arr.shape))
+                if arr.ndim == 0 or arr.size == 1:
+                    if node_idx >= sn.nnodes:
+                        raise IndexError(
+                            f"Node index {node_idx} out of bounds for "
+                            f"{spec['subnet']}.{spec['param']} (nnodes={sn.nnodes})."
+                        )
+                    fill = float(arr.reshape(-1)[0])
+                    arr = np.full((sn.nnodes, 1), fill, dtype=np.float64)
+                    arr[node_idx, 0] = val
+                    setattr(sn.model, pname, arr)
+                elif arr.shape[0] == sn.nnodes:
+                    if node_idx >= sn.nnodes:
+                        raise IndexError(
+                            f"Node index {node_idx} out of bounds for "
+                            f"{spec['subnet']}.{spec['param']} (nnodes={sn.nnodes})."
+                        )
+                    arr[node_idx] = val
+                    setattr(sn.model, pname, arr)
+                else:
+                    flat = arr.reshape(-1)
+                    if node_idx >= flat.size:
+                        raise IndexError(
+                            f"Node index {node_idx} out of bounds for "
+                            f"{spec['subnet']}.{spec['param']} (size={flat.size})."
+                        )
+                    flat[node_idx] = val
+                    setattr(sn.model, pname, flat.reshape(arr.shape))
             elif arr.ndim == 0:
                 setattr(sn.model, pname, np.asarray(val, dtype=np.float64))
             else:
@@ -1307,18 +1528,27 @@ def _apply_mosaic_overrides(
                 nsig_scale_sq[sname] = np.ones_like(cur_nsig[sname], dtype=np.float64)
             node_idx = spec.get("node_idx", -1)
             svar = spec.get("svar")
+            if svar is not None or node_idx >= 0:
+                sv_names = list(getattr(sn.model, "state_variables", ()) or ())
+                n_svar = max(1, len(sv_names))
+                n_nodes_sn = int(sn.nnodes)
+                n_modes_sn = int(getattr(sn.model, "number_of_modes", 1))
+                cur_nsig[sname] = _broadcast_nsig_for_override(
+                    cur_nsig[sname], n_svar, n_nodes_sn, n_modes_sn
+                )
+                nsig_scale_sq[sname] = _broadcast_nsig_for_override(
+                    nsig_scale_sq[sname], n_svar, n_nodes_sn, n_modes_sn
+                )
             if stype == "nsig":
                 arr = cur_nsig[sname]
                 if svar is not None:
                     sv_idx = list(sn.model.state_variables).index(svar)
-                    if node_idx >= 0 and arr.ndim >= 2:
-                        arr[sv_idx, node_idx] = val
+                    if node_idx >= 0:
+                        arr[sv_idx, node_idx, :] = val
                     else:
-                        arr[sv_idx, ...] = val
-                elif node_idx >= 0 and arr.ndim >= 2:
-                    arr[:, node_idx] = val
+                        arr[sv_idx, :, :] = val
                 elif node_idx >= 0:
-                    arr.reshape(-1)[node_idx] = val
+                    arr[:, node_idx, :] = val
                 else:
                     arr[...] = val
             else:
@@ -1326,14 +1556,12 @@ def _apply_mosaic_overrides(
                 sq = val ** 2
                 if svar is not None:
                     sv_idx = list(sn.model.state_variables).index(svar)
-                    if node_idx >= 0 and sq_arr.ndim >= 2:
-                        sq_arr[sv_idx, node_idx] *= sq
+                    if node_idx >= 0:
+                        sq_arr[sv_idx, node_idx, :] *= sq
                     else:
-                        sq_arr[sv_idx, ...] *= sq
-                elif node_idx >= 0 and sq_arr.ndim >= 2:
-                    sq_arr[:, node_idx] *= sq
+                        sq_arr[sv_idx, :, :] *= sq
                 elif node_idx >= 0:
-                    sq_arr.reshape(-1)[node_idx] *= sq
+                    sq_arr[:, node_idx, :] *= sq
                 else:
                     sq_arr[...] *= sq
             dirty_noise.add(sname)
@@ -1493,6 +1721,9 @@ def _sample_prior_predictive_python(
             else:
                 sub_recs = [r for sn in base_net.subnets for r in (getattr(sn, "monitors", None) or ())]
                 eff_mons = _unwrap_mons(sub_recs) if sub_recs else None
+            if not eff_mons:
+                from tvb.simulator import monitors as _tvb_monitors
+                eff_mons = [_tvb_monitors.Raw()]
         elif isinstance(simulator_or_net, MosaicSimulator):
             base_net = simulator_or_net.nets
             dt0 = _validate_multi_dt(base_net)
@@ -1503,6 +1734,12 @@ def _sample_prior_predictive_python(
             )
             eff_steps = int(n_steps) if n_steps is not None else int(math.ceil(eff_len / dt0))
             eff_mons = _unwrap_mons(monitors if monitors is not None else simulator_or_net.monitors)
+            if not eff_mons:
+                sub_recs = [r for sn in base_net.subnets for r in (getattr(sn, "monitors", None) or ())]
+                eff_mons = _unwrap_mons(sub_recs) if sub_recs else None
+            if not eff_mons:
+                from tvb.simulator import monitors as _tvb_monitors
+                eff_mons = [_tvb_monitors.Raw()]
         elif isinstance(simulator_or_net, ClassicSimulator):
             dt0 = float(simulator_or_net.integrator.dt)
             eff_len = (

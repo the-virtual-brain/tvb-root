@@ -106,3 +106,31 @@ class TestTimeseries(BaseTestCase):
         assert dt.sample_rate == 1000
         assert dt.start_time == 0.0
         assert dt.time is None
+
+    def test_get_subspace_by_index_and_labels_validate_space_axis(self):
+        import pytest
+
+        data = numpy.arange(10 * 1 * 5 * 1, dtype=numpy.float64).reshape((10, 1, 5, 1))
+        ts = time_series.TimeSeries(
+            data=data,
+            sample_period=1.0,
+            labels_dimensions={
+                "State Variable": ["V"],
+                "Space": ["r0", "r1", "r2", "r3", "r4"],
+            },
+        )
+        ts.configure()
+
+        sub = ts.get_subspace_by_index([2, 4])
+        assert sub.data.shape == (10, 1, 2, 1)
+        numpy.testing.assert_array_equal(sub.data, data[:, :, [2, 4], :])
+        assert list(sub.space_labels) == ["r2", "r4"]
+
+        sub_lbl = ts.get_subspace_by_labels(["r3"])
+        assert sub_lbl.data.shape == (10, 1, 1, 1)
+        numpy.testing.assert_array_equal(sub_lbl.data, data[:, :, [3], :])
+
+        with pytest.raises(IndexError):
+            ts.get_subspace_by_index([5])
+        with pytest.raises(IndexError):
+            ts.get_subspace_by_index([-1])

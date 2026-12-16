@@ -43,6 +43,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 
+from tvb.basic.repr_html import (
+    PlotGallery,
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    svg_loss_curve,
+)
+
 __all__ = [
     "ConditionalDensityEstimator",
     "MDNEstimator",
@@ -177,6 +185,28 @@ def _parse_train_kwargs(config: Any = None, **kwargs: Any) -> Dict[str, Any]:
     for k in list(cfg.keys()):
         if k in kwargs and kwargs[k] is not None:
             cfg[k] = kwargs[k]
+
+    n_epochs = int(cfg["n_epochs"])
+    if n_epochs <= 0:
+        raise ValueError(f"CDE::fit: n_epochs must be > 0, got {cfg['n_epochs']!r}.")
+    lr = float(cfg["learning_rate"])
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError(
+            f"CDE::fit: learning_rate must be finite > 0, got {cfg['learning_rate']!r}."
+        )
+    val_frac = float(cfg["validation_fraction"])
+    if not math.isfinite(val_frac) or val_frac < 0.0 or val_frac >= 1.0:
+        raise ValueError(
+            f"CDE::fit: validation_fraction must be in [0, 1), got {cfg['validation_fraction']!r}."
+        )
+    eval_every = int(cfg["eval_every"])
+    if eval_every <= 0:
+        raise ValueError(f"CDE::fit: eval_every must be >= 1, got {cfg['eval_every']!r}.")
+    weight_decay = float(cfg["weight_decay"])
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError(
+            f"CDE::fit: weight_decay must be >= 0, got {cfg['weight_decay']!r}."
+        )
     return cfg
 
 
@@ -510,6 +540,10 @@ def _run_adam_fit(
     rng = np.random.default_rng(int(cfg["seed"]))
 
     val_frac = float(cfg["validation_fraction"])
+    if not math.isfinite(val_frac) or val_frac < 0.0 or val_frac >= 1.0:
+        raise ValueError(
+            f"CDE::fit: validation_fraction must be in [0, 1), got {val_frac!r}."
+        )
     if val_frac > 0.0 and n_total >= 4:
         n_val = max(1, min(n_total - 1, int(round(n_total * val_frac))))
     else:
@@ -525,11 +559,19 @@ def _run_adam_fit(
 
     n_train = train_idx.size
     batch_size = max(1, min(int(cfg["batch_size"]), n_train))
-    n_epochs = max(1, int(cfg["n_epochs"]))
+    n_epochs = int(cfg["n_epochs"])
+    if n_epochs <= 0:
+        raise ValueError(f"CDE::fit: n_epochs must be > 0, got {n_epochs!r}.")
     lr = float(cfg["learning_rate"])
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError(f"CDE::fit: learning_rate must be finite > 0, got {lr!r}.")
     weight_decay = float(cfg["weight_decay"])
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError(f"CDE::fit: weight_decay must be >= 0, got {weight_decay!r}.")
     clip_norm = float(cfg["clip_norm"])
-    eval_every = max(1, int(cfg["eval_every"]))
+    eval_every = int(cfg["eval_every"])
+    if eval_every <= 0:
+        raise ValueError(f"CDE::fit: eval_every must be >= 1, got {eval_every!r}.")
     patience = int(cfg["patience"])
 
     params_info = model.parameters()
@@ -569,11 +611,6 @@ def _run_adam_fit(
             if not math.isfinite(loss_val) or any(not np.all(np.isfinite(g)) for g in grads):
                 continue
 
-            if weight_decay > 0.0:
-                for idx, (p, is_weight) in enumerate(params_info):
-                    if is_weight:
-                        grads[idx] = grads[idx] + weight_decay * p
-
             if clip_norm > 0.0:
                 sq_sum = sum(float(np.sum(g * g)) for g in grads)
                 gnorm = math.sqrt(sq_sum)
@@ -584,12 +621,14 @@ def _run_adam_fit(
             step += 1
             b1_corr = 1.0 - (beta1 ** step)
             b2_corr = 1.0 - (beta2 ** step)
-            for idx, (p, _) in enumerate(params_info):
+            for idx, (p, is_weight) in enumerate(params_info):
                 g = grads[idx]
                 m_buf[idx] = beta1 * m_buf[idx] + (1.0 - beta1) * g
                 v_buf[idx] = beta2 * v_buf[idx] + (1.0 - beta2) * (g * g)
                 m_hat = m_buf[idx] / b1_corr
                 v_hat = v_buf[idx] / b2_corr
+                if weight_decay > 0.0 and is_weight:
+                    p *= (1.0 - lr * weight_decay)
                 p -= lr * m_hat / (np.sqrt(v_hat) + eps)
 
             epoch_loss += loss_val * b_idx.size
@@ -1674,6 +1713,12 @@ class _AttnEncoderBlock:
             dot = np.sum(bar_probs * probs, axis=-1, keepdims=True)
             bar_scores = probs * (bar_probs - dot)
             if bias_4d is not None:
+                # Rows where every entry is non-finite (e.g. all -inf) or any entry is +inf
+                # hit the constant fallback in _softmax, so d(probs)/d(scores) == 0.
+                row_const = (~np.any(np.isfinite(bias_4d), axis=-1, keepdims=True)) | np.any(
+                    np.isposinf(bias_4d), axis=-1, keepdims=True
+                )
+                bar_scores = np.where(row_const, 0.0, bar_scores)
                 with np.errstate(invalid="ignore"):
                     g_bias_scale = np.sum(
                         np.where(np.isfinite(bias_4d), bar_scores * bias_4d, 0.0),
@@ -1764,6 +1809,7 @@ class _AttnEncoder:
         s_in = math.sqrt(2.0 / (self.token_dim + self.d_model))
         self.w_in = rng.normal(0.0, s_in, (self.token_dim, self.d_model)).astype(np.float64)
         self.b_in = np.zeros(self.d_model, dtype=np.float64)
+        self.pos = rng.normal(0.0, 0.02, (self.seq_len, self.d_model)).astype(np.float64)
         self.blocks = [
             _AttnEncoderBlock(self.d_model, self.n_heads, self.ffn_mult, self.attn_type, rng)
             for _ in range(self.enc_blocks)
@@ -1772,7 +1818,11 @@ class _AttnEncoder:
         self.beta_f = np.zeros(self.d_model, dtype=np.float64)
 
     def parameters(self) -> List[Tuple[np.ndarray, bool]]:
-        out: List[Tuple[np.ndarray, bool]] = [(self.w_in, True), (self.b_in, False)]
+        out: List[Tuple[np.ndarray, bool]] = [
+            (self.w_in, True),
+            (self.b_in, False),
+            (self.pos, False),
+        ]
         for blk in self.blocks:
             out.extend(blk.parameters())
         out.extend([(self.gamma_f, False), (self.beta_f, False)])
@@ -1781,7 +1831,7 @@ class _AttnEncoder:
     def forward(
         self, x_seq: np.ndarray, bias_4d: Optional[np.ndarray]
     ) -> Tuple[np.ndarray, Tuple[Any, ...]]:
-        h = x_seq @ self.w_in + self.b_in
+        h = x_seq @ self.w_in + self.b_in + self.pos[None, :, :]
         block_caches: List[Any] = []
         for blk in self.blocks:
             h, bc = blk.forward(h, bias_4d)
@@ -1804,8 +1854,9 @@ class _AttnEncoder:
 
         gw_in = np.einsum("ntk,ntd->kd", x_seq, bar_h)
         gb_in = np.sum(bar_h, axis=(0, 1))
+        g_pos = np.sum(bar_h, axis=0)
 
-        grads: List[np.ndarray] = [gw_in, gb_in]
+        grads: List[np.ndarray] = [gw_in, gb_in, g_pos]
         for bg in block_grads_rev:
             grads.extend(bg)
         grads.extend([g_gamma_f, g_beta_f])
@@ -2053,7 +2104,7 @@ def _deserialize_numpy_cde(blob: bytes) -> Any:
 # ---------------------------------------------------------------------------
 
 
-class ConditionalDensityEstimator(abc.ABC):
+class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
     """Unified interface over C++17 (``_cpp.cde``) and pure-NumPy CDEs."""
 
     estimator_kind: str = ""
@@ -2252,6 +2303,73 @@ class ConditionalDensityEstimator(abc.ABC):
     @classmethod
     def from_bytes(cls, blob: bytes, backend: str = "auto") -> "ConditionalDensityEstimator":
         return estimator_from_bytes(blob, backend=backend, expected_cls=cls)
+
+    def _attach_visual_loss_curve(self, details: Dict[str, Any], sub_parts: List[str]) -> None:
+        if not self.is_trained or self._impl is None:
+            return
+        try:
+            lh = self.loss_history
+            vh = self.val_loss_history
+            if lh.size > 0:
+                details["final_train_loss"] = format_value(float(lh[-1]))
+                sub_parts.append(f"loss={format_value(float(lh[-1]))}")
+            if vh.size > 0:
+                details["final_val_loss"] = format_value(float(vh[-1]))
+            if lh.size >= 2:
+                lc = svg_loss_curve(
+                    lh,
+                    secondary=vh if vh.size >= 2 else None,
+                    title="train NLL",
+                    secondary_label="val",
+                    x_label="epoch",
+                )
+                if lc is not None:
+                    details["_plots"] = PlotGallery((lc,))
+        except Exception:
+            pass
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        status = ("ready", "Trained") if self.is_trained else ("unready", "Untrained")
+
+        details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind or type(self).__name__,
+            "param_dim": self.param_dim,
+            "feature_dim": self.feature_dim,
+            "backend": self.backend,
+        }
+        for attr in (
+            "n_components",
+            "n_blocks",
+            "flow_blocks",
+            "enc_blocks",
+            "seq_len",
+            "token_dim",
+            "d_model",
+            "n_heads",
+            "ffn_mult",
+            "attn_type",
+            "hidden_dims",
+            "context_units",
+            "n_bins",
+            "tail_bound",
+            "permute",
+        ):
+            val = getattr(self, attr, None)
+            if val is not None:
+                details[attr] = format_value(val)
+
+        sub_parts = [f"p={self.param_dim}", f"x={self.feature_dim}", self.backend]
+        self._attach_visual_loss_curve(details, sub_parts)
+
+        return VisualBlock(
+            "single",
+            (),
+            names=type(self).__name__,
+            subtitles=", ".join(sub_parts),
+            details=details,
+            status=status,
+        )
 
 
 class MDNEstimator(ConditionalDensityEstimator):

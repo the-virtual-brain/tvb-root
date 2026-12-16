@@ -189,6 +189,30 @@ class InferencePrior(BasePrior):
             return float("inf"), np.zeros_like(th, dtype=np.float64), None
         return out_nll, out_grad, None
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, prior_svg_thumbnail
+
+        marg_name = type(self.marginal).__name__
+        transforms = getattr(self.marginal, "transforms", None)
+        details = {}
+        spark = prior_svg_thumbnail(self, show_bounds=True)
+        if spark is not None:
+            details["density"] = spark
+        details["param"] = self.param
+        details["marginal"] = marg_name
+        details["weight"] = format_value(self.weight)
+        if transforms:
+            details["transform"] = str(transforms[0])
+        return VisualBlock(
+            "single",
+            (),
+            names=f"InferencePrior({self.param})",
+            subtitles=f"{marg_name}, w={format_value(self.weight)}",
+            details=details,
+            status="neutral",
+        )
+
 
 def coerce_fit_priors(priors: Sequence[Any]) -> List[BasePrior]:
     """Expand any ``tvb.inference`` priors in *priors* into :class:`BasePrior` entries.

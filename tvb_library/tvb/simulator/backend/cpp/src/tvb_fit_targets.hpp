@@ -1600,6 +1600,7 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
     }
     m2_fc /= static_cast<double>(M);
     const bool degen = (M < 2u) || (m2_fc <= 1e-30);
+    const double std_v = (M < 2u) ? 0.0 : m5.features[1];
     const double skew_v = degen ? 0.0 : m5.features[2];
     const double kurt_v = degen ? 0.0 : m5.features[3];
     const FeatureVjpResult ev = fc_eigenspectrum_vjp(y, T, C, nullptr, eps);
@@ -1607,10 +1608,10 @@ inline FeatureVjp2dResult compute_feature_vjp_2d(
 
     FeatureVjp2dResult res;
     res.feat_shape = {5u};
-    res.features = {m5.features[0], m5.features[1], skew_v, kurt_v, lam_norm};
+    res.features = {m5.features[0], std_v, skew_v, kurt_v, lam_norm};
     if (const double *gf = checked_grad(5u)) {
-      std::array<double, 5> gm{gf[0], gf[1], degen ? 0.0 : gf[2],
-                               degen ? 0.0 : gf[3], 0.0};
+      std::array<double, 5> gm{gf[0], (M < 2u) ? 0.0 : gf[1],
+                               degen ? 0.0 : gf[2], degen ? 0.0 : gf[3], 0.0};
       const FeatureVjpResult gr = temporal_moments_vjp(
           r_tril.features.data(), M, 1u, gm.data(), eps);
       const FeatureVjpResult gy_fc = fc_corrcoef_tril_vjp(

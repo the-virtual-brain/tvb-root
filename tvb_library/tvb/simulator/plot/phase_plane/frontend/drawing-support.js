@@ -72,7 +72,7 @@ const C2S = (function() {
         // Map from named to numbered entities.
         for (i = 0; i < items.length; i += 2) {
             entity = '&' + items[i + 1] + ';';
-            base10 = parseInt(items[i], radix);
+            base10 = Number.parseInt(items[i], radix);
             lookup[entity] = '&#'+base10+';';
         }
         //FF and IE need to create a regex from hex values ie &nbsp; == \xa0
@@ -216,7 +216,7 @@ const C2S = (function() {
         stop.setAttribute("offset", offset);
         if(color.indexOf("rgba") !== -1) {
             //separate alpha value, since webkit can't handle it
-            regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d?\.?\d*)\s*\)/gi;
+            regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+(?:\.\d*)?|\.\d+)\s*\)/i;
             matches = regex.exec(color);
             stop.setAttribute("stop-color", format("rgb({r},{g},{b})", {r:matches[1], g:matches[2], b:matches[3]}));
             stop.setAttribute("stop-opacity", matches[4]);
@@ -387,7 +387,7 @@ const C2S = (function() {
                 } else if(style.apply.indexOf(type)!==-1 && style.svg !== value) {
                     if((style.svgAttr === "stroke" || style.svgAttr === "fill") && value.indexOf("rgba") !== -1) {
                         //separate alpha value, since illustrator can't handle it
-                        regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d?\.?\d*)\s*\)/gi;
+                        regex = /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+(?:\.\d*)?|\.\d+)\s*\)/i;
                         matches = regex.exec(value);
                         this.__currentElement.setAttribute(style.svgAttr, format("rgb({r},{g},{b})", {r:matches[1], g:matches[2], b:matches[3]}));
                         this.__currentElement.setAttribute(style.svgAttr+"-opacity", matches[4]);
@@ -856,21 +856,70 @@ const C2S = (function() {
 
     };
 
+    const CSS_FONT_STYLES = new Set(["italic", "oblique"]);
+    const CSS_FONT_WEIGHTS = new Set([
+        "bold", "bolder", "lighter",
+        "100", "200", "300", "400", "500", "600", "700", "800", "900"
+    ]);
+    const CSS_FONT_SIZE_KEYWORDS = new Set([
+        "xx-small", "x-small", "small", "medium",
+        "large", "x-large", "xx-large", "smaller", "larger"
+    ]);
+    const CSS_FONT_SIZE_LEN_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:%|in|[cem]m|ex|p[ctx])$/i;
+
+    function isCssFontSizeToken(tok) {
+        const base = tok.split("/")[0].toLowerCase();
+        return CSS_FONT_SIZE_KEYWORDS.has(base) || CSS_FONT_SIZE_LEN_RE.test(base);
+    }
+
+    function applyCssFontModifier(tok, data) {
+        const low = tok.toLowerCase();
+        if (CSS_FONT_STYLES.has(low)) {
+            data.style = low;
+        } else if (low === "small-caps") {
+            data.decoration = low;
+        } else if (CSS_FONT_WEIGHTS.has(low)) {
+            data.weight = low;
+        }
+    }
+
+    function parseCssFontString(fontStr) {
+        const data = {
+            style: "normal",
+            size: "10px",
+            family: "sans-serif",
+            weight: "normal",
+            decoration: "normal",
+            href: null
+        };
+        const raw = String(fontStr || "").trim();
+        const tokRe = /\S+/g;
+        let match = tokRe.exec(raw);
+        while (match !== null) {
+            const tok = match[0];
+            if (isCssFontSizeToken(tok)) {
+                const sizePart = tok.split("/")[0];
+                data.size = sizePart;
+                const afterSize = raw.slice(match.index + sizePart.length);
+                const lhMatch = /^\s*\/\s*\S+/.exec(afterSize);
+                const fam = (lhMatch ? afterSize.slice(lhMatch[0].length) : afterSize).trim();
+                if (fam) {
+                    data.family = fam;
+                }
+                return data;
+            }
+            applyCssFontModifier(tok, data);
+            match = tokRe.exec(raw);
+        }
+        return data;
+    }
+
     /**
      * Parses the font string and returns svg mapping
      * @private
      */
     ctx.prototype.__parseFont = function() {
-        var regex = /^\s*(?=(?:(?:[-a-z]+\s*){0,2}(italic|oblique))?)(?=(?:(?:[-a-z]+\s*){0,2}(small-caps))?)(?=(?:(?:[-a-z]+\s*){0,2}(bold(?:er)?|lighter|[1-9]00))?)(?:(?:normal|\1|\2|\3)\s*){0,3}((?:xx?-)?(?:small|large)|medium|smaller|larger|[.\d]+(?:\%|in|[cem]m|ex|p[ctx]))(?:\s*\/\s*(normal|[.\d]+(?:\%|in|[cem]m|ex|p[ctx])))?\s*([-,\"\sa-z]+?)\s*$/i;
-        var fontPart = regex.exec( this.font );
-        var data = {
-            style : fontPart[1] || 'normal',
-            size : fontPart[4] || '10px',
-            family : fontPart[6] || 'sans-serif',
-            weight: fontPart[3] || 'normal',
-            decoration : fontPart[2] || 'normal',
-            href : null
-        };
+        const data = parseCssFontString(this.font);
 
         //canvas doesn't support underline natively, but we can pass this attribute
         if(this.__fontUnderline === "underline") {

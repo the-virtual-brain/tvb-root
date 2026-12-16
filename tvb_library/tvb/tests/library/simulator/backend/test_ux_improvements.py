@@ -210,11 +210,13 @@ class TestSinusoidStimFactory(unittest.TestCase):
 class TestSimulatorBackend(unittest.TestCase):
     """Tests for Simulator backend parameter."""
 
-    def test_default_backend_is_python(self):
+    def test_default_backend_is_auto(self):
         sn = _make_subnet(n=4)
         ns = NetworkSet(subnets=[sn], projections=[])
         sim = Simulator(nets=ns, simulation_length=1.0)
-        self.assertEqual(sim.backend, "python")
+        from tvb.simulator.backend import has_cpp
+
+        self.assertEqual(sim.backend, "cpp" if has_cpp() else "python")
 
     @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
     def test_backend_cpp_accepted(self):
@@ -385,6 +387,191 @@ class TestStimuliRegionFromWeights(unittest.TestCase):
         # Should not raise
         coupling = stim.get_coupling(step=5)
         self.assertEqual(coupling.shape[1], 4)
+
+
+class TestStage1Ergonomics(unittest.TestCase):
+    """Tests for Stage 1 scientific UX ergonomics across mosaic, numpy_ref, and backend."""
+
+    def test_mosaic_import_has_no_experimental_warning(self):
+        import importlib
+        import warnings
+        import tvb.simulator.mosaic as mosaic_mod
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            importlib.reload(mosaic_mod)
+        exp_warns = [w for w in caught if "experimental" in str(w.message).lower()]
+        self.assertEqual(exp_warns, [])
+
+    def test_classic_deterministic_run_no_random_state_warning(self):
+        import logging
+        from tvb.datatypes.connectivity import Connectivity
+        from tvb.simulator import coupling, monitors
+        from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+        conn = Connectivity(
+            weights=np.array([[0.0, 0.2], [0.2, 0.0]]),
+            tract_lengths=np.zeros((2, 2)),
+            region_labels=np.array(["a", "b"]),
+            centres=np.zeros((2, 3)),
+        )
+        conn.configure()
+        sim = ClassicSimulator(
+            connectivity=conn,
+            model=MontbrioPazoRoxin(),
+            coupling=coupling.Linear(a=np.array([0.2])),
+            integrator=HeunDeterministic(dt=0.1),
+            monitors=(monitors.TemporalAverage(period=1.0),),
+            simulation_length=5.0,
+        ).configure()
+        logger = logging.getLogger("tvb.simulator.integrators")
+        records = []
+
+        class _Cap(logging.Handler):
+            def emit(self, rec):
+                records.append(rec.getMessage())
+
+        h = _Cap()
+        logger.addHandler(h)
+        try:
+            out = sim.run()
+        finally:
+            logger.removeHandler(h)
+        self.assertEqual(len(out), 1)
+        self.assertFalse(any("random_state" in msg for msg in records))
+
+    def test_projection_dense_coercion_aliases_and_inter_defaults(self):
+        from tvb.simulator.mosaic import IntraProjection, InterProjection, inter, intra
+        from tvb.simulator.mosaic.coupling import Linear as MosaicLinear
+        from tvb.datatypes.connectivity import Connectivity
+
+        sn1 = Subnetwork(
+            name="a",
+            model=MontbrioPazoRoxin(),
+            scheme=HeunDeterministic(dt=0.2),
+            nnodes=2,
+            node_indices=np.array([0, 1]),
+        )
+        sn2 = Subnetwork(
+            name="b",
+            model=MontbrioPazoRoxin(),
+            scheme=HeunDeterministic(dt=0.2),
+            nnodes=2,
+            node_indices=np.array([2, 3]),
+        )
+        w = np.array([[0.0, 0.5], [0.5, 0.0]])
+        ip_intra = IntraProjection(
+            source_cvar=0, target_cvar=0, weights=w, lengths=6.0, cv=3.0, dt=0.2,
+            coupling=MosaicLinear(a=np.array([0.4])),
+        )
+        self.assertEqual(ip_intra.weights.shape, (2, 2))
+        self.assertIsNotNone(ip_intra.cfun)
+
+        ip_inter = InterProjection(
+            source=sn1, target=sn2, source_cvar=0, target_cvar=0,
+            weights=w, lengths=0.0, cv=3.0, coupling=MosaicLinear(a=np.array([0.2])),
+        )
+        self.assertAlmostEqual(ip_inter.dt, 0.2)
+
+        conn = Connectivity(
+            weights=np.ones((4, 4)) - np.eye(4),
+            tract_lengths=np.ones((4, 4)) * 3.0,
+            region_labels=np.array(["r0", "r1", "r2", "r3"]),
+            centres=np.zeros((4, 3)),
+        )
+        conn.configure()
+        p_in = intra(sn1, "r", "r", weights=w, cfun=MosaicLinear(a=np.array([0.1])))
+        p_ix = inter(sn1, sn2, "r", "r", connectivity=conn)
+        self.assertIsInstance(p_in, IntraProjection)
+        self.assertIsInstance(p_ix, InterProjection)
+
+    def test_stim_ergonomics_subnetwork_recorded_and_numpy_ref_backend(self):
+        from tvb.simulator.mosaic import constant_stim, pulse_stim, sinusoid_stim
+
+        sn = Subnetwork(
+            name="ctx",
+            model=MontbrioPazoRoxin(),
+            scheme=HeunDeterministic(dt=0.1),
+            nnodes=3,
+            monitors=[TemporalAverage(period=1.0)],
+        )
+        s1 = constant_stim(sn, amp=0.1, weight=[1.0, 0.0, 0.5], cvar="r", scale=1.0)
+        s2 = pulse_stim(sn, amp=0.1, onset=1.0, T=2.0, width=0.5, cvar="r")
+        s3 = sinusoid_stim(sn, amp=0.05, freq=0.1, target_node=[0, 2], cvar="r")
+        sn.add_stimulus(s1)
+        sn.add_stimulus(s2)
+        sn.add_stimulus(s3)
+        self.assertEqual(len(sn.stimuli), 3)
+
+        from tvb.simulator import backend as tvb_backend
+
+        ns = NetworkSet(subnets=[sn], projections=[])
+        self.assertEqual(tvb_backend.available_sweep_params(ns), ns.available_sweep_params())
+        sim = Simulator(nets=ns, simulation_length=5.0, backend="numpy_ref")
+        self.assertEqual(tvb_backend.available_sweep_params(sim), ns.available_sweep_params())
+        self.assertIs(sim.configure(), sim)
+        ic = [np.array([[[0.1], [0.1], [0.1]], [[-2.0], [-2.0], [-2.0]]])]
+        outs = sim.run(initial_conditions=ic)
+        self.assertEqual(outs, [])
+        self.assertEqual(len(sn.recorded), 1)
+        self.assertIn("ctx", sim.local_results)
+        self.assertEqual(sim.local_results["ctx"][0][1].shape[2], 3)
+        script = sim.to_numpy(initial_conditions=ic)
+        self.assertIn("def simulate(", str(script))
+
+        if _has_cpp_backend():
+            rep = sim.compare_cpp(initial_conditions=ic)
+            self.assertTrue(rep.passed)
+
+    @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
+    def test_classic_sweep_through_unified_backend(self):
+        from tvb.datatypes.connectivity import Connectivity
+        from tvb.simulator import backend, coupling, monitors
+        from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+        conn = Connectivity(
+            weights=np.array([[0.0, 0.2], [0.2, 0.0]]),
+            tract_lengths=np.zeros((2, 2)),
+            region_labels=np.array(["a", "b"]),
+            centres=np.zeros((2, 3)),
+        )
+        conn.configure()
+        sim = ClassicSimulator(
+            connectivity=conn,
+            model=MontbrioPazoRoxin(),
+            coupling=coupling.Linear(a=np.array([0.2])),
+            integrator=HeunDeterministic(dt=0.5),
+            monitors=(monitors.TemporalAverage(period=1.0),),
+            simulation_length=6.0,
+        ).configure()
+        cat = backend.available_sweep_params(sim)
+        self.assertTrue(bool(cat))
+        res = backend.sweep(sim, n_workers=1, **{"coupling.a": [0.1, 0.3]})
+        self.assertEqual(res.sweep_values.shape, (2, 1))
+        self.assertEqual(res.merged_tavg.shape[0], 2)
+
+    @unittest.skipIf(_has_cpp_backend(), "Only checks fallback when C++ backend is absent")
+    def test_backend_sweep_without_cpp_raises(self):
+        from tvb.simulator import backend
+
+        self.assertFalse(backend.has_cpp())
+        sn = _make_subnet(n=2)
+        with self.assertRaises(RuntimeError):
+            backend.sweep(NetworkSet(subnets=[sn]), 5, coupling_scale=[0.1, 0.2])
+
+    @unittest.skipUnless(_has_cpp_backend(), "C++ backend not available")
+    def test_mosaic_sweep_validation_and_explicit_monitors(self):
+        from tvb.simulator import backend, monitors
+        from tvb.simulator.backend.cpp import notebook as nb
+
+        with self.assertRaises(ValueError):
+            nb._resolve_sweep_param_grid({"a": [1.0, 2.0], "b": [1.0]}, grid=False)
+        with self.assertRaises(ValueError):
+            nb._resolve_sweep_param_grid({"a": []}, grid=False)
+        sn = _make_subnet(n=2)
+        ns = NetworkSet(subnets=[sn])
+        res = backend.sweep(ns, 4, monitors=[monitors.Raw()], **{"ctx.J": [-15.0, -14.0]})
+        self.assertEqual(res.tavg["ctx"].shape[1], 4)
 
 
 if __name__ == "__main__":

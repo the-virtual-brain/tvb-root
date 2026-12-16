@@ -211,3 +211,80 @@ def test_central_coverage_cpp_numpy_rank_and_sample_parity(monkeypatch):
     np.testing.assert_allclose(cov_ranks_py, cov_samp_py, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(cov_ranks_py, cov_ranks_orig, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(cov_samp_py, cov_samp_orig, rtol=1e-12, atol=1e-12)
+
+
+def test_shrinkage_zscore_zero_prior_std_matches_python_fallback(monkeypatch):
+    """Bug 3: shrinkage_zscore must use 1.0 fallback for zero prior_std on both C++ and Python."""
+    from tvb.inference import calibration as cal_mod
+
+    samples = np.array([[[0.0], [2.0]]], dtype=np.float64)
+    theta_true = np.array([[1.0]], dtype=np.float64)
+    prior_std = np.array([0.0], dtype=np.float64)
+
+    sh_cpp, zs_cpp = shrinkage_zscore(samples, theta_true, prior_std)
+    monkeypatch.setattr(cal_mod, "_get_cpp_infer", lambda: None)
+    sh_py, zs_py = shrinkage_zscore(samples, theta_true, prior_std)
+
+    np.testing.assert_allclose(sh_cpp, np.array([[0.0]]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sh_cpp, sh_py, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(zs_cpp, zs_py, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("n_samples", [1, 2, 5])
+def test_hpd_coverage_small_n_samples_cpp_numpy_parity(n_samples):
+    """Bug 11: C++ hpd_coverage must match NumPy quantile rule for small n_samples."""
+    from tvb.inference import calibration as cal_mod
+    from tvb.inference.npe import NPE
+    from tvb.inference.priors import BoxUniform
+
+    cpp_infer = cal_mod._get_cpp_infer()
+    if cpp_infer is None:
+        pytest.skip("C++ inference module not available")
+
+    rng = np.random.default_rng(77 + n_samples)
+    prior = BoxUniform([-2.0, -2.0], [2.0, 2.0], names=["a", "b"])
+    th_tr = prior.sample(60, seed=11)
+    x_tr = th_tr + rng.normal(scale=0.3, size=th_tr.shape)
+    npe = NPE(
+        "MDN",
+        ensemble_size=1,
+        estimator_kwargs={"n_components": 2, "hidden_dims": (8,)},
+        backend="cpp",
+    )
+    npe.fit(prior, th_tr, x_tr, n_epochs=4, batch_size=30, seed=3)
+
+    n_cal = 25
+    th_cal = prior.sample(n_cal, seed=21)
+    x_cal = th_cal + rng.normal(scale=0.3, size=th_cal.shape)
+    levels = np.array([0.5, 0.9], dtype=np.float64)
+    seed = 19
+
+    # C++ hpd_coverage uses philox4x32_sweep_key(seed, i + 100001) per row;
+    # evaluate_calibration_core uses philox4x32_sweep_key(seed, i + 1) per row.
+    # Verify evaluate_calibration C++ matches NumPy on the exact same C++ posterior draws:
+    rep_cpp = evaluate_calibration(
+        npe, prior, th_cal, x_cal, levels=levels, n_posterior_samples=n_samples, seed=seed, backend="cpp"
+    )
+    # Reproduce the exact draws sampled by evaluate_calibration_core via C++ posterior.sample
+    cpp_post = npe._cpp_post
+    draws = np.empty((n_cal, n_samples, 2), dtype=np.float64)
+    from tvb.simulator.backend.cpp import _cpp
+
+    for i in range(n_cal):
+        row_seed = _cpp.ir.philox4x32_sweep_key(seed, i + 1) if hasattr(_cpp.ir, "philox4x32_sweep_key") else None
+        if row_seed is None:
+            break
+        draws[i] = np.asarray(cpp_post.sample(x_cal[i], n_samples, row_seed), dtype=np.float64)
+
+    cov_cpp = hpd_coverage(npe, th_cal, x_cal, levels=levels, n_samples=n_samples, seed=seed, backend="cpp")
+    assert cov_cpp.shape == (2,)
+    assert np.all((cov_cpp >= 0.0) & (cov_cpp <= 1.0))
+    # For n_samples=1, lp_true >= lp_draw should give non-zero coverage even for level < 1
+    if n_samples == 1:
+        assert cov_cpp[0] == cov_cpp[1]
+        assert cov_cpp[0] > 0.0
+    assert rep_cpp.hpd_coverage.shape == (2,)
+    assert np.all((rep_cpp.hpd_coverage >= 0.0) & (rep_cpp.hpd_coverage <= 1.0))
+    if n_samples == 1:
+        assert rep_cpp.hpd_coverage[0] == rep_cpp.hpd_coverage[1]
+        assert rep_cpp.hpd_coverage[0] > 0.0

@@ -45,6 +45,8 @@
 #include "tvb_monitor_engines.hpp"
 #include "tvb_monitor_plan.hpp"
 #include "tvb_runner.hpp"
+#include "tvb_dl_metal_msl.hpp"
+#include "tvb_dl_vk_spv.hpp"
 #include "tvb_sweep.hpp"
 #include "tvb_adjoint.hpp"
 #include "tvb_features_ad.hpp"
@@ -3478,7 +3480,8 @@ void bind_ir_module(nb::module_ &parent) {
   nb::enum_<SweepDeviceKind>(m, "SweepDeviceKind")
       .value("CpuOpenMP", SweepDeviceKind::CpuOpenMP)
       .value("Vulkan", SweepDeviceKind::Vulkan)
-      .value("Metal", SweepDeviceKind::Metal);
+      .value("Metal", SweepDeviceKind::Metal)
+      .value("WebGPU", SweepDeviceKind::WebGPU);
 
   nb::class_<SweepDeviceInfo>(m, "SweepDeviceInfo")
       .def_ro("id", &SweepDeviceInfo::id)
@@ -3510,6 +3513,21 @@ void bind_ir_module(nb::module_ &parent) {
   m.def("has_hardware_gpu_device", &has_hardware_gpu_device);
   m.def("has_metal", &has_metal_device);
   m.def("has_metal_device", &has_metal_device);
+  m.def("has_webgpu", &has_webgpu_device);
+  m.def("has_webgpu_device", &has_webgpu_device);
+  m.def(
+      "encode_crn_seed",
+      [](uint64_t base_seed, int64_t n_replicates) -> uint64_t {
+        if (n_replicates < 1 || n_replicates > 127) {
+          throw std::invalid_argument(
+              "n_replicates must be in [1, 127], got " +
+              std::to_string(n_replicates));
+        }
+        return sweep_detail::kCrnSharedBit |
+               (static_cast<uint64_t>(n_replicates) << 56) |
+               (base_seed & 0x00FFFFFFFFFFFFFFull);
+      },
+      nb::arg("base_seed"), nb::arg("n_replicates") = 1);
 
   nb::object gpu_warn_cls;
   {
@@ -3566,6 +3584,8 @@ void bind_ir_module(nb::module_ &parent) {
       .def_ro("device_used", &SweepResult::device_used)
       .def_ro("device_name", &SweepResult::device_name)
       .def_ro("gpu_batch_size", &SweepResult::gpu_batch_size)
+      .def_ro("gpu_hybrid_feature_readback",
+              &SweepResult::gpu_hybrid_feature_readback)
       .def_ro("warn_gpu_available", &SweepResult::warn_gpu_available)
       .def_ro("gpu_ds64", &SweepResult::gpu_ds64)
       .def_ro("available_gpu_name", &SweepResult::available_gpu_name)
@@ -3692,12 +3712,31 @@ void bind_ir_module(nb::module_ &parent) {
               PyObject *warn_cls = gpu_warn_cls.is_valid()
                                        ? gpu_warn_cls.ptr()
                                        : PyExc_UserWarning;
+              const char *backend_label = "Vulkan";
+              const char *device_hint = "vulkan";
+              switch (self->available_gpu_kind()) {
+                case SweepDeviceKind::Metal:
+                  backend_label = "Metal";
+                  device_hint = "metal";
+                  break;
+                case SweepDeviceKind::WebGPU:
+                  backend_label = "WebGPU";
+                  device_hint = "webgpu";
+                  break;
+                case SweepDeviceKind::Vulkan:
+                case SweepDeviceKind::CpuOpenMP:
+                default:
+                  backend_label = "Vulkan";
+                  device_hint = "vulkan";
+                  break;
+              }
               const std::string msg =
                   "Parameter sweep running on CPU ('cpu-openmp') by default, "
                   "while hardware GPU '" +
                   self->available_gpu_name() +
-                  "' is available via Vulkan. Pass device='vulkan' or "
-                  "device='auto' (or set TVB_SWEEP_DEVICE=auto) to run on "
+                  "' is available via " + backend_label + ". Pass device='" +
+                  device_hint +
+                  "' or device='auto' (or set TVB_SWEEP_DEVICE=auto) to run on "
                   "GPU, or device='cpu' to silence this warning.";
               if (PyErr_WarnEx(warn_cls, msg.c_str(), 2) < 0) {
                 self->~SweepRunner();
@@ -3741,6 +3780,135 @@ void bind_ir_module(nb::module_ &parent) {
       .def("result", &SweepRunner::result)
       .def("snapshot", &SweepRunner::snapshot)
       .def("restore", &SweepRunner::restore, nb::arg("ckpt"));
+
+  m.def(
+      "run_gpu_tape",
+      [](const std::string &device,
+         nb::ndarray<const uint32_t, nb::c_contig, nb::device::cpu> static_words,
+         nb::ndarray<const uint32_t, nb::c_contig, nb::device::cpu> sim_init_words,
+         nb::ndarray<const uint32_t, nb::c_contig, nb::device::cpu> mf_init_words,
+         nb::ndarray<const uint32_t, nb::c_contig, nb::device::cpu> cmd_meta,
+         nb::ndarray<const uint32_t, nb::c_contig, nb::device::cpu> pc_words,
+         uint32_t sim_total_words, uint32_t mf_total_words,
+         uint32_t out_total_words, uint32_t flags_total_words) -> nb::dict {
+        if (cmd_meta.size() % 4u != 0u) {
+          throw std::invalid_argument(
+              "cmd_meta total length must be divisible by 4");
+        }
+        const size_t n_cmds = cmd_meta.size() / 4u;
+        if (n_cmds == 0u) {
+          throw std::invalid_argument(
+              "run_gpu_tape: cmd_meta must contain at least 1 command");
+        }
+        if (pc_words.size() !=
+            tvb::checked_mul_size(n_cmds, size_t{16u}, "run_gpu_tape: pc")) {
+          throw std::invalid_argument(
+              "pc_words total length must equal n_cmds * 16");
+        }
+        const uint32_t *meta_chk = cmd_meta.data();
+        for (size_t i = 0u; i < n_cmds; ++i) {
+          const uint32_t pid = meta_chk[i * 4u + 0u];
+          if (pid >= gpu_sweep::kNumDlPipelines) {
+            throw std::invalid_argument(
+                "run_gpu_tape: command pid out of range [0, 19]: " +
+                std::to_string(pid));
+          }
+        }
+        if (static_cast<size_t>(sim_total_words) < sim_init_words.size()) {
+          throw std::invalid_argument(
+              "run_gpu_tape: sim_total_words < len(sim_init_words)");
+        }
+        if (static_cast<size_t>(mf_total_words) < mf_init_words.size()) {
+          throw std::invalid_argument(
+              "run_gpu_tape: mf_total_words < len(mf_init_words)");
+        }
+
+        const auto to_vec =
+            [](nb::ndarray<const uint32_t, nb::c_contig, nb::device::cpu> a) {
+              std::vector<uint32_t> out;
+              if (a.size() > 0u) {
+                out.assign(a.data(), a.data() + a.size());
+              }
+              return out;
+            };
+        std::vector<uint32_t> st_vec = to_vec(static_words);
+        std::vector<uint32_t> sim_vec = to_vec(sim_init_words);
+        std::vector<uint32_t> mf_vec = to_vec(mf_init_words);
+
+        SweepBackendSupport sup;
+        sup.vulkan_supported = tvb::dl_vk::has_all_dl_spv();
+        if (!sup.vulkan_supported) {
+          sup.vulkan_reason = "DL SPIR-V shaders unavailable";
+        }
+        sup.vulkan_probe_diag = gpu_detail::cached_vulkan_probe().diagnostic;
+        sup.metal_supported = tvb::dl_metal::has_all_dl_msl();
+        if (!sup.metal_supported) {
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+          sup.metal_reason = "DL Metal MSL shaders unavailable";
+#else
+          sup.metal_reason = "Apple Metal is only available on native macOS";
+#endif
+        }
+        sup.webgpu_supported = tvb::ir::webgpu::is_webgpu_available();
+        if (!sup.webgpu_supported) {
+          sup.webgpu_reason = "WebGPU device unavailable";
+        }
+        sup.webgpu_probe_diag = tvb::ir::webgpu::probe_webgpu_diagnostic();
+
+        const std::string eff_dev =
+            device.empty() ? std::string("auto") : device;
+        const std::vector<SweepDeviceInfo> devices = available_sweep_devices();
+        const ResolvedSweepDevice resolved = resolve_sweep_device_from_list(
+            devices, eff_dev, /*device_explicit_flag=*/true, sup);
+        if (resolved.device.kind == SweepDeviceKind::CpuOpenMP) {
+          throw std::runtime_error(
+              "No GPU backend available for run_gpu_tape (device='" + eff_dev +
+              "'); pass device='cpu' in dl.run_tape to use NumPy fallback.");
+        }
+
+        auto out_arr = tvb::make_owned_array<float>(
+            {static_cast<size_t>(out_total_words)});
+        float *out_ptr = out_arr.data();
+        const uint32_t *meta_ptr = cmd_meta.data();
+        const uint32_t *pc_ptr = pc_words.data();
+
+        auto check_sig = []() {
+          nb::gil_scoped_acquire gil;
+          if (PyErr_CheckSignals() != 0) {
+            throw nb::python_error();
+          }
+        };
+
+        if (resolved.device.kind == SweepDeviceKind::WebGPU) {
+          tvb::ir::webgpu::execute_webgpu_dl_tape(
+              resolved, st_vec, sim_vec, mf_vec, meta_ptr, n_cmds, pc_ptr,
+              sim_total_words, mf_total_words, out_total_words,
+              flags_total_words, out_ptr, check_sig);
+        } else {
+          nb::gil_scoped_release nogil;
+          if (resolved.device.kind == SweepDeviceKind::Metal) {
+            tvb::ir::metal::execute_metal_dl_tape(
+                resolved, st_vec, sim_vec, mf_vec, meta_ptr, n_cmds, pc_ptr,
+                sim_total_words, mf_total_words, out_total_words,
+                flags_total_words, out_ptr, check_sig);
+          } else if (resolved.device.kind == SweepDeviceKind::Vulkan) {
+            execute_vulkan_dl_tape(
+                resolved, st_vec, sim_vec, mf_vec, meta_ptr, n_cmds, pc_ptr,
+                sim_total_words, mf_total_words, out_total_words,
+                flags_total_words, out_ptr, check_sig);
+          }
+        }
+
+        nb::dict res;
+        res["out"] = std::move(out_arr);
+        res["device_used"] = resolved.device.id;
+        res["device_name"] = resolved.device.name;
+        return res;
+      },
+      nb::arg("device"), nb::arg("static_words"), nb::arg("sim_init_words"),
+      nb::arg("mf_init_words"), nb::arg("cmd_meta"), nb::arg("pc_words"),
+      nb::arg("sim_total_words"), nb::arg("mf_total_words"),
+      nb::arg("out_total_words"), nb::arg("flags_total_words") = 16u);
 
   // -------------------------------------------------------------------------
   // Forward-Mode Dual Differentiation & Node/Surface Model Jacobians (M1 AD)
@@ -7640,6 +7808,10 @@ namespace tvb::cde {
 void bind_cde_and_infer_modules(nanobind::module_ &m);
 }  // namespace tvb::cde
 
+namespace tvb::gdist {
+void bind_gdist_module(nanobind::module_ &m);
+}  // namespace tvb::gdist
+
 NB_MODULE(_cpp, m) {
   m.doc() = "TVB C++ simulator core (typed IR + runtime SIMD kernels)";
   m.def("active_isa", &tvb::active_isa_name);
@@ -7692,5 +7864,6 @@ NB_MODULE(_cpp, m) {
         nb::arg("params") = tvb::FeatureParams{}, nb::arg("times_ms") = nb::none());
 
   tvb::cde::bind_cde_and_infer_modules(m);
+  tvb::gdist::bind_gdist_module(m);
   tvb::ir::bind_bifurcation_module(m);
 }

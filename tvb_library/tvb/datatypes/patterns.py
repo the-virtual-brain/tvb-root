@@ -244,16 +244,26 @@ class StimuliSurface(SpatioTemporalPattern):
         NOTE: this was previously done in simulator configure_stimuli() method.
         It no needs to be used in stimulus viewer also.
         """
-        dis_shp = (self.surface.number_of_vertices, numpy.size(self.focal_points_surface))
-        # TODO: When this was in Simulator it was number of nodes, using surface vertices
-        # breaks surface simulations which include non-cortical regions.
-
-        distance = numpy.zeros(dis_shp)
-        k = -1
-        for focal_point in self.focal_points_surface:
-            k += 1
-            foci = numpy.array([focal_point], dtype=numpy.int32)
-            distance[:, k] = self.surface.geodesic_distance(foci)
+        focal_points = self.focal_points_surface
+        if focal_points.size == 0:
+            distance = numpy.zeros((self.surface.number_of_vertices, 0), dtype=numpy.float64)
+        elif (
+            type(self.surface).geodesic_distance is surfaces.Surface.geodesic_distance
+            and "geodesic_distance" not in self.surface.__dict__
+            and surfaces.gdist is getattr(surfaces, "_TVB_GDIST_MODULE", None)
+        ):
+            distance = surfaces.gdist.surface_compute_gdist_columns(
+                self.surface, focal_points
+            )
+        else:
+            focal_points_i32 = numpy.asarray(focal_points, dtype=numpy.int32)
+            dis_shp = (self.surface.number_of_vertices, numpy.size(focal_points_i32))
+            # TODO: When this was in Simulator it was number of nodes, using surface vertices
+            # breaks surface simulations which include non-cortical regions.
+            distance = numpy.zeros(dis_shp)
+            for k, focal_point in enumerate(focal_points_i32):
+                foci = numpy.array([focal_point], dtype=numpy.int32)
+                distance[:, k] = self.surface.geodesic_distance(foci)
         super(StimuliSurface, self).configure_space(distance)
 
 

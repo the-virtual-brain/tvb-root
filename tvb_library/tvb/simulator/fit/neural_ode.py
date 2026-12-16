@@ -300,6 +300,10 @@ def _flatten_deriv_samples(
     lc_flat = _align_deriv_aux_input(
         local_coupling, int(model.n_lc_channels), "local_coupling", n_time, n_batch, is_ts
     )
+    if params is None and int(model.n_parm) > 0:
+        params = model.pack_conditioning_params(n_batch)
+    elif isinstance(params, Mapping) and int(model.n_parm) > 0:
+        params = _resolve_neural_ode_batch_params(model, params, n_batch)
     p_flat = _align_deriv_aux_input(
         params, int(model.n_parm), "params", n_time, n_batch, is_ts
     )
@@ -1238,7 +1242,13 @@ def _broadcast_or_validate_stage_seq(
 
 
 def _distribute_stage_steps(n_steps: int, n_stages: int) -> List[int]:
-    per_stage = max(1, n_steps // n_stages)
+    if n_stages <= 0:
+        return []
+    if n_steps <= 0:
+        return [0 for _ in range(n_stages)]
+    if n_steps < n_stages:
+        return [0] * (n_stages - n_steps) + [1] * n_steps
+    per_stage = n_steps // n_stages
     stage_iters = [per_stage for _ in range(n_stages)]
     stage_iters[-1] += n_steps - sum(stage_iters)
     return stage_iters

@@ -230,3 +230,56 @@ class TestIntegrators(BaseTestCase):
 
     def test_update_variables_with_boundaries(self):
         self._test_update_variables(ModelTestUpdateVariablesBounds())
+
+
+def test_integrators_vode_respects_interstep_state_updates():
+    """VODE and VODEStochastic must propagate inter-step stimulus, noise, and clamps into subsequent steps."""
+    zero_dfun = lambda X, coupling, local_coupling=0.0: numpy.zeros_like(X)
+
+    # 1. Constant stimulus accumulates across steps: X(k) = 1 + 10 * 0.5 * k
+    vode = integrators.VODE(dt=0.5)
+    vode.configure()
+    X = numpy.array([[[1.0]]])
+    traj = []
+    for _ in range(4):
+        X = vode.scheme(X, zero_dfun, 0.0, 0.0, 10.0)
+        traj.append(float(X.ravel()[0]))
+    numpy.testing.assert_allclose(traj, [6.0, 11.0, 16.0, 21.0], rtol=1e-6, atol=1e-8)
+
+    # 2. VODEStochastic accumulates Brownian increments like Dopri5Stochastic
+    def run_brownian(cls):
+        nz = noise.Additive(nsig=numpy.array([1.0]), noise_seed=42)
+        nz.configure_white(dt=0.5)
+        integ = cls(dt=0.5, noise=nz)
+        integ.configure()
+        x = numpy.array([[[0.0]]])
+        out = []
+        for _ in range(4):
+            x = integ.scheme(x, zero_dfun, 0.0, 0.0, 0.0)
+            out.append(float(x.ravel()[0]))
+        return out
+
+    numpy.testing.assert_allclose(
+        run_brownian(integrators.VODEStochastic),
+        run_brownian(integrators.Dopri5Stochastic),
+        rtol=1e-6,
+        atol=1e-8,
+    )
+
+    # 3. Clamped state variable x0=42.0 drives dx1/dt = x0 on steps 2..4
+    def coupled_dfun(X, coupling, local_coupling=0.0):
+        dX = numpy.zeros_like(X)
+        dX[1] = X[0]
+        return dX
+
+    vode_clamp = integrators.VODE(
+        dt=0.5,
+        clamped_state_variable_indices=numpy.array([0]),
+        clamped_state_variable_values=numpy.array([[[42.0]]]),
+    )
+    vode_clamp.configure()
+    Xc = numpy.array([[[1.0]], [[0.0]]])
+    for _ in range(4):
+        Xc = vode_clamp.scheme(Xc, coupled_dfun, 0.0, 0.0, 0.0)
+    numpy.testing.assert_allclose(Xc.ravel(), [42.0, 63.5], rtol=1e-5, atol=1e-6)
+

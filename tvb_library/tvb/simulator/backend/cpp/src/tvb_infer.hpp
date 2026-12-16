@@ -1338,7 +1338,37 @@ inline std::vector<double> hpd_coverage_parallel(
     throw std::invalid_argument("hpd_coverage_parallel: null pointer");
   }
 
-  std::vector<double> fractions(static_cast<size_t>(n_cal), 0.0);
+  auto eval_hpd_row = [](std::vector<double> &lp_draws, double lp_true,
+                         const double *lvls, int n_lvls, uint8_t *out_inside) {
+    bool has_nan = false;
+    for (double v : lp_draws) {
+      if (std::isnan(v)) {
+        has_nan = true;
+        break;
+      }
+    }
+    if (has_nan || lp_draws.empty() || std::isnan(lp_true)) {
+      for (int l = 0; l < n_lvls; ++l) out_inside[l] = 0u;
+      return;
+    }
+    std::sort(lp_draws.begin(), lp_draws.end());
+    const size_t n = lp_draws.size();
+    for (int l = 0; l < n_lvls; ++l) {
+      const double q = 1.0 - lvls[l];
+      double thresh = lp_draws[0];
+      if (n > 1u) {
+        const double pos = q * static_cast<double>(n - 1u);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = (lo + 1u < n) ? (lo + 1u) : (n - 1u);
+        const double frac = pos - static_cast<double>(lo);
+        thresh = lp_draws[lo] + frac * (lp_draws[hi] - lp_draws[lo]);
+      }
+      out_inside[l] = (lp_true >= thresh) ? 1u : 0u;
+    }
+  };
+
+  std::vector<uint8_t> inside(
+      static_cast<size_t>(n_cal) * static_cast<size_t>(n_levels), 0u);
   infer_detail::parallel_for_index(n_cal, n_threads, [&](int64_t i) {
     const double *xi = (F > 0) ? (x_obs + static_cast<size_t>(i) * F) : nullptr;
     const double *th_i = theta_true + static_cast<size_t>(i) * D;
@@ -1355,19 +1385,18 @@ inline std::vector<double> hpd_coverage_parallel(
     posterior.log_prob(th_i, xi, 1, true, &lp_true,
                        override_bias, override_bias_heads);
 
-    int64_t higher = 0;
-    for (int64_t s = 0; s < n_samples; ++s) {
-      if (lp_draws[static_cast<size_t>(s)] > lp_true) ++higher;
-    }
-    fractions[static_cast<size_t>(i)] =
-        static_cast<double>(higher) / static_cast<double>(n_samples);
+    eval_hpd_row(lp_draws, lp_true, levels, n_levels,
+                 inside.data() + static_cast<size_t>(i) * static_cast<size_t>(n_levels));
   });
 
   std::vector<double> cov(static_cast<size_t>(n_levels), 0.0);
   for (int l = 0; l < n_levels; ++l) {
     int64_t cnt = 0;
     for (int64_t i = 0; i < n_cal; ++i) {
-      if (fractions[static_cast<size_t>(i)] < levels[l]) ++cnt;
+      if (inside[static_cast<size_t>(i) * static_cast<size_t>(n_levels) +
+                 static_cast<size_t>(l)] != 0u) {
+        ++cnt;
+      }
     }
     cov[static_cast<size_t>(l)] =
         static_cast<double>(cnt) / static_cast<double>(n_cal);
@@ -1431,7 +1460,8 @@ inline CalibrationCoreResult evaluate_calibration_core(
   res.sbc_ranks.assign(cal_d, 0);
   res.shrinkage.resize(cal_d);
   res.zscore.resize(cal_d);
-  std::vector<double> fractions(static_cast<size_t>(n_cal), 0.0);
+  std::vector<uint8_t> inside(
+      static_cast<size_t>(n_cal) * static_cast<size_t>(n_levels), 0u);
 
   const double inv_s = 1.0 / static_cast<double>(n_samples);
   infer_detail::parallel_for_index(n_cal, n_threads, [&](int64_t i) {
@@ -1464,7 +1494,7 @@ inline CalibrationCoreResult evaluate_calibration_core(
       }
       const double var_post = var_acc * inv_s;
       const double std_post = std::max(1e-12, std::sqrt(var_post));
-      const double pstd = std::max(1e-12, prior_std[d]);
+      const double pstd = (prior_std[d] > 0.0) ? prior_std[d] : 1.0;
       const size_t out_idx = static_cast<size_t>(i) * D + d;
       res.shrinkage[out_idx] = 1.0 - var_post / (pstd * pstd);
       res.zscore[out_idx] = (mean - th_i[d]) / std_post;
@@ -1476,12 +1506,33 @@ inline CalibrationCoreResult evaluate_calibration_core(
     double lp_true = 0.0;
     posterior.log_prob(th_i, xi, 1, true, &lp_true,
                        override_bias, override_bias_heads);
-    int64_t higher = 0;
-    for (int64_t s = 0; s < n_samples; ++s) {
-      if (lp_draws[static_cast<size_t>(s)] > lp_true) ++higher;
+    uint8_t *row_in =
+        inside.data() + static_cast<size_t>(i) * static_cast<size_t>(n_levels);
+    bool has_nan = std::isnan(lp_true) || lp_draws.empty();
+    if (!has_nan) {
+      for (double v : lp_draws) {
+        if (std::isnan(v)) {
+          has_nan = true;
+          break;
+        }
+      }
     }
-    fractions[static_cast<size_t>(i)] =
-        static_cast<double>(higher) / static_cast<double>(n_samples);
+    if (!has_nan) {
+      std::sort(lp_draws.begin(), lp_draws.end());
+      const size_t n = lp_draws.size();
+      for (int l = 0; l < n_levels; ++l) {
+        const double q = 1.0 - levels[l];
+        double thresh = lp_draws[0];
+        if (n > 1u) {
+          const double pos = q * static_cast<double>(n - 1u);
+          const size_t lo = static_cast<size_t>(std::floor(pos));
+          const size_t hi = (lo + 1u < n) ? (lo + 1u) : (n - 1u);
+          const double frac = pos - static_cast<double>(lo);
+          thresh = lp_draws[lo] + frac * (lp_draws[hi] - lp_draws[lo]);
+        }
+        row_in[l] = (lp_true >= thresh) ? 1u : 0u;
+      }
+    }
   });
 
   res.central_coverage = central_coverage_from_ranks(
@@ -1490,7 +1541,10 @@ inline CalibrationCoreResult evaluate_calibration_core(
   for (int l = 0; l < n_levels; ++l) {
     int64_t cnt = 0;
     for (int64_t i = 0; i < n_cal; ++i) {
-      if (fractions[static_cast<size_t>(i)] < levels[l]) ++cnt;
+      if (inside[static_cast<size_t>(i) * static_cast<size_t>(n_levels) +
+                 static_cast<size_t>(l)] != 0u) {
+        ++cnt;
+      }
     }
     res.hpd_coverage[static_cast<size_t>(l)] =
         static_cast<double>(cnt) / static_cast<double>(n_cal);
@@ -1537,7 +1591,7 @@ inline void shrinkage_zscore(const double *samples, const double *theta_true,
       }
       const double var_post = var_acc * inv_s;
       const double std_post = std::max(1e-12, std::sqrt(var_post));
-      const double pstd = std::max(1e-12, prior_std[d]);
+      const double pstd = (prior_std[d] > 0.0) ? prior_std[d] : 1.0;
       const size_t out_idx = static_cast<size_t>(i) * dim + d;
       out_shrinkage[out_idx] = 1.0 - var_post / (pstd * pstd);
       out_zscore[out_idx] =
@@ -1874,9 +1928,7 @@ inline std::vector<double> ess_tail(const double *chains, int64_t n_chains,
     const double e95 = mcmc_detail::ess_basic(sp95, ms, ns);
 
     out[static_cast<size_t>(k)] =
-        (std::isnan(e05) || std::isnan(e95))
-            ? std::numeric_limits<double>::quiet_NaN()
-            : std::min(e05, e95);
+        std::isnan(e05) ? e95 : (std::isnan(e95) ? e05 : std::min(e05, e95));
   }
   return out;
 }

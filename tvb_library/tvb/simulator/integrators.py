@@ -555,7 +555,9 @@ class SciPyODEBase(object):
     def _apply_ode(self, X, dfun, coupling, local_coupling, stimulus):
         if self._ode is None:
             self._ode = self._prepare_ode(X, dfun)
-        self._ode.y[:] = X.ravel()
+        x_flat = numpy.asarray(X, dtype=float).ravel()
+        if not numpy.array_equal(self._ode.y, x_flat):
+            self._ode.set_initial_value(x_flat, self._ode.t)
         self._ode.set_f_params(coupling, local_coupling)
         return self._ode.integrate(self._ode.t + self.dt).reshape(X.shape) + self.dt * stimulus
 

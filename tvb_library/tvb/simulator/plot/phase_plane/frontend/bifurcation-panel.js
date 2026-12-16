@@ -337,7 +337,7 @@ export function mountBifurcation({ model, controller, document: doc, el } = {}) 
     const stab = pt.stable ? 'stable' : 'unstable';
     if (best.branch.type === 'LC') {
       const period = Number(pt.period);
-      const freq = Number.isFinite(period) && period > 0 ? 1 / period : NaN;
+      const freq = Number.isFinite(period) && period > 0 ? 1 / period : Number.NaN;
       statusOut.textContent = `p = ${Number(pt.p).toPrecision(4)} · period = ${Number.isFinite(period) ? period.toPrecision(4) : '—'} · freq = ${Number.isFinite(freq) ? freq.toPrecision(4) : '—'} · ${stab} LC`;
     } else {
       statusOut.textContent = `p = ${Number(pt.p).toPrecision(4)} · y = ${Number(best.yVal).toPrecision(4)} · ${stab} EP`;

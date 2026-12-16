@@ -1,11 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -45,14 +46,12 @@
 # %% [markdown]
 # ## 1. Imports and structural connectome setup
 #
-# We import Mosaic network building blocks alongside `GaussianPrior` and
-# `RegularizedHorseshoePrior` from `tvb.simulator.fit`. Both priors execute
-# natively in compiled C++ (`_cpp.fit`).
+# We import Mosaic network building blocks alongside `GaussianPrior`,
+# `RegularizedHorseshoePrior`, and `simulate` from `tvb.simulator.fit`. Both priors
+# execute with exact compiled C++ gradients.
 
 # %%
-import pathlib
 import numpy as np
-import scipy.sparse as sp
 import matplotlib.pyplot as plt
 
 from tvb.simulator import integrators, models, monitors
@@ -64,13 +63,9 @@ from tvb.simulator.fit import (
     ScipyOptimizer,
     TrajectoryTarget,
     available_fit_params,
+    simulate,
 )
-from tvb.simulator.mosaic import (
-    IntraProjection,
-    NetworkSet,
-    Subnetwork,
-    coupling as mosaic_coupling,
-)
+from tvb.simulator.mosaic import Linear, NetworkSet, Subnetwork, intra
 
 # %% [markdown]
 # Next we define the baseline symmetric connectome `W0`, convert its non-zeros to
@@ -80,8 +75,6 @@ from tvb.simulator.mosaic import (
 
 # %%
 np.random.seed(11)
-_FIG_DIR = (pathlib.Path(__file__).resolve().parent / "figures") if "__file__" in globals() else pathlib.Path("figures")
-_FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 DT = 0.5
 N_STEPS = 90
@@ -119,28 +112,23 @@ def make_net(w_mat: np.ndarray):
         I_o=np.array([0.33]),
         tau_s=np.array([12.0]),
     )
-    m.configure()
-
-    w_csr = sp.csr_matrix(w_mat)
-    l_csr = sp.csr_matrix(
-        (np.full(w_csr.nnz, 2.0), w_csr.indices, w_csr.indptr), shape=w_csr.shape
-    )
-    proj = IntraProjection(
-        weights=w_csr,
-        lengths=l_csr,
-        cv=2.0,
-        dt=DT,
-        cfun=mosaic_coupling.Linear(a=np.array([2.4])),
-        source_cvar=np.r_[0],
-        target_cvar=np.r_[0],
-    )
     sn = Subnetwork(
         name="ctx",
         model=m,
         scheme=integrators.HeunDeterministic(dt=DT),
         nnodes=4,
-        projections=[proj],
-    ).configure()
+    )
+    sn.projections = [
+        intra(
+            sn,
+            "S",
+            "S",
+            weights=w_mat,
+            lengths=2.0,
+            cv=2.0,
+            coupling=Linear(a=np.array([2.4])),
+        )
+    ]
     return NetworkSet(subnets=[sn]).configure()
 
 
@@ -155,15 +143,12 @@ print(available_fit_params(make_net(W0), monitors=[monitors.Raw()]))
 # to hallucinate false-positive connections.
 
 # %%
-p_ref = FitProblem(
+t_ax, y_clean = simulate(
     make_net(W_TRUE),
-    targets=[TrajectoryTarget(np.zeros((N_STEPS, 1, 4, 1)))],
-    params=[FitParameter("ctx.intra.weights", weight_mode="additive")],
     monitors=[monitors.Raw()],
     n_steps=N_STEPS,
     initial_states=[X0],
-)
-t_ax, y_clean = p_ref.predict(p_ref.initial_z())[0]
+)[0]
 rng = np.random.default_rng(19)
 y_obs = (y_clean + rng.normal(0.0, 4e-4, size=y_clean.shape)).astype(np.float32)
 
@@ -294,7 +279,6 @@ ax.legend()
 ax.grid(axis="y", alpha=0.3)
 
 fig.tight_layout()
-fig.savefig(_FIG_DIR / "fit_effective_connectivity_horseshoe.png", dpi=150)
 plt.show()
 
 # %% [markdown]

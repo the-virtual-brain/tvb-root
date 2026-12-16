@@ -222,40 +222,87 @@ class Stim(t.HasTraits):
         # Stimulus(temporal_indices=step) returns spatial pattern at that time
         temporal_value = self.stimulus(temporal_indices=step)
 
-        # temporal_value shape from StimuliRegion: (n_stim_regions, 1)
-        # But target subnet may have fewer nodes
-        # Extract only the relevant nodes for the target subnet
-
-        # Apply spatial weights
-        # If weights is None, create identity (no spatial weighting)
-        if self.weights is None:
-            temporal_value = self.stimulus(temporal_indices=step)
-            scaled_value = self.projection_scale * temporal_value
-        else:
-            # weights: (n_nodes, n_nodes) @ temporal_value: (n_nodes, 1) -> (n_nodes, 1)
-            weighted_value = self.weights @ temporal_value
-
-            # Apply projection scale
-            scaled_value = self.projection_scale * weighted_value
-
-        # Broadcast to shape (n_cvar, n_nodes, n_modes)
-        # target_cvar defines which coupling variables receive stimulus
-        # Get number of modes from target
-        n_modes = self.target.nmodes if hasattr(self.target, "nmodes") else 1
-
-        # Create coupling array: (n_cvar, n_nodes, n_modes)
         n_cvar = len(self.target_cvar)
         n_nodes = self.target.nnodes
 
-        # scaled_value may have shape (n_stim_regions, 1) from StimuliRegion
-        # where n_stim_regions could be larger than target.nnodes
-        # Extract only the first n_nodes if necessary
-        if scaled_value.shape[0] > n_nodes:
-            scaled_value = scaled_value[:n_nodes, :]
+        # Slice a full-connectome StimuliRegion by target.node_indices before applying weights
+        if temporal_value.shape[0] != n_nodes:
+            node_indices = getattr(self.target, "node_indices", None)
+            node_idx_arr = (
+                np.asarray(node_indices, dtype=np.intp).ravel()
+                if node_indices is not None
+                else None
+            )
+            if (
+                node_idx_arr is not None
+                and temporal_value.shape[0] > n_nodes
+                and node_idx_arr.size == n_nodes
+                and int(np.min(node_idx_arr)) >= 0
+                and int(np.max(node_idx_arr)) < temporal_value.shape[0]
+            ):
+                temporal_value = temporal_value[node_idx_arr, :]
+            else:
+                raise ValueError(
+                    f"Stimulus spatial size {temporal_value.shape[0]} != n_nodes ({n_nodes}) "
+                    f"for target subnetwork; set matching node_indices to slice a "
+                    "full-connectome stimulus."
+                )
 
-        # scaled_value is now (n_nodes, 1)
-        # We need to broadcast to (n_cvar, n_nodes, n_modes)
-        # Tile scaled_value to match target shape
+        # Apply spatial weights and projection scale
+        if self.weights is None:
+            scaled_value = self.projection_scale * temporal_value
+        else:
+            # weights: (n_nodes, n_nodes) @ temporal_value: (n_nodes, 1) -> (n_nodes, 1)
+            scaled_value = self.projection_scale * (self.weights @ temporal_value)
+
+        # Tile scaled_value (n_nodes, 1) to (n_cvar, n_nodes, 1)
         coupling = np.tile(scaled_value, (n_cvar, 1, 1))
 
         return coupling
+
+    def _stim_visual_details(self, stim_pat, pat_name, tgt_name, target_cvar):
+        from tvb.basic.repr_html import format_value, peek_trait
+
+        details = {}
+        if pat_name:
+            details["pattern"] = pat_name
+        temporal = peek_trait(stim_pat, "temporal") if stim_pat is not None else None
+        if temporal is not None:
+            details["temporal"] = temporal.__name__ if isinstance(temporal, type) else type(temporal).__name__
+        if tgt_name:
+            details["target"] = tgt_name
+        if target_cvar is not None:
+            details["target_cvar"] = format_value(target_cvar)
+        details["projection_scale"] = format_value(peek_trait(self, "projection_scale", 1.0))
+        weights = peek_trait(self, "weights")
+        if weights is not None:
+            details["weights"] = format_value(weights)
+        dt = peek_trait(self, "dt")
+        if dt is not None:
+            details["dt"] = f"{format_value(dt)} ms"
+        return details
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        stim_pat = peek_trait(self, "stimulus")
+        pat_name = type(stim_pat).__name__ if stim_pat is not None else None
+        title = f"Stim({pat_name})" if pat_name else "Stim"
+        status = ("ready", "Configured") if peek_trait(self, "time") is not None else ("unready", "Unconfigured")
+
+        tgt = peek_trait(self, "target")
+        tgt_name = peek_trait(tgt, "name") if tgt is not None else None
+        target_cvar = peek_trait(self, "target_cvar")
+        subtitle = None
+        if tgt_name:
+            subtitle = f"\u2192 {tgt_name}[{format_value(target_cvar)}]" if target_cvar is not None else f"\u2192 {tgt_name}"
+
+        return VisualBlock(
+            "single",
+            (),
+            names=title,
+            subtitles=subtitle,
+            details=self._stim_visual_details(stim_pat, pat_name, tgt_name, target_cvar),
+            status=status,
+        )

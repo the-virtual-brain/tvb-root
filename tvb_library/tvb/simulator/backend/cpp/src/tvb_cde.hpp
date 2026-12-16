@@ -528,16 +528,18 @@ inline TrainHistory fit_estimator_loop(Est &est, const T *theta, const T *x,
   }
 
   const int64_t n_total = static_cast<int64_t>(good_rows.size());
-  int64_t n_val = (cfg.validation_fraction > 0.0)
-                      ? static_cast<int64_t>(std::llround(
-                            cfg.validation_fraction * static_cast<double>(n_total)))
-                      : 0;
-  if (cfg.validation_fraction > 0.0 && n_val == 0 && n_total >= 2) {
-    n_val = 1;
-  }
-  if (n_val >= n_total) {
-    throw std::invalid_argument(
-        "CDE::fit: validation_fraction leaves no training samples");
+  int64_t n_val = 0;
+  if (cfg.validation_fraction > 0.0 && n_total >= 4) {
+    // Round-half-to-even matching Python's round(n_total * val_frac),
+    // clamped to [1, n_total - 1].
+    const double prod = cfg.validation_fraction * static_cast<double>(n_total);
+    const double fl = std::floor(prod);
+    const double frac = prod - fl;
+    double r = fl;
+    if (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0)) {
+      r = fl + 1.0;
+    }
+    n_val = std::max<int64_t>(1, std::min<int64_t>(n_total - 1, static_cast<int64_t>(r)));
   }
   const int64_t n_train = n_total - n_val;
 
@@ -581,7 +583,8 @@ inline TrainHistory fit_estimator_loop(Est &est, const T *theta, const T *x,
 
   std::vector<T *> param_ptrs;
   std::vector<size_t> param_sizes;
-  est.collect_params(param_ptrs, param_sizes);
+  std::vector<uint8_t> param_is_weight;
+  est.collect_params(param_ptrs, param_sizes, &param_is_weight);
 
   const size_t n_tensors = param_ptrs.size();
   std::vector<std::vector<T>> grad_bufs(n_tensors);
@@ -642,7 +645,7 @@ inline TrainHistory fit_estimator_loop(Est &est, const T *theta, const T *x,
         }
         linalg::adam_step(param_ptrs, grad_cptrs, m_ptrs, v_ptrs, param_sizes,
                           ++adam_step_idx, cfg.learning_rate, 0.9, 0.999, 1e-8,
-                          cfg.weight_decay);
+                          cfg.weight_decay, &param_is_weight);
         epoch_loss_sum = loss * static_cast<double>(n_train);
         epoch_count = n_train;
       }
@@ -676,7 +679,7 @@ inline TrainHistory fit_estimator_loop(Est &est, const T *theta, const T *x,
         }
         linalg::adam_step(param_ptrs, grad_cptrs, m_ptrs, v_ptrs, param_sizes,
                           ++adam_step_idx, cfg.learning_rate, 0.9, 0.999, 1e-8,
-                          cfg.weight_decay);
+                          cfg.weight_decay, &param_is_weight);
         epoch_loss_sum += loss * static_cast<double>(cur_b);
         epoch_count += cur_b;
       }
@@ -771,16 +774,18 @@ struct ContextNet {
         rng, W1, std::sqrt(2.0 / static_cast<double>(context_units)));
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
     if (!enabled()) return;
-    auto push = [&](std::vector<T> &v) {
+    auto push = [&](std::vector<T> &v, bool w) {
       ptrs.push_back(v.data());
       sizes.push_back(v.size());
+      if (is_weight != nullptr) is_weight->push_back(w ? 1u : 0u);
     };
-    push(W0);
-    push(b0);
-    push(W1);
-    push(b1);
+    push(W0, true);
+    push(b0, false);
+    push(W1, true);
+    push(b1, false);
   }
 
   struct Cache {
@@ -1057,18 +1062,20 @@ struct MadeBlock {
     b_out.assign(static_cast<size_t>(out_dim), T(0));
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
-    auto push = [&](std::vector<T> &v) {
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
+    auto push = [&](std::vector<T> &v, bool w) {
       ptrs.push_back(v.data());
       sizes.push_back(v.size());
+      if (is_weight != nullptr) is_weight->push_back(w ? 1u : 0u);
     };
-    push(W_in);
-    if (C_eff > 0) push(W_ctx_h0);
-    for (auto &wh : W_hidden) push(wh);
-    for (auto &bh : b_h) push(bh);
-    push(W_out);
-    if (C_eff > 0) push(W_ctx_out);
-    push(b_out);
+    push(W_in, true);
+    if (C_eff > 0) push(W_ctx_h0, true);
+    for (auto &wh : W_hidden) push(wh, true);
+    for (auto &bh : b_h) push(bh, false);
+    push(W_out, true);
+    if (C_eff > 0) push(W_ctx_out, true);
+    push(b_out, false);
   }
 
   struct Cache {
@@ -1456,24 +1463,26 @@ class MdnEstimator {
     is_trained_ = true;
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
-    auto push = [&](std::vector<T> &v) {
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
+    auto push = [&](std::vector<T> &v, bool w) {
       ptrs.push_back(v.data());
       sizes.push_back(v.size());
+      if (is_weight != nullptr) is_weight->push_back(w ? 1u : 0u);
     };
     for (size_t l = 0; l < W_h_.size(); ++l) {
-      push(W_h_[l]);
-      push(b_h_[l]);
+      push(W_h_[l], true);
+      push(b_h_[l], false);
     }
-    push(W_logits_);
-    push(b_logits_);
-    push(W_mu_);
-    push(b_mu_);
-    push(W_ld_);
-    push(b_ld_);
+    push(W_logits_, true);
+    push(b_logits_, false);
+    push(W_mu_, true);
+    push(b_mu_, false);
+    push(W_ld_, true);
+    push(b_ld_, false);
     if (!W_off_.empty()) {
-      push(W_off_);
-      push(b_off_);
+      push(W_off_, true);
+      push(b_off_, false);
     }
   }
 
@@ -2145,9 +2154,10 @@ class MafEstimator {
     is_trained_ = true;
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
-    ctx_net_.collect_params(ptrs, sizes);
-    for (auto &blk : blocks_) blk.collect_params(ptrs, sizes);
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
+    ctx_net_.collect_params(ptrs, sizes, is_weight);
+    for (auto &blk : blocks_) blk.collect_params(ptrs, sizes, is_weight);
   }
 
   TrainHistory fit(const T *theta, const T *x, int64_t N,
@@ -2938,9 +2948,10 @@ class NsfEstimator {
     is_trained_ = true;
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
-    ctx_net_.collect_params(ptrs, sizes);
-    for (auto &blk : blocks_) blk.collect_params(ptrs, sizes);
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
+    ctx_net_.collect_params(ptrs, sizes, is_weight);
+    for (auto &blk : blocks_) blk.collect_params(ptrs, sizes, is_weight);
   }
 
   TrainHistory fit(const T *theta, const T *x, int64_t N,
@@ -3425,8 +3436,10 @@ class AttnEncoder {
       attn_bias_heads_ = old_heads;
       throw;
     }
-    if (attn_bias_heads_ > 0) {
-      if (bias_scale_.empty()) bias_scale_ = {T(1)};
+    if (attn_type_ == AttnType::Softmax && n_blocks_ > 0) {
+      const size_t exp_bs =
+          static_cast<size_t>(n_blocks_) * static_cast<size_t>(n_heads_);
+      if (bias_scale_.size() != exp_bs) bias_scale_.assign(exp_bs, T(1));
     } else {
       bias_scale_.clear();
     }
@@ -3501,38 +3514,41 @@ class AttnEncoder {
 
     lnf_g_.assign(static_cast<size_t>(d), T(1));
     lnf_b_.assign(static_cast<size_t>(d), T(0));
-    if (attn_bias_heads_ > 0) {
-      bias_scale_ = {T(1)};
+    if (attn_type_ == AttnType::Softmax && n_blocks_ > 0) {
+      bias_scale_.assign(
+          static_cast<size_t>(n_blocks_) * static_cast<size_t>(n_heads_), T(1));
     } else {
       bias_scale_.clear();
     }
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
-    auto push = [&](std::vector<T> &v) {
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
+    auto push = [&](std::vector<T> &v, bool w) {
       ptrs.push_back(v.data());
       sizes.push_back(v.size());
+      if (is_weight != nullptr) is_weight->push_back(w ? 1u : 0u);
     };
-    push(Win_);
-    push(bin_);
-    push(pos_);
+    push(Win_, true);
+    push(bin_, false);
+    push(pos_, false);
     for (auto &b : blocks_) {
-      push(b.ln1_g);
-      push(b.ln1_b);
-      push(b.Wqkv);
-      push(b.bqkv);
-      push(b.Wo);
-      push(b.bo);
-      push(b.ln2_g);
-      push(b.ln2_b);
-      push(b.Wf1);
-      push(b.bf1);
-      push(b.Wf2);
-      push(b.bf2);
+      push(b.ln1_g, false);
+      push(b.ln1_b, false);
+      push(b.Wqkv, true);
+      push(b.bqkv, false);
+      push(b.Wo, true);
+      push(b.bo, false);
+      push(b.ln2_g, false);
+      push(b.ln2_b, false);
+      push(b.Wf1, true);
+      push(b.bf1, false);
+      push(b.Wf2, true);
+      push(b.bf2, false);
     }
-    push(lnf_g_);
-    push(lnf_b_);
-    if (!bias_scale_.empty()) push(bias_scale_);
+    push(lnf_g_, false);
+    push(lnf_b_, false);
+    if (!bias_scale_.empty()) push(bias_scale_, false);
   }
 
   struct BlockCache {
@@ -3590,8 +3606,6 @@ class AttnEncoder {
     }
 
     const bool has_bias = (eff_bias != nullptr && eff_bias_heads > 0);
-    const T bscale =
-        has_bias ? (!bias_scale_.empty() ? bias_scale_[0] : T(1)) : T(0);
 
     cache.blocks.resize(static_cast<size_t>(n_blocks_));
     std::vector<T> qkv(static_cast<size_t>(NT) * 3 * d);
@@ -3653,6 +3667,10 @@ class AttnEncoder {
             linalg::gemm_nt<T>(TS, TS, dh, qh_p, dh, kh_p, dh, logits.data(),
                                TS, scale, T(0));
             if (has_bias) {
+              const size_t bs_idx = static_cast<size_t>(l) * static_cast<size_t>(H) +
+                                    static_cast<size_t>(head);
+              const T bscale =
+                  (bs_idx < bias_scale_.size()) ? bias_scale_[bs_idx] : T(1);
               const int bh = (eff_bias_heads == 1) ? 0 : head;
               const T *bptr = eff_bias + static_cast<size_t>(bh) * TS * TS;
               const size_t tt = static_cast<size_t>(TS) * TS;
@@ -3799,7 +3817,7 @@ class AttnEncoder {
       dlnf_b = grad_ptrs[lnf_base + 1u];
       if (!bias_scale_.empty()) {
         dbias_scale = grad_ptrs[lnf_base + 2u];
-        *dbias_scale = T(0);
+        std::fill(dbias_scale, dbias_scale + bias_scale_.size(), T(0));
       }
     }
 
@@ -3903,28 +3921,51 @@ class AttnEncoder {
 
           if (attn_type_ == AttnType::Softmax) {
             const T *pr_p = bc.probs.data() + nh * TS * TS;
+            const T *bptr = nullptr;
+            if (cache.eff_bias_ptr != nullptr && cache.eff_bias_heads > 0) {
+              const int bh = (cache.eff_bias_heads == 1) ? 0 : head;
+              bptr = cache.eff_bias_ptr + static_cast<size_t>(bh) * TS * TS;
+            }
             linalg::gemm_nt<T>(TS, TS, dh, bo_p, vh_p, bar_p.data());
             linalg::gemm_tn<T>(TS, dh, TS, pr_p, bo_p, bar_v.data());
             for (int i = 0; i < TS; ++i) {
               const T *pr_i = pr_p + static_cast<size_t>(i) * TS;
               const T *bp_i = bar_p.data() + static_cast<size_t>(i) * TS;
               T *dl_i = d_logits.data() + static_cast<size_t>(i) * TS;
+              bool row_const = false;
+              if (bptr != nullptr) {
+                const T *b_i = bptr + static_cast<size_t>(i) * TS;
+                bool any_finite = false;
+                bool any_pos_inf = false;
+                for (int j = 0; j < TS; ++j) {
+                  if (std::isfinite(b_i[j])) {
+                    any_finite = true;
+                  } else if (b_i[j] > T(0)) {
+                    any_pos_inf = true;
+                  }
+                }
+                row_const = (!any_finite || any_pos_inf);
+              }
+              if (row_const) {
+                std::fill(dl_i, dl_i + TS, T(0));
+                continue;
+              }
               T dot = T(0);
               for (int j = 0; j < TS; ++j) dot += bp_i[j] * pr_i[j];
               for (int j = 0; j < TS; ++j) dl_i[j] = pr_i[j] * (bp_i[j] - dot);
             }
-            if (cache.eff_bias_ptr != nullptr && cache.eff_bias_heads > 0 &&
-                compute_weight_grads && dbias_scale != nullptr &&
-                !bias_scale_.empty()) {
-              const int bh = (cache.eff_bias_heads == 1) ? 0 : head;
-              const T *bptr =
-                  cache.eff_bias_ptr + static_cast<size_t>(bh) * TS * TS;
+            if (bptr != nullptr && compute_weight_grads &&
+                dbias_scale != nullptr && !bias_scale_.empty()) {
               T acc = T(0);
               const size_t tt = static_cast<size_t>(TS) * TS;
               for (size_t i = 0; i < tt; ++i) {
                 if (std::isfinite(bptr[i])) acc += d_logits[i] * bptr[i];
               }
-              *dbias_scale += acc;
+              const size_t bs_idx = static_cast<size_t>(l) * static_cast<size_t>(H) +
+                                    static_cast<size_t>(head);
+              if (bs_idx < bias_scale_.size()) {
+                dbias_scale[bs_idx] += acc;
+              }
             }
             linalg::gemm_nn<T>(TS, dh, TS, d_logits.data(), TS, kh_p, dh,
                                bar_q.data(), dh, scale, T(0));
@@ -4133,10 +4174,28 @@ class AttnEncoder {
     }
     lnf_g_ = rw("enc.lnf_g");
     lnf_b_ = rw("enc.lnf_b");
-    bias_scale_ = rw("enc.bias_scale");
+    auto raw_bs = rw("enc.bias_scale");
+    const size_t exp_bs =
+        (attn_type_ == AttnType::Softmax && n_blocks_ > 0)
+            ? serde_detail::checked_mul(static_cast<size_t>(n_blocks_),
+                                        static_cast<size_t>(n_heads_),
+                                        "enc.bias_scale")
+            : size_t{0};
     if (lnf_g_.size() != static_cast<size_t>(d) ||
-        lnf_b_.size() != static_cast<size_t>(d) ||
-        bias_scale_.size() != (attn_bias_heads_ > 0 ? size_t{1} : size_t{0})) {
+        lnf_b_.size() != static_cast<size_t>(d)) {
+      throw std::runtime_error("TVBC::from_bytes: AttnEncoder tail weight mismatch");
+    }
+    if (raw_bs.size() == exp_bs) {
+      bias_scale_ = std::move(raw_bs);
+    } else if (attn_type_ == AttnType::Softmax && n_blocks_ > 0 &&
+               raw_bs.size() == 1u && attn_bias_heads_ > 0) {
+      // Legacy scalar bias_scale format: broadcast to per-block per-head.
+      bias_scale_.assign(exp_bs, raw_bs[0]);
+    } else if (attn_type_ == AttnType::Softmax && n_blocks_ > 0 &&
+               raw_bs.empty() && attn_bias_heads_ == 0) {
+      // Legacy format without stored bias_scale: default to unit scale.
+      bias_scale_.assign(exp_bs, T(1));
+    } else {
       throw std::runtime_error("TVBC::from_bytes: AttnEncoder tail weight mismatch");
     }
   }
@@ -4298,9 +4357,10 @@ class AttnMafEstimator {
     is_trained_ = true;
   }
 
-  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes) {
-    encoder_.collect_params(ptrs, sizes);
-    flow_.collect_params(ptrs, sizes);
+  void collect_params(std::vector<T *> &ptrs, std::vector<size_t> &sizes,
+                      std::vector<uint8_t> *is_weight = nullptr) {
+    encoder_.collect_params(ptrs, sizes, is_weight);
+    flow_.collect_params(ptrs, sizes, is_weight);
   }
 
   TrainHistory fit(const T *theta, const T *x_seq, int64_t N,

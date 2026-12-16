@@ -460,3 +460,98 @@ def test_resolve_attn_token_shape_kwargs_edges():
     kw_maf = {}
     resolve_attn_token_shape_kwargs("MAF", {"token_shape": (2, 3)}, arr_2d, kw_maf)
     assert kw_maf == {}
+
+
+def test_npe_nsig_overrides_broadcast_scalar_nsig():
+    """_apply_mosaic_overrides must broadcast scalar nsig before per-svar / per-node indexing."""
+    from tvb.inference.npe import _apply_mosaic_overrides
+    from tvb.simulator import integrators, models, noise
+    from tvb.simulator.mosaic import NetworkSet, Subnetwork
+
+    def _make_net():
+        sn = Subnetwork(
+            name="s0",
+            nnodes=3,
+            model=models.Generic2dOscillator(),
+            scheme=integrators.HeunStochastic(
+                dt=0.1, noise=noise.Additive(nsig=np.array([1e-3]))
+            ),
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure(), sn
+
+    # 1. Per-svar override on scalar default nsig
+    net1, sn1 = _make_net()
+    assert _apply_mosaic_overrides(net1, ["s0.nsig.W"], np.array([0.05]))
+    ns1 = np.asarray(sn1.scheme.noise.nsig, dtype=np.float64)
+    assert ns1.shape == (2, 3, 1)
+    np.testing.assert_allclose(ns1[0], 1e-3)
+    np.testing.assert_allclose(ns1[1], 0.05)
+
+    # 2. Per-svar per-node override on scalar default nsig must not overwrite other nodes/svars
+    net2, sn2 = _make_net()
+    assert _apply_mosaic_overrides(net2, ["s0.nsig.V[2]"], np.array([0.05]))
+    ns2 = np.asarray(sn2.scheme.noise.nsig, dtype=np.float64)
+    assert ns2.shape == (2, 3, 1)
+    np.testing.assert_allclose(ns2[0, :2, :], 1e-3)
+    np.testing.assert_allclose(ns2[0, 2, :], 0.05)
+    np.testing.assert_allclose(ns2[1, :, :], 1e-3)
+
+    # 3. Negative node index [-1] must be rejected
+    net3, _ = _make_net()
+    with pytest.raises(ValueError, match="Negative node index"):
+        _apply_mosaic_overrides(net3, ["s0.nsig.V[-1]"], np.array([0.05]))
+
+
+def test_sample_prior_predictive_per_node_scalar_model_param_override_parity():
+    """Per-node overrides like 'a[2]' / 'ctx.a[2]' on scalar default model params must broadcast cleanly."""
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, models, monitors, simulator
+    from tvb.simulator import mosaic as M
+    from tvb.inference.priors import BoxUniform
+    from tvb.inference.features_pipeline import FeaturePipeline
+    from tvb.inference.npe import sample_prior_predictive
+
+    conn = connectivity.Connectivity(
+        weights=np.zeros((4, 4)),
+        tract_lengths=np.zeros((4, 4)),
+        region_labels=np.array(["r0", "r1", "r2", "r3"]),
+        centres=np.zeros((4, 3)),
+    )
+    conn.configure()
+    sim = simulator.Simulator(
+        model=models.Generic2dOscillator(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.0])),
+        integrator=integrators.HeunDeterministic(dt=1.0),
+        monitors=(monitors.Raw(),),
+        simulation_length=20.0,
+        initial_conditions=np.zeros((1, 2, 4, 1)),
+    ).configure()
+    prior_classic = BoxUniform([0.5, -0.3], [0.5001, -0.2999], names=["a[2]", "a[0]"])
+    pipe = FeaturePipeline(features=["mean"])
+
+    bank_np = sample_prior_predictive(sim, prior_classic, feature_pipeline=pipe, n_sims=2, seed=0, backend="numpy")
+    assert not np.allclose(bank_np.features[:, 0], bank_np.features[:, 2])
+    assert np.allclose(bank_np.features[:, 1], bank_np.features[:, 3])
+    if _has_cpp_infer():
+        bank_cpp = sample_prior_predictive(sim, prior_classic, feature_pipeline=pipe, n_sims=2, seed=0, backend="cpp")
+        np.testing.assert_allclose(bank_np.features, bank_cpp.features, rtol=1e-4, atol=1e-4)
+
+    sn = M.Subnetwork(
+        name="ctx",
+        model=models.Generic2dOscillator(),
+        nnodes=4,
+        scheme=integrators.HeunDeterministic(dt=1.0),
+    )
+    net = M.NetworkSet(subnets=[sn], projections=[])
+    prior_mosaic = BoxUniform([0.5, -0.3], [0.5001, -0.2999], names=["ctx.a[2]", "ctx.a[0]"])
+    mb_np = sample_prior_predictive(
+        net, prior_mosaic, feature_pipeline=pipe, n_sims=2, seed=0, backend="numpy", n_steps=20
+    )
+    assert not np.allclose(mb_np.features[:, 0], mb_np.features[:, 2])
+    assert np.allclose(mb_np.features[:, 1], mb_np.features[:, 3])
+    if _has_cpp_infer():
+        mb_cpp = sample_prior_predictive(
+            net, prior_mosaic, feature_pipeline=pipe, n_sims=2, seed=0, backend="cpp", n_steps=20
+        )
+        np.testing.assert_allclose(mb_np.features, mb_cpp.features, rtol=1e-4, atol=1e-4)

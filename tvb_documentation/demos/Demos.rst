@@ -142,6 +142,7 @@ examples.
 .. _Launch BIDS derivatives importer: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/launching_bids_adapter.ipynb
 .. _Integrating with SIIBRA: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/siibra_tvb_api.ipynb
 .. _Simulate Mosaic Getting Started: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_getting_started.ipynb
+.. _Concise Idioms for Mosaic Simulation, Sweeps, and Fitting: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/mosaic_concise_idioms.ipynb
 .. _Simulate Mosaic Stimuli and Advanced: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_stimuli_and_advanced.ipynb
 .. _Simulate Mosaic Stochastic and BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_stochastic_and_bold.ipynb
 .. _Simulate Mosaic Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_mosaic_parameter_sweeps.ipynb
@@ -168,6 +169,13 @@ examples.
 .. _Epileptor2D Codimension-2 Bifurcations and Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_epileptor2d_codim2_sweep.ipynb
 .. _Larter-Breakspear 3D Bursting, Period Doubling and Poincare Maps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_larter_breakspear_poincare.ipynb
 .. _NeuralODE Mechanistic Bifurcation Recovery on Gast-Solla-Kennedy: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_neural_ode_gast_solla_kennedy.ipynb
+.. _Execution Backends in TVB: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/using_backends.ipynb
+.. _Pure-NumPy Reference Code Generation and C++ Parity: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/numpy_reference_backend.ipynb
+.. _Exporting TVB Models and Networks to PyRates: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/pyrates_export.ipynb
+.. _Standalone MATLAB and Octave Reference Code Generation: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/matlab_reference_backend.ipynb
+.. _Next-Generation Theta-Neuron Population Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/theta_neuron_models.ipynb
+.. _Reproduce Gast et al. 2024 PNAS Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Gast_2024_PNAS.ipynb
+.. _Wilson-Cowan Neural Mass Phase-Plane Analysis: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/remake_figure_WilsonCowan.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -426,7 +434,7 @@ Mouse
 Mosaic Simulation
 -----------------
 
-.. figure:: figures/simulate_region_jansen_rit.png
+.. figure:: figures/simulate_mosaic_getting_started.png
       :width: 200px
       :figclass: demo-figure
       :target: `Simulate Mosaic Getting Started`_
@@ -434,7 +442,15 @@ Mosaic Simulation
       `Simulate Mosaic Getting Started`_
 
 
-.. figure:: figures/stimuli.png
+.. figure:: figures/mosaic_concise_idioms.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Concise Idioms for Mosaic Simulation, Sweeps, and Fitting`_
+
+      `Concise Idioms for Mosaic Simulation, Sweeps, and Fitting`_
+
+
+.. figure:: figures/simulate_mosaic_stimuli_and_advanced.png
       :width: 200px
       :figclass: demo-figure
       :target: `Simulate Mosaic Stimuli and Advanced`_
@@ -442,7 +458,7 @@ Mosaic Simulation
       `Simulate Mosaic Stimuli and Advanced`_
 
 
-.. figure:: figures/exploring_the_bold_monitor.png
+.. figure:: figures/simulate_mosaic_stochastic_and_bold.png
       :width: 200px
       :figclass: demo-figure
       :target: `Simulate Mosaic Stochastic and BOLD`_
@@ -450,7 +466,7 @@ Mosaic Simulation
       `Simulate Mosaic Stochastic and BOLD`_
 
 
-.. figure:: figures/integrators.png
+.. figure:: figures/simulate_mosaic_parameter_sweeps.png
       :width: 200px
       :figclass: demo-figure
       :target: `Simulate Mosaic Parameter Sweeps`_
@@ -458,7 +474,7 @@ Mosaic Simulation
       `Simulate Mosaic Parameter Sweeps`_
 
 
-.. figure:: figures/integrators.png
+.. figure:: figures/cpp_sweep.png
       :width: 200px
       :figclass: demo-figure
       :target: `Multithreaded Parameter Sweeps`_
@@ -466,7 +482,7 @@ Mosaic Simulation
       `Multithreaded Parameter Sweeps`_
 
 
-.. figure:: figures/integrators.png
+.. figure:: figures/simulate_mosaic_multi_dt.png
       :width: 200px
       :figclass: demo-figure
       :target: `Simulate Mosaic Multi-dt`_
@@ -474,7 +490,7 @@ Mosaic Simulation
       `Simulate Mosaic Multi-dt`_
 
 
-.. figure:: figures/exploring_the_bold_monitor.png
+.. figure:: figures/cpp_balloon_windkessel.png
       :width: 200px
       :figclass: demo-figure
       :target: `C++ Balloon-Windkessel BOLD`_
@@ -482,7 +498,7 @@ Mosaic Simulation
       `C++ Balloon-Windkessel BOLD`_
 
 
-.. figure:: figures/integrators.png
+.. figure:: figures/cpp_multirate_bw_sweep.png
       :width: 200px
       :figclass: demo-figure
       :target: `Multi-Rate Balloon-Windkessel Sweeps`_
@@ -490,7 +506,58 @@ Mosaic Simulation
       `Multi-Rate Balloon-Windkessel Sweeps`_
 
 
-.. figure:: figures/Gast_2024_pnas_fig2.jpg
+.. figure:: figures/using_backends.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Execution Backends in TVB`_
+
+      `Execution Backends in TVB`_
+
+
+.. figure:: figures/numpy_reference_backend.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Pure-NumPy Reference Code Generation and C++ Parity`_
+
+      `Pure-NumPy Reference Code Generation and C++ Parity`_
+
+
+.. figure:: figures/pyrates_export.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Exporting TVB Models and Networks to PyRates`_
+
+      `Exporting TVB Models and Networks to PyRates`_
+
+
+.. figure:: figures/matlab_reference_backend.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Standalone MATLAB and Octave Reference Code Generation`_
+
+      `Standalone MATLAB and Octave Reference Code Generation`_
+
+
+Next-Generation & Mean-Field Models
+-----------------------------------
+
+.. figure:: figures/theta_neuron_models.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Next-Generation Theta-Neuron Population Models`_
+
+      `Next-Generation Theta-Neuron Population Models`_
+
+
+.. figure:: figures/reproduce_figure_Gast_2024_PNAS.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Gast et al. 2024 PNAS Figures`_
+
+      `Reproduce Gast et al. 2024 PNAS Figures`_
+
+
+.. figure:: figures/simulate_gast_solla_kennedy_resting_state.png
       :width: 200px
       :figclass: demo-figure
       :target: `Simulate Gast-Solla-Kennedy Resting State`_

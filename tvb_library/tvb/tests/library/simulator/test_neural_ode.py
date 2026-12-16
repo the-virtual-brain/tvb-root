@@ -1373,3 +1373,66 @@ def test_neural_ode_coupling_terms_and_unknown_options():
         fit_neural_ode_trajectories(
             node, np.zeros((3, 2, 1)), 0.05, unknown_opt=1
         )
+
+
+def test_fit_neural_ode_params_none_uses_model_param_values():
+    """fit_neural_ode_derivatives and fit_neural_ode_trajectories must resolve params=None from model.param_values."""
+    from tvb.simulator.fit import (
+        fit_neural_ode_derivatives,
+        fit_neural_ode_trajectories,
+        simulate_neural_mass_batch,
+    )
+
+    gt = NeuralODE(
+        state_variables=("x", "y"),
+        cvar=np.array([0], dtype=np.int32),
+        param_names=("I",),
+        param_values={"I": 5.0},
+        hidden_dims=(8,),
+        seed=0,
+    )
+    gt.configure()
+    x0 = np.array([[0.1, -0.2], [0.2, 0.1]], dtype=np.float32)
+    traj = simulate_neural_mass_batch(gt, x0, dt=0.1, n_steps=10)
+    c0 = np.zeros((1, 2, 1), dtype=np.float64)
+    dx_exact = np.array([gt.dfun(traj[t].astype(np.float64), c0) for t in range(traj.shape[0])])
+
+    # 1. Zero-step derivative loss on ground-truth model with params=None must match explicit params=[5.0] (~0)
+    r_deriv_none = fit_neural_ode_derivatives(
+        gt, traj, dx_exact, n_steps=0, auto_normalize=False, update_model=False
+    )
+    r_deriv_exp = fit_neural_ode_derivatives(
+        gt, traj, dx_exact, params=np.array([5.0]), n_steps=0, auto_normalize=False, update_model=False
+    )
+    np.testing.assert_allclose(r_deriv_none.loss, r_deriv_exp.loss, rtol=1e-6, atol=1e-12)
+
+    # 2. Trajectory auto_normalize=True with params=None must normalize using model.param_values (5.0), not 0.0
+    mt_none = NeuralODE(
+        state_variables=("x", "y"),
+        cvar=np.array([0], dtype=np.int32),
+        param_names=("I",),
+        param_values={"I": 5.0},
+        hidden_dims=(8,),
+        seed=1,
+    )
+    mt_none.configure()
+    res_tn = fit_neural_ode_trajectories(
+        mt_none, traj, dt=0.1, n_steps=0, auto_normalize=True, update_model=True
+    )
+
+    mt_exp = NeuralODE(
+        state_variables=("x", "y"),
+        cvar=np.array([0], dtype=np.int32),
+        param_names=("I",),
+        param_values={"I": 5.0},
+        hidden_dims=(8,),
+        seed=1,
+    )
+    mt_exp.configure()
+    res_te = fit_neural_ode_trajectories(
+        mt_exp, traj, dt=0.1, params=np.array([5.0]), n_steps=0, auto_normalize=True, update_model=True
+    )
+
+    np.testing.assert_allclose(mt_none.in_mean, mt_exp.in_mean, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(res_tn.loss, res_te.loss, rtol=1e-5, atol=1e-8)
+

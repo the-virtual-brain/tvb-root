@@ -1,11 +1,12 @@
 # ---
 # jupyter:
 #   jupytext:
+#     formats: ipynb,py:percent
 #     text_representation:
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.5
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -16,21 +17,19 @@
 # # Regional Balloon–Windkessel BOLD with the C++ backend
 #
 # The `BalloonWindkessel` monitor turns a regional mosaic simulation into a
-# simulated fMRI signal. It is the fractional **BOLD change of the balloon
-# model** (ΔS/S from Friston et al. 2000 and the revised readout of Stephan et
-# al. 2007), *not* the HRF convolution that the classic `Bold` monitor applies
-# to a neural time series. If you want the HRF-convolved `Bold` signal of
-# classic TVB, see `simulate_mosaic_stochastic_and_bold`; `monitor="bold"` and
-# every existing HRF `Bold` code path are unchanged by anything shown here.
+# simulated fMRI signal. It computes the fractional **BOLD change of the balloon
+# model** ($\Delta S / S$ from Friston et al. 2000 and the revised readout of
+# Stephan et al. 2007), *not* the linear HRF convolution that the classic `Bold`
+# monitor applies to a neural time series (see
+# `simulate_mosaic_stochastic_and_bold.ipynb` for HRF-convolved BOLD).
 #
-# This walkthrough uses a single regional subnetwork (one neural clock and mode,
-# width 1) with a **global** `BalloonWindkessel` monitor; multi-source
-# global gathers, local `Recorder(monitor=BalloonWindkessel(...))`, and
-# parameter sweeps via `sweep(..., bw=...)` are also supported on
-# `backend="cpp"`. The hemodynamics stay independent per region; the one shared
-# nominal parameter set is applied to every region's own state. `backend="cpp"`
-# raises ImportError when the environment has no compiled extension, so no
-# separate availability check is needed here.
+# This walkthrough uses a single regional subnetwork with a global
+# `BalloonWindkessel` monitor; multi-source global gathers, local subnetwork
+# monitors (`Subnetwork(..., monitors=[BalloonWindkessel(...)])`), and parameter
+# parameter sweeps via `sweep(..., bw=...)` are also supported on the C++
+# backend. The hemodynamics evolve independently per region using a shared
+# nominal parameter set. By default, `Simulator(..., backend="auto")` selects
+# the compiled C++ backend automatically when `has_cpp()` is `True`.
 #
 # **What you'll learn**
 #
@@ -45,9 +44,13 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from tvb.simulator import integrators
+from tvb.simulator.backend import has_cpp
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork
 from tvb.simulator.models.linear import Linear
 from tvb.simulator.monitors import BalloonWindkessel, TemporalAverage
+
+if not has_cpp():
+    raise RuntimeError("This demo requires the compiled C++ backend (has_cpp() == False).")
 
 #: Neural step in ms. It must divide the monitor's 10 ms drive window exactly;
 #: `BalloonWindkessel` rejects any clock the native tick grid cannot represent.
@@ -72,8 +75,8 @@ DRIVE_SCALE = 0.5
 #
 # $$\text{drive}(t) = (\text{window mean} - \text{drive\_baseline}) \times \text{drive\_scale} \quad [s^{-2}]$$
 #
-# Both calibration numbers are explicit and must be finite; this baseline has
-# no fitted population values and no per-region parameter lowering. Here the
+# Both calibration numbers are explicit and must be finite; this baseline uses
+# the nominal shared parameter set without per-region hemodynamic tuning. Here the
 # resting observation is 0, and one unit of the observed VOI above rest is
 # declared to be `0.5 s⁻²` of balloon inflow drive — a nominal calibration
 # chosen so the traces below are readable, not a measured physiological value.
@@ -83,17 +86,16 @@ def build_network():
     """One three-region subnetwork with a deterministic relaxing neural model."""
     model = Linear(gamma=GAMMA)
     scheme = integrators.EulerDeterministic(dt=DT)
-    subnet = Subnetwork(name="regions", model=model, scheme=scheme, nnodes=3,
-                        node_indices=np.arange(3))
+    subnet = Subnetwork(name="regions", model=model, scheme=scheme, nnodes=3)
     return NetworkSet(subnets=[subnet]).configure()
 
 
-def run_cpp(simulation_length, monitors):
-    """Run the public mosaic `Simulator` on the C++ backend.
+def run_sim(simulation_length, monitors):
+    """Run the mosaic ``Simulator`` (default ``backend="auto"`` selects C++).
 
     Returns one ``(times, data)`` pair per monitor, in the order given.
     """
-    sim = Simulator(nets=build_network(), monitors=monitors, backend="cpp",
+    sim = Simulator(nets=build_network(), monitors=monitors,
                     simulation_length=simulation_length)
     sim.configure()
     return sim.run(initial_conditions=[INITIAL.copy()])
@@ -117,8 +119,8 @@ def balloon_windkessel(period=20.0, baseline=DRIVE_BASELINE, scale=DRIVE_SCALE):
 # drive phase.
 
 # %%
-tavg_t, tavg_x = run_cpp(200.0, [TemporalAverage(period=20.0)])[0]
-bw_t, bw_x = run_cpp(200.0, [balloon_windkessel(period=20.0)])[0]
+tavg_t, tavg_x = run_sim(200.0, [TemporalAverage(period=20.0)])[0]
+bw_t, bw_x = run_sim(200.0, [balloon_windkessel(period=20.0)])[0]
 
 midpoints = 20.0 * np.arange(1, 11) - 10.0
 np.testing.assert_array_equal(tavg_t, midpoints)
@@ -139,7 +141,7 @@ print("BW fractional BOLD, last row:", bw_x[-1, 0, :, 0])
 # leftover neural ticks are simply discarded.
 
 # %%
-tail_t, tail_x = run_cpp(195.0, [balloon_windkessel(period=20.0)])[0]
+tail_t, tail_x = run_sim(195.0, [balloon_windkessel(period=20.0)])[0]
 np.testing.assert_array_equal(tail_t, midpoints[:-1])
 np.testing.assert_array_equal(bw_t[:len(tail_t)], tail_t)  # same prefix grid
 assert tail_x.shape == (9, 1, 3, 1), tail_x.shape
@@ -163,11 +165,11 @@ print("195 ms run emits", len(tail_t), "of", len(bw_t), "rows;",
 # model's relaxation predicts it to within a sample-level timing tolerance.
 
 # %%
-rest_t, rest_x = run_cpp(200.0, [balloon_windkessel(period=20.0, scale=0.0)])[0]
+rest_t, rest_x = run_sim(200.0, [balloon_windkessel(period=20.0, scale=0.0)])[0]
 assert not np.any(rest_x), "zero drive must leave the balloon exactly at rest"
 print("zero drive -> fractional BOLD is exactly", rest_x.flat[0], "everywhere")
 
-drive_t, drive_x = run_cpp(200.0, [TemporalAverage(period=10.0)])[0]
+drive_t, drive_x = run_sim(200.0, [TemporalAverage(period=10.0)])[0]
 observed_mean = drive_x[:, 0, :, 0]                            # (windows, regions)
 drive = (observed_mean - DRIVE_BASELINE) * DRIVE_SCALE          # s^-2, per region
 assert drive.shape == (20, 3), drive.shape
@@ -196,8 +198,8 @@ print("calibrated drive [s^-2], same windows:", drive[:3, 0])
 
 # %%
 LONG_RUN_MS = 40_000.0  # 40 simulated seconds
-long_t, long_x = run_cpp(LONG_RUN_MS, [balloon_windkessel(period=1000.0)])[0]
-neural_t, neural_x = run_cpp(LONG_RUN_MS, [TemporalAverage(period=1000.0)])[0]
+long_t, long_x = run_sim(LONG_RUN_MS, [balloon_windkessel(period=1000.0)])[0]
+neural_t, neural_x = run_sim(LONG_RUN_MS, [TemporalAverage(period=1000.0)])[0]
 
 np.testing.assert_array_equal(long_t, 1000.0 * np.arange(1, 41) - 500.0)
 np.testing.assert_array_equal(neural_t, long_t)
@@ -229,21 +231,17 @@ fig.tight_layout()
 plt.show()
 
 # %% [markdown]
-# ## 6. What this demo does and does not show
+# ## 6. Key takeaways
 #
-# - The output is the balloon model's fractional BOLD change at window
-#   midpoints, in subnetwork-local region order, with one shared nominal
+# - The output is the balloon model's fractional BOLD change ($\Delta S / S$) at
+#   window midpoints, in subnetwork-local region order, with one shared nominal
 #   hemodynamic parameter set applied independently per region.
-# - The drive is whatever you calibrate: `drive_baseline` and `drive_scale`
-#   are explicit, finite, and map the observed VOI window mean to `s⁻²`. There
-#   are no fitted population parameters and no per-region parameter lowering.
-# - Complete windows only: the last incomplete drive window, and any partial
-#   output period, are dropped instead of being flushed.
-# - This walkthrough shows a global monitor on a single width-one regional
-#   subnetwork. Multi-source global gathers, local
-#   `Recorder(monitor=BalloonWindkessel(...))`, and `sweep(..., bw=...)`
-#   parameter sweeps are supported (passing `BalloonWindkessel` via
-#   `monitor=`/`monitors=` in a sweep is rejected).
-# - Resume is supported only from compatible compiled snapshots that keep the
-#   partial drive and BOLD windows; a failed run is not a whole-simulator
-#   rollback.
+# - The drive is explicitly calibrated: `drive_baseline` and `drive_scale` map
+#   the 10 ms observed VOI window mean to $\text{s}^{-2}$ without hidden
+#   population parameter tuning.
+# - Complete windows only: any trailing incomplete drive window or partial
+#   output period is dropped rather than flushed.
+# - Beyond this single-subnetwork global monitor, multi-source global gathers,
+#   local `Subnetwork(..., monitors=[BalloonWindkessel(...)])`, and parameter sweeps
+#   with `sweep(..., bw=...)` are also supported (see
+#   `cpp_multirate_bw_sweep.ipynb`).

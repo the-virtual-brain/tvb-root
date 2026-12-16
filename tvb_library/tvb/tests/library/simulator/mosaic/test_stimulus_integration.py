@@ -698,3 +698,61 @@ class TestStimulusIntegration:
         assert states[-1, 0, 0, 0] != 0.0, (
             "Stimulated node should have non-zero state"
         )
+
+
+def test_mosaic_stimulus_slices_by_node_indices_before_weights():
+    """Python Stim.get_coupling must slice full-connectome stimuli by target.node_indices before applying weights."""
+    from scipy import sparse as sp
+    from tvb.datatypes import connectivity
+
+    conn = connectivity.Connectivity(
+        weights=np.zeros((4, 4)),
+        tract_lengths=np.zeros((4, 4)),
+        region_labels=np.array(["r0", "r1", "r2", "r3"]),
+        centres=np.zeros((4, 3)),
+    )
+    conn.configure()
+
+    def run_backend(backend, spatial_csr=None):
+        net = NetworkSet.from_connectivity(
+            conn,
+            subnetworks=[
+                {
+                    "name": "A",
+                    "node_indices": [0, 1],
+                    "model": models.Linear(gamma=np.array([-1.0])),
+                    "scheme": integrators.EulerDeterministic(dt=0.5),
+                },
+                {
+                    "name": "B",
+                    "node_indices": [2, 3],
+                    "model": models.Linear(gamma=np.array([-1.0])),
+                    "scheme": integrators.EulerDeterministic(dt=0.5),
+                },
+            ],
+        )
+        pat = patterns.StimuliRegion(
+            temporal=equations.Linear(parameters={"a": 0.0, "b": 1.0}),
+            connectivity=conn,
+            weight=np.array([1.0, 0.0, 0.0, 5.0], dtype=float),
+        )
+        net.subnets[1].add_stimulus(pat, stimulus_cvar="x", weights=spatial_csr)
+        sim = Simulator(
+            nets=net,
+            simulation_length=2.0,
+            monitors=[monitors.Raw()],
+            backend=backend,
+        ).configure()
+        return sim.run(initial_conditions=net.zero_states())[0][1][-1, 0, :, 0]
+
+    expected = np.array([0.0, 0.0, 0.0, 5.0 * (1.0 - 0.5**4)])
+    py_final = run_backend("python")
+    cpp_final = run_backend("cpp")
+    np.testing.assert_allclose(cpp_final, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(py_final, cpp_final, rtol=1e-5, atol=1e-6)
+
+    I2 = sp.eye(2, format="csr")
+    py_weighted = run_backend("python", spatial_csr=I2)
+    cpp_weighted = run_backend("cpp", spatial_csr=I2)
+    np.testing.assert_allclose(py_weighted, cpp_weighted, rtol=1e-5, atol=1e-6)
+

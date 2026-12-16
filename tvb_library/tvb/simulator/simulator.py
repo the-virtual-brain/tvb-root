@@ -52,6 +52,23 @@ from .common import psutil
 from .history import SparseHistory
 
 
+if not hasattr(Model, "to_pyrates"):
+    def _model_to_pyrates(self, *, n_nodes=1, dt=0.1, initial_conditions=None, name=None, path=None):
+        """Export this neural mass model to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates as _to_pyrates
+
+        return _to_pyrates(
+            self,
+            n_nodes=n_nodes,
+            dt=dt,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+        )
+
+    Model.to_pyrates = _model_to_pyrates
+
+
 # TODO with refactor, this becomes more of a builder, since iterator will account for
 # most of the runtime associated with a simulation.
 class Simulator(HasTraits):
@@ -659,7 +676,8 @@ class Simulator(HasTraits):
             self._guesstimate_runtime()
             self._calculate_storage_requirement()
             # TODO a provided random_state should be used for history init
-            self.integrator.set_random_state(random_state)
+            if random_state is not None:
+                self.integrator.set_random_state(random_state)
         except Exception:
             if int(getattr(self, "_cpp_run_epoch", 0)) == run_epoch:
                 self._cpp_run_epoch = prev_epoch
@@ -1182,3 +1200,122 @@ class Simulator(HasTraits):
             ts[i] = numpy.array(ts[i])
             xs[i] = numpy.array(xs[i])
         return list(zip(ts, xs))
+
+    def to_numpy(self, initial_conditions=None, **kwargs):
+        """Emit a standalone pure-NumPy reference script for this simulator."""
+        from tvb.simulator.backend import numpy_ref
+
+        return numpy_ref.emit(self, initial_conditions=initial_conditions, **kwargs)
+
+    def to_matlab(self, initial_conditions=None, **kwargs):
+        """Emit a standalone pure-MATLAB/Octave reference function for this simulator."""
+        from tvb.simulator.backend import matlab_ref
+
+        return matlab_ref.emit(self, initial_conditions=initial_conditions, **kwargs)
+
+    def compare_cpp(self, initial_conditions=None, **kwargs):
+        """Run the standalone NumPy reference against C++ and return a :class:`ParityReport`."""
+        from tvb.simulator.backend import numpy_ref
+
+        return numpy_ref.compare_cpp(self, initial_conditions=initial_conditions, **kwargs)
+
+    def to_pyrates(self, *, initial_conditions=None, name=None, path=None, simulation_length=None):
+        """Export this simulator to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates
+
+        return to_pyrates(
+            self,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+            simulation_length=simulation_length,
+        )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        is_configured = (
+            getattr(self, "current_state", None) is not None
+            and self.history is not None
+        )
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        sim_len = peek_trait(self, "simulation_length", 1000.0)
+        cond_speed = peek_trait(self, "conduction_speed", 3.0)
+        backend = peek_trait(self, "backend", "auto")
+        sci_profile = peek_trait(self, "scientific_profile", "classic_compat")
+        cpl_sched = peek_trait(self, "coupling_schedule", "once_per_step")
+        rng_mode = peek_trait(self, "rng_mode", "numpy")
+
+        details = {
+            "simulation_length": f"{format_value(sim_len)} ms",
+            "conduction_speed": f"{format_value(cond_speed)} mm/ms",
+            "backend": backend,
+            "scientific_profile": sci_profile,
+            "coupling_schedule": cpl_sched,
+            "rng_mode": rng_mode,
+        }
+        if self.number_of_nodes is not None:
+            details["number_of_nodes"] = self.number_of_nodes
+
+        subtitle_parts = []
+        if self.number_of_nodes is not None:
+            subtitle_parts.append(f"{self.number_of_nodes} nodes")
+        subtitle_parts.append(f"{format_value(sim_len)} ms")
+        subtitle_parts.append(f"backend={backend}")
+
+        comp_items = []
+        comp_names = []
+        for role, attr in (
+            ("Model", "model"),
+            ("Connectivity", "connectivity"),
+            ("Coupling", "coupling"),
+            ("Integrator", "integrator"),
+            ("Surface", "surface"),
+            ("Stimulus", "stimulus"),
+        ):
+            val = peek_trait(self, attr)
+            if val is not None:
+                comp_items.append(val)
+                comp_names.append(role)
+
+        serial_children = []
+        if comp_items:
+            serial_children.append(
+                VisualBlock(
+                    "parallel",
+                    comp_items,
+                    names=comp_names,
+                    dash_wrapped=False,
+                )
+            )
+
+        raw_monitors = peek_trait(self, "monitors")
+        if raw_monitors is None:
+            mon_list = []
+        elif isinstance(raw_monitors, (list, tuple)):
+            mon_list = [m for m in raw_monitors if m is not None]
+        else:
+            mon_list = [raw_monitors]
+
+        if mon_list:
+            serial_children.append(
+                VisualBlock(
+                    "parallel",
+                    mon_list,
+                    title="Monitors",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+
+        return VisualBlock(
+            "serial",
+            serial_children,
+            title="Simulator",
+            subtitles=", ".join(subtitle_parts),
+            details=details,
+            status=status,
+            dash_wrapped=True,
+        )

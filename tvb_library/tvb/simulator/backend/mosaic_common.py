@@ -78,6 +78,8 @@ class SweepResult:
     bw_local: dict = dataclasses.field(default_factory=dict)
     had_non_finite: Optional[np.ndarray] = None
     stft_token_shape: Optional[tuple] = None
+    device_used: Optional[str] = None
+    gpu_hybrid_feature_readback: bool = False
 
     @property
     def elapsed_seconds(self) -> float:
@@ -1646,7 +1648,11 @@ def _lookup_monitor_entry(registry: list, mon_key: str):
 
 
 def _parse_indexed_param_name(raw_name: str):
-    """Parse ``'<name>'`` or ``'<name>[<node_idx>]'``."""
+    """Parse ``'<name>'`` or ``'<name>[<node_idx>]'``.
+
+    Returns ``-1`` only when no bracketed index is present; explicit negative
+    indices raise :class:`ValueError`.
+    """
     raw = str(raw_name)
     if raw.endswith("]") and "[" in raw:
         head, tail = raw[:-1].rsplit("[", 1)
@@ -1654,6 +1660,10 @@ def _parse_indexed_param_name(raw_name: str):
             node_idx = int(tail)
         except ValueError:
             return raw, -1
+        if node_idx < 0:
+            raise ValueError(
+                f"Negative node index {node_idx} is not supported in parameter key {raw!r}."
+            )
         return head, node_idx
     return raw, -1
 

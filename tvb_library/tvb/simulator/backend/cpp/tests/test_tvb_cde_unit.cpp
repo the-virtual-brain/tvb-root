@@ -1619,6 +1619,19 @@ TEST(attn_maf_runtime_bias_and_npe_bias) {
     for (size_t ti = 0; ti < ps.size(); ++ti) {
       for (size_t k = 0; k < szs[ti]; ++k) ps[ti][k] = rng.normal() * 0.25;
     }
+    // Keep Softmax per-block per-head bias_scale near 1.0 so runtime bias
+    // differences remain well above 1e-4 despite 0.25x weight scrambling.
+    std::vector<double *> enc_p;
+    std::vector<size_t> enc_s;
+    const_cast<AttnEncoder<double> &>(est.encoder())
+        .collect_params(enc_p, enc_s);
+    if (!enc_p.empty() &&
+        est.encoder().attn_type() == AttnType::Softmax &&
+        est.encoder().n_blocks() > 0) {
+      for (size_t k = 0; k < enc_s.back(); ++k) {
+        enc_p.back()[k] = 1.0 + 0.25 * rng.normal();
+      }
+    }
   };
 
   auto check_fd_theta_x = [&](const AttnMafEstimator<double> &est,
@@ -2002,13 +2015,15 @@ TEST(causal_neg_inf_attn_bias_and_fit_rollback) {
     std::vector<size_t> enc_s;
     const_cast<AttnEncoder<double> &>(est.encoder())
         .collect_params(enc_p, enc_s);
-    CHECK(!enc_p.empty() && enc_s.back() == 1u);
+    const size_t exp_bs =
+        static_cast<size_t>(est.encoder().n_blocks()) * static_cast<size_t>(H);
+    CHECK(!enc_p.empty() && enc_s.back() == exp_bs);
     double *bscale_ptr = enc_p.back();
 
     // Test bscale == 0.0: -inf must stay -inf (never 0 * -inf = NaN),
     // upper-triangular probs must be exactly 0, and all FD grads (including
     // dbias_scale across +/-h) must match cleanly.
-    *bscale_ptr = 0.0;
+    std::fill(bscale_ptr, bscale_ptr + exp_bs, 0.0);
     {
       typename AttnEncoder<double>::Cache ec;
       std::vector<double> ctx(static_cast<size_t>(N) * 8);
@@ -2035,7 +2050,7 @@ TEST(causal_neg_inf_attn_bias_and_fit_rollback) {
                                   1e-5, 1e-6);
 
     // Negative bscale must NOT flip -inf to +inf
-    *bscale_ptr = -1.5;
+    std::fill(bscale_ptr, bscale_ptr + exp_bs, -1.5);
     verify_estimator_gradients_fd(est, th.data(), x_seq.data(), N, TS * FT,
                                   1e-5, 1e-6);
 

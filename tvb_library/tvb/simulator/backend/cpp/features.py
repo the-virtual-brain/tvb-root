@@ -1205,6 +1205,8 @@ def _compute_features_py(ts, features, **params):
                 f"sc_tril size ({len(sc_tril)}) != n_pairs ({n_pairs_eff})"
             )
 
+    blk_params = {pk: pv for pk, pv in params.items() if pk != "indices"}
+
     out = []
     for k in feat_list:
         if not isinstance(k, str) or k not in ALL_FEATURES:
@@ -1212,7 +1214,7 @@ def _compute_features_py(ts, features, **params):
                 win_vals = []
                 for blk, _wt in blocks:
                     w_tf = np.moveaxis(blk, -1, 0)
-                    win_vals.append(np.asarray(k(w_tf, **_accepted(k, params)), dtype=np.float64))
+                    win_vals.append(np.asarray(k(w_tf, **_accepted(k, blk_params)), dtype=np.float64))
                 out.append((k, np.stack(win_vals, axis=0) if has_windows else win_vals[0]))
                 continue
             raise KeyError(f"unknown feature {k!r}; choices: {sorted(ALL_FEATURES)}")
@@ -1388,7 +1390,7 @@ def _compute_features_py(ts, features, **params):
                     )
                 else:
                     w_tf = np.moveaxis(blk, -1, 0)  # (T_w, n_o, n_sp_eff, n_m)
-                    val = np.asarray(ALL_FEATURES[k](w_tf, **_accepted(ALL_FEATURES[k], params)), dtype=np.float64)
+                    val = np.asarray(ALL_FEATURES[k](w_tf, **_accepted(ALL_FEATURES[k], blk_params)), dtype=np.float64)
             win_raw.append(val)
 
         if has_windows and k in ("welch_psd", "spectral_coherence", "stft_tokens"):
@@ -1520,9 +1522,13 @@ def compute_feature(ts, feature, **params):
     ``feature`` is a key in :data:`ALL_FEATURES` or a callable.  Keyword args
     (``fs``, ``bins``, ``burn_in_ms``, ``windows_ms``, ...) are forwarded.
     """
+    from ..feature_schema import canonicalize_feature_name
+
     use_cpp = params.pop("use_cpp", True)
-    if isinstance(feature, str) and feature in ALL_FEATURES:
-        return compute_features(ts, [feature], use_cpp=use_cpp, **params)[0][1]
+    if isinstance(feature, str):
+        canon = canonicalize_feature_name(feature)
+        if canon in ALL_FEATURES:
+            return compute_features(ts, [canon], use_cpp=use_cpp, **params)[0][1]
     return _compute_feature_py(ts, feature, **params)
 
 
@@ -1532,10 +1538,13 @@ def compute_features(ts, features, **params):
     Returns a list of ``(feature_name, array)`` where each array has the
     reduced per-(region, mode[, lane]) shape for the moved time axis.
     """
-    from ..feature_schema import validate_feature_options
+    from ..feature_schema import canonicalize_feature_name, validate_feature_options
 
     use_cpp = params.pop("use_cpp", True)
-    feat_list = list(features)
+    feat_list = [
+        canonicalize_feature_name(f) if isinstance(f, str) else f
+        for f in features
+    ]
     params = validate_feature_options(params, features=feat_list)
     if use_cpp:
         cpp_out = _try_compute_features_cpp(ts, feat_list, params)

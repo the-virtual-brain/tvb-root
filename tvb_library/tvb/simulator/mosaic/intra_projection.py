@@ -100,8 +100,36 @@ class IntraProjection(BaseProjection):
         **kwargs
             Passed directly to ``BaseProjection.__init__``.
         """
+        src_raw = kwargs.pop("source_cvar", None)
+        tgt_raw = kwargs.pop("target_cvar", None)
+
+        def _has_str_cvar(val) -> bool:
+            if isinstance(val, (str, np.str_)):
+                return True
+            if isinstance(val, np.ndarray):
+                return val.dtype.kind in ("U", "S", "O") and any(
+                    isinstance(x, (str, np.str_)) for x in val.ravel()
+                )
+            if isinstance(val, (list, tuple)):
+                return any(isinstance(x, (str, np.str_)) for x in val)
+            return False
+
+        pending_src = src_raw if _has_str_cvar(src_raw) else None
+        pending_tgt = tgt_raw if _has_str_cvar(tgt_raw) else None
+        if src_raw is not None:
+            kwargs["source_cvar"] = (
+                np.array([0], dtype=np.int_) if pending_src is not None else src_raw
+            )
+        if tgt_raw is not None:
+            kwargs["target_cvar"] = (
+                np.array([0], dtype=np.int_) if pending_tgt is not None else tgt_raw
+            )
+
         # BaseProjection.__init__ handles validation (CSR format), epsilon, delays etc.
         super().__init__(**kwargs)
+
+        self._pending_source_cvar = pending_src
+        self._pending_target_cvar = pending_tgt
 
         # Resolve cvar names to indices if they are strings
         # Note: This requires model to be configured, which may not be true yet
@@ -111,22 +139,24 @@ class IntraProjection(BaseProjection):
 
         # Try to resolve source cvar if we can access it
         # (may not be possible if called outside Subnetwork context)
-        cvar_source = getattr(self, "source_cvar", None)
+        cvar_source = pending_src if pending_src is not None else getattr(self, "source_cvar", None)
         if cvar_source is not None and hasattr(self, "_source_model"):
             try:
                 self.source_cvar = resolve_source_cvar(self._source_model, cvar_source)
                 validate_cvar_indices(self._source_model, self.source_cvar)
+                self._pending_source_cvar = None
                 self._source_cvar_resolved = True
             except (AttributeError, TypeError, ValueError):
                 # Model not yet configured, defer resolution
                 pass
 
         # Try to resolve target cvar similarly
-        cvar_target = getattr(self, "target_cvar", None)
+        cvar_target = pending_tgt if pending_tgt is not None else getattr(self, "target_cvar", None)
         if cvar_target is not None and hasattr(self, "_target_model"):
             try:
                 self.target_cvar = resolve_target_cvar(self._target_model, cvar_target)
                 validate_target_cvar_indices(self._target_model, self.target_cvar)
+                self._pending_target_cvar = None
                 self._target_cvar_resolved = True
             except (AttributeError, TypeError, ValueError):
                 # Model not yet configured, defer resolution
@@ -153,17 +183,27 @@ class IntraProjection(BaseProjection):
 
         # Resolve cvars if not already done
         if not self._source_cvar_resolved:
-            cvar_source = getattr(self, "source_cvar", None)
+            cvar_source = (
+                self._pending_source_cvar
+                if getattr(self, "_pending_source_cvar", None) is not None
+                else getattr(self, "source_cvar", None)
+            )
             if cvar_source is not None:
                 self.source_cvar = resolve_source_cvar(model, cvar_source)
                 validate_cvar_indices(model, self.source_cvar)
+                self._pending_source_cvar = None
                 self._source_cvar_resolved = True
 
         if not self._target_cvar_resolved:
-            cvar_target = getattr(self, "target_cvar", None)
+            cvar_target = (
+                self._pending_target_cvar
+                if getattr(self, "_pending_target_cvar", None) is not None
+                else getattr(self, "target_cvar", None)
+            )
             if cvar_target is not None:
                 self.target_cvar = resolve_target_cvar(model, cvar_target)
                 validate_target_cvar_indices(model, self.target_cvar)
+                self._pending_target_cvar = None
                 self._target_cvar_resolved = True
 
     def initialize_history_buffer(self, initial_state: np.ndarray):
@@ -247,4 +287,28 @@ class IntraProjection(BaseProjection):
         super().apply(
             tgt, t, identity_map, x_i=x_i,
             target_state_cvar=target_state_cvar,
+        )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, peek_trait
+
+        is_configured = getattr(self, "_history_buffer", None) is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        src_c = self._format_cvar_label(
+            peek_trait(self, "source_cvar"), getattr(self, "_pending_source_cvar", None)
+        )
+        tgt_c = self._format_cvar_label(
+            peek_trait(self, "target_cvar"), getattr(self, "_pending_target_cvar", None)
+        )
+        cvar_label = f"{src_c} \u2192 {tgt_c}" if src_c != tgt_c else src_c
+
+        return VisualBlock(
+            "single",
+            (),
+            names=f"intra[{cvar_label}]",
+            subtitles=self._projection_subtitle(),
+            details=self._projection_visual_details(),
+            status=status,
         )

@@ -728,7 +728,7 @@ function createExperimentController(model) {
           return null;
         }
         const [rl0, rl1] = _resolveBifurcationRange(def, model, param1, cfg.range, cfg.rl0, cfg.rl1, params[param1]);
-        let rl2Min = NaN, rl2Max = NaN;
+        let rl2Min = Number.NaN, rl2Max = Number.NaN;
         if (Array.isArray(cfg.range2) && cfg.range2.length === 2 && Number.isFinite(cfg.range2[0]) && Number.isFinite(cfg.range2[1])) {
           rl2Min = Math.min(cfg.range2[0], cfg.range2[1]);
           rl2Max = Math.max(cfg.range2[0], cfg.range2[1]);

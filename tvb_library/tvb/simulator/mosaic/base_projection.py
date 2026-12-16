@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import math
 
 import numpy as np
 from scipy import sparse as sp
@@ -73,6 +74,68 @@ import tvb.basic.neotraits.api as t
 from tvb.basic.neotraits.ex import TraitFinalAttributeError
 
 from .coupling import Coupling, from_classic_coupling
+
+
+def _coerce_csr_weights_and_lengths(weights, lengths=None):
+    """Coerce dense/sparse weight and length inputs into matching CSR matrices."""
+    if isinstance(weights, sp.csr_matrix):
+        w_csr = weights
+    elif sp.issparse(weights):
+        w_csr = weights.tocsr()
+    else:
+        if isinstance(weights, (str, bytes)):
+            raise TypeError(
+                f"Weights must be array-like or scipy.sparse matrix, got {type(weights)}"
+            )
+        w_arr = np.asarray(weights, dtype=np.float64)
+        if w_arr.ndim != 2:
+            raise ValueError(f"Weights must be 2D, got shape {w_arr.shape}")
+        w_csr = sp.csr_matrix(w_arr)
+
+    if lengths is None:
+        l_csr = None
+    elif isinstance(lengths, sp.csr_matrix):
+        l_csr = lengths
+    elif sp.issparse(lengths):
+        l_csr = lengths.tocsr()
+    elif np.isscalar(lengths) and not isinstance(lengths, (str, bytes, bool)):
+        val = float(lengths)
+        if math.isclose(val, 0.0, abs_tol=0.0):
+            l_csr = sp.csr_matrix(w_csr.shape, dtype=np.float64)
+        else:
+            l_csr = sp.csr_matrix(
+                (
+                    np.full(w_csr.nnz, val, dtype=np.float64),
+                    w_csr.indices.copy(),
+                    w_csr.indptr.copy(),
+                ),
+                shape=w_csr.shape,
+            )
+    else:
+        if isinstance(lengths, (str, bytes)):
+            raise TypeError(
+                f"Lengths must be array-like, scalar, or scipy.sparse matrix, got {type(lengths)}"
+            )
+        l_arr = np.asarray(lengths, dtype=np.float64)
+        if l_arr.shape != w_csr.shape:
+            raise ValueError(
+                f"Lengths shape {l_arr.shape} must match weights shape {w_csr.shape}"
+            )
+        if w_csr.nnz == 0:
+            l_csr = sp.csr_matrix(w_csr.shape, dtype=np.float64)
+        else:
+            rows = np.repeat(np.arange(w_csr.shape[0]), np.diff(w_csr.indptr))
+            sampled = l_arr[rows, w_csr.indices]
+            if np.count_nonzero(sampled):
+                l_csr = sp.csr_matrix(
+                    (sampled, w_csr.indices.copy(), w_csr.indptr.copy()),
+                    shape=w_csr.shape,
+                    dtype=np.float64,
+                )
+            else:
+                l_csr = sp.csr_matrix(w_csr.shape, dtype=np.float64)
+
+    return w_csr, l_csr
 
 
 def _deepcopy_mosaic_hastraits(obj, memodict=None):
@@ -255,6 +318,23 @@ class BaseProjection(t.HasTraits):
             contains non-zero entries but ``cv`` or ``dt`` is not
             provided.
         """
+        if "coupling" in kwargs and "cfun" not in kwargs:
+            kwargs["cfun"] = kwargs.pop("coupling")
+        for key in ("source_cvar", "target_cvar"):
+            val = kwargs.get(key)
+            if isinstance(val, (int, np.integer)):
+                kwargs[key] = np.array([int(val)], dtype=np.int_)
+            elif isinstance(val, (list, tuple)) and val and all(
+                isinstance(x, (int, np.integer)) for x in val
+            ):
+                kwargs[key] = np.array(val, dtype=np.int_)
+        if "weights" in kwargs and kwargs["weights"] is not None:
+            w_csr, l_csr = _coerce_csr_weights_and_lengths(
+                kwargs["weights"], kwargs.get("lengths")
+            )
+            kwargs["weights"] = w_csr
+            if "lengths" in kwargs or l_csr is not None:
+                kwargs["lengths"] = l_csr
         if "cfun" in kwargs and kwargs["cfun"] is not None:
             kwargs["cfun"] = from_classic_coupling(kwargs["cfun"])
         super().__init__(**kwargs)
@@ -768,3 +848,110 @@ class BaseProjection(t.HasTraits):
                 f"to {self.target_cvar.size} target cvars. "
                 f"Requires M=1, N=1, or M=N."
             )
+
+    @staticmethod
+    def _format_cvar_label(cvar, pending=None) -> str:
+        val = pending if pending is not None else cvar
+        if val is None:
+            return "?"
+        if isinstance(val, (str, np.str_)):
+            return str(val)
+        if isinstance(val, np.ndarray):
+            elems = val.ravel().tolist()
+            return ",".join(str(x) for x in elems) if elems else "?"
+        if isinstance(val, (list, tuple)):
+            return ",".join(str(x) for x in val) if val else "?"
+        return str(val)
+
+    def _projection_visual_details(self) -> dict:
+        from tvb.basic.repr_html import PlotGallery, format_value, matrix_heatmap_html, peek_trait
+
+        details = {}
+        weights = peek_trait(self, "weights")
+        lengths = peek_trait(self, "lengths")
+        cv = peek_trait(self, "cv")
+        dt = peek_trait(self, "dt")
+        max_delay = peek_trait(self, "max_delay")
+        scale = peek_trait(self, "scale", 1.0)
+        target_scales = peek_trait(self, "target_scales")
+        cfun = peek_trait(self, "cfun")
+
+        plots = []
+        if weights is not None:
+            w_plot = matrix_heatmap_html(
+                weights,
+                title="weights",
+                scale="log1p",
+                cmap="viridis",
+                display_size=72,
+            )
+            if w_plot is not None:
+                plots.append(w_plot)
+        if lengths is not None:
+            l_plot = matrix_heatmap_html(
+                lengths,
+                title="lengths",
+                scale="linear",
+                cmap="plasma",
+                unit="mm",
+                display_size=72,
+            )
+            if l_plot is not None:
+                plots.append(l_plot)
+        if plots:
+            details["_plots"] = PlotGallery(tuple(plots))
+
+        if weights is not None:
+            details["weights"] = format_value(weights)
+        if lengths is not None:
+            details["lengths"] = format_value(lengths)
+        if cv is not None:
+            details["cv"] = f"{format_value(cv)} mm/ms"
+        if dt is not None:
+            details["dt"] = f"{format_value(dt)} ms"
+        if max_delay is not None:
+            details["max_delay"] = f"{max_delay} steps"
+        details["scale"] = format_value(scale)
+        if target_scales is not None:
+            details["target_scales"] = format_value(target_scales)
+        details["cfun"] = type(cfun).__name__ if cfun is not None else "Identity"
+        return details
+
+    def _projection_subtitle(self):
+        from tvb.basic.repr_html import peek_trait
+
+        parts = []
+        weights = peek_trait(self, "weights")
+        cfun = peek_trait(self, "cfun")
+        if weights is not None and hasattr(weights, "shape"):
+            shape = weights.shape
+            nnz = getattr(weights, "nnz", None)
+            if len(shape) == 2:
+                w_str = f"{shape[0]}\u00d7{shape[1]}"
+                if nnz is not None:
+                    w_str += f", nnz={nnz}"
+                parts.append(w_str)
+        if cfun is not None:
+            parts.append(type(cfun).__name__)
+        return " | ".join(parts) if parts else None
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, peek_trait
+
+        is_configured = getattr(self, "_history_buffer", None) is not None
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+        src_c = self._format_cvar_label(
+            peek_trait(self, "source_cvar"), getattr(self, "_pending_source_cvar", None)
+        )
+        tgt_c = self._format_cvar_label(
+            peek_trait(self, "target_cvar"), getattr(self, "_pending_target_cvar", None)
+        )
+        return VisualBlock(
+            "single",
+            (),
+            names=f"{type(self).__name__}[{src_c} \u2192 {tgt_c}]",
+            subtitles=self._projection_subtitle(),
+            details=self._projection_visual_details(),
+            status=status,
+        )

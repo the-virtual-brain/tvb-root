@@ -714,11 +714,6 @@ def _broadcast_nsig_array(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def pack_model_params(model, n_nodes: int = 1, model_info=None) -> np.ndarray:
-    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32."""
-    return _pack_model_params(model, int(n_nodes), model_info=model_info)
-
-
 def _lower_noise(
     noise,
     n_svar: int,
@@ -877,16 +872,42 @@ def _lower_obsnoise(
             arr = arr_f64.astype(np.float32, copy=False)
             if arr.size == 1:
                 spec.nsig = np.ascontiguousarray(arr.ravel(), dtype=np.float32)
-            elif arr.ndim == 1 and (arr.size == n_sensors or arr.size == n_voi):
-                spec.nsig = np.ascontiguousarray(arr, dtype=np.float32)
             elif n_voi > 0 and n_sensors > 0:
-                if arr.shape == (n_sensors, n_voi):
+                # Projection samples have shape (n_sensors, n_voi) in Python and
+                # (n_voi, n_sensors) in C++ ProjectionMon. Materializing non-scalar
+                # nsig into (n_voi, n_sensors) avoids axis ambiguity when
+                # n_sensors == n_voi (where C++ checks nsig_sz == n_sensors first).
+                if arr.ndim == 2 and arr.shape == (n_sensors, n_voi):
                     spec.nsig = np.ascontiguousarray(arr.T, dtype=np.float32).ravel()
+                elif arr.ndim == 2 and arr.shape == (n_sensors, 1):
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr, (n_sensors, n_voi)).T.copy(),
+                        dtype=np.float32,
+                    ).ravel()
+                elif arr.ndim == 2 and arr.shape == (1, n_voi):
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr, (n_sensors, n_voi)).T.copy(),
+                        dtype=np.float32,
+                    ).ravel()
+                elif arr.ndim == 1 and arr.size == n_voi:
+                    # 1-D length n_voi broadcasts along the trailing VOI axis of
+                    # (n_sensors, n_voi) in NumPy.
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr[:, None], (n_voi, n_sensors)).copy(),
+                        dtype=np.float32,
+                    ).ravel()
+                elif arr.ndim == 1 and arr.size == n_sensors:
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr[None, :], (n_voi, n_sensors)).copy(),
+                        dtype=np.float32,
+                    ).ravel()
                 else:
                     spec.nsig = np.ascontiguousarray(
                         np.broadcast_to(arr, (n_voi, n_sensors)).copy(),
                         dtype=np.float32,
                     ).ravel()
+            elif arr.ndim == 1 and (arr.size == n_sensors or arr.size == n_voi):
+                spec.nsig = np.ascontiguousarray(arr, dtype=np.float32)
             else:
                 spec.nsig = np.ascontiguousarray(arr.ravel(), dtype=np.float32)
 
@@ -1021,8 +1042,8 @@ def _lookup_model_info(model, *, allow_custom: bool = False):
     )
 
 
-def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
-    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32.
+def _pack_model_params(model, n_nodes: int, model_info=None, dtype=np.float32) -> np.ndarray:
+    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)``.
 
     Supports ``'<attr>:<idx>'`` array-element expansion (Zerlaut ``P_e:k`` / ``P_i:k``,
     CerebellarMF ``P_grc:k`` / etc.), broadcasts scalar/length-1 attributes across
@@ -1035,7 +1056,9 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
     names = [str(p) for p in model_info.parm_names]
     n_nodes = int(n_nodes)
     n_parm = len(names)
-    out = np.empty((n_nodes, n_parm), dtype=np.float32)
+    out_dtype = np.dtype(dtype)
+    out = np.empty((n_nodes, n_parm), dtype=out_dtype)
+    model_work = model
     model_name = type(model).__name__
 
     # Track total coefficient counts for indexed polynomial tables (e.g. Zerlaut
@@ -1053,7 +1076,7 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
             base, idx_s = key.split(":", 1)
             idx = int(idx_s)
             n_coeff = indexed_counts.get(base, idx + 1)
-            raw = np.asarray(getattr(model, base), dtype=np.float32)
+            raw = np.asarray(getattr(model_work, base), dtype=out_dtype)
             is_zerlaut_poly = (
                 model_name in ("ZerlautAdaptationFirstOrder", "ZerlautAdaptationSecondOrder")
                 and base in ("P_e", "P_i")
@@ -1095,16 +1118,18 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
                     f"got shape {raw.shape}"
                 )
         else:
-            val = getattr(model, key, None)
-            if val is None and hasattr(model, "update_derived_parameters"):
-                model.update_derived_parameters()
-                val = getattr(model, key, None)
+            val = getattr(model_work, key, None)
+            if val is None and hasattr(model_work, "update_derived_parameters"):
+                if model_work is model:
+                    model_work = copy.copy(model)
+                model_work.update_derived_parameters()
+                val = getattr(model_work, key, None)
             if val is None:
                 raise ValueError(
                     f"{model_name}.{key}: parameter attribute is missing or None "
                     f"(did you call model.configure()?)"
                 )
-            raw = np.asarray(val, dtype=np.float32)
+            raw = np.asarray(val, dtype=out_dtype)
             flat = raw.ravel()
             if flat.size == 1:
                 out[:, col_i] = float(flat[0])
@@ -1118,12 +1143,12 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
                     f"(n_nodes), got shape {raw.shape} (size {flat.size})"
                 )
 
-    return np.ascontiguousarray(out, dtype=np.float32)
+    return np.ascontiguousarray(out, dtype=out_dtype)
 
 
-def pack_model_params(model, n_nodes: int = 1, model_info=None) -> np.ndarray:
-    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)`` float32."""
-    return _pack_model_params(model, int(n_nodes), model_info=model_info)
+def pack_model_params(model, n_nodes: int = 1, model_info=None, dtype=np.float32) -> np.ndarray:
+    """Pack model parameters in ``model_info.parm_names`` order to ``(n_nodes, n_parm)``."""
+    return _pack_model_params(model, int(n_nodes), model_info=model_info, dtype=dtype)
 
 
 def _extract_voi_specs(model) -> List[ir.VoiTerm]:
@@ -1837,7 +1862,7 @@ def _extract_bold_hrf_kernel(mon, dt_fallback: Optional[float] = None) -> Tuple[
     stock_steps = int(math.ceil(sample_rate * hrf_length))
     stock_time_max = hrf_length / 1000.0
     stock_time_step = stock_time_max / float(stock_steps)
-    stock_time = np.arange(0.0, stock_time_max, stock_time_step)
+    stock_time = np.arange(stock_steps, dtype=np.float64) * stock_time_step
     g = np.asarray(mon.hrf_kernel.evaluate(stock_time), dtype=np.float64).ravel()
     hrf_arr = np.ascontiguousarray(g[::-1], dtype=np.float64)
     if dt_fallback is not None and dt_fallback > 0.0:
@@ -6176,14 +6201,25 @@ def _set_model_param_scalar(model_clone, param_name: str, value: float) -> None:
 
 
 def _parse_subnet_param_key(raw_param: str) -> Tuple[str, int]:
-    """Parse optional ``param[node_idx]`` syntax, returning ``(param_name, node_idx)``."""
+    """Parse optional ``param[node_idx]`` syntax, returning ``(param_name, node_idx)``.
+
+    Returns ``-1`` only when no bracketed index is present. Explicit negative
+    indices (such as ``param[-1]``) raise :class:`ValueError` rather than
+    colliding with the whole-subnet sentinel.
+    """
     if raw_param.endswith("]") and "[" in raw_param:
         base, idx_part = raw_param[:-1].rsplit("[", 1)
         if base and idx_part:
             try:
-                return base, int(idx_part)
+                node_idx = int(idx_part)
             except ValueError:
                 pass
+            else:
+                if node_idx < 0:
+                    raise ValueError(
+                        f"Negative node index {node_idx} is not supported in sweep key {raw_param!r}."
+                    )
+                return base, node_idx
     return raw_param, -1
 
 
@@ -6324,9 +6360,10 @@ def lower_sweep_overrides(
                 return None
             return proj_lookup[int(entry["index"])]
 
+    has_py_monitors = monitors is not None or subnet_monitors is not None
     mon_registry = _build_monitor_registry(
-        monitors=(monitors if monitors is not None else mon_specs),
-        subnet_monitors=(subnet_monitors if monitors is not None else None),
+        monitors=(monitors if has_py_monitors else mon_specs),
+        subnet_monitors=(subnet_monitors if has_py_monitors else None),
         network_set=(None if is_classic else network_set),
     )
     stoch_subnet_indices = [
@@ -7642,6 +7679,28 @@ def _recompute_banded_welch_from_trace(
     }
 
 
+def _rescale_spectrum_stats_and_moments(
+    fdict: Dict[str, np.ndarray], ratio: float, has_windows: bool
+) -> None:
+    """Rescale unbanded spectrum_stats / spectrum_moments along the component axis."""
+    if "spectrum_stats" in fdict:
+        ss = fdict["spectrum_stats"].copy()
+        ax = 2 if (has_windows and ss.ndim >= 6) else 1
+        view = np.moveaxis(ss, ax, 0)
+        view[0] *= ratio
+        view[1] *= ratio
+        view[2] /= ratio
+        fdict["spectrum_stats"] = ss
+    if "spectrum_moments" in fdict:
+        sm = fdict["spectrum_moments"].copy()
+        ax = 2 if (has_windows and sm.ndim >= 6) else 1
+        view = np.moveaxis(sm, ax, 0)
+        view[0] /= ratio
+        for k_ord in range(1, view.shape[0]):
+            view[k_ord] *= ratio ** k_ord
+        fdict["spectrum_moments"] = sm
+
+
 def run_ir_sweep_result(
     network_set,
     nstep: Optional[int] = None,
@@ -8652,18 +8711,9 @@ def run_ir_sweep_result(
                             recomp_needed.append("soft_peak_freq")
                         if "spectrum_auc" in fdict:
                             fdict["spectrum_auc"] = fdict["spectrum_auc"] / ratio
-                        if "spectrum_stats" in fdict:
-                            ss = fdict["spectrum_stats"].copy()
-                            ss[:, 0, ...] *= ratio
-                            ss[:, 1, ...] *= ratio
-                            ss[:, 2, ...] /= ratio
-                            fdict["spectrum_stats"] = ss
-                        if "spectrum_moments" in fdict:
-                            sm = fdict["spectrum_moments"].copy()
-                            sm[:, 0, ...] /= ratio
-                            for k_ord in range(1, sm.shape[1]):
-                                sm[:, k_ord, ...] *= ratio ** k_ord
-                            fdict["spectrum_moments"] = sm
+                        _rescale_spectrum_stats_and_moments(
+                            fdict, ratio, bool(eff_fp.windows_ms)
+                        )
                     else:
                         recomp_needed = list(welch_present)
 
@@ -8693,12 +8743,14 @@ def run_ir_sweep_result(
             grp_fp = _clone_feature_params_with_fs(eff_fp, float(fs_i))
             _dev = str(getattr(ir_res, "device_used", None) or "cpu")
             if bool(getattr(ir_res, "gpu_ds64", False)) and not _dev.endswith("ds64"):
-                if _dev.startswith("vulkan:"):
-                    _rerun_dev = f"{_dev}:ds64"
-                elif _dev == "vulkan":
-                    _rerun_dev = "vulkan-ds64"
-                else:
-                    _rerun_dev = _dev
+                _rerun_dev = _dev
+                for _gpu_pfx in ("vulkan", "metal", "webgpu"):
+                    if _dev.startswith(f"{_gpu_pfx}:"):
+                        _rerun_dev = f"{_dev}:ds64"
+                        break
+                    if _dev == _gpu_pfx:
+                        _rerun_dev = f"{_gpu_pfx}-ds64"
+                        break
             else:
                 _rerun_dev = _dev
             sub_res = run_ir_sweep(
@@ -8760,9 +8812,10 @@ def run_ir_sweep_result(
     hnf = getattr(ir_res, "had_non_finite", None)
     stft_sh = getattr(ir_res, "stft_token_shape", None)
     dev_used = str(getattr(ir_res, "device_used", "cpu-openmp"))
-    if dev_used.startswith("vulkan"):
+    _gpu_prefix = next((p for p in ("vulkan", "metal", "webgpu") if dev_used.startswith(p)), None)
+    if _gpu_prefix is not None:
         backend_label = (
-            f"cpp-vulkan(device={ir_res.device_name},"
+            f"cpp-{_gpu_prefix}(device={ir_res.device_name},"
             f"batch={int(ir_res.gpu_batch_size)})"
         )
     else:
@@ -8786,6 +8839,10 @@ def run_ir_sweep_result(
         bw_local=bw_local,
         had_non_finite=(np.asarray(hnf, dtype=bool) if hnf is not None else None),
         stft_token_shape=(tuple(stft_sh) if stft_sh and stft_sh[1] > 0 else None),
+        device_used=dev_used,
+        gpu_hybrid_feature_readback=bool(
+            getattr(ir_res, "gpu_hybrid_feature_readback", False)
+        ),
     )
 
 

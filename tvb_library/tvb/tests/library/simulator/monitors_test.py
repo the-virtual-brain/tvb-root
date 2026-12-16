@@ -305,3 +305,54 @@ class TestSVEEG(BaseTestCase):
         sim.configure()
         (_, d),  = sim.run()
         assert d.shape[2] == 65
+
+    def test_bold_region_roi_nonzero_single_voi(self):
+        state = numpy.ones((2, 4, 1), dtype=numpy.float64)
+        state[0] = 10.0
+        state[1] = 2.0
+
+        mon = monitors.BoldRegionROI(
+            period=4.0, hrf_length=20.0, variables_of_interest=numpy.array([1])
+        )
+        mon._config_dt(1.0)
+        mon.voi = numpy.array([1])
+        mon.compute_hrf()
+        mon._config_stock(len(mon.voi), 4, 1)
+        mon.region_mapping = numpy.array([0, 0, 1, 1])
+        mon.no_regions = 2
+
+        out = None
+        for step in range(1, 5):
+            out = mon.sample(step, state)
+        assert out is not None
+        _, data = out
+        assert data.shape == (1, 2, 1)
+        assert numpy.all(numpy.isfinite(data))
+
+
+def test_monitors_bold_hrf_length_matches_stock_steps():
+    """Bold.compute_hrf and _extract_bold_hrf_kernel must emit exactly _stock_steps HRF taps."""
+    from tvb.simulator.backend.cpp.ir_adapters import _extract_bold_hrf_kernel
+
+    mon = monitors.Bold(period=4.0, hrf_length=16100.0)
+    mon._config_dt(1.0)
+    mon.voi = numpy.array([0])
+    mon.compute_hrf()
+    mon._config_stock(1, 2, 1)
+
+    assert len(mon._stock_time) == mon._stock_steps
+    assert mon.hemodynamic_response_function.shape == (1, mon._stock_steps)
+
+    # Ensure unconfigured fallback in ir_adapters also emits exact stock_steps taps
+    unconfigured = monitors.Bold(period=4.0, hrf_length=16100.0)
+    hrf_cpp, _ = _extract_bold_hrf_kernel(unconfigured, dt_fallback=1.0)
+    assert hrf_cpp.shape == (mon._stock_steps,)
+
+    # Sampling must succeed without shape mismatch
+    state = numpy.zeros((2, 2, 1), dtype=numpy.float64)
+    out = None
+    for step in range(1, 5):
+        out = mon.sample(step, state)
+    assert out is not None
+    assert out[1].shape == (1, 2, 1)
+
