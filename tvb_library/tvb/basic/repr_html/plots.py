@@ -727,3 +727,136 @@ def prior_svg_thumbnail(prior_obj: Any, *, show_bounds: bool = False) -> Optiona
         marg = getattr(prior_obj, "marginal", None)
         return prior_svg_thumbnail(marg, show_bounds=show_bounds) if marg is not None else None
     return None
+
+
+def svg_loss_curve(
+    values: Any,
+    *,
+    secondary: Any = None,
+    title: str = "loss",
+    secondary_label: str = "val",
+    x_label: str = "iter",
+    width: int = 164,
+    height: int = 48,
+) -> Optional[HtmlSnippet]:
+    """Generate a compact inline SVG optimization/training curve card.
+
+    Automatically switches to log10 y-axis when all finite values are strictly
+    positive and span more than 1.5 orders of magnitude.
+    """
+    import numpy as np
+
+    primary = np.asarray(values, dtype=np.float64).ravel()
+    if primary.size < 2:
+        return None
+    p_finite = primary[np.isfinite(primary)]
+    if p_finite.size < 2:
+        return None
+
+    sec_arr = None
+    if secondary is not None:
+        cand = np.asarray(secondary, dtype=np.float64).ravel()
+        if cand.size >= 2 and np.isfinite(cand).sum() >= 2:
+            sec_arr = cand
+
+    all_fin = (
+        np.concatenate([p_finite, sec_arr[np.isfinite(sec_arr)]])
+        if sec_arr is not None
+        else p_finite
+    )
+    y_min_raw = float(all_fin.min())
+    y_max_raw = float(all_fin.max())
+
+    use_log = y_min_raw > 0.0 and (y_max_raw / y_min_raw) >= 30.0
+
+    def _transform(v: float) -> float:
+        return math.log10(v) if use_log else v
+
+    y_lo = _transform(y_min_raw)
+    y_hi = _transform(y_max_raw)
+    if y_hi <= y_lo:
+        y_lo -= 0.5
+        y_hi += 0.5
+    y_span = y_hi - y_lo
+
+    pad_l = 4.0
+    pad_r = 4.0
+    pad_t = 4.0
+    pad_b = 4.0
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+
+    def _build_segments(arr, max_pts: int = 96) -> Tuple[str, Optional[Tuple[float, float]]]:
+        n = int(arr.size)
+        if n > max_pts:
+            idxs = np.linspace(0, n - 1, max_pts).astype(np.int64)
+            idxs = np.unique(idxs)
+        else:
+            idxs = np.arange(n, dtype=np.int64)
+        denom = float(max(n - 1, 1))
+        cmds = []
+        pen_down = False
+        last_pt: Optional[Tuple[float, float]] = None
+        for idx in idxs.tolist():
+            val = float(arr[idx])
+            if not math.isfinite(val) or (use_log and val <= 0.0):
+                pen_down = False
+                continue
+            px = pad_l + (float(idx) / denom) * plot_w
+            py = pad_t + plot_h - ((_transform(val) - y_lo) / y_span) * plot_h
+            cmds.append(f"{'L' if pen_down else 'M'} {px:.1f},{py:.1f}")
+            pen_down = True
+            last_pt = (px, py)
+        return " ".join(cmds), last_pt
+
+    p_path, p_end = _build_segments(primary)
+    if not p_path:
+        return None
+
+    elems = [
+        f'<line class="tvb-dist-axis" x1="{pad_l:.1f}" y1="{pad_t + plot_h:.1f}" '
+        f'x2="{width - pad_r:.1f}" y2="{pad_t + plot_h:.1f}"/>',
+        f'<line class="tvb-dist-axis" x1="{pad_l:.1f}" y1="{pad_t:.1f}" '
+        f'x2="{pad_l:.1f}" y2="{pad_t + plot_h:.1f}"/>',
+        f'<path class="tvb-curve-line" d="{p_path}"/>',
+    ]
+    if p_end is not None:
+        elems.append(f'<circle class="tvb-curve-dot" cx="{p_end[0]:.1f}" cy="{p_end[1]:.1f}" r="2.2"/>')
+
+    if sec_arr is not None:
+        s_path, _ = _build_segments(sec_arr)
+        if s_path:
+            elems.append(f'<path class="tvb-curve-secondary" d="{s_path}"/>')
+
+    start_val = float(p_finite[0])
+    end_val = float(p_finite[-1])
+    meta_parts = [f"{_fmt_tick(start_val)} \u2192 {_fmt_tick(end_val)}"]
+    if use_log:
+        meta_parts.append("log")
+    if sec_arr is not None:
+        meta_parts.append(f"dashed={secondary_label}")
+
+    aria = f"{title} over {primary.size} {x_label}s ({_fmt_tick(start_val)} to {_fmt_tick(end_val)})"
+    svg = (
+        f'<svg class="tvb-curve-svg" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}" role="img" aria-label="{escape(aria, quote=True)}">'
+        + "".join(elems)
+        + "</svg>"
+    )
+    html = (
+        '<div class="tvb-plot-card">'
+        f'<div class="tvb-plot-title">{escape(title, quote=True)}'
+        f' <span class="tvb-plot-meta">{escape(", ".join(meta_parts), quote=True)}</span></div>'
+        '<div class="tvb-curve-row">'
+        f"{svg}"
+        '<div class="tvb-cbar-ticks">'
+        f"<span>{escape(_fmt_tick(y_max_raw), quote=True)}</span>"
+        f"<span>{escape(_fmt_tick(y_min_raw), quote=True)}</span>"
+        "</div>"
+        "</div>"
+        '<div class="tvb-spark-bounds">'
+        f"<span>0</span><span>{primary.size - 1} {escape(x_label, quote=True)}</span>"
+        "</div>"
+        "</div>"
+    )
+    return HtmlSnippet(html)

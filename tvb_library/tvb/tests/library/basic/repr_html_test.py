@@ -1049,3 +1049,62 @@ def test_distribution_and_histogram_svg_sparklines():
     assert "tvb-dist-ref" in cal_html
 
 
+def test_svg_loss_curves_on_fit_result_and_inference():
+    from tvb.basic.repr_html import svg_loss_curve
+    from tvb.datatypes.inference import AmortizedPosterior
+    from tvb.simulator.fit.result import FitResult
+
+    assert svg_loss_curve([]) is None
+    assert svg_loss_curve([1.0]) is None
+    assert svg_loss_curve([np.nan, np.inf]) is None
+
+    # Auto log scale (> 30x positive range)
+    log_snip = svg_loss_curve(np.geomspace(10.0, 0.01, 40), title="loss")
+    assert log_snip is not None
+    assert "log" in log_snip.html
+    assert '<svg class="tvb-curve-svg"' in log_snip.html
+
+    # Negative NLL values + secondary validation curve (linear scale)
+    lin_snip = svg_loss_curve(
+        [2.5, 1.0, -0.5, -1.2],
+        secondary=[2.6, 1.2, -0.2, -0.8],
+        title="train NLL",
+    )
+    assert lin_snip is not None
+    assert "tvb-curve-secondary" in lin_snip.html
+    assert "dashed=val" in lin_snip.html
+
+    # FitResult integration (both loss & grad norm curves, auto-expanded at root)
+    fr = FitResult(
+        params={"cortex.a": np.array([-1.8])},
+        theta=np.array([-1.8]),
+        z=np.array([-0.5]),
+        loss=0.004,
+        data_loss=0.0035,
+        prior_loss=0.0005,
+        success=True,
+        n_iter=30,
+        history_loss=list(np.geomspace(5.0, 0.004, 30)),
+        history_grad_norm=list(np.geomspace(2.0, 0.001, 30)),
+        elapsed_seconds=0.5,
+    )
+    fr_html = fr._repr_html_()
+    assert_valid_tvb_html(fr_html)
+    assert fr_html.count('<svg class="tvb-curve-svg"') == 2
+    assert " checked>" in fr_html
+
+    # AmortizedPosterior with train + val NLL curve
+    ap = AmortizedPosterior(
+        estimator_kind="MDN",
+        backend_kind="numpy",
+        tvbn_blob=np.frombuffer(b"demo", dtype=np.uint8),
+        loss_history=np.array([3.0, 2.1, 1.4, 0.9]),
+        val_loss_history=np.array([3.1, 2.3, 1.6, 1.1]),
+    )
+    ap_html = ap._repr_html_()
+    assert_valid_tvb_html(ap_html)
+    assert '<svg class="tvb-curve-svg"' in ap_html
+    assert "tvb-curve-secondary" in ap_html
+
+
+

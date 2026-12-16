@@ -32,6 +32,7 @@ from .plots import (
     matrix_heatmap_html,
     prior_svg_thumbnail,
     svg_distribution_pdf,
+    svg_loss_curve,
     svg_sample_histogram,
 )
 from .renderer import DetailTable, ReprHTMLMixin, VisualBlock, format_value, html_repr, peek_trait
@@ -48,5 +49,6 @@ __all__ = [
     "peek_trait",
     "prior_svg_thumbnail",
     "svg_distribution_pdf",
+    "svg_loss_curve",
     "svg_sample_histogram",
 ]

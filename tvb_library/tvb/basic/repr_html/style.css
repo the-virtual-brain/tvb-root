@@ -680,8 +680,8 @@ html[data-theme="light"] #tvb-root-id {
   flex-shrink: 0;
   padding-right: 4px;
   font-family: var(--tvb-font-mono);
-  font-size: 9.5px;
-  line-height: 1;
+  font-size: 10px;
+  line-height: 1.15;
   color: var(--tvb-color-text-muted);
   white-space: nowrap;
 }
@@ -752,4 +752,42 @@ html[data-theme="light"] #tvb-root-id {
   stroke: var(--tvb-color-text-muted);
   stroke-width: 1;
   stroke-dasharray: 2 2;
+}
+
+/* Inline SVG loss / optimization curves */
+#tvb-root-id .tvb-curve-row {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+
+#tvb-root-id svg.tvb-curve-svg {
+  display: block;
+  overflow: visible;
+}
+
+#tvb-root-id svg.tvb-curve-svg .tvb-dist-axis {
+  stroke: var(--tvb-color-line);
+  stroke-width: 1;
+}
+
+#tvb-root-id svg.tvb-curve-svg .tvb-curve-line {
+  fill: none;
+  stroke: var(--tvb-block-accent);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+#tvb-root-id svg.tvb-curve-svg .tvb-curve-secondary {
+  fill: none;
+  stroke: var(--tvb-color-text-muted);
+  stroke-width: 1.3;
+  stroke-dasharray: 3 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+#tvb-root-id svg.tvb-curve-svg .tvb-curve-dot {
+  fill: var(--tvb-block-accent);
 }

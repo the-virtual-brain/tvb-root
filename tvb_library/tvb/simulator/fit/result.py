@@ -8,7 +8,14 @@ from typing import Any, Dict, List
 
 import numpy as np
 
-from tvb.basic.repr_html import DetailTable, ReprHTMLMixin, VisualBlock, format_value
+from tvb.basic.repr_html import (
+    DetailTable,
+    PlotGallery,
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    svg_loss_curve,
+)
 
 
 @dataclass
@@ -81,13 +88,24 @@ class FitResult(ReprHTMLMixin):
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
         status = ("ready", "Converged") if self.success else ("unready", "Not converged")
-        details: Dict[str, Any] = {
-            "loss": format_value(self.loss),
-            "data_loss": format_value(self.data_loss),
-            "prior_loss": format_value(self.prior_loss),
-            "n_iter": self.n_iter,
-            "elapsed_seconds": f"{format_value(self.elapsed_seconds)} s",
-        }
+        plots = []
+        if self.history_loss and len(self.history_loss) >= 2:
+            lc = svg_loss_curve(self.history_loss, title="loss", x_label="iter")
+            if lc is not None:
+                plots.append(lc)
+        if self.history_grad_norm and len(self.history_grad_norm) >= 2:
+            gc = svg_loss_curve(self.history_grad_norm, title="\u2016grad_z\u2016", x_label="iter")
+            if gc is not None:
+                plots.append(gc)
+
+        details: Dict[str, Any] = {}
+        if plots:
+            details["_plots"] = PlotGallery(tuple(plots))
+        details["loss"] = format_value(self.loss)
+        details["data_loss"] = format_value(self.data_loss)
+        details["prior_loss"] = format_value(self.prior_loss)
+        details["n_iter"] = self.n_iter
+        details["elapsed_seconds"] = f"{format_value(self.elapsed_seconds)} s"
         if self.message:
             details["message"] = self.message
         if self.params:
@@ -112,4 +130,5 @@ class FitResult(ReprHTMLMixin):
             subtitles=subtitle,
             details=details,
             status=status,
+            expanded="root" if plots else False,
         )

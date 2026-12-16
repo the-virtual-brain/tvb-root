@@ -710,7 +710,7 @@ class AmortizedPosterior(_InferenceDataType):
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import VisualBlock, format_value
+        from tvb.basic.repr_html import PlotGallery, VisualBlock, format_value, svg_loss_curve
 
         n_bytes = int(self.tvbn_blob.nbytes) if self.tvbn_blob is not None else 0
         status = ("ready", f"{n_bytes:,} B") if n_bytes > 0 else ("unready", "Empty")
@@ -726,6 +726,25 @@ class AmortizedPosterior(_InferenceDataType):
             details["n_features"] = len(self.feature_names)
         if self.loss_history is not None and self.loss_history.size > 0:
             details["final_train_loss"] = format_value(float(np.ravel(self.loss_history)[-1]))
+            if self.loss_history.ndim == 1 and self.loss_history.size >= 2:
+                val_c = (
+                    self.val_loss_history
+                    if (
+                        self.val_loss_history is not None
+                        and self.val_loss_history.ndim == 1
+                        and self.val_loss_history.size >= 2
+                    )
+                    else None
+                )
+                lc = svg_loss_curve(
+                    self.loss_history,
+                    secondary=val_c,
+                    title="train NLL",
+                    secondary_label="val",
+                    x_label="epoch",
+                )
+                if lc is not None:
+                    details["_plots"] = PlotGallery((lc,))
         if self.val_loss_history is not None and self.val_loss_history.size > 0:
             details["final_val_loss"] = format_value(float(np.ravel(self.val_loss_history)[-1]))
 

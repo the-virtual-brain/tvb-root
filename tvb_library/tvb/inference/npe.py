@@ -40,7 +40,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
+from tvb.basic.repr_html import (
+    PlotGallery,
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    svg_loss_curve,
+)
 from tvb.datatypes.inference import AmortizedPosterior, PosteriorResult, SimulationBank
 from tvb.inference.cde import (
     AttnMAFEstimator,
@@ -1095,17 +1101,28 @@ class NPE(ReprHTMLMixin):
         if trained:
             try:
                 lhs = self.loss_histories
+                vhs = self.val_loss_histories
                 if lhs:
                     ends = [float(h[-1]) for h in lhs if len(h) > 0]
                     if ends:
                         final_train = float(np.mean(ends))
                         cde_details["final_train_loss"] = format_value(final_train)
-                vhs = self.val_loss_histories
                 if vhs:
                     vends = [float(h[-1]) for h in vhs if len(h) > 0]
                     if vends:
                         final_val = float(np.mean(vends))
                         cde_details["final_val_loss"] = format_value(final_val)
+                if lhs and len(lhs[0]) >= 2:
+                    val_curve = vhs[0] if (vhs and len(vhs[0]) >= 2) else None
+                    lc = svg_loss_curve(
+                        lhs[0],
+                        secondary=val_curve,
+                        title="train NLL",
+                        secondary_label="val",
+                        x_label="epoch",
+                    )
+                    if lc is not None:
+                        cde_details["_plots"] = PlotGallery((lc,))
             except Exception:
                 pass
 

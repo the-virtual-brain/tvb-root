@@ -43,7 +43,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 
-from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
+from tvb.basic.repr_html import (
+    PlotGallery,
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    svg_loss_curve,
+)
 
 __all__ = [
     "ConditionalDensityEstimator",
@@ -2328,12 +2334,22 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         if trained and self._impl is not None:
             try:
                 lh = self.loss_history
+                vh = self.val_loss_history
                 if lh.size > 0:
                     details["final_train_loss"] = format_value(float(lh[-1]))
                     sub_parts.append(f"loss={format_value(float(lh[-1]))}")
-                vh = self.val_loss_history
                 if vh.size > 0:
                     details["final_val_loss"] = format_value(float(vh[-1]))
+                if lh.size >= 2:
+                    lc = svg_loss_curve(
+                        lh,
+                        secondary=vh if vh.size >= 2 else None,
+                        title="train NLL",
+                        secondary_label="val",
+                        x_label="epoch",
+                    )
+                    if lc is not None:
+                        details["_plots"] = PlotGallery((lc,))
             except Exception:
                 pass
 
