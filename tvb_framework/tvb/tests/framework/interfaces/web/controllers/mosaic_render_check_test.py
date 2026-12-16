@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Temporary check: what the Mosaic Simulator endpoints actually put on the wire."""
 
+import json
 import re
 from unittest.mock import patch
 from uuid import UUID
@@ -261,7 +262,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             cherrypy.request.method = "GET"
             empty_html = self.mosaic_controller.configure_region_model()
 
-            dao.store_entity(Dynamic(
+            saved_dynamic = dao.store_entity(Dynamic(
                 'render_check_dyn', self.test_user.id, ModelsEnum.GENERIC_2D_OSCILLATOR.value.__name__,
                 '[["tau", 1.0], ["a", -2.0]]', HeunDeterministic.__name__, None))
             # and one built on a Model class this Subnetwork is not configured with
@@ -269,6 +270,16 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
                 'render_check_other', self.test_user.id, ModelsEnum.KURAMOTO.value.__name__,
                 '[["omega", 1.0]]', HeunDeterministic.__name__, None))
             panel_html = self.mosaic_controller.configure_region_model()
+
+            # and the panel again once every region carries a configuration, which is what makes the
+            # values applicable
+            subnetwork, _, _, _ = self.mosaic_controller._region_model_state()
+            cherrypy.request.method = "POST"
+            self.mosaic_controller.apply_region_model(
+                dynamic_id=str(saved_dynamic.id),
+                node_indices=json.dumps([int(node) for node in subnetwork.node_indices]))
+            cherrypy.request.method = "GET"
+            complete_html = self.mosaic_controller.configure_region_model()
 
         # the Model parameters step offers the action, which fills the third column rather than opening
         # a page of its own
@@ -292,6 +303,17 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'id="mosaic-region-apply"' in panel_html
         assert 'id="mosaic-region-submit"' in panel_html
         assert 'id="mosaic-region-select-all"' in panel_html
+        # whether Submit is offered is decided by the client from the count it is handed: a Model
+        # parameter holds one value per region, the way the classic Set up region Model page requires
+        # as well. Nothing is placed yet, so every region is still missing one.
+        assert '"unassigned": {}'.format(self.connectivity.number_of_regions) in panel_html
+        # the button itself is never rendered disabled, so a browser on an older cached
+        # mosaic_region_model.js cannot end up with one that nothing enables
+        assert 'disabled="disabled"' not in panel_html
+
+        # and once every region carries a configuration the count says so
+        assert '"unassigned": 0' in complete_html
+        assert 'disabled="disabled"' not in complete_html
 
     def test_what_the_projections_step_returns(self):
         """

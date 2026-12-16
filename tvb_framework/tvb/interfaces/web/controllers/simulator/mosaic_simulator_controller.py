@@ -1415,13 +1415,18 @@ class MosaicSimulatorController(BurstBaseController):
             self.mosaic_simulator_service.apply_dynamics_to_model(
                 subnetwork.dynamics.model, list(subnetwork.node_indices), assignment, dynamics_by_id)
         except MosaicSubnetworkException as excep:
-            # answers with the step unchanged, so the values on screen keep matching the configuration
-            common.set_error_message(str(excep))
-            return self._model_params_step_rules(subnetwork.dynamics).to_dict()
+            # answers with the step unchanged, so the values on screen keep matching the configuration.
+            # The panel disables Submit until every region is configured, so this is only reached by a
+            # page that went stale, which is why the refusal travels on the fragment: the session message
+            # would surface on an unrelated page much later.
+            rules = self._model_params_step_rules(subnetwork.dynamics)
+            rules.error_message = str(excep)
+            return rules.to_dict()
 
-        common.set_info_message(
-            "The Model parameters of '{}' now hold one value per region.".format(subnetwork.name))
-        return self._model_params_step_rules(subnetwork.dynamics).to_dict()
+        rules = self._model_params_step_rules(subnetwork.dynamics)
+        rules.info_message = "The Model parameters of '{}' now hold one value per region.".format(
+            subnetwork.name)
+        return rules.to_dict()
 
     # ---------------------------------------------------------------- Region Model helpers
 

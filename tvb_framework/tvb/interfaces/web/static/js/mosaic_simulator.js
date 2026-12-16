@@ -183,6 +183,9 @@ function mosaicReplaceStep(stepUrl, response) {
     if (typeof setupMenuEvents === "function") {
         setupMenuEvents();
     }
+    // the step is replaced in place rather than stepped through, so this is the only chance to say what
+    // happened: a message set on the session would only reach a later full page
+    _showMosaicMessage(document.getElementById(stepUrl));
     if (inEditor) {
         // the section on screen now holds no refused value, which may enable Save and Next again
         _syncMosaicEditorActions();
@@ -796,6 +799,21 @@ function _showMosaicError(form) {
     const message = form === null ? "" : (form.dataset.mosaicError || "");
     if (message !== "") {
         displayMessage(message, "errorMessage");
+    }
+    return message !== "";
+}
+
+/**
+ * Show whichever message a step answered with: its refusal, or what it confirms it did. A step carries
+ * at most one of the two.
+ */
+function _showMosaicMessage(form) {
+    if (_showMosaicError(form)) {
+        return true;
+    }
+    const message = form === null ? "" : (form.dataset.mosaicInfo || "");
+    if (message !== "") {
+        displayMessage(message, "infoMessage");
     }
     return message !== "";
 }

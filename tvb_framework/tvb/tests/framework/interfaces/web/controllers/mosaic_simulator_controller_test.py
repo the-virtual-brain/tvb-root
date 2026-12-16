@@ -1319,6 +1319,10 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert rendering_rules['renderer'].form_action_url == \
                MosaicSimulatorURLs.SET_SUBNETWORK_MODEL_PARAMS_URL
         assert rendering_rules['renderer'].include_region_model_button
+        # the step is replaced in place rather than stepped through, so the confirmation travels on the
+        # fragment: a message set on the session would only reach a later full page
+        assert 'one value per region' in rendering_rules['renderer'].info_message
+        assert rendering_rules['renderer'].error_message is None
 
     def test_submitting_an_incomplete_placement_is_refused(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1338,6 +1342,11 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         # and the step comes back unchanged, so what is on screen still matches the configuration
         assert rendering_rules['renderer'].form_action_url == \
                MosaicSimulatorURLs.SET_SUBNETWORK_MODEL_PARAMS_URL
+        # the panel does not offer Submit in this state, so only a stale page reaches this. The refusal
+        # travels on the fragment, since the step is replaced in place and a message set on the session
+        # would surface on an unrelated page much later
+        assert 'Every region needs a Model configuration' in rendering_rules['renderer'].error_message
+        assert rendering_rules['renderer'].info_message is None
 
     def test_region_model_reaches_the_configuration_only_once_saved(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
