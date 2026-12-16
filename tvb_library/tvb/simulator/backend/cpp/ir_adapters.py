@@ -7679,6 +7679,28 @@ def _recompute_banded_welch_from_trace(
     }
 
 
+def _rescale_spectrum_stats_and_moments(
+    fdict: Dict[str, np.ndarray], ratio: float, has_windows: bool
+) -> None:
+    """Rescale unbanded spectrum_stats / spectrum_moments along the component axis."""
+    if "spectrum_stats" in fdict:
+        ss = fdict["spectrum_stats"].copy()
+        ax = 2 if (has_windows and ss.ndim >= 6) else 1
+        view = np.moveaxis(ss, ax, 0)
+        view[0] *= ratio
+        view[1] *= ratio
+        view[2] /= ratio
+        fdict["spectrum_stats"] = ss
+    if "spectrum_moments" in fdict:
+        sm = fdict["spectrum_moments"].copy()
+        ax = 2 if (has_windows and sm.ndim >= 6) else 1
+        view = np.moveaxis(sm, ax, 0)
+        view[0] /= ratio
+        for k_ord in range(1, view.shape[0]):
+            view[k_ord] *= ratio ** k_ord
+        fdict["spectrum_moments"] = sm
+
+
 def run_ir_sweep_result(
     network_set,
     nstep: Optional[int] = None,
@@ -8689,28 +8711,9 @@ def run_ir_sweep_result(
                             recomp_needed.append("soft_peak_freq")
                         if "spectrum_auc" in fdict:
                             fdict["spectrum_auc"] = fdict["spectrum_auc"] / ratio
-                        if "spectrum_stats" in fdict:
-                            ss = fdict["spectrum_stats"].copy()
-                            if bool(eff_fp.windows_ms) and ss.ndim >= 6:
-                                ss[:, :, 0, ...] *= ratio
-                                ss[:, :, 1, ...] *= ratio
-                                ss[:, :, 2, ...] /= ratio
-                            else:
-                                ss[:, 0, ...] *= ratio
-                                ss[:, 1, ...] *= ratio
-                                ss[:, 2, ...] /= ratio
-                            fdict["spectrum_stats"] = ss
-                        if "spectrum_moments" in fdict:
-                            sm = fdict["spectrum_moments"].copy()
-                            if bool(eff_fp.windows_ms) and sm.ndim >= 6:
-                                sm[:, :, 0, ...] /= ratio
-                                for k_ord in range(1, sm.shape[2]):
-                                    sm[:, :, k_ord, ...] *= ratio ** k_ord
-                            else:
-                                sm[:, 0, ...] /= ratio
-                                for k_ord in range(1, sm.shape[1]):
-                                    sm[:, k_ord, ...] *= ratio ** k_ord
-                            fdict["spectrum_moments"] = sm
+                        _rescale_spectrum_stats_and_moments(
+                            fdict, ratio, bool(eff_fp.windows_ms)
+                        )
                     else:
                         recomp_needed = list(welch_present)
 

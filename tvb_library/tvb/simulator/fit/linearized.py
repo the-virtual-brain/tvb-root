@@ -244,6 +244,57 @@ def _build_c_lc_arrays(
     return c_arr, lc_arr
 
 
+def _normalize_4d_jac(arr: np.ndarray, n_nodes: int, n_svar: int, label: str) -> np.ndarray:
+    jac = np.asarray(arr, dtype=np.float64)
+    if jac.ndim == 3 and jac.shape[:2] == (n_nodes, n_svar):
+        jac = jac[:, None, :, :]
+    if jac.ndim != 4:
+        raise ValueError(f"Expected 4D or single-mode 3D {label}, got shape {jac.shape}")
+    return jac
+
+
+def _add_local_coupling_row(
+    a0_row: np.ndarray,
+    jlc_row: np.ndarray,
+    lc_row: np.ndarray,
+    lc_sources: Sequence[Tuple[str, int, int]],
+    lb_dqv_dv: Optional[np.ndarray],
+    n_nodes: int,
+) -> None:
+    for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
+        jlc_val = float(jlc_row[q])
+        if jlc_val == 0.0:
+            continue
+        if kind == "diff":
+            a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * lc_row
+            a0_row[sv_b * n_nodes : (sv_b + 1) * n_nodes] -= jlc_val * lc_row
+        elif kind == "lb_qv" and lb_dqv_dv is not None:
+            a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * (lc_row * lb_dqv_dv)
+        else:
+            a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * lc_row
+
+
+def _prepare_lc_jacobian_meta(
+    Jlc: Optional[np.ndarray],
+    lc_mat: Optional[np.ndarray],
+    n_lc_channels: int,
+    cvar_indices: Sequence[int],
+    n_svar: int,
+    info: Optional[Any],
+    x_cur: Optional[np.ndarray],
+    p_arr: Optional[np.ndarray],
+) -> Tuple[List[Tuple[str, int, int]], Optional[np.ndarray]]:
+    if Jlc is None or lc_mat is None:
+        return [], None
+    n_lc_active = min(int(n_lc_channels), int(Jlc.shape[3]))
+    mname = str(info.name) if info is not None else ""
+    lc_sources = _resolve_local_coupling_sources(mname, n_lc_active, cvar_indices, n_svar)
+    if any(k == "lb_qv" for k, _, _ in lc_sources) and info is not None and x_cur is not None and p_arr is not None:
+        _, lb_dqv_dv = _larter_breakspear_qv_and_deriv(x_cur[0, :, 0], info, p_arr)
+        return lc_sources, lb_dqv_dv
+    return lc_sources, None
+
+
 def _assemble_network_jacobians(
     res: Mapping[str, Any],
     n_svar: int,
@@ -259,20 +310,8 @@ def _assemble_network_jacobians(
     x_cur: Optional[np.ndarray] = None,
     p_arr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    Jx = np.asarray(res["J_x"], dtype=np.float64)
-    if Jx.ndim == 3 and Jx.shape == (n_nodes, n_svar, n_svar):
-        Jx = Jx[:, None, :, :]
-    if Jx.ndim != 4:
-        raise ValueError(
-            f"Expected 4D or single-mode 3D J_x, got shape {Jx.shape}"
-        )
-    Jc = np.asarray(res["J_c"], dtype=np.float64)
-    if Jc.ndim == 3 and Jc.shape[0] == n_nodes and Jc.shape[1] == n_svar:
-        Jc = Jc[:, None, :, :]
-    if Jc.ndim != 4:
-        raise ValueError(
-            f"Expected 4D or single-mode 3D J_c, got shape {Jc.shape}"
-        )
+    Jx = _normalize_4d_jac(res["J_x"], n_nodes, n_svar, "J_x")
+    Jc = _normalize_4d_jac(res["J_c"], n_nodes, n_svar, "J_c")
     Jlc = (
         np.asarray(res["J_lc"], dtype=np.float64)
         if "J_lc" in res and lc_mat is not None
@@ -283,52 +322,23 @@ def _assemble_network_jacobians(
     A0 = np.zeros((dim, dim), dtype=np.float64)
     Ac = np.zeros((dim, dim), dtype=np.float64)
     n_c_active = min(len(cvar_indices), int(Jc.shape[3]))
-    lc_sources: List[Tuple[str, int, int]] = []
-    lb_dqv_dv: Optional[np.ndarray] = None
-    if Jlc is not None and lc_mat is not None:
-        n_lc_active = min(int(n_lc_channels), int(Jlc.shape[3]))
-        lc_sources = _resolve_local_coupling_sources(
-            str(info.name) if info is not None else "", n_lc_active, cvar_indices, n_svar
-        )
-        if (
-            any(k == "lb_qv" for k, _, _ in lc_sources)
-            and info is not None
-            and x_cur is not None
-            and p_arr is not None
-        ):
-            _, lb_dqv_dv = _larter_breakspear_qv_and_deriv(x_cur[0, :, 0], info, p_arr)
+    lc_sources, lb_dqv_dv = _prepare_lc_jacobian_meta(
+        Jlc, lc_mat, n_lc_channels, cvar_indices, n_svar, info, x_cur, p_arr
+    )
+    c_scale = coupling_scale * coupling_a
     for j in range(n_nodes):
         for r in range(n_svar):
             row_idx = r * n_nodes + j
-            for sc in range(n_svar):
-                A0[row_idx, sc * n_nodes + j] = float(Jx[j, 0, r, sc])
+            A0[row_idx, j::n_nodes] = Jx[j, 0, r, :]
             for q in range(n_c_active):
-                jc_val = float(Jc[j, 0, r, q]) * coupling_scale * coupling_a
-                if abs(jc_val) > 0.0:
+                jc_val = float(Jc[j, 0, r, q]) * c_scale
+                if jc_val != 0.0:
                     sv_q = cvar_indices[q]
-                    Ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += (
-                        jc_val * w_mat[j, :]
-                    )
-            if Jlc is not None and lc_mat is not None:
-                for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
-                    jlc_val = float(Jlc[j, 0, r, q])
-                    if abs(jlc_val) == 0.0:
-                        continue
-                    if kind == "diff":
-                        A0[row_idx, sv_a * n_nodes : (sv_a + 1) * n_nodes] += (
-                            jlc_val * lc_mat[j, :]
-                        )
-                        A0[row_idx, sv_b * n_nodes : (sv_b + 1) * n_nodes] -= (
-                            jlc_val * lc_mat[j, :]
-                        )
-                    elif kind == "lb_qv" and lb_dqv_dv is not None:
-                        A0[row_idx, sv_a * n_nodes : (sv_a + 1) * n_nodes] += (
-                            jlc_val * (lc_mat[j, :] * lb_dqv_dv)
-                        )
-                    else:
-                        A0[row_idx, sv_a * n_nodes : (sv_a + 1) * n_nodes] += (
-                            jlc_val * lc_mat[j, :]
-                        )
+                    Ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += jc_val * w_mat[j, :]
+            if lc_sources:
+                _add_local_coupling_row(
+                    A0[row_idx], Jlc[j, 0, r, :], lc_mat[j, :], lc_sources, lb_dqv_dv, n_nodes
+                )
     return A0, Ac
 
 
