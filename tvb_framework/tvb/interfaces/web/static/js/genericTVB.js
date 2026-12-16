@@ -501,7 +501,7 @@ function closeAndRefreshNodeDetailsOverlay(returnCode, backPage) {
         } else if (backPage === 'data') {
             updateTree('#treeStructure');
 
-        } else if (backPage === 'burst') {
+        } else if (backPage === 'burst' || backPage === 'mosaic') {
             $("#tab-burst-tree")[0].onclick();
         }
     }
