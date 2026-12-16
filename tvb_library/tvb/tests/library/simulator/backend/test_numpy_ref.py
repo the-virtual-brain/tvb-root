@@ -460,7 +460,8 @@ def test_cwd_portable_sidecar_and_notebook_api(tmp_path, monkeypatch):
     dir_a.mkdir()
     monkeypatch.chdir(dir_a)
     script = ReferenceBackend().write(sim, "my_brain.py", initial_conditions=ics)
-    assert isinstance(script, GeneratedScript) and isinstance(script, str)
+    assert isinstance(script, GeneratedScript)
+    assert isinstance(script, str)
     assert (dir_a / "my_brain.py").exists()
     assert (dir_a / "my_brain_data.npz").exists()
     assert "Path(__file__).with_name('my_brain_data.npz')" in (dir_a / "my_brain.py").read_text()
@@ -610,11 +611,14 @@ def test_generated_script_run_and_report_serialisation():
     sim.configure()
     script = emit(sim, ics)
     trajs, outs = script.run({"cortex": ics[0], "thalamus": ics[1]})
-    assert set(trajs) == {"cortex", "thalamus"} and len(outs) == 1
+    assert set(trajs) == {"cortex", "thalamus"}
+    assert len(outs) == 1
     if has_cpp():
         rep = compare_cpp(sim, ics, isolated=False)
         d = rep.to_dict()
-        assert "source" not in d and d["passed"] is True and d["monitors"][0]["kind"] == "TemporalAverage"
+        assert "source" not in d
+        assert d["passed"] is True
+        assert d["monitors"][0]["kind"] == "TemporalAverage"
 
 
 @requires_cpp
@@ -810,7 +814,8 @@ def test_spatial_parameters_1mode_multimode_and_sidecar(tmp_path):
     sc_file = tmp_path / "sp_sidecar.npz"
     sc_script = emit(sim_big, [ic_big], inline_limit=8, sidecar_path=sc_file)
     assert "P_big_a = _DATA['P_big_a']" in sc_script
-    assert "with np.load(" in sc_script and sc_file.exists()
+    assert "with np.load(" in sc_script
+    assert sc_file.exists()
     _, outs_sc = sc_script.run({"big": ic_big}, isolated=True)
     (t_pb, y_pb), = sim_big.run(initial_conditions=[ic_big])
     np.testing.assert_allclose(outs_sc[0][1], y_pb[..., 0], rtol=1e-7, atol=1e-10)
@@ -827,7 +832,8 @@ def test_numpy_ref_backend_direct(tmp_path):
     script = be.emit(sim, [ic])
     assert isinstance(script, GeneratedScript)
     written = be.write(sim, tmp_path / "direct_ref.py", [ic])
-    assert (tmp_path / "direct_ref.py").exists() and isinstance(written, GeneratedScript)
+    assert (tmp_path / "direct_ref.py").exists()
+    assert isinstance(written, GeneratedScript)
     (t_g, y_g), = be.run(sim, [ic])
     (t_p, y_p), = sim.run(initial_conditions=[ic])
     np.testing.assert_allclose(y_g, y_p[..., 0], rtol=1e-7, atol=1e-10)
@@ -885,7 +891,9 @@ def test_non_identifier_and_reserved_subnet_names():
                           monitors=[monitors.TemporalAverage(period=0.5)], simulation_length=1.0, backend="numpy_ref")
     ics = [np.full((2, 2, 1), 0.1), np.full((1, 2, 1), 0.2), np.full((1, 2, 1), 0.3)]
     script = sim.to_numpy(initial_conditions=ics)
-    assert "'step':" in script and "'obs':" in script and "'pi':" in script
+    assert "'step':" in script
+    assert "'obs':" in script
+    assert "'pi':" in script
     trajs, outs = script.run({"step": ics[0], "obs": ics[1], "pi": ics[2]}, isolated=True)
     assert set(trajs) == {"step", "obs", "pi"}
     out_npref = sim.run(initial_conditions=ics)
@@ -896,7 +904,8 @@ def test_non_identifier_and_reserved_subnet_names():
     s_step.name = "cortex-left (v1)"
     s_obs.name = "for"
     script2 = emit(sim, ics)
-    assert "'cortex-left (v1)':" in script2 and "'for':" in script2
+    assert "'cortex-left (v1)':" in script2
+    assert "'for':" in script2
     trajs2, _ = script2.run({"cortex-left (v1)": ics[0], "for": ics[1], "pi": ics[2]}, isolated=True)
     assert set(trajs2) == {"cortex-left (v1)", "for", "pi"}
 
@@ -918,7 +927,8 @@ def test_ensure_configured_preserves_classic_and_configures_mosaic():
     )
     assert getattr(sim_unconf, "current_state", None) is None
     src = sim_unconf.to_numpy()
-    assert sim_unconf.current_state is not None and "def simulate(" in src
+    assert sim_unconf.current_state is not None
+    assert "def simulate(" in src
 
     # Already-configured classic Simulator -> state and RNG are NOT clobbered
     nz = noise.Additive(nsig=np.array([0.05]), noise_seed=123)
@@ -970,7 +980,8 @@ def test_mosaic_simulator_numpy_ref_4d_empty_and_philox_no_overflow():
     assert outs[0][1].shape == (5, 1, 3, 1)  # Raw expanded to 4-D
     assert outs[1][1].shape == (0, 1, 3, 1)  # empty global Monitor is 4-D
     loc_t, loc_d = sn.recorded[0]
-    assert loc_t.shape == (0,) and loc_d.shape == (0, 1, 3, 1)
+    assert loc_t.shape == (0,)
+    assert loc_d.shape == (0, 1, 3, 1)
 
 
 def test_omitted_or_zero_lengths_and_string_cvar_projections():
@@ -995,7 +1006,8 @@ def test_omitted_or_zero_lengths_and_string_cvar_projections():
         s1, s2, "V", "x", weights=w, lengths=0.0,
         coupling=mc.Linear(a=0.1), mode_map=np.array([[0.5]], dtype=float),
     )
-    assert ep.mode_map.dtype == np.float64 and float(ep.mode_map[0, 0]) == 0.5
+    assert ep.mode_map.dtype == np.float64
+    assert float(ep.mode_map[0, 0]) == 0.5
     sim_np = MosaicSimulator(nets=NetworkSet(subnets=[s1, s2], projections=[ep]),
                              monitors=[monitors.Raw()], simulation_length=0.5, backend="numpy_ref")
     sim_py = MosaicSimulator(nets=NetworkSet(subnets=[s1, s2], projections=[ep]),
@@ -1051,9 +1063,11 @@ def test_duck_typed_neural_ode_nlc_without_local_connectivity():
     sim.configure()
     ic = [np.full((2, 3, 1), 0.2)]
     script = emit(sim, ic)
-    assert "LC_nod" not in script and "np.zeros((1, _x[0].size))" in script
+    assert "LC_nod" not in script
+    assert "np.zeros((1, _x[0].size))" in script
     (t_g, y_g), = run(sim, ic)
-    assert y_g.shape == (3, 2, 3) and np.all(np.isfinite(y_g))
+    assert y_g.shape == (3, 2, 3)
+    assert np.all(np.isfinite(y_g))
 
 
 def test_generated_script_run_isolated_custom_ics_and_no_main():
@@ -1121,6 +1135,7 @@ def test_voi_subsetting_bold_region_roi_and_multi_bw():
     sim_bw = MosaicSimulator(nets=NetworkSet(subnets=[sn], projections=[]),
                              monitors=[bw1, bw2], simulation_length=40.0, backend="numpy_ref")
     script_bw = sim_bw.to_numpy(initial_conditions=[np.full((2, 2, 1), 0.3)])
-    assert "def bw_step_10ms(" in script_bw and "def bw_step_10ms_2(" in script_bw
+    assert "def bw_step_10ms(" in script_bw
+    assert "def bw_step_10ms_2(" in script_bw
     res_bw = sim_bw.run(initial_conditions=[np.full((2, 2, 1), 0.3)])
     assert not np.allclose(res_bw[0][1], res_bw[1][1])

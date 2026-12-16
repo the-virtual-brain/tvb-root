@@ -68,6 +68,63 @@ class MatlabMonitorComparison:
 
 
 @dataclasses.dataclass
+class _CompareOptions:
+    """Optional tolerance and backend flags accepted as kwargs by :func:`compare`."""
+
+    also_cpp: bool = True
+    also_python: bool = True
+    rtol_numpy: float = 1e-11
+    rtol_cpp: float = 5e-4
+    atol_cpp: float = 5e-4
+    rtol_py: float = 1e-7
+    time_tol: float = 1e-3
+    inline_limit: int = 16
+
+
+_COMPARE_OPTION_FIELDS = frozenset(f.name for f in dataclasses.fields(_CompareOptions))
+
+
+def _parse_compare_options(options: Dict[str, Any]) -> _CompareOptions:
+    for key in options:
+        if key not in _COMPARE_OPTION_FIELDS:
+            raise TypeError(f"compare() got an unexpected keyword argument {key!r}")
+    return _CompareOptions(**options)
+
+
+def _fmt_opt_metric(val: Optional[float]) -> str:
+    return f"  {val:>10.2e}" if val is not None else "  " + "-".rjust(10)
+
+
+def _fmt_summary_row(m: MatlabMonitorComparison, has_cpp: bool, has_py: bool) -> str:
+    row = f"  {m.kind:<28}{m.n_samples:>6}  {m.oct_vs_np_rel:>10.2e}  {m.oct_vs_np_time_abs:>9.1e}"
+    if has_cpp:
+        row += _fmt_opt_metric(m.oct_vs_cpp_rel)
+    if has_py:
+        row += _fmt_opt_metric(m.oct_vs_py_rel)
+    status = "PASS" if m.passed else "FAIL"
+    note_s = f"  ({m.note})" if m.note else ""
+    return f"{row}  {status}{note_s}"
+
+
+def _fmt_md_opt_cell(val: Optional[float], include: bool) -> str:
+    if not include:
+        return ""
+    if val is not None:
+        return f" `{val:.2e}` |"
+    return " - |"
+
+
+def _fmt_md_row(m: MatlabMonitorComparison, has_cpp: bool, has_py: bool) -> str:
+    cpp_c = _fmt_md_opt_cell(m.oct_vs_cpp_rel, has_cpp)
+    py_c = _fmt_md_opt_cell(m.oct_vs_py_rel, has_py)
+    status = "PASS" if m.passed else "FAIL"
+    return (
+        f"| `{m.kind}` | {m.n_samples} | `{m.oct_vs_np_rel:.2e}` "
+        f"| `{m.oct_vs_np_time_abs:.1e}` |{cpp_c}{py_c} {status} |"
+    )
+
+
+@dataclasses.dataclass
 class MatlabParityReport:
     """Structured parity report from :func:`matlab_ref.compare`."""
 
@@ -92,13 +149,7 @@ class MatlabParityReport:
             f"({', '.join(t_parts)}; {self.generated_lines} generated lines)",
             cols + "  status",
         ]
-        for m in self.monitors:
-            row = f"  {m.kind:<28}{m.n_samples:>6}  {m.oct_vs_np_rel:>10.2e}  {m.oct_vs_np_time_abs:>9.1e}"
-            if has_cpp:
-                row += f"  {m.oct_vs_cpp_rel:>10.2e}" if m.oct_vs_cpp_rel is not None else "  " + "-".rjust(10)
-            if has_py:
-                row += f"  {m.oct_vs_py_rel:>10.2e}" if m.oct_vs_py_rel is not None else "  " + "-".rjust(10)
-            lines.append(row + f"  {'PASS' if m.passed else 'FAIL'}" + (f"  ({m.note})" if m.note else ""))
+        lines.extend(_fmt_summary_row(m, has_cpp, has_py) for m in self.monitors)
         return "\n".join(lines)
 
     def _repr_markdown_(self) -> str:
@@ -114,13 +165,13 @@ class MatlabParityReport:
         if has_py:
             hdr += " Oct vs Py |"
             sep += "---:|"
-        rows = [f"**MatlabParityReport: {status}** ({t_parts}; `{self.generated_lines}` lines)", "", hdr + " Status |", sep + "---|"]
-        for m in self.monitors:
-            cpp_c = f" `{m.oct_vs_cpp_rel:.2e}` |" if m.oct_vs_cpp_rel is not None else (" - |" if has_cpp else "")
-            py_c = f" `{m.oct_vs_py_rel:.2e}` |" if m.oct_vs_py_rel is not None else (" - |" if has_py else "")
-            rows.append(
-                f"| `{m.kind}` | {m.n_samples} | `{m.oct_vs_np_rel:.2e}` | `{m.oct_vs_np_time_abs:.1e}` |{cpp_c}{py_c} {'PASS' if m.passed else 'FAIL'} |"
-            )
+        rows = [
+            f"**MatlabParityReport: {status}** ({t_parts}; `{self.generated_lines}` lines)",
+            "",
+            hdr + " Status |",
+            sep + "---|",
+        ]
+        rows.extend(_fmt_md_row(m, has_cpp, has_py) for m in self.monitors)
         return "\n".join(rows)
 
 
@@ -148,6 +199,159 @@ def run(
     return (outs, l_outs) if l_outs else outs
 
 
+def _run_reference_backend(
+    sim: Any,
+    is_classic: bool,
+    backend: str,
+    ics: Sequence[np.ndarray],
+    *,
+    simulation_length: Optional[float],
+    n_steps: Optional[int],
+    coupling_schedule: Optional[str] = None,
+) -> Tuple[List[Any], List[Any], float]:
+    kwargs: Dict[str, Any] = {
+        "simulation_length": simulation_length,
+        "n_steps": n_steps,
+    }
+    if coupling_schedule is not None:
+        kwargs["coupling_schedule"] = coupling_schedule
+    if is_classic:
+        outs, elapsed = _run_fresh_classic(sim, backend, **kwargs)
+        return outs, [], elapsed
+    return _run_fresh_mosaic(sim, backend, ics, **kwargs)
+
+
+def _compare_python_layout(
+    oct_item: Tuple[np.ndarray, np.ndarray],
+    py_item: Tuple[np.ndarray, np.ndarray],
+    is_classic: bool,
+    net: Dict[str, Any],
+) -> Optional[float]:
+    if py_item[1].size == oct_item[1].size:
+        return _cmp_arrays(oct_item, py_item)[4]
+    subs = net["subnets"]
+    if not is_classic and net["all_same_voi"] and not net["merged"] and len(subs) > 1:
+        k_v = len(subs[0]["voi"])
+        mask = np.zeros(py_item[1].shape[1:3], dtype=bool)
+        o_bd = np.zeros(py_item[1].shape, dtype=float)
+        c0 = 0
+        for s_i, sn in enumerate(subs):
+            o_bd[:, s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"], 0] = oct_item[1][:, :, c0 : c0 + sn["n"]]
+            mask[s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"]] = True
+            c0 += sn["n"]
+        return _cmp_arrays((oct_item[0], o_bd), py_item, mask=mask)[4]
+    return None
+
+
+def _append_note(note: Optional[str], extra: str) -> str:
+    return f"{note}; {extra}" if note else extra
+
+
+def _check_cpp_parity(
+    oct_it: Tuple[np.ndarray, np.ndarray],
+    cpp_it: Optional[Tuple[np.ndarray, np.ndarray]],
+    opts: _CompareOptions,
+) -> Tuple[Optional[float], Optional[str]]:
+    if cpp_it is None:
+        return None, None
+    ok_c, _, _, c_abs, cpp_rel, c_msg = _cmp_arrays(oct_it, cpp_it)
+    if ok_c and (cpp_rel <= opts.rtol_cpp or c_abs <= opts.atol_cpp):
+        return cpp_rel, None
+    return cpp_rel, c_msg or f"oct-cpp {cpp_rel:.2e} > {opts.rtol_cpp:.1e}"
+
+
+def _check_py_parity(
+    oct_it: Tuple[np.ndarray, np.ndarray],
+    py_it: Optional[Tuple[np.ndarray, np.ndarray]],
+    opts: _CompareOptions,
+    is_classic: bool,
+    net: Dict[str, Any],
+) -> Tuple[Optional[float], Optional[str]]:
+    if py_it is None:
+        return None, None
+    py_rel = _compare_python_layout(oct_it, py_it, is_classic, net)
+    if py_rel is not None and py_rel > opts.rtol_py:
+        return py_rel, f"oct-py {py_rel:.2e} > {opts.rtol_py:.1e}"
+    return py_rel, None
+
+
+def _check_one_monitor(
+    index: int,
+    kind: str,
+    oct_it: Tuple[np.ndarray, np.ndarray],
+    np_it: Tuple[np.ndarray, np.ndarray],
+    cpp_it: Optional[Tuple[np.ndarray, np.ndarray]],
+    py_it: Optional[Tuple[np.ndarray, np.ndarray]],
+    opts: _CompareOptions,
+    is_classic: bool,
+    net: Dict[str, Any],
+) -> MatlabMonitorComparison:
+    ok_shape, n_s, t_err, d_abs, d_rel, msg = _cmp_arrays(oct_it, np_it)
+    ok = ok_shape and t_err <= opts.time_tol and d_rel <= opts.rtol_numpy
+    note = msg
+    cpp_rel, cpp_err = _check_cpp_parity(oct_it, cpp_it, opts)
+    if cpp_err is not None:
+        ok = False
+        note = _append_note(note, cpp_err)
+    py_rel, py_err = _check_py_parity(oct_it, py_it, opts, is_classic, net)
+    if py_err is not None:
+        ok = False
+        note = _append_note(note, py_err)
+    return MatlabMonitorComparison(
+        index=index, kind=kind, n_samples=n_s,
+        oct_vs_np_rel=d_rel, oct_vs_np_abs=d_abs, oct_vs_np_time_abs=t_err,
+        passed=ok, oct_vs_cpp_rel=cpp_rel, oct_vs_py_rel=py_rel, note=note,
+    )
+
+
+def _opt_item(items: Optional[Sequence[Any]], idx: int) -> Any:
+    if items is not None and idx < len(items):
+        return items[idx]
+    return None
+
+
+def _collect_comparisons(
+    net: Dict[str, Any],
+    oct_pair: Tuple[List[Any], List[Any]],
+    np_pair: Tuple[List[Any], List[Any]],
+    cpp_pair: Tuple[Optional[List[Any]], Optional[List[Any]]],
+    py_pair: Tuple[Optional[List[Any]], Optional[List[Any]]],
+    opts: _CompareOptions,
+    is_classic: bool,
+) -> List[MatlabMonitorComparison]:
+    oct_outs, oct_local = oct_pair
+    np_outs, np_local = np_pair
+    cpp_outs, cpp_local = cpp_pair
+    py_outs, py_local = py_pair
+    results: List[MatlabMonitorComparison] = []
+    for i, m in enumerate(net["monitors"]):
+        results.append(_check_one_monitor(
+            i,
+            m["kind"],
+            oct_outs[i],
+            np_outs[i],
+            _opt_item(cpp_outs, i),
+            _opt_item(py_outs, i),
+            opts,
+            is_classic,
+            net,
+        ))
+    offset = len(net["monitors"])
+    for li, lm in enumerate(net["local_monitors"]):
+        results.append(_check_one_monitor(
+            offset + li,
+            f"{lm['subnet_name']}:{lm['kind']}",
+            oct_local[li],
+            np_local[li],
+            _opt_item(cpp_local, li),
+            _opt_item(py_local, li),
+            opts,
+            is_classic,
+            net,
+        ))
+    return results
+
+
 def compare(
     sim: Any,
     initial_conditions: Optional[Sequence[np.ndarray]] = None,
@@ -157,21 +361,28 @@ def compare(
     coupling_schedule: Optional[str] = None,
     delay_interp: str = "nearest",
     random_state: Any = None,
-    also_cpp: bool = True,
-    also_python: bool = True,
-    rtol_numpy: float = 1e-11,
-    rtol_cpp: float = 5e-4,
-    atol_cpp: float = 5e-4,
-    rtol_py: float = 1e-7,
-    time_tol: float = 1e-3,
-    inline_limit: int = 16,
     engine: str = "auto",
     numpy_rng: bool = True,
     save_dir: Optional[str] = None,
+    **options: Any,
 ) -> MatlabParityReport:
-    """Compare generated Octave/MATLAB outputs against ``numpy_ref``, Python, and C++ (``numpy_rng=True`` by default for exact PRNG parity)."""
+    """Compare generated Octave/MATLAB outputs against ``numpy_ref``, Python, and C++.
+
+    Uses ``numpy_rng=True`` by default for exact PRNG parity.
+
+    Additional keyword options:
+        also_cpp (bool): Compare against the C++ backend when available (default ``True``).
+        also_python (bool): Compare against the Python backend (default ``True``).
+        rtol_numpy (float): Relative tolerance vs ``numpy_ref`` (default ``1e-11``).
+        rtol_cpp (float): Relative tolerance vs C++ (default ``5e-4``).
+        atol_cpp (float): Absolute tolerance vs C++ (default ``5e-4``).
+        rtol_py (float): Relative tolerance vs Python (default ``1e-7``).
+        time_tol (float): Max absolute timestamp difference (default ``1e-3``).
+        inline_limit (int): Max inline array dimension before sidecar ``.mat`` (default ``16``).
+    """
     from tvb.simulator.backend import has_cpp
 
+    opts = _parse_compare_options(options)
     is_classic = _is_classic_simulator(sim)
     _ensure_configured(sim)
     ics = _resolve_ics_for_sim(sim, initial_conditions, random_state)
@@ -201,7 +412,7 @@ def compare(
         n_steps=n_steps,
         coupling_schedule=coupling_schedule,
         delay_interp=delay_interp,
-        inline_limit=inline_limit,
+        inline_limit=opts.inline_limit,
         sidecar_path=sidecar_path,
         include_main=True,
         numpy_rng=numpy_rng,
@@ -217,104 +428,44 @@ def compare(
         n_steps=n_steps,
         coupling_schedule=coupling_schedule,
         delay_interp=delay_interp,
-        inline_limit=inline_limit,
+        inline_limit=opts.inline_limit,
         include_main=True,
     )
     _, np_outs, np_local, t_np = _run_generated_source(np_src, ics_dict, isolated=False)
     seconds: Dict[str, float] = {"oct": t_oct, "np": t_np}
 
     cpp_outs = cpp_local = None
-    if also_cpp and has_cpp():
-        if is_classic:
-            cpp_outs, t_cpp = _run_fresh_classic(
-                sim,
-                "cpp",
-                simulation_length=simulation_length,
-                n_steps=n_steps,
-                coupling_schedule=coupling_schedule,
-            )
-            cpp_local = []
-        else:
-            cpp_outs, cpp_local, t_cpp = _run_fresh_mosaic(
-                sim,
-                "cpp",
-                ics,
-                simulation_length=simulation_length,
-                n_steps=n_steps,
-                coupling_schedule=coupling_schedule,
-            )
-        seconds["cpp"] = t_cpp
-
-    py_outs = py_local = None
-    if also_python:
-        if is_classic:
-            py_outs, t_py = _run_fresh_classic(
-                sim, "python", simulation_length=simulation_length, n_steps=n_steps
-            )
-            py_local = []
-        else:
-            py_outs, py_local, t_py = _run_fresh_mosaic(
-                sim, "python", ics, simulation_length=simulation_length, n_steps=n_steps
-            )
-        seconds["py"] = t_py
-
-    subs = net["subnets"]
-    results: List[MatlabMonitorComparison] = []
-
-    def _compare_python_layout(oct_item, py_item):
-        if py_item[1].size == oct_item[1].size:
-            return _cmp_arrays(oct_item, py_item)[4]
-        if not is_classic and net["all_same_voi"] and not net["merged"] and len(subs) > 1:
-            k_v = len(subs[0]["voi"])
-            mask = np.zeros(py_item[1].shape[1:3], dtype=bool)
-            o_bd = np.zeros(py_item[1].shape, dtype=float)
-            c0 = 0
-            for s_i, sn in enumerate(subs):
-                o_bd[:, s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"], 0] = oct_item[1][:, :, c0 : c0 + sn["n"]]
-                mask[s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"]] = True
-                c0 += sn["n"]
-            return _cmp_arrays((oct_item[0], o_bd), py_item, mask=mask)[4]
-        return None
-
-    def _check_one(index: int, kind: str, oct_it, np_it, cpp_it, py_it) -> MatlabMonitorComparison:
-        ok_shape, n_s, t_err, d_abs, d_rel, msg = _cmp_arrays(oct_it, np_it)
-        ok = ok_shape and t_err <= time_tol and d_rel <= rtol_numpy
-        note = msg
-        cpp_rel = py_rel = None
-        if cpp_it is not None:
-            ok_c, _, _, c_abs, cpp_rel, c_msg = _cmp_arrays(oct_it, cpp_it)
-            if not (ok_c and (cpp_rel <= rtol_cpp or c_abs <= atol_cpp)):
-                ok = False
-                note = (note + "; " if note else "") + (c_msg or f"oct-cpp {cpp_rel:.2e} > {rtol_cpp:.1e}")
-        if py_it is not None:
-            py_rel = _compare_python_layout(oct_it, py_it)
-            if py_rel is not None and py_rel > rtol_py:
-                ok = False
-                note = (note + "; " if note else "") + f"oct-py {py_rel:.2e} > {rtol_py:.1e}"
-        return MatlabMonitorComparison(
-            index=index, kind=kind, n_samples=n_s,
-            oct_vs_np_rel=d_rel, oct_vs_np_abs=d_abs, oct_vs_np_time_abs=t_err,
-            passed=ok, oct_vs_cpp_rel=cpp_rel, oct_vs_py_rel=py_rel, note=note,
+    if opts.also_cpp and has_cpp():
+        cpp_outs, cpp_local, seconds["cpp"] = _run_reference_backend(
+            sim,
+            is_classic,
+            "cpp",
+            ics,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            coupling_schedule=coupling_schedule,
         )
 
-    for i, m in enumerate(net["monitors"]):
-        results.append(_check_one(
-            i,
-            m["kind"],
-            oct_outs[i],
-            np_outs[i],
-            cpp_outs[i] if cpp_outs is not None else None,
-            py_outs[i] if py_outs is not None else None,
-        ))
-    for li, lm in enumerate(net["local_monitors"]):
-        results.append(_check_one(
-            len(net["monitors"]) + li,
-            f"{lm['subnet_name']}:{lm['kind']}",
-            oct_local[li],
-            np_local[li],
-            cpp_local[li] if cpp_local is not None and li < len(cpp_local) else None,
-            py_local[li] if py_local is not None and li < len(py_local) else None,
-        ))
+    py_outs = py_local = None
+    if opts.also_python:
+        py_outs, py_local, seconds["py"] = _run_reference_backend(
+            sim,
+            is_classic,
+            "python",
+            ics,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+        )
+
+    results = _collect_comparisons(
+        net,
+        (oct_outs, oct_local),
+        (np_outs, np_local),
+        (cpp_outs, cpp_local),
+        (py_outs, py_local),
+        opts,
+        is_classic,
+    )
 
     return MatlabParityReport(
         passed=all(r.passed for r in results),

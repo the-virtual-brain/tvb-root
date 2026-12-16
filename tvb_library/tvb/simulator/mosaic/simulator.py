@@ -476,6 +476,59 @@ class Simulator(t.HasTraits):
             return self._run_numpy_ref(initial_conditions, random_state)
         return self._run_python(initial_conditions, random_state)
 
+    def _empty_afferent_shape(self, subs, *, is_local: bool, sn):
+        any_mm = any(int(getattr(s.model, "number_of_modes", 1)) > 1 for s in subs)
+        if is_local and sn is not None:
+            nv = len(sn.model.cvar)
+            nn = int(sn.nnodes)
+            nm = int(getattr(sn.model, "number_of_modes", 1)) if any_mm else 1
+            return (0, int(nv), int(nn), int(nm))
+        cvar_counts = {len(s.model.cvar) for s in subs}
+        nv = len(subs[0].model.cvar) if len(cvar_counts) == 1 else sum(len(s.model.cvar) for s in subs)
+        if self.nets._is_merged_mode():
+            nn = max(int(ix) for s in subs for ix in s.node_indices) + 1
+        else:
+            nn = sum(int(s.nnodes) for s in subs)
+        nm = max(int(getattr(s.model, "number_of_modes", 1)) for s in subs) if any_mm else 1
+        return (0, int(nv), int(nn), int(nm))
+
+    @staticmethod
+    def _override_local_voi_count(mon, default_nv: int) -> int:
+        raw_voi = getattr(mon, "voi", None)
+        if raw_voi is not None and not isinstance(raw_voi, slice) and np.asarray(raw_voi).size > 0:
+            return int(np.asarray(raw_voi).size)
+        return default_nv
+
+    @staticmethod
+    def _empty_spatial_average_nn(mon, default_nn: int, *, is_local: bool, sn, n_subs: int) -> int:
+        sm = getattr(mon, "spatial_mean", None)
+        if sm is not None:
+            return int(np.asarray(sm).shape[0])
+        mask = getattr(mon, "spatial_mask", None)
+        if mask is None and (is_local or n_subs == 1) and sn is not None:
+            mask = getattr(sn, "surface_region_mapping", None)
+        if mask is None:
+            return default_nn
+        m_arr = np.asarray(mask)
+        if m_arr.dtype != bool:
+            return int(np.asarray(m_arr, dtype=int).max()) + 1
+        if m_arr.size > 0 and bool(np.all(m_arr)):
+            return 1
+        return int(np.unique(m_arr.astype(int)).max()) + 1
+
+    @staticmethod
+    def _empty_projection_nv_nn(mon, default_nv: int, default_nn: int):
+        nv, nn = default_nv, default_nn
+        g = getattr(mon, "gain", None)
+        if g is None and getattr(mon, "projection", None) is not None:
+            g = mon.projection.projection_data
+        if g is not None:
+            nn = int(np.asarray(g).shape[0])
+        voi_raw = getattr(mon, "variables_of_interest", None)
+        if voi_raw is not None and not isinstance(voi_raw, slice) and len(np.atleast_1d(voi_raw)) > 0:
+            nv = len(np.atleast_1d(voi_raw))
+        return nv, nn
+
     def _empty_numpy_ref_shape(self, mon, default_nv: int, default_nn: int, *, is_local: bool = False, sn=None):
         """Return 4-D ``(0, V, N, M)`` shape matching backend='cpp'/'python' when T == 0."""
         from tvb.simulator.monitors import (
@@ -486,55 +539,21 @@ class Simulator(t.HasTraits):
         )
 
         subs = self.nets.subnets
-        any_mm = any(int(getattr(s.model, "number_of_modes", 1)) > 1 for s in subs)
         if isinstance(mon, (AfferentCoupling, AfferentCouplingTemporalAverage)):
-            if is_local and sn is not None:
-                nv = len(sn.model.cvar)
-                nn = int(sn.nnodes)
-                nm = int(getattr(sn.model, "number_of_modes", 1)) if any_mm else 1
-            else:
-                cvar_counts = {len(s.model.cvar) for s in subs}
-                nv = len(subs[0].model.cvar) if len(cvar_counts) == 1 else sum(len(s.model.cvar) for s in subs)
-                nn = (
-                    (max(int(ix) for s in subs for ix in s.node_indices) + 1)
-                    if self.nets._is_merged_mode()
-                    else sum(int(s.nnodes) for s in subs)
-                )
-                nm = max(int(getattr(s.model, "number_of_modes", 1)) for s in subs) if any_mm else 1
-            return (0, int(nv), int(nn), int(nm))
+            return self._empty_afferent_shape(subs, is_local=is_local, sn=sn)
 
         nv, nn = int(default_nv), int(default_nn)
         if is_local and sn is not None and not isinstance(mon, BalloonWindkessel):
-            raw_voi = getattr(mon, "voi", None)
-            if raw_voi is not None and not isinstance(raw_voi, slice) and np.asarray(raw_voi).size > 0:
-                nv = int(np.asarray(raw_voi).size)
+            nv = self._override_local_voi_count(mon, nv)
+
         if isinstance(mon, BalloonWindkessel):
             nv = 1
         elif isinstance(mon, GlobalAverage):
             nn = 1 if (is_local or self.nets._is_merged_mode() or len(subs) == 1) else len(subs)
         elif isinstance(mon, SpatialAverage):
-            sm = getattr(mon, "spatial_mean", None)
-            if sm is not None:
-                nn = int(np.asarray(sm).shape[0])
-            else:
-                mask = getattr(mon, "spatial_mask", None)
-                if mask is None and (is_local or len(subs) == 1) and sn is not None:
-                    mask = getattr(sn, "surface_region_mapping", None)
-                if mask is not None:
-                    m_arr = np.asarray(mask)
-                    if m_arr.dtype == bool:
-                        nn = 1 if (m_arr.size > 0 and bool(np.all(m_arr))) else int(np.unique(m_arr.astype(int)).max()) + 1
-                    else:
-                        nn = int(np.asarray(m_arr, dtype=int).max()) + 1
+            nn = self._empty_spatial_average_nn(mon, nn, is_local=is_local, sn=sn, n_subs=len(subs))
         elif isinstance(mon, Projection):
-            g = getattr(mon, "gain", None)
-            if g is None and getattr(mon, "projection", None) is not None:
-                g = mon.projection.projection_data
-            if g is not None:
-                nn = int(np.asarray(g).shape[0])
-            voi_raw = getattr(mon, "variables_of_interest", None)
-            if voi_raw is not None and not isinstance(voi_raw, slice) and len(np.atleast_1d(voi_raw)) > 0:
-                nv = len(np.atleast_1d(voi_raw))
+            nv, nn = self._empty_projection_nv_nn(mon, nv, nn)
         return (0, nv, nn, 1)
 
     def _run_numpy_ref(self, initial_conditions=None, random_state=None):

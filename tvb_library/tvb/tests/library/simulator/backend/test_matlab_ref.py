@@ -151,7 +151,8 @@ def test_matlab_identifiers_and_filename_validation():
     used = set()
     for bad in ("_private", "end", "gamma", "mean", "abs", "V+1", "123go"):
         safe = sanitize_matlab_ident(bad, used)
-        assert safe and safe[0].isalpha()
+        assert safe
+        assert safe[0].isalpha()
         assert safe.lower() not in _MATLAB_KEYWORDS
         assert safe.lower() not in _MATLAB_RESERVED
     # Collision avoidance retains uniqueness
@@ -237,8 +238,10 @@ def test_vertical_cortex_thalamus_mosaic_parity(rng_kind):
     # MosaicSimulator.to_matlab() defaults to builtin rng()/randn() without handrolled helpers
     m_script = sim.to_matlab(ics)
     assert isinstance(m_script, GeneratedMatlabScript)
-    assert "cortex_dfun" in m_script and "thalamus_dfun" in m_script
-    assert "mt_randn" not in m_script and "philox_normal" not in m_script
+    assert "cortex_dfun" in m_script
+    assert "thalamus_dfun" in m_script
+    assert "mt_randn" not in m_script
+    assert "philox_normal" not in m_script
 
 
 @requires_octave
@@ -252,20 +255,25 @@ def test_default_builtin_rng_and_numpy_rng_opt_in():
     )
     sim.configure()
     script = emit(sim, ics)
-    assert "rng(" in script and "randn(" in script
-    assert "mt_init" not in script and "mt_u32" not in script
-    assert "mt_randn" not in script and "philox_normal" not in script
+    assert "rng(" in script
+    assert "randn(" in script
+    assert "mt_init" not in script
+    assert "mt_u32" not in script
+    assert "mt_randn" not in script
+    assert "philox_normal" not in script
     _trajs1, outs1 = script.run()
     _trajs2, outs2 = script.run()
     assert len(outs1) == 1
     t, y1 = outs1[0]
     _t2, y2 = outs2[0]
-    assert t.shape == (10,) and y1.shape == (10, 1, 7)
+    assert t.shape == (10,)
+    assert y1.shape == (10, 1, 7)
     assert np.all(np.isfinite(y1))
     np.testing.assert_array_equal(y1, y2)
 
     opt_in = emit(sim, ics, numpy_rng=True)
-    assert "mt_init" in opt_in and "mt_randn" in opt_in
+    assert "mt_init" in opt_in
+    assert "mt_randn" in opt_in
 
 
 @requires_octave
@@ -281,7 +289,8 @@ def test_half_integer_delay_rounding_and_non_contiguous_node_indices():
     sim.configure()
     script = emit(sim, ics)
     # Emitter detects half-integer mismatch on D_p1_cortex_thalamus and emits exact integer override (2)
-    assert "D_p1_cortex_thalamus" in script and "% matches TVB round-half-to-even" in script
+    assert "D_p1_cortex_thalamus" in script
+    assert "% matches TVB round-half-to-even" in script
     rep = compare(sim, ics, also_cpp=has_cpp(), also_python=True)
     assert rep.passed, rep.summary()
 
@@ -423,7 +432,8 @@ def test_portable_mat_sidecar_relocation_and_backend_api(tmp_path, monkeypatch):
     assert "```matlab" in script._repr_markdown_()
     assert "function [trajs, outs] = sim_ref(" in script.preview("sim_ref")
     rep = be.compare(sim, ics, also_cpp=False, also_python=True)
-    assert rep.passed and "| Monitor |" in rep._repr_markdown_()
+    assert rep.passed
+    assert "| Monitor |" in rep._repr_markdown_()
 
     # Copy (my_brain.m, my_brain_data.mat) into an unrelated dir and invoke zero-arg my_brain() in Octave
     dir_b = tmp_path / "relocated"
@@ -445,14 +455,15 @@ def test_portable_mat_sidecar_relocation_and_backend_api(tmp_path, monkeypatch):
         text=True,
         check=True,
     )
-    assert "6" in proc.stdout and str(n) in proc.stdout
+    assert "6" in proc.stdout
+    assert str(n) in proc.stdout
 
     # Compare relocated execution against numpy_ref outputs via run()
     outs_oct = run(sim, ics, inline_limit=2)
     outs_np = run_numpy_ref(sim, ics)
     np.testing.assert_allclose(outs_oct[0][1], outs_np[0][1], rtol=1e-11, atol=1e-12)
     assert isinstance(has_matlab(), bool)
-    assert "emit_matlab" and callable(emit_matlab)
+    assert callable(emit_matlab)
 
 
 # ---------------------------------------------------------------------------

@@ -179,7 +179,8 @@ def test_pyrates_entry_points_save_and_markdown(tmp_path: Path):
 
     # Jupyter markdown preview
     md = exp_m._repr_markdown_()
-    assert "```yaml" in md and "mpr_demo" in md
+    assert "```yaml" in md
+    assert "mpr_demo" in md
 
     # NetworkSet, MosaicSimulator, ClassicSimulator, NumpyRefBackend, ReferenceBackend
     w = np.array([[0.0, 0.2], [0.1, 0.0]])
@@ -233,15 +234,18 @@ def test_pyrates_entry_points_save_and_markdown(tmp_path: Path):
 def test_pyrates_unsupported_features_refused():
     """Explicit NotImplementedError for unsupported models, modes, dynamic PreSigmoidal, surface LC."""
     # Multi-mode model (ReducedSetFitzHughNagumo has number_of_modes=3)
+    m_multimode = models.ReducedSetFitzHughNagumo()
     with pytest.raises(NotImplementedError, match="multi-mode"):
-        models.ReducedSetFitzHughNagumo().to_pyrates()
+        m_multimode.to_pyrates()
 
     # Imperative model without state_variable_dfuns
+    m_cerebellar = models.CerebellarMF()
     with pytest.raises(NotImplementedError):
-        models.CerebellarMF().to_pyrates()
+        m_cerebellar.to_pyrates()
 
+    m_codim3 = models.EpileptorCodim3()
     with pytest.raises(NotImplementedError):
-        models.EpileptorCodim3().to_pyrates()
+        m_codim3.to_pyrates()
 
     # Dynamic PreSigmoidal coupling (JansenRit has 2 cvars: y1, y2)
     sn = Subnetwork(

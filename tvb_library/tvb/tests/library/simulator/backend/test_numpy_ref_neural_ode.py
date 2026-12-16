@@ -116,5 +116,7 @@ def test_neural_ode_script_is_standalone_and_self_describing():
                     monitors=[monitors.Raw()], simulation_length=1.0, backend="python")
     sim.configure()
     text = str(emit(sim, [np.zeros((2, 4, 1))]))
-    assert "import tvb" not in text and "from tvb" not in text
-    assert "MLP" in text and "activation=silu" in text
+    assert "import tvb" not in text
+    assert "from tvb" not in text
+    assert "MLP" in text
+    assert "activation=silu" in text

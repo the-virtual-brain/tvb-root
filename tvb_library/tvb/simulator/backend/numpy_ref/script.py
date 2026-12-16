@@ -41,6 +41,31 @@ from ._codegen_shared import render_markdown_code_preview
 
 
 
+_DEFAULT_SCRIPT_NAME = "sim_ref.py"
+
+_ISOLATED_RUNNER = (
+    "import sys, numpy as np\n"
+    "from pathlib import Path\n"
+    "sp, out_p = sys.argv[1], sys.argv[2]\n"
+    "ns = {'__file__': sp}\n"
+    "exec(compile(Path(sp).read_text(encoding='utf-8'), sp, 'exec'), ns)\n"
+    "if len(sys.argv) > 3:\n"
+    "    with np.load(sys.argv[3]) as iz:\n"
+    "        init_arg = {k: iz[k].copy() for k in iz.files}\n"
+    "else:\n"
+    "    init_arg = ns['INITIAL_STATE']\n"
+    "res = ns['simulate'](init_arg)\n"
+    "trajs, outs = res[0], res[1]\n"
+    "saved = {f'traj_{k}': v for k, v in trajs.items()}\n"
+    "for i, (t, y) in enumerate(outs):\n"
+    "    saved[f'monitor{i}_times'], saved[f'monitor{i}_data'] = t, y\n"
+    "if len(res) > 2:\n"
+    "    for i, (t, y) in enumerate(res[2]):\n"
+    "        saved[f'local{i}_times'], saved[f'local{i}_data'] = t, y\n"
+    "np.savez(out_p, **saved)\n"
+)
+
+
 # ===========================================================================
 # GeneratedScript (str subclass with notebook display & portable .save())
 # ===========================================================================
@@ -69,7 +94,7 @@ class GeneratedScript(str):
         sidecar_data: Optional[Dict[str, np.ndarray]] = None,
         sidecar_placeholder: Optional[str] = None,
         sidecar_name: Optional[str] = None,
-        default_name: str = "sim_ref.py",
+        default_name: str = _DEFAULT_SCRIPT_NAME,
     ) -> "GeneratedScript":
         obj = super().__new__(cls, text)
         obj.sidecar_data = dict(sidecar_data or {})
@@ -129,6 +154,89 @@ class GeneratedScript(str):
         )
 
 
+def _materialize_script(
+    src: Union[str, GeneratedScript],
+    script_path: Optional[str],
+    tmp_dir: str,
+    *,
+    always_write: bool,
+) -> Tuple[Path, str]:
+    sp = Path(script_path) if script_path else Path(tmp_dir) / _DEFAULT_SCRIPT_NAME
+    is_gs = isinstance(src, GeneratedScript)
+    if is_gs and (always_write or src.sidecar_data):
+        src.save(sp, overwrite=True)
+        return sp, sp.read_text(encoding="utf-8")
+    code_str = str(src)
+    if always_write or script_path:
+        sp.write_text(code_str, encoding="utf-8")
+    return sp, code_str
+
+
+def _run_in_process(
+    src: Union[str, GeneratedScript],
+    ics_dict: Optional[Dict[str, np.ndarray]],
+    script_path: Optional[str],
+) -> Tuple[Dict[str, np.ndarray], List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]], float]:
+    with tempfile.TemporaryDirectory(prefix="tvb_npref_") as tmp:
+        sp, code_str = _materialize_script(src, script_path, tmp, always_write=False)
+        ns: Dict[str, Any] = {"__file__": str(sp)}
+        t0 = time.perf_counter()
+        exec(compile(code_str, str(sp), "exec"), ns)
+        init_arg = ics_dict if ics_dict is not None else ns["INITIAL_STATE"]
+        res = ns["simulate"](init_arg)
+        elapsed = time.perf_counter() - t0
+        if len(res) == 3:
+            return res[0], res[1], res[2], elapsed
+        return res[0], res[1], [], elapsed
+
+
+def _build_isolated_cmd(
+    sp: Path,
+    code_str: str,
+    ics_dict: Optional[Dict[str, np.ndarray]],
+    tmp_dir: str,
+    npz_out: Path,
+) -> List[str]:
+    if ics_dict is None and "if __name__" in code_str:
+        return [sys.executable, "-I", str(sp), str(npz_out)]
+    cmd = [sys.executable, "-I", "-c", _ISOLATED_RUNNER, str(sp), str(npz_out)]
+    if ics_dict is not None:
+        ics_npz = Path(tmp_dir) / "ics.npz"
+        np.savez(ics_npz, **{str(k): np.asarray(v) for k, v in ics_dict.items()})
+        cmd.append(str(ics_npz))
+    return cmd
+
+
+def _load_isolated_results(
+    npz_out: Path,
+) -> Tuple[Dict[str, np.ndarray], List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]]]:
+    with np.load(npz_out) as z:
+        n_m = len([k for k in z.files if k.startswith("monitor") and k.endswith("_times")])
+        n_l = len([k for k in z.files if k.startswith("local") and k.endswith("_times")])
+        trajs = {k[5:]: z[k].copy() for k in z.files if k.startswith("traj_")}
+        outs = [(z[f"monitor{i}_times"].copy(), z[f"monitor{i}_data"].copy()) for i in range(n_m)]
+        l_outs = [(z[f"local{i}_times"].copy(), z[f"local{i}_data"].copy()) for i in range(n_l)]
+    return trajs, outs, l_outs
+
+
+def _run_isolated(
+    src: Union[str, GeneratedScript],
+    ics_dict: Optional[Dict[str, np.ndarray]],
+    script_path: Optional[str],
+) -> Tuple[Dict[str, np.ndarray], List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]], float]:
+    with tempfile.TemporaryDirectory(prefix="tvb_npref_") as tmp:
+        sp, code_str = _materialize_script(src, script_path, tmp, always_write=True)
+        npz_out = Path(tmp) / "out.npz"
+        t0 = time.perf_counter()
+        cmd = _build_isolated_cmd(sp, code_str, ics_dict, tmp, npz_out)
+        proc = subprocess.run(cmd, cwd=str(sp.parent), capture_output=True, text=True)
+        elapsed = time.perf_counter() - t0
+        if proc.returncode != 0:
+            raise RuntimeError(f"Isolated generated script failed (rc={proc.returncode}):\n{proc.stderr[-2000:]}")
+        trajs, outs, l_outs = _load_isolated_results(npz_out)
+        return trajs, outs, l_outs, elapsed
+
+
 def _run_generated_source(
     src: Union[str, GeneratedScript],
     ics_dict: Optional[Dict[str, np.ndarray]],
@@ -137,80 +245,6 @@ def _run_generated_source(
     script_path: Optional[str] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]], float]:
     """Execute generated pure-NumPy source in-process or in an isolated ``python -I`` subprocess."""
-    is_gs = isinstance(src, GeneratedScript)
     if not isolated:
-        with tempfile.TemporaryDirectory(prefix="tvb_npref_") as tmp:
-            sp = Path(script_path) if script_path else Path(tmp) / "sim_ref.py"
-            if is_gs and src.sidecar_data:
-                src.save(sp, overwrite=True)
-                code_str = sp.read_text(encoding="utf-8")
-            else:
-                code_str = str(src)
-                if script_path:
-                    sp.write_text(code_str, encoding="utf-8")
-            ns: Dict[str, Any] = {"__file__": str(sp)}
-            t0 = time.perf_counter()
-            exec(compile(code_str, str(sp), "exec"), ns)
-            init_arg = ics_dict if ics_dict is not None else ns["INITIAL_STATE"]
-            res = ns["simulate"](init_arg)
-            elapsed = time.perf_counter() - t0
-            if len(res) == 3:
-                return res[0], res[1], res[2], elapsed
-            return res[0], res[1], [], elapsed
-
-    with tempfile.TemporaryDirectory(prefix="tvb_npref_") as tmp:
-        sp = Path(script_path) if script_path else Path(tmp) / "sim_ref.py"
-        if is_gs:
-            src.save(sp, overwrite=True)
-            code_str = sp.read_text(encoding="utf-8")
-        else:
-            code_str = str(src)
-            sp.write_text(code_str, encoding="utf-8")
-        npz_out = Path(tmp) / "out.npz"
-        t0 = time.perf_counter()
-        if ics_dict is not None or "if __name__" not in code_str:
-            ics_npz = Path(tmp) / "ics.npz"
-            if ics_dict is not None:
-                np.savez(ics_npz, **{str(k): np.asarray(v) for k, v in ics_dict.items()})
-            runner = (
-                "import sys, numpy as np\n"
-                "from pathlib import Path\n"
-                "sp, out_p = sys.argv[1], sys.argv[2]\n"
-                "ns = {'__file__': sp}\n"
-                "exec(compile(Path(sp).read_text(encoding='utf-8'), sp, 'exec'), ns)\n"
-                "if len(sys.argv) > 3:\n"
-                "    with np.load(sys.argv[3]) as iz:\n"
-                "        init_arg = {k: iz[k].copy() for k in iz.files}\n"
-                "else:\n"
-                "    init_arg = ns['INITIAL_STATE']\n"
-                "res = ns['simulate'](init_arg)\n"
-                "trajs, outs = res[0], res[1]\n"
-                "saved = {f'traj_{k}': v for k, v in trajs.items()}\n"
-                "for i, (t, y) in enumerate(outs):\n"
-                "    saved[f'monitor{i}_times'], saved[f'monitor{i}_data'] = t, y\n"
-                "if len(res) > 2:\n"
-                "    for i, (t, y) in enumerate(res[2]):\n"
-                "        saved[f'local{i}_times'], saved[f'local{i}_data'] = t, y\n"
-                "np.savez(out_p, **saved)\n"
-            )
-            cmd = [sys.executable, "-I", "-c", runner, str(sp), str(npz_out)]
-            if ics_dict is not None:
-                cmd.append(str(ics_npz))
-        else:
-            cmd = [sys.executable, "-I", str(sp), str(npz_out)]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(sp.parent),
-            capture_output=True,
-            text=True,
-        )
-        elapsed = time.perf_counter() - t0
-        if proc.returncode != 0:
-            raise RuntimeError(f"Isolated generated script failed (rc={proc.returncode}):\n{proc.stderr[-2000:]}")
-        with np.load(npz_out) as z:
-            n_m = len([k for k in z.files if k.startswith("monitor") and k.endswith("_times")])
-            n_l = len([k for k in z.files if k.startswith("local") and k.endswith("_times")])
-            trajs = {k[5:]: z[k].copy() for k in z.files if k.startswith("traj_")}
-            outs = [(z[f"monitor{i}_times"].copy(), z[f"monitor{i}_data"].copy()) for i in range(n_m)]
-            l_outs = [(z[f"local{i}_times"].copy(), z[f"local{i}_data"].copy()) for i in range(n_l)]
-        return trajs, outs, l_outs, elapsed
+        return _run_in_process(src, ics_dict, script_path)
+    return _run_isolated(src, ics_dict, script_path)

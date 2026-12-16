@@ -50,13 +50,15 @@ Notes
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass, field
 import importlib.util
 import keyword
 import math
+import operator
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -93,6 +95,65 @@ _PYRATES_DIRECT_FUNCS = frozenset({
     "arcsin", "arccos", "arctan", "sign", "round", "absv",
 })
 
+_INPUT_ZERO = "input(0.0)"
+_INDENT_CLOSE_PAREN = "    )"
+
+_MATH_CONSTS: Dict[str, float] = {"pi": math.pi, "e": math.e}
+
+_UNARY_CONST_OPS: Dict[type, Callable[[float], float]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Not: lambda v: float(not bool(v)),
+}
+
+_BIN_CONST_OPS: Dict[type, Callable[[float, float], float]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+
+_CMP_CONST_OPS: Dict[type, Callable[[float, float], bool]] = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+
+_BIN_PYRATES_OPS: Dict[type, str] = {
+    ast.Add: "+",
+    ast.Sub: "-",
+    ast.Mult: "*",
+    ast.Div: "/",
+    ast.Pow: "**",
+}
+
+_UNARY_PYRATES_FMT: Dict[type, str] = {
+    ast.UAdd: "(+{})",
+    ast.USub: "(-({}))",
+}
+
+_CALL_UNARY_FMT: Dict[str, Callable[[str], str]] = {
+    "abs": lambda a: f"absv({a})",
+    "fabs": lambda a: f"absv({a})",
+    "sqrt": lambda a: f"(({a}) ** 0.5)",
+    "square": lambda a: f"(({a}) ** 2.0)",
+    "cbrt": lambda a: f"(sign({a}) * (absv({a}) ** (1.0 / 3.0)))",
+    "expm1": lambda a: f"(exp({a}) - 1.0)",
+    "log1p": lambda a: f"log(1.0 + ({a}))",
+}
+
+_CALL_BINARY_FMT: Dict[str, Callable[[str, str], str]] = {
+    "power": lambda a, b: f"(({a}) ** ({b}))",
+    "maximum": lambda a, b: f"(0.5 * (({a}) + ({b}) + absv(({a}) - ({b}))))",
+    "max": lambda a, b: f"(0.5 * (({a}) + ({b}) + absv(({a}) - ({b}))))",
+    "minimum": lambda a, b: f"(0.5 * (({a}) + ({b}) - absv(({a}) - ({b}))))",
+    "min": lambda a, b: f"(0.5 * (({a}) + ({b}) - absv(({a}) - ({b}))))",
+}
+
 
 def has_pyrates() -> bool:
     """Return ``True`` if the optional ``pyrates`` package is importable."""
@@ -122,7 +183,7 @@ def _fmt_float(val: float) -> str:
 
 def _sanitize_ident(raw: str, prefix: str, used: Set[str]) -> str:
     """Map an arbitrary TVB identifier to a PyRates-safe variable name."""
-    s = re.sub(r"[^0-9A-Za-z_]", "_", str(raw))
+    s = re.sub(r"\W", "_", str(raw), flags=re.ASCII)
     if not s or s[0].isdigit():
         s = f"{prefix}_{s}"
     for bad, rep in (
@@ -149,6 +210,64 @@ def _sanitize_ident(raw: str, prefix: str, used: Set[str]) -> str:
 # Constant-expression folding & AST -> PyRates equation translator
 # ===========================================================================
 
+def _eval_const_attr(node: ast.Attribute) -> Tuple[bool, float]:
+    if isinstance(node.value, ast.Name) and node.value.id in ("np", "math"):
+        val = _MATH_CONSTS.get(node.attr)
+        if val is not None:
+            return True, val
+    return False, 0.0
+
+
+def _eval_const_unary(node: ast.UnaryOp, env: Mapping[str, float]) -> Tuple[bool, float]:
+    ok, v = _eval_const_expr(node.operand, env)
+    fn = _UNARY_CONST_OPS.get(type(node.op))
+    if not ok or fn is None:
+        return False, 0.0
+    return True, fn(v)
+
+
+def _eval_const_binop(node: ast.BinOp, env: Mapping[str, float]) -> Tuple[bool, float]:
+    ok_l, vl = _eval_const_expr(node.left, env)
+    ok_r, vr = _eval_const_expr(node.right, env)
+    fn = _BIN_CONST_OPS.get(type(node.op))
+    if not (ok_l and ok_r) or fn is None:
+        return False, 0.0
+    return True, fn(vl, vr)
+
+
+def _eval_const_compare(node: ast.Compare, env: Mapping[str, float]) -> Tuple[bool, float]:
+    if len(node.ops) != 1 or len(node.comparators) != 1:
+        return False, 0.0
+    ok_l, vl = _eval_const_expr(node.left, env)
+    ok_r, vr = _eval_const_expr(node.comparators[0], env)
+    fn = _CMP_CONST_OPS.get(type(node.ops[0]))
+    if not (ok_l and ok_r) or fn is None:
+        return False, 0.0
+    return True, float(fn(vl, vr))
+
+
+def _eval_const_boolop(node: ast.BoolOp, env: Mapping[str, float]) -> Tuple[bool, float]:
+    vals: List[bool] = []
+    for vnode in node.values:
+        ok, v = _eval_const_expr(vnode, env)
+        if not ok:
+            return False, 0.0
+        vals.append(bool(v))
+    if isinstance(node.op, ast.And):
+        return True, float(all(vals))
+    if isinstance(node.op, ast.Or):
+        return True, float(any(vals))
+    return False, 0.0
+
+
+def _eval_const_name(node: ast.Name, env: Mapping[str, float]) -> Tuple[bool, float]:
+    if node.id in env:
+        return True, float(env[node.id])
+    if node.id == "pi":
+        return True, math.pi
+    return False, 0.0
+
+
 def _eval_const_expr(node: ast.AST, env: Mapping[str, float]) -> Tuple[bool, float]:
     """Evaluate *node* if it depends strictly on numeric constants and *env*."""
     if isinstance(node, ast.Constant):
@@ -156,76 +275,118 @@ def _eval_const_expr(node: ast.AST, env: Mapping[str, float]) -> Tuple[bool, flo
             return True, float(node.value)
         return False, 0.0
     if isinstance(node, ast.Name):
-        if node.id in env:
-            return True, float(env[node.id])
-        if node.id == "pi":
-            return True, math.pi
-        return False, 0.0
+        return _eval_const_name(node, env)
     if isinstance(node, ast.Attribute):
-        if isinstance(node.value, ast.Name) and node.value.id in ("np", "math"):
-            if node.attr == "pi":
-                return True, math.pi
-            if node.attr == "e":
-                return True, math.e
-        return False, 0.0
+        return _eval_const_attr(node)
     if isinstance(node, ast.UnaryOp):
-        ok, v = _eval_const_expr(node.operand, env)
-        if not ok:
-            return False, 0.0
-        if isinstance(node.op, ast.UAdd):
-            return True, +v
-        if isinstance(node.op, ast.USub):
-            return True, -v
-        if isinstance(node.op, ast.Not):
-            return True, float(not bool(v))
-        return False, 0.0
+        return _eval_const_unary(node, env)
     if isinstance(node, ast.BinOp):
-        ok_l, vl = _eval_const_expr(node.left, env)
-        ok_r, vr = _eval_const_expr(node.right, env)
-        if not (ok_l and ok_r):
-            return False, 0.0
-        if isinstance(node.op, ast.Add):
-            return True, vl + vr
-        if isinstance(node.op, ast.Sub):
-            return True, vl - vr
-        if isinstance(node.op, ast.Mult):
-            return True, vl * vr
-        if isinstance(node.op, ast.Div):
-            return True, vl / vr
-        if isinstance(node.op, ast.Pow):
-            return True, vl ** vr
-        return False, 0.0
-    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
-        ok_l, vl = _eval_const_expr(node.left, env)
-        ok_r, vr = _eval_const_expr(node.comparators[0], env)
-        if not (ok_l and ok_r):
-            return False, 0.0
-        op = node.ops[0]
-        if isinstance(op, ast.Lt):
-            return True, float(vl < vr)
-        if isinstance(op, ast.LtE):
-            return True, float(vl <= vr)
-        if isinstance(op, ast.Gt):
-            return True, float(vl > vr)
-        if isinstance(op, ast.GtE):
-            return True, float(vl >= vr)
-        if isinstance(op, ast.Eq):
-            return True, float(vl == vr)
-        if isinstance(op, ast.NotEq):
-            return True, float(vl != vr)
-        return False, 0.0
+        return _eval_const_binop(node, env)
+    if isinstance(node, ast.Compare):
+        return _eval_const_compare(node, env)
     if isinstance(node, ast.BoolOp):
-        vals = []
-        for vnode in node.values:
-            ok, v = _eval_const_expr(vnode, env)
-            if not ok:
-                return False, 0.0
-            vals.append(bool(v))
-        if isinstance(node.op, ast.And):
-            return True, float(all(vals))
-        if isinstance(node.op, ast.Or):
-            return True, float(any(vals))
+        return _eval_const_boolop(node, env)
     return False, 0.0
+
+
+def _const_to_pyrates(node: ast.Constant) -> str:
+    if isinstance(node.value, bool):
+        return "1.0" if node.value else "0.0"
+    if isinstance(node.value, (int, float)):
+        return _fmt_float(float(node.value))
+    raise NotImplementedError(f"Unsupported literal {node.value!r} in PyRates equation")
+
+
+def _name_to_pyrates(node: ast.Name, rename: Mapping[str, str]) -> str:
+    if node.id in rename:
+        return rename[node.id]
+    if node.id == "pi":
+        return _fmt_float(math.pi)
+    return node.id
+
+
+def _attr_to_pyrates(node: ast.Attribute) -> str:
+    if isinstance(node.value, ast.Name) and node.value.id in ("np", "math"):
+        val = _MATH_CONSTS.get(node.attr)
+        if val is not None:
+            return _fmt_float(val)
+    raise NotImplementedError(
+        f"Unsupported attribute access {ast.unparse(node)!r} in PyRates equation"
+    )
+
+
+def _unary_to_pyrates(
+    node: ast.UnaryOp,
+    rename: Mapping[str, str],
+    const_env: Mapping[str, float],
+) -> str:
+    val = _node_to_pyrates(node.operand, rename, const_env)
+    fmt = _UNARY_PYRATES_FMT.get(type(node.op))
+    if fmt is None:
+        raise NotImplementedError(f"Unsupported unary op {type(node.op).__name__} in PyRates equation")
+    return fmt.format(val)
+
+
+def _binop_to_pyrates(
+    node: ast.BinOp,
+    rename: Mapping[str, str],
+    const_env: Mapping[str, float],
+) -> str:
+    lhs = _node_to_pyrates(node.left, rename, const_env)
+    rhs = _node_to_pyrates(node.right, rename, const_env)
+    sym = _BIN_PYRATES_OPS.get(type(node.op))
+    if sym is None:
+        raise NotImplementedError(f"Unsupported binary op {type(node.op).__name__} in PyRates equation")
+    return f"({lhs} {sym} {rhs})"
+
+
+def _extract_call_fname(node: ast.Call) -> Optional[str]:
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in ("np", "math"):
+        return fn.attr
+    return None
+
+
+def _format_call_to_pyrates(fname: str, args: List[str]) -> Optional[str]:
+    if fname in _PYRATES_DIRECT_FUNCS:
+        return f"{fname}({', '.join(args)})"
+    unary_fn = _CALL_UNARY_FMT.get(fname)
+    if unary_fn is not None:
+        return unary_fn(args[0])
+    binary_fn = _CALL_BINARY_FMT.get(fname)
+    if binary_fn is not None and len(args) == 2:
+        return binary_fn(args[0], args[1])
+    if fname == "clip" and len(args) == 3:
+        lo_clamped = f"(0.5 * (({args[0]}) + ({args[1]}) + absv(({args[0]}) - ({args[1]}))))"
+        return f"(0.5 * ({lo_clamped} + ({args[2]}) - absv({lo_clamped} - ({args[2]}))))"
+    if fname == "heaviside" and len(args) >= 1:
+        return f"(0.5 * (1.0 + sign({args[0]})))"
+    if fname == "real" and len(args) == 1:
+        return args[0]
+    return None
+
+
+def _call_to_pyrates(
+    node: ast.Call,
+    rename: Mapping[str, str],
+    const_env: Mapping[str, float],
+) -> str:
+    fname = _extract_call_fname(node)
+    if fname is None or node.keywords:
+        raise NotImplementedError(
+            f"Unsupported call {ast.unparse(node)!r} in PyRates equation"
+        )
+    if fname == "where":
+        if len(node.args) != 3:
+            raise NotImplementedError(f"where() requires 3 arguments, got {len(node.args)}")
+        return _cond_to_pyrates(node.args[0], node.args[1], node.args[2], rename, const_env)
+    args = [_node_to_pyrates(a, rename, const_env) for a in node.args]
+    rendered = _format_call_to_pyrates(fname, args)
+    if rendered is None:
+        raise NotImplementedError(f"Unsupported math function {fname!r} in PyRates equation")
+    return rendered
 
 
 def _node_to_pyrates(
@@ -236,105 +397,22 @@ def _node_to_pyrates(
     """Convert a Python arithmetic AST node to a PyRates equation expression."""
     if isinstance(node, ast.Expression):
         return _node_to_pyrates(node.body, rename, const_env)
-
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool):
-            return "1.0" if node.value else "0.0"
-        if isinstance(node.value, (int, float)):
-            return _fmt_float(float(node.value))
-        raise NotImplementedError(f"Unsupported literal {node.value!r} in PyRates equation")
-
+        return _const_to_pyrates(node)
     if isinstance(node, ast.Name):
-        if node.id in rename:
-            return rename[node.id]
-        if node.id == "pi":
-            return _fmt_float(math.pi)
-        return node.id
-
+        return _name_to_pyrates(node, rename)
     if isinstance(node, ast.Attribute):
-        if isinstance(node.value, ast.Name) and node.value.id in ("np", "math"):
-            if node.attr == "pi":
-                return _fmt_float(math.pi)
-            if node.attr == "e":
-                return _fmt_float(math.e)
-        raise NotImplementedError(
-            f"Unsupported attribute access {ast.unparse(node)!r} in PyRates equation"
-        )
-
+        return _attr_to_pyrates(node)
     if isinstance(node, ast.UnaryOp):
-        val = _node_to_pyrates(node.operand, rename, const_env)
-        if isinstance(node.op, ast.UAdd):
-            return f"(+{val})"
-        if isinstance(node.op, ast.USub):
-            return f"(-({val}))"
-        raise NotImplementedError(f"Unsupported unary op {type(node.op).__name__} in PyRates equation")
-
+        return _unary_to_pyrates(node, rename, const_env)
     if isinstance(node, ast.BinOp):
-        lhs = _node_to_pyrates(node.left, rename, const_env)
-        rhs = _node_to_pyrates(node.right, rename, const_env)
-        op_map = {
-            ast.Add: "+",
-            ast.Sub: "-",
-            ast.Mult: "*",
-            ast.Div: "/",
-            ast.Pow: "**",
-        }
-        sym = op_map.get(type(node.op))
-        if sym is None:
-            raise NotImplementedError(f"Unsupported binary op {type(node.op).__name__} in PyRates equation")
-        return f"({lhs} {sym} {rhs})"
-
+        return _binop_to_pyrates(node, rename, const_env)
     if isinstance(node, ast.IfExp):
         return _cond_to_pyrates(node.test, node.body, node.orelse, rename, const_env)
-
     if isinstance(node, ast.Compare):
         return _compare_indicator(node, rename, const_env)
-
     if isinstance(node, ast.Call):
-        fn = node.func
-        fname = None
-        if isinstance(fn, ast.Name):
-            fname = fn.id
-        elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in ("np", "math"):
-            fname = fn.attr
-        if fname is None or node.keywords:
-            raise NotImplementedError(
-                f"Unsupported call {ast.unparse(node)!r} in PyRates equation"
-            )
-        if fname == "where":
-            if len(node.args) != 3:
-                raise NotImplementedError(f"where() requires 3 arguments, got {len(node.args)}")
-            return _cond_to_pyrates(node.args[0], node.args[1], node.args[2], rename, const_env)
-        args = [_node_to_pyrates(a, rename, const_env) for a in node.args]
-        if fname in _PYRATES_DIRECT_FUNCS:
-            return f"{fname}({', '.join(args)})"
-        if fname in ("abs", "fabs"):
-            return f"absv({args[0]})"
-        if fname == "sqrt":
-            return f"(({args[0]}) ** 0.5)"
-        if fname == "square":
-            return f"(({args[0]}) ** 2.0)"
-        if fname == "power":
-            return f"(({args[0]}) ** ({args[1]}))"
-        if fname == "cbrt":
-            return f"(sign({args[0]}) * (absv({args[0]}) ** (1.0 / 3.0)))"
-        if fname == "expm1":
-            return f"(exp({args[0]}) - 1.0)"
-        if fname == "log1p":
-            return f"log(1.0 + ({args[0]}))"
-        if fname in ("maximum", "max") and len(args) == 2:
-            return f"(0.5 * (({args[0]}) + ({args[1]}) + absv(({args[0]}) - ({args[1]}))))"
-        if fname in ("minimum", "min") and len(args) == 2:
-            return f"(0.5 * (({args[0]}) + ({args[1]}) - absv(({args[0]}) - ({args[1]}))))"
-        if fname == "clip" and len(args) == 3:
-            lo_clamped = f"(0.5 * (({args[0]}) + ({args[1]}) + absv(({args[0]}) - ({args[1]}))))"
-            return f"(0.5 * ({lo_clamped} + ({args[2]}) - absv({lo_clamped} - ({args[2]}))))"
-        if fname == "heaviside" and len(args) >= 1:
-            return f"(0.5 * (1.0 + sign({args[0]})))"
-        if fname == "real" and len(args) == 1:
-            return args[0]
-        raise NotImplementedError(f"Unsupported math function {fname!r} in PyRates equation")
-
+        return _call_to_pyrates(node, rename, const_env)
     raise NotImplementedError(
         f"Unsupported syntax {type(node).__name__} ({ast.unparse(node)!r}) in PyRates equation"
     )
@@ -428,6 +506,34 @@ def _yaml_scalar(val: Any) -> str:
     return s
 
 
+def _dump_yaml_entry(key_s: str, val: Any, indent: int) -> List[str]:
+    pad = " " * indent
+    if isinstance(val, dict):
+        if not val:
+            return [f"{pad}{key_s}: {{}}"]
+        return [f"{pad}{key_s}:", *_dump_yaml_lines(val, indent + 2)]
+    if isinstance(val, list):
+        if not val:
+            return [f"{pad}{key_s}: []"]
+        return [f"{pad}{key_s}:", *_dump_yaml_lines(val, indent + 2)]
+    return [f"{pad}{key_s}: {_yaml_scalar(val)}"]
+
+
+def _dump_yaml_list(items: list, indent: int) -> List[str]:
+    pad = " " * indent
+    lines: List[str] = []
+    for item in items:
+        if isinstance(item, list):
+            # Compact inline flow syntax for PyRates edge tuples
+            inner = ", ".join(_yaml_inline(x) for x in item)
+            lines.append(f"{pad}- [{inner}]")
+        elif isinstance(item, dict):
+            lines.append(f"{pad}- {_yaml_inline(item)}")
+        else:
+            lines.append(f"{pad}- {_yaml_scalar(item)}")
+    return lines
+
+
 def _dump_yaml_lines(obj: Any, indent: int = 0) -> List[str]:
     pad = " " * indent
     if isinstance(obj, dict):
@@ -435,34 +541,10 @@ def _dump_yaml_lines(obj: Any, indent: int = 0) -> List[str]:
             return [f"{pad}{{}}"]
         lines: List[str] = []
         for k, v in obj.items():
-            key_s = _yaml_scalar(k)
-            if isinstance(v, dict):
-                if not v:
-                    lines.append(f"{pad}{key_s}: {{}}")
-                else:
-                    lines.append(f"{pad}{key_s}:")
-                    lines.extend(_dump_yaml_lines(v, indent + 2))
-            elif isinstance(v, list):
-                if not v:
-                    lines.append(f"{pad}{key_s}: []")
-                else:
-                    lines.append(f"{pad}{key_s}:")
-                    lines.extend(_dump_yaml_lines(v, indent + 2))
-            else:
-                lines.append(f"{pad}{key_s}: {_yaml_scalar(v)}")
+            lines.extend(_dump_yaml_entry(_yaml_scalar(k), v, indent))
         return lines
     if isinstance(obj, list):
-        lines = []
-        for item in obj:
-            if isinstance(item, list):
-                # Compact inline flow syntax for PyRates edge tuples
-                inner = ", ".join(_yaml_inline(x) for x in item)
-                lines.append(f"{pad}- [{inner}]")
-            elif isinstance(item, dict):
-                lines.append(f"{pad}- {_yaml_inline(item)}")
-            else:
-                lines.append(f"{pad}- {_yaml_scalar(item)}")
-        return lines
+        return _dump_yaml_list(obj, indent)
     return [f"{pad}{_yaml_scalar(obj)}"]
 
 
@@ -496,6 +578,91 @@ def _node_param_value(arr: np.ndarray, node_idx: int) -> float:
     return float(a.ravel()[node_idx % a.size])
 
 
+@dataclass
+class _NeuralOdeCtx:
+    nn: Dict[str, Any]
+    sv_safe: Sequence[str]
+    used_names: Set[str]
+    eqs: List[str] = field(default_factory=list)
+    extra_vars: Dict[str, Any] = field(default_factory=dict)
+    rhs_by_sv: Dict[str, str] = field(default_factory=dict)
+
+
+def _neural_ode_activation(act: str, expr: str, slope: float) -> str:
+    if act == "tanh":
+        return f"tanh({expr})"
+    if act == "silu":
+        return f"(({expr}) / (1.0 + exp(-({expr}))))"
+    if act == "softplus":
+        return f"log(1.0 + exp({expr}))"
+    if act == "leaky_relu":
+        c1 = _fmt_float(0.5 * (1.0 + slope))
+        c2 = _fmt_float(0.5 * (1.0 - slope))
+        return f"({c1} * ({expr}) + {c2} * absv({expr}))"
+    if act == "elu":
+        return (
+            f"((0.5 * (1.0 + sign({expr}))) * ({expr}) + "
+            f"(0.5 * (1.0 - sign({expr}))) * (exp({expr}) - 1.0))"
+        )
+    raise NotImplementedError(f"Unsupported NeuralODE activation {act!r} for PyRates")
+
+
+def _neural_ode_affine(weights_row: np.ndarray, bias_val: float, cur_vars: Sequence[str]) -> str:
+    terms = [_fmt_float(bias_val)]
+    for ii, cur_var in enumerate(cur_vars):
+        w_val = float(weights_row[ii])
+        if not math.isclose(w_val, 0.0, abs_tol=0.0):
+            terms.append(f"{_fmt_float(w_val)} * {cur_var}")
+    return " + ".join(terms)
+
+
+def _neural_ode_normalize_inputs(ctx: _NeuralOdeCtx, raw_inputs: List[str]) -> List[str]:
+    in_mean = ctx.nn["in_mean"]
+    in_inv = ctx.nn["in_inv_std"]
+    if in_mean is None or in_inv is None:
+        return list(raw_inputs)
+    cur_vars: List[str] = []
+    for k, raw_in in enumerate(raw_inputs):
+        zname = _sanitize_ident(f"zin_{k}", "h", ctx.used_names)
+        ctx.eqs.append(
+            f"{zname} = (({raw_in}) - {_fmt_float(in_mean[k])}) * {_fmt_float(in_inv[k])}"
+        )
+        ctx.extra_vars[zname] = "variable"
+        cur_vars.append(zname)
+    return cur_vars
+
+
+def _neural_ode_layer_step(
+    ctx: _NeuralOdeCtx,
+    li: int,
+    layer: Tuple[np.ndarray, np.ndarray],
+    cur_vars: List[str],
+) -> List[str]:
+    weights, bias = layer
+    is_last = li == len(ctx.nn["layers"]) - 1
+    act = ctx.nn["activation"]
+    slope = float(ctx.nn["leaky_slope"])
+    out_scale = ctx.nn["out_scale"]
+    out_bias = ctx.nn["out_bias"]
+    next_vars: List[str] = []
+    for oi in range(weights.shape[0]):
+        affine = _neural_ode_affine(weights[oi], bias[oi], cur_vars)
+        if not is_last:
+            hname = _sanitize_ident(f"h{li}_{oi}", "h", ctx.used_names)
+            ctx.eqs.append(f"{hname} = {_neural_ode_activation(act, affine, slope)}")
+            ctx.extra_vars[hname] = "variable"
+            next_vars.append(hname)
+        else:
+            out_expr = affine
+            if out_scale is not None and out_bias is not None:
+                out_expr = (
+                    f"({out_expr}) * {_fmt_float(out_scale[oi])} + "
+                    f"{_fmt_float(out_bias[oi])}"
+                )
+            ctx.rhs_by_sv[ctx.sv_safe[oi]] = out_expr
+    return next_vars
+
+
 def _neural_ode_equations(
     nn: Dict[str, Any],
     node_idx: int,
@@ -504,82 +671,21 @@ def _neural_ode_equations(
     used_names: Set[str],
 ) -> Tuple[List[str], Dict[str, Any], Dict[str, str]]:
     """Expand a trained ``NeuralODE`` MLP into explicit scalar PyRates equations."""
-    eqs: List[str] = []
-    extra_vars: Dict[str, Any] = {}
-    rhs_by_sv: Dict[str, str] = {}
+    ctx = _NeuralOdeCtx(nn=nn, sv_safe=sv_safe, used_names=used_names)
 
     raw_inputs: List[str] = list(sv_safe)
     for ci in range(int(nn["n_cvar"])):
         raw_inputs.append(ct_safe[ci])
     for pi_k, pname in enumerate(nn["param_names"]):
         pv_name = _sanitize_ident(pname, "p", used_names)
-        extra_vars[pv_name] = float(nn["params"][pi_k, node_idx])
+        ctx.extra_vars[pv_name] = float(nn["params"][pi_k, node_idx])
         raw_inputs.append(pv_name)
 
-    cur_vars: List[str] = []
-    in_mean = nn["in_mean"]
-    in_inv = nn["in_inv_std"]
-    if in_mean is not None and in_inv is not None:
-        for k, raw_in in enumerate(raw_inputs):
-            zname = _sanitize_ident(f"zin_{k}", "h", used_names)
-            eqs.append(
-                f"{zname} = (({raw_in}) - {_fmt_float(in_mean[k])}) * {_fmt_float(in_inv[k])}"
-            )
-            extra_vars[zname] = "variable"
-            cur_vars.append(zname)
-    else:
-        cur_vars = list(raw_inputs)
+    cur_vars = _neural_ode_normalize_inputs(ctx, raw_inputs)
+    for li, layer in enumerate(nn["layers"]):
+        cur_vars = _neural_ode_layer_step(ctx, li, layer, cur_vars)
 
-    act = nn["activation"]
-    slope = float(nn["leaky_slope"])
-    layers = nn["layers"]
-    n_layers = len(layers)
-
-    def _apply_act(expr: str) -> str:
-        if act == "tanh":
-            return f"tanh({expr})"
-        if act == "silu":
-            return f"(({expr}) / (1.0 + exp(-({expr}))))"
-        if act == "softplus":
-            return f"log(1.0 + exp({expr}))"
-        if act == "leaky_relu":
-            c1 = _fmt_float(0.5 * (1.0 + slope))
-            c2 = _fmt_float(0.5 * (1.0 - slope))
-            return f"({c1} * ({expr}) + {c2} * absv({expr}))"
-        if act == "elu":
-            return (
-                f"((0.5 * (1.0 + sign({expr}))) * ({expr}) + "
-                f"(0.5 * (1.0 - sign({expr}))) * (exp({expr}) - 1.0))"
-            )
-        raise NotImplementedError(f"Unsupported NeuralODE activation {act!r} for PyRates")
-
-    for li, (W, b) in enumerate(layers):
-        is_last = li == n_layers - 1
-        next_vars: List[str] = []
-        n_out, n_in = W.shape
-        for oi in range(n_out):
-            terms = [_fmt_float(b[oi])]
-            for ii in range(n_in):
-                w_val = float(W[oi, ii])
-                if not math.isclose(w_val, 0.0, abs_tol=0.0):
-                    terms.append(f"{_fmt_float(w_val)} * {cur_vars[ii]}")
-            affine = " + ".join(terms)
-            if not is_last:
-                hname = _sanitize_ident(f"h{li}_{oi}", "h", used_names)
-                eqs.append(f"{hname} = {_apply_act(affine)}")
-                extra_vars[hname] = "variable"
-                next_vars.append(hname)
-            else:
-                out_expr = affine
-                if nn["out_scale"] is not None and nn["out_bias"] is not None:
-                    out_expr = (
-                        f"({out_expr}) * {_fmt_float(nn['out_scale'][oi])} + "
-                        f"{_fmt_float(nn['out_bias'][oi])}"
-                    )
-                rhs_by_sv[sv_safe[oi]] = out_expr
-        cur_vars = next_vars
-
-    return eqs, extra_vars, rhs_by_sv
+    return ctx.eqs, ctx.extra_vars, ctx.rhs_by_sv
 
 
 def _post_coupling_expr(cfun: Dict[str, Any], s_expr: str) -> str:
@@ -648,6 +754,55 @@ def _pre_coupling_expr(
 # PyRatesExport (str subclass holding YAML + Python + live PyRates helpers)
 # ===========================================================================
 
+@dataclass
+class _PyRatesMeta:
+    circuit_name: str
+    node_names: List[str]
+    state_variables: Dict[str, List[str]]
+    output_map: Dict[str, str]
+    has_delays: bool
+    dt: float
+    simulation_length: float
+    any_multirate: bool
+    subnet_meta: List[Dict[str, Any]]
+    stim_specs: List[Dict[str, Any]]
+    node_template_name: Optional[str]
+
+
+def _write_export_file(target: Path, content: str, *, overwrite: bool) -> Path:
+    if target.exists() and not overwrite:
+        raise FileExistsError(f"{target} already exists (pass overwrite=True to replace)")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def _extract_run_outputs(
+    df: Any,
+    n_t: int,
+    subnet_meta: Sequence[Dict[str, Any]],
+    *,
+    as_dict: bool,
+) -> Union[np.ndarray, Dict[str, np.ndarray]]:
+    per_subnet: Dict[str, np.ndarray] = {}
+    for sm in subnet_meta:
+        n_sv = len(sm["svars"])
+        n_n = sm["n_nodes"]
+        arr = np.empty((n_t, n_sv, n_n, 1), dtype=np.float64)
+        for ni in range(n_n):
+            for svi in range(n_sv):
+                col_key = sm["out_keys"][ni][svi]
+                arr[:, svi, ni, 0] = np.asarray(df[col_key].to_numpy(), dtype=np.float64)
+        per_subnet[sm["name"]] = arr
+
+    same_svar_count = len({len(sm["svars"]) for sm in subnet_meta}) == 1
+    if as_dict or not same_svar_count:
+        return per_subnet
+    if len(subnet_meta) == 1:
+        return per_subnet[subnet_meta[0]["name"]]
+    return np.concatenate([per_subnet[sm["name"]] for sm in subnet_meta], axis=2)
+
+
 class PyRatesExport(str):
     """Exported PyRates YAML template (``str`` subclass) with Python script & runner helpers.
 
@@ -683,33 +838,23 @@ class PyRatesExport(str):
         *,
         yaml_doc: Dict[str, Any],
         python_text: str,
-        circuit_name: str,
-        node_names: List[str],
-        state_variables: Dict[str, List[str]],
-        output_map: Dict[str, str],
-        has_delays: bool,
-        dt: float,
-        simulation_length: float,
-        any_multirate: bool,
-        subnet_meta: List[Dict[str, Any]],
-        stim_specs: List[Dict[str, Any]],
-        node_template_name: Optional[str],
+        meta: _PyRatesMeta,
         path: Optional[Path] = None,
     ) -> "PyRatesExport":
         obj = super().__new__(cls, yaml_text)
         obj.yaml_doc = yaml_doc
         obj.python = python_text
-        obj.circuit_name = circuit_name
-        obj.node_names = list(node_names)
-        obj.state_variables = {k: list(v) for k, v in state_variables.items()}
-        obj.output_map = dict(output_map)
-        obj.has_delays = bool(has_delays)
-        obj.dt = float(dt)
-        obj.simulation_length = float(simulation_length)
-        obj.any_multirate = bool(any_multirate)
-        obj._subnet_meta = subnet_meta
-        obj._stim_specs = stim_specs
-        obj._node_template_name = node_template_name
+        obj.circuit_name = meta.circuit_name
+        obj.node_names = list(meta.node_names)
+        obj.state_variables = {k: list(v) for k, v in meta.state_variables.items()}
+        obj.output_map = dict(meta.output_map)
+        obj.has_delays = bool(meta.has_delays)
+        obj.dt = float(meta.dt)
+        obj.simulation_length = float(meta.simulation_length)
+        obj.any_multirate = bool(meta.any_multirate)
+        obj._subnet_meta = meta.subnet_meta
+        obj._stim_specs = meta.stim_specs
+        obj._node_template_name = meta.node_template_name
         obj.path = path
         return obj
 
@@ -727,32 +872,23 @@ class PyRatesExport(str):
     ) -> Path:
         """Write the PyRates ``.yaml`` (and/or ``.py``) export to disk."""
         if yaml_path is None and python_path is None:
-            target = Path.cwd() / f"{self.circuit_name}.yaml"
-            if target.exists() and not overwrite:
-                raise FileExistsError(f"{target} already exists (pass overwrite=True to replace)")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(self.yaml, encoding="utf-8")
+            target = _write_export_file(
+                Path.cwd() / f"{self.circuit_name}.yaml",
+                self.yaml,
+                overwrite=overwrite,
+            )
             self.path = target
             return target
 
         written: Optional[Path] = None
         if yaml_path is not None:
             yp = Path(yaml_path)
-            if yp.exists() and not overwrite:
-                raise FileExistsError(f"{yp} already exists (pass overwrite=True to replace)")
-            yp.parent.mkdir(parents=True, exist_ok=True)
-            if yp.suffix.lower() == ".py" and python_path is None:
-                yp.write_text(self.python, encoding="utf-8")
-            else:
-                yp.write_text(self.yaml, encoding="utf-8")
+            content = self.python if (yp.suffix.lower() == ".py" and python_path is None) else self.yaml
+            _write_export_file(yp, content, overwrite=overwrite)
             written = yp
             self.path = yp
         if python_path is not None:
-            pp = Path(python_path)
-            if pp.exists() and not overwrite:
-                raise FileExistsError(f"{pp} already exists (pass overwrite=True to replace)")
-            pp.parent.mkdir(parents=True, exist_ok=True)
-            pp.write_text(self.python, encoding="utf-8")
+            pp = _write_export_file(Path(python_path), self.python, overwrite=overwrite)
             if written is None:
                 written = pp
                 self.path = pp
@@ -782,9 +918,9 @@ class PyRatesExport(str):
 
     def _build_live_templates(self) -> Tuple[Dict[str, Any], Dict[str, Any], Any]:
         pyrates = _require_pyrates()
-        OperatorTemplate = pyrates.OperatorTemplate
-        NodeTemplate = pyrates.NodeTemplate
-        CircuitTemplate = pyrates.CircuitTemplate
+        operator_cls = pyrates.OperatorTemplate
+        node_cls = pyrates.NodeTemplate
+        circuit_cls = pyrates.CircuitTemplate
 
         op_objs: Dict[str, Any] = {}
         node_objs: Dict[str, Any] = {}
@@ -793,18 +929,18 @@ class PyRatesExport(str):
         for tname, spec in self.yaml_doc.items():
             base = spec["base"]
             if base == "OperatorTemplate":
-                op_objs[tname] = OperatorTemplate(
+                op_objs[tname] = operator_cls(
                     name=tname,
                     equations=list(spec["equations"]),
                     variables=dict(spec["variables"]),
                 )
             elif base == "NodeTemplate":
                 ops = [op_objs[o] for o in spec["operators"]]
-                node_objs[tname] = NodeTemplate(name=tname, operators=ops)
+                node_objs[tname] = node_cls(name=tname, operators=ops)
             elif base == "CircuitTemplate":
                 nodes = {k: node_objs[v] for k, v in spec["nodes"].items()}
                 edges = [tuple(e) for e in spec.get("edges", [])]
-                circuit_obj = CircuitTemplate(
+                circuit_obj = circuit_cls(
                     name=tname,
                     nodes=nodes,
                     edges=edges,
@@ -835,8 +971,8 @@ class PyRatesExport(str):
         if not self._stim_specs:
             return {}
         dt = float(self.dt if step_size is None else step_size)
-        T = float(self.simulation_length if simulation_time is None else simulation_time)
-        n_steps = int(round(T / dt))
+        sim_time = float(self.simulation_length if simulation_time is None else simulation_time)
+        n_steps = int(round(sim_time / dt))
         t = np.arange(n_steps, dtype=np.float64) * dt
         inputs: Dict[str, np.ndarray] = {}
         ns_math = {
@@ -882,24 +1018,24 @@ class PyRatesExport(str):
                 "use .yaml / .to_circuit() directly if you want to integrate on a common step_size."
             )
         dt = float(self.dt if step_size is None else step_size)
-        T = float(self.simulation_length if simulation_time is None else simulation_time)
+        sim_time = float(self.simulation_length if simulation_time is None else simulation_time)
         samp = dt if sampling_step_size is None else float(sampling_step_size)
         if solver is None:
             solver = "euler" if self.has_delays else "scipy"
         if inputs is None and self._stim_specs:
-            inputs = self.build_inputs(simulation_time=T, step_size=dt)
+            inputs = self.build_inputs(simulation_time=sim_time, step_size=dt)
 
         circuit = self.to_circuit()
-        run_kwargs: Dict[str, Any] = dict(
-            simulation_time=T,
-            step_size=dt,
-            sampling_step_size=samp,
-            solver=solver,
-            outputs=self.output_map,
-            vectorize=False,
-            in_place=False,
-            verbose=False,
-        )
+        run_kwargs: Dict[str, Any] = {
+            "simulation_time": sim_time,
+            "step_size": dt,
+            "sampling_step_size": samp,
+            "solver": solver,
+            "outputs": self.output_map,
+            "vectorize": False,
+            "in_place": False,
+            "verbose": False,
+        }
         if solver != "scipy":
             run_kwargs.setdefault("float_precision", "float64")
         if inputs:
@@ -908,50 +1044,66 @@ class PyRatesExport(str):
 
         df = circuit.run(**run_kwargs)
         times = np.asarray(df.index.to_numpy(), dtype=np.float64)
-        n_t = times.shape[0]
-
-        per_subnet: Dict[str, np.ndarray] = {}
-        for sm in self._subnet_meta:
-            n_sv = len(sm["svars"])
-            n_n = sm["n_nodes"]
-            arr = np.empty((n_t, n_sv, n_n, 1), dtype=np.float64)
-            for ni in range(n_n):
-                for svi in range(n_sv):
-                    col_key = sm["out_keys"][ni][svi]
-                    arr[:, svi, ni, 0] = np.asarray(df[col_key].to_numpy(), dtype=np.float64)
-            per_subnet[sm["name"]] = arr
-
-        same_svar_count = len({len(sm["svars"]) for sm in self._subnet_meta}) == 1
-        if as_dict or not same_svar_count:
-            return times, per_subnet
-        if len(self._subnet_meta) == 1:
-            return times, per_subnet[self._subnet_meta[0]["name"]]
-        concat = np.concatenate([per_subnet[sm["name"]] for sm in self._subnet_meta], axis=2)
-        return times, concat
+        data = _extract_run_outputs(df, times.shape[0], self._subnet_meta, as_dict=as_dict)
+        return times, data
 
 
 # ===========================================================================
 # Python script emitter for PyRatesExport.python
 # ===========================================================================
 
-def _emit_python_script(
-    yaml_doc: Dict[str, Any],
-    circuit_name: str,
-    output_map: Dict[str, str],
-    dt: float,
-    simulation_length: float,
-    has_delays: bool,
-) -> str:
+def _emit_operator_py_lines(tname: str, spec: Dict[str, Any]) -> Tuple[str, List[str]]:
+    var_id = f"op_{tname}"
     lines: List[str] = [
-        f'"""Standalone PyRates template exported from TVB ({circuit_name})."""',
+        f"    {var_id} = OperatorTemplate(",
+        f"        name={tname!r},",
+        "        equations=[",
+    ]
+    lines.extend(f"            {eq!r}," for eq in spec["equations"])
+    lines.extend([
+        "        ],",
+        "        variables={",
+    ])
+    lines.extend(f"            {vk!r}: {vv!r}," for vk, vv in spec["variables"].items())
+    lines.extend([
+        "        },",
+        _INDENT_CLOSE_PAREN,
+    ])
+    return var_id, lines
+
+
+def _emit_circuit_py_lines(
+    tname: str,
+    spec: Dict[str, Any],
+    node_vars: Mapping[str, str],
+) -> List[str]:
+    lines: List[str] = [
+        "    return CircuitTemplate(",
+        f"        name={tname!r},",
+        "        nodes={",
+    ]
+    lines.extend(f"            {nk!r}: {node_vars[nv]}," for nk, nv in spec["nodes"].items())
+    lines.append("        },")
+    edges = spec.get("edges", [])
+    if edges:
+        lines.append("        edges=[")
+        lines.extend(f"            {tuple(e)!r}," for e in edges)
+        lines.append("        ],")
+    lines.append(_INDENT_CLOSE_PAREN)
+    return lines
+
+
+def _emit_python_script(yaml_doc: Dict[str, Any], meta: _PyRatesMeta) -> str:
+    lines: List[str] = [
+        f'"""Standalone PyRates template exported from TVB ({meta.circuit_name})."""',
         "",
         "from pyrates import CircuitTemplate, NodeTemplate, OperatorTemplate",
         "",
-        f"CIRCUIT_NAME = {circuit_name!r}",
-        f"DT = {_fmt_float(dt)}",
-        f"SIMULATION_TIME = {_fmt_float(simulation_length)}",
-        f"DEFAULT_SOLVER = {'euler' if has_delays else 'scipy'!r}",
-        f"OUTPUT_MAP = {output_map!r}",
+        f"CIRCUIT_NAME = {meta.circuit_name!r}",
+        f"DT = {_fmt_float(meta.dt)}",
+        f"SIMULATION_TIME = {_fmt_float(meta.simulation_length)}",
+        f"DEFAULT_SOLVER = {'euler' if meta.has_delays else 'scipy'!r}",
+        f"OUTPUT_MAP = {meta.output_map!r}",
         "",
         "",
         "def build_circuit() -> CircuitTemplate:",
@@ -962,38 +1114,16 @@ def _emit_python_script(
     for tname, spec in yaml_doc.items():
         base = spec["base"]
         if base == "OperatorTemplate":
-            var_id = f"op_{tname}"
+            var_id, op_lines = _emit_operator_py_lines(tname, spec)
             op_vars[tname] = var_id
-            lines.append(f"    {var_id} = OperatorTemplate(")
-            lines.append(f"        name={tname!r},")
-            lines.append("        equations=[")
-            for eq in spec["equations"]:
-                lines.append(f"            {eq!r},")
-            lines.append("        ],")
-            lines.append("        variables={")
-            for vk, vv in spec["variables"].items():
-                lines.append(f"            {vk!r}: {vv!r},")
-            lines.append("        },")
-            lines.append("    )")
+            lines.extend(op_lines)
         elif base == "NodeTemplate":
             var_id = f"node_{tname}"
             node_vars[tname] = var_id
             ops_list = ", ".join(op_vars[o] for o in spec["operators"])
             lines.append(f"    {var_id} = NodeTemplate(name={tname!r}, operators=[{ops_list}])")
         elif base == "CircuitTemplate":
-            lines.append("    return CircuitTemplate(")
-            lines.append(f"        name={tname!r},")
-            lines.append("        nodes={")
-            for nk, nv in spec["nodes"].items():
-                lines.append(f"            {nk!r}: {node_vars[nv]},")
-            lines.append("        },")
-            edges = spec.get("edges", [])
-            if edges:
-                lines.append("        edges=[")
-                for e in edges:
-                    lines.append(f"            {tuple(e)!r},")
-                lines.append("        ],")
-            lines.append("    )")
+            lines.extend(_emit_circuit_py_lines(tname, spec, node_vars))
 
     lines.extend([
         "",
@@ -1008,11 +1138,804 @@ def _emit_python_script(
         "        outputs=OUTPUT_MAP,",
         "        vectorize=False,",
         "        in_place=False,",
-        "    )",
+        _INDENT_CLOSE_PAREN,
         "    print(results.tail())",
         "",
     ])
     return "\n".join(lines)
+
+
+# ===========================================================================
+# Internal builder structures & decomposed helpers for to_pyrates(...)
+# ===========================================================================
+
+@dataclass
+class _SubnetNames:
+    sv_safe: List[str]
+    ct_safe: List[str]
+    pm_safe: Dict[str, str]
+    const_safe: Dict[str, str]
+    inter_safe: Dict[str, str]
+    rename_base: Dict[str, str]
+    used_base: Set[str]
+
+
+@dataclass
+class _NodeLayout:
+    main_node: str
+    main_op: str
+    primary_sv: int
+    extra_svs: List[int]
+    svar_endpoint: Dict[int, Tuple[str, str, str]]
+    sv_safe: List[str]
+    ct_safe: List[str]
+    pm_safe: Dict[str, str]
+    const_safe: Dict[str, str]
+    inter_safe: Dict[str, str]
+    rename_base: Dict[str, str]
+    used_base: Set[str]
+    pending_edges: Tuple[str, List[Tuple[str, str, float, float]]] = ("", [])
+    main_local_in_edges: Tuple[str, List[Tuple[int, str]]] = ("", [])
+    partner_local_in_edges: List[Tuple[str, str, int, str]] = field(default_factory=list)
+
+
+@dataclass
+class _ExportBuilder:
+    node_layout: Dict[Tuple[int, int], _NodeLayout]
+    incoming_by_node: Dict[Tuple[int, int], Dict[int, List[Tuple[int, int, Dict[str, Any], Tuple[Any, ...]]]]]
+    yaml_doc: Dict[str, Any] = field(default_factory=dict)
+    circuit_nodes: Dict[str, str] = field(default_factory=dict)
+    circuit_edges: List[List[Any]] = field(default_factory=list)
+    output_map: Dict[str, str] = field(default_factory=dict)
+    state_variables: Dict[str, List[str]] = field(default_factory=dict)
+    subnet_meta: List[Dict[str, Any]] = field(default_factory=list)
+    stim_specs: List[Dict[str, Any]] = field(default_factory=list)
+    canonical_node_names: List[str] = field(default_factory=list)
+    op_dedup: Dict[Tuple[Tuple[str, ...], Tuple[Tuple[str, Any], ...]], str] = field(default_factory=dict)
+    node_dedup: Dict[Tuple[str, ...], str] = field(default_factory=dict)
+
+    def _unique_template_name(self, preferred: str) -> str:
+        name = preferred
+        k = 1
+        while name in self.yaml_doc:
+            name = f"{preferred}_{k}"
+            k += 1
+        return name
+
+    def register_op(self, preferred: str, eqs: List[str], variables: Dict[str, Any]) -> str:
+        sig = (tuple(eqs), tuple((k, repr(v)) for k, v in variables.items()))
+        if sig in self.op_dedup:
+            return self.op_dedup[sig]
+        op_name = self._unique_template_name(preferred)
+        self.yaml_doc[op_name] = {
+            "base": "OperatorTemplate",
+            "equations": list(eqs),
+            "variables": dict(variables),
+        }
+        self.op_dedup[sig] = op_name
+        return op_name
+
+    def register_node(self, preferred: str, ops: Sequence[str]) -> str:
+        sig = tuple(ops)
+        if sig in self.node_dedup:
+            return self.node_dedup[sig]
+        nt_name = self._unique_template_name(preferred)
+        self.yaml_doc[nt_name] = {
+            "base": "NodeTemplate",
+            "operators": list(ops),
+        }
+        self.node_dedup[sig] = nt_name
+        return nt_name
+
+
+@dataclass
+class _NodeBuildCtx:
+    si: int
+    ni: int
+    sub: Dict[str, Any]
+    ic_sub: np.ndarray
+    lay: _NodeLayout
+    used: Set[str]
+    const_env: Dict[str, float]
+    node_params_safe: Dict[str, float]
+    mosaic_stim_targets: List[List[Tuple[str, str, float]]]
+    state_stim_targets: List[List[Tuple[str, str, float]]]
+    ct_eqs: List[str] = field(default_factory=list)
+    ct_input_vars: Dict[str, Any] = field(default_factory=dict)
+    pending_edges_for_main: List[Tuple[str, str, float, float]] = field(default_factory=list)
+    inter_eqs: List[str] = field(default_factory=list)
+    inter_vars: Dict[str, Any] = field(default_factory=dict)
+    rhs_by_sv: Dict[str, str] = field(default_factory=dict)
+
+
+def _validate_pyrates_ir(subs: Sequence[Dict[str, Any]], projs: Sequence[Dict[str, Any]]) -> None:
+    """Validate unsupported features explicitly (never silently approximate)."""
+    for sub in subs:
+        if int(sub["n_modes"]) > 1 or sub.get("is_combined"):
+            raise NotImplementedError(
+                f"PyRates export does not support multi-mode model {sub['model']} "
+                f"(n_modes={sub['n_modes']})"
+            )
+        if sub.get("lc_mat") is not None:
+            raise NotImplementedError(
+                f"PyRates export does not support surface local_coupling on subnetwork {sub['orig_name']!r}"
+            )
+    for proj in projs:
+        ckind = proj["cfun"]["kind"]
+        if ckind in ("PreSigmoidalDynamic", "PreSigmoidalClassicDynamic"):
+            raise NotImplementedError(
+                f"PyRates export does not support dynamic PreSigmoidal coupling ({ckind})"
+            )
+
+
+def _resolve_circuit_name(ir: Dict[str, Any], name: Optional[str]) -> str:
+    if name:
+        circuit_name = re.sub(r"\W", "_", str(name), flags=re.ASCII).strip("_")
+    else:
+        circuit_name = derive_model_stem(ir, prefix="", suffix="circuit")
+    if not circuit_name or circuit_name[0].isdigit():
+        return f"tvb_{circuit_name}"
+    return circuit_name
+
+
+def _append_unique(target: List[int], items: Sequence[int]) -> None:
+    for item in items:
+        if item not in target:
+            target.append(item)
+
+
+def _collect_proj_outgoing_svars(
+    proj: Dict[str, Any],
+    all_out_svars: Dict[Tuple[int, int], List[int]],
+    delayed_out_svars: Dict[Tuple[int, int], List[int]],
+) -> bool:
+    weights = proj["W"]
+    d_used = proj["D_used"]
+    has_d = proj["L"] is not None and proj["cv"] is not None and np.any(d_used > 0)
+    src_si = proj["src"]["idx"]
+    _, n_src = weights.shape
+    for ch_src_cvars, _tc, _tsc, _ts in proj["channels"]:
+        for j in range(n_src):
+            nz = np.flatnonzero(weights[:, j])
+            if nz.size == 0:
+                continue
+            key = (src_si, j)
+            _append_unique(all_out_svars.setdefault(key, []), ch_src_cvars)
+            if has_d and np.any(d_used[nz, j] > 0):
+                _append_unique(delayed_out_svars.setdefault(key, []), ch_src_cvars)
+    return bool(has_d)
+
+
+def _collect_outgoing_svars(
+    projs: Sequence[Dict[str, Any]],
+) -> Tuple[Dict[Tuple[int, int], List[int]], Dict[Tuple[int, int], List[int]], bool]:
+    # Determine which state variables of each (sub_idx, node_idx) leave on DELAYED edges.
+    # PyRates attaches one delay buffer per OperatorTemplate on a node, so if a single
+    # TVB node sends >= 2 distinct state variables along delayed edges, we split the
+    # extra delayed state variable(s) into partner NodeTemplates connected at zero delay.
+    delayed_out_svars: Dict[Tuple[int, int], List[int]] = {}
+    all_out_svars: Dict[Tuple[int, int], List[int]] = {}
+    any_delays = False
+    for proj in projs:
+        if _collect_proj_outgoing_svars(proj, all_out_svars, delayed_out_svars):
+            any_delays = True
+    return all_out_svars, delayed_out_svars, any_delays
+
+
+def _build_subnet_name_maps(sub: Dict[str, Any]) -> _SubnetNames:
+    used_base: Set[str] = set()
+    sv_safe = [_sanitize_ident(sv, "sv", used_base) for sv in sub["svars"]]
+    ct_safe = [_sanitize_ident(ct, "c", used_base) for ct in sub["coupling_terms"]]
+    pm_safe = {pname: _sanitize_ident(pname, "p", used_base) for pname, _pval, _chg in sub["params"]}
+    const_safe = {cname: _sanitize_ident(cname, "k", used_base) for cname in sub["consts"]}
+    inter_safe = {iname: _sanitize_ident(iname, "tmp", used_base) for iname, _iexpr in sub["intermediates"]}
+
+    rename_base: Dict[str, str] = {}
+    for orig, safe in zip(sub["svars"], sv_safe):
+        rename_base[orig] = safe
+    for orig, safe in zip(sub["coupling_terms"], ct_safe):
+        rename_base[orig] = safe
+    rename_base.update(pm_safe)
+    rename_base.update(const_safe)
+    rename_base.update(inter_safe)
+
+    return _SubnetNames(
+        sv_safe=sv_safe,
+        ct_safe=ct_safe,
+        pm_safe=pm_safe,
+        const_safe=const_safe,
+        inter_safe=inter_safe,
+        rename_base=rename_base,
+        used_base=used_base,
+    )
+
+
+def _select_primary_svar(d_svs: Sequence[int], a_svs: Sequence[int]) -> int:
+    if d_svs:
+        return d_svs[0]
+    if a_svs:
+        return a_svs[0]
+    return 0
+
+
+def _build_svar_endpoints(
+    n_svars: int,
+    sv_safe: Sequence[str],
+    main_node: str,
+    main_op: str,
+    extra_svs: Sequence[int],
+) -> Dict[int, Tuple[str, str, str]]:
+    svar_endpoint: Dict[int, Tuple[str, str, str]] = {}
+    for sv_i in range(n_svars):
+        if sv_i in extra_svs:
+            pnode = f"{main_node}_{sv_safe[sv_i]}"
+            svar_endpoint[sv_i] = (pnode, f"{pnode}_op", sv_safe[sv_i])
+        else:
+            svar_endpoint[sv_i] = (main_node, main_op, sv_safe[sv_i])
+    return svar_endpoint
+
+
+def _resolve_subnet_prefix(si: int, sub: Dict[str, Any], multi_sub: bool) -> str:
+    if multi_sub:
+        sn_prefix = camel_to_snake(sub["orig_name"])
+    else:
+        sn_prefix = MODEL_SHORT_TAGS.get(sub["model"], camel_to_snake(sub["model"]))
+    if not sn_prefix or sn_prefix[0].isdigit():
+        return f"sn{si}"
+    return sn_prefix
+
+
+def _plan_subnet_layout(
+    si: int,
+    sub: Dict[str, Any],
+    multi_sub: bool,
+    all_out_svars: Mapping[Tuple[int, int], List[int]],
+    delayed_out_svars: Mapping[Tuple[int, int], List[int]],
+) -> Dict[Tuple[int, int], _NodeLayout]:
+    names = _build_subnet_name_maps(sub)
+    sn_prefix = _resolve_subnet_prefix(si, sub, multi_sub)
+    layouts: Dict[Tuple[int, int], _NodeLayout] = {}
+    n_svars = len(sub["svars"])
+
+    for ni in range(sub["n"]):
+        key = (si, ni)
+        d_svs = delayed_out_svars.get(key, [])
+        a_svs = all_out_svars.get(key, [])
+        primary_sv = _select_primary_svar(d_svs, a_svs)
+        extra_svs = [sv_i for sv_i in d_svs[1:] if sv_i != primary_sv]
+
+        main_node = f"{sn_prefix}" if (not multi_sub and sub["n"] == 1) else f"{sn_prefix}_{ni}"
+        main_op = f"{main_node}_op"
+        svar_endpoint = _build_svar_endpoints(n_svars, names.sv_safe, main_node, main_op, extra_svs)
+        layouts[key] = _NodeLayout(
+            main_node=main_node,
+            main_op=main_op,
+            primary_sv=primary_sv,
+            extra_svs=extra_svs,
+            svar_endpoint=svar_endpoint,
+            sv_safe=names.sv_safe,
+            ct_safe=names.ct_safe,
+            pm_safe=names.pm_safe,
+            const_safe=names.const_safe,
+            inter_safe=names.inter_safe,
+            rename_base=names.rename_base,
+            used_base=set(names.used_base),
+        )
+    return layouts
+
+
+def _plan_node_layouts(
+    subs: Sequence[Dict[str, Any]],
+    all_out_svars: Mapping[Tuple[int, int], List[int]],
+    delayed_out_svars: Mapping[Tuple[int, int], List[int]],
+) -> Dict[Tuple[int, int], _NodeLayout]:
+    # Pre-plan safe variable names and PyRates node/operator layout per (sub_idx, node_idx).
+    # For each TVB node (si, ni):
+    #   primary_svar: first delayed outgoing svar (or first outgoing svar, or 0)
+    #   extra_delayed_svars: any additional delayed outgoing svars (each gets its own partner node)
+    node_layout: Dict[Tuple[int, int], _NodeLayout] = {}
+    multi_sub = len(subs) > 1
+    for si, sub in enumerate(subs):
+        node_layout.update(_plan_subnet_layout(si, sub, multi_sub, all_out_svars, delayed_out_svars))
+    return node_layout
+
+
+def _collect_incoming_by_node(
+    projs: Sequence[Dict[str, Any]],
+) -> Dict[Tuple[int, int], Dict[int, List[Tuple[int, int, Dict[str, Any], Tuple[Any, ...]]]]]:
+    """Assemble incoming projections per target TVB node (tgt_si, tgt_ni) and coupling slot tc."""
+    incoming: Dict[Tuple[int, int], Dict[int, List[Tuple[int, int, Dict[str, Any], Tuple[Any, ...]]]]] = {}
+    for p_idx, proj in enumerate(projs):
+        tgt_si = proj["tgt"]["idx"]
+        weights = proj["W"]
+        for ch_idx, ch in enumerate(proj["channels"]):
+            _src_cvars, tc, _tsc, _ts = ch
+            for ti in range(weights.shape[0]):
+                if np.count_nonzero(weights[ti, :]):
+                    incoming.setdefault((tgt_si, ti), {}).setdefault(tc, []).append(
+                        (p_idx, ch_idx, proj, ch)
+                    )
+    return incoming
+
+
+def _build_node_const_env(
+    sub: Dict[str, Any],
+    lay: _NodeLayout,
+    ni: int,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    const_env: Dict[str, float] = {}
+    node_params_safe: Dict[str, float] = {}
+    for pname, pval, _chg in sub["params"]:
+        v = _node_param_value(pval, ni)
+        const_env[pname] = v
+        node_params_safe[lay.pm_safe[pname]] = v
+    for cname, cval in sub["consts"].items():
+        const_env[cname] = float(cval)
+        node_params_safe[lay.const_safe[cname]] = float(cval)
+    return const_env, node_params_safe
+
+
+def _scale_post_expr(cfun: Dict[str, Any], sum_expr: str, total_scale: float) -> str:
+    post_e = _post_coupling_expr(cfun, sum_expr)
+    if not math.isclose(total_scale, 1.0, rel_tol=0.0, abs_tol=0.0):
+        return f"({_fmt_float(total_scale)} * ({post_e}))"
+    return post_e
+
+
+def _build_linear_proj_coupling(
+    builder: _ExportBuilder,
+    ctx: _NodeBuildCtx,
+    item: Tuple[int, int, Dict[str, Any], Tuple[Any, ...]],
+    nz_cols: np.ndarray,
+) -> str:
+    p_idx, ch_idx, proj, ch = item
+    src_cvars, _tc, tgt_svar, tgt_scale = ch
+    cfun = proj["cfun"]
+    weights = proj["W"]
+    d_used = proj["D_used"]
+    has_d = proj["L"] is not None and proj["cv"] is not None
+    src_si = proj["src"]["idx"]
+    src_dt = float(proj["src"]["dt"])
+    total_scale = float(proj["scale"]) * float(tgt_scale)
+
+    in_var = _sanitize_ident(f"in_p{p_idx}_c{ch_idx}", "in", ctx.used)
+    ctx.ct_input_vars[in_var] = _INPUT_ZERO
+    sc = src_cvars[0]
+    for j in nz_cols:
+        w_ij = float(weights[ctx.ni, j])
+        d_ms = float(d_used[ctx.ni, j] * src_dt) if (has_d and d_used[ctx.ni, j] > 0) else 0.0
+        s_node, s_op, s_sv = builder.node_layout[(src_si, int(j))].svar_endpoint[sc]
+        ctx.pending_edges_for_main.append((f"{s_node}/{s_op}/{s_sv}", in_var, w_ij, d_ms))
+    sum_expr = in_var
+    if cfun["kind"] == "Difference":
+        row_sum = float(np.sum(weights[ctx.ni, nz_cols]))
+        xi_safe = ctx.lay.sv_safe[tgt_svar]
+        sum_expr = f"({in_var} - {_fmt_float(row_sum)} * {xi_safe})"
+    return _scale_post_expr(cfun, sum_expr, total_scale)
+
+
+def _build_nonlinear_proj_coupling(
+    builder: _ExportBuilder,
+    ctx: _NodeBuildCtx,
+    item: Tuple[int, int, Dict[str, Any], Tuple[Any, ...]],
+    nz_cols: np.ndarray,
+) -> str:
+    # Nonlinear pre-coupling: one unweighted delayed edge per nonzero source
+    p_idx, ch_idx, proj, ch = item
+    src_cvars, _tc, tgt_svar, tgt_scale = ch
+    cfun = proj["cfun"]
+    weights = proj["W"]
+    d_used = proj["D_used"]
+    has_d = proj["L"] is not None and proj["cv"] is not None
+    src_si = proj["src"]["idx"]
+    src_dt = float(proj["src"]["dt"])
+    total_scale = float(proj["scale"]) * float(tgt_scale)
+
+    pre_terms: List[str] = []
+    xi_safe = ctx.lay.sv_safe[tgt_svar] if cfun.get("needs_xi") else None
+    for j in nz_cols:
+        w_ij = float(weights[ctx.ni, j])
+        d_ms = float(d_used[ctx.ni, j] * src_dt) if (has_d and d_used[ctx.ni, j] > 0) else 0.0
+        j_in_vars: List[str] = []
+        for sk_i, sc in enumerate(src_cvars):
+            in_v = _sanitize_ident(f"in_p{p_idx}_c{ch_idx}_s{sk_i}_j{int(j)}", "in", ctx.used)
+            ctx.ct_input_vars[in_v] = _INPUT_ZERO
+            s_node, s_op, s_sv = builder.node_layout[(src_si, int(j))].svar_endpoint[sc]
+            ctx.pending_edges_for_main.append((f"{s_node}/{s_op}/{s_sv}", in_v, 1.0, d_ms))
+            j_in_vars.append(in_v)
+        pe = _pre_coupling_expr(cfun, j_in_vars, xi_safe)
+        pre_terms.append(f"({_fmt_float(w_ij)} * ({pe}))")
+    return _scale_post_expr(cfun, " + ".join(pre_terms), total_scale)
+
+
+def _add_mosaic_slot_stimuli(ctx: _NodeBuildCtx, tc: int, slot_terms: List[str]) -> None:
+    for st_i, st in enumerate(ctx.sub["stimuli"]):
+        if tc not in st["target_slots"]:
+            continue
+        w_sp = float(st["spatial"][ctx.ni]) * float(st["scale"])
+        if not math.isclose(w_sp, 0.0, abs_tol=0.0):
+            st_var = _sanitize_ident(f"stim_m{st_i}_c{tc}", "stim", ctx.used)
+            ctx.ct_input_vars[st_var] = _INPUT_ZERO
+            slot_terms.append(st_var)
+            ctx.mosaic_stim_targets[st_i].append((ctx.lay.main_node, st_var, w_sp))
+
+
+def _build_slot_proj_term(
+    builder: _ExportBuilder,
+    ctx: _NodeBuildCtx,
+    item: Tuple[int, int, Dict[str, Any], Tuple[Any, ...]],
+) -> Optional[str]:
+    proj = item[2]
+    nz_cols = np.flatnonzero(proj["W"][ctx.ni, :])
+    if nz_cols.size == 0:
+        return None
+    cfun = proj["cfun"]
+    if not cfun["has_pre"] or cfun["kind"] == "Difference":
+        return _build_linear_proj_coupling(builder, ctx, item, nz_cols)
+    return _build_nonlinear_proj_coupling(builder, ctx, item, nz_cols)
+
+
+def _build_node_coupling(builder: _ExportBuilder, ctx: _NodeBuildCtx) -> None:
+    node_inc = builder.incoming_by_node.get((ctx.si, ctx.ni), {})
+    for tc, ct_name in enumerate(ctx.lay.ct_safe):
+        slot_terms: List[str] = []
+        for item in node_inc.get(tc, ()):
+            term = _build_slot_proj_term(builder, ctx, item)
+            if term is not None:
+                slot_terms.append(term)
+        _add_mosaic_slot_stimuli(ctx, tc, slot_terms)
+        if slot_terms:
+            ctx.ct_eqs.append(f"{ct_name} = {' + '.join(slot_terms)}")
+            ctx.ct_input_vars[ct_name] = "variable"
+        else:
+            ctx.ct_input_vars[ct_name] = 0.0
+
+
+def _collect_state_stimuli(ctx: _NodeBuildCtx) -> Dict[int, List[str]]:
+    state_stim_add: Dict[int, List[str]] = {}
+    for st_i, st in enumerate(ctx.sub["state_stimuli"]):
+        w_sp = float(st["spatial"][ctx.ni])
+        if not math.isclose(w_sp, 0.0, abs_tol=0.0):
+            st_var = _sanitize_ident(f"stim_s{st_i}", "stim", ctx.used)
+            ctx.ct_input_vars[st_var] = _INPUT_ZERO
+            for sv_idx in st["stvars"]:
+                state_stim_add.setdefault(sv_idx, []).append(st_var)
+            ctx.state_stim_targets[st_i].append((ctx.lay.main_node, st_var, w_sp))
+    return state_stim_add
+
+
+def _build_stock_model_eqs(ctx: _NodeBuildCtx) -> None:
+    helpers = ctx.sub["helpers"]
+    rename = ctx.lay.rename_base
+    for iname, iexpr in ctx.sub["intermediates"]:
+        inlined = inline_dfun_helpers(iexpr, helpers)
+        pr_expr = _py_expr_to_pyrates(inlined, rename, ctx.const_env)
+        safe_i = ctx.lay.inter_safe[iname]
+        ctx.inter_eqs.append(f"{safe_i} = {pr_expr}")
+        ctx.inter_vars[safe_i] = "variable"
+    for sv_orig, sv_s in zip(ctx.sub["svars"], ctx.lay.sv_safe):
+        inlined = inline_dfun_helpers(ctx.sub["dfuns"][sv_orig], helpers)
+        ctx.rhs_by_sv[sv_s] = _py_expr_to_pyrates(inlined, rename, ctx.const_env)
+
+
+def _build_node_model_eqs(ctx: _NodeBuildCtx, state_stim_add: Mapping[int, List[str]]) -> None:
+    if ctx.sub["nn"] is not None:
+        nn_eqs, nn_vars, rhs_by_sv = _neural_ode_equations(
+            ctx.sub["nn"], ctx.ni, ctx.lay.sv_safe, ctx.lay.ct_safe, ctx.used
+        )
+        ctx.inter_eqs.extend(nn_eqs)
+        ctx.inter_vars.update(nn_vars)
+        ctx.rhs_by_sv.update(rhs_by_sv)
+    else:
+        _build_stock_model_eqs(ctx)
+
+    for sv_idx, st_vars in state_stim_add.items():
+        sv_s = ctx.lay.sv_safe[sv_idx]
+        ctx.rhs_by_sv[sv_s] = f"({ctx.rhs_by_sv[sv_s]}) + {' + '.join(st_vars)}"
+
+
+def _rewrite_eqs_with_rename(eqs: Sequence[str], rename_map: Mapping[str, str]) -> List[str]:
+    if not rename_map:
+        return list(eqs)
+    rewritten: List[str] = []
+    for eq in eqs:
+        lhs_p, rhs_p = eq.split("=", 1)
+        rhs_new = _py_expr_to_pyrates(rhs_p.strip(), rename_map, {})
+        rewritten.append(f"{lhs_p.strip()} = {rhs_new}")
+    return rewritten
+
+
+def _wire_main_partner_inputs(
+    ctx: _NodeBuildCtx,
+    main_free: Set[str],
+    main_vars: Dict[str, Any],
+) -> Tuple[List[Tuple[int, str]], Dict[str, str]]:
+    main_local_in_edges: List[Tuple[int, str]] = []
+    main_partner_rename: Dict[str, str] = {}
+    for ex_idx in ctx.lay.extra_svs:
+        ex_s = ctx.lay.sv_safe[ex_idx]
+        if ex_s in main_free:
+            in_port = _sanitize_ident(f"{ex_s}_in", "in", ctx.used)
+            main_partner_rename[ex_s] = in_port
+            main_vars[in_port] = _INPUT_ZERO
+            main_local_in_edges.append((ex_idx, in_port))
+    return main_local_in_edges, main_partner_rename
+
+
+def _populate_main_vars(
+    ctx: _NodeBuildCtx,
+    main_free: Set[str],
+    main_vars: Dict[str, Any],
+) -> None:
+    ct_safe = ctx.lay.ct_safe
+    for k, v in ctx.ct_input_vars.items():
+        if k in main_free or k in ct_safe or str(v).startswith("input"):
+            main_vars[k] = v
+    for k, v in ctx.inter_vars.items():
+        main_vars[k] = v
+    for k, v in ctx.node_params_safe.items():
+        if k in main_free:
+            main_vars[k] = float(v)
+
+
+def _register_main_node(
+    builder: _ExportBuilder,
+    ctx: _NodeBuildCtx,
+) -> Tuple[str, List[Tuple[int, str]]]:
+    lay = ctx.lay
+    main_sv_indices = [k for k in range(len(ctx.sub["svars"])) if k not in lay.extra_svs]
+    main_eqs: List[str] = [*ctx.ct_eqs, *ctx.inter_eqs]
+    main_vars: Dict[str, Any] = {}
+
+    for sv_idx in main_sv_indices:
+        sv_s = lay.sv_safe[sv_idx]
+        main_eqs.append(f"d/dt * {sv_s} = {ctx.rhs_by_sv[sv_s]}")
+
+    for sv_idx in main_sv_indices:
+        sv_s = lay.sv_safe[sv_idx]
+        ic_val = _fmt_float(ctx.ic_sub[sv_idx, ctx.ni, 0])
+        kind = "output" if sv_idx == lay.primary_sv else "variable"
+        main_vars[sv_s] = f"{kind}({ic_val})"
+
+    main_free: Set[str] = set()
+    for eq in main_eqs:
+        main_free |= _free_names_in_expr(eq.split("=", 1)[1])
+
+    main_local_in_edges, main_partner_rename = _wire_main_partner_inputs(ctx, main_free, main_vars)
+    main_eqs = _rewrite_eqs_with_rename(main_eqs, main_partner_rename)
+    _populate_main_vars(ctx, main_free, main_vars)
+
+    op_name_main = builder.register_op(f"{lay.main_op}", main_eqs, main_vars)
+    nt_name_main = builder.register_node(f"{lay.main_node}_tpl", [op_name_main])
+    builder.circuit_nodes[lay.main_node] = nt_name_main
+
+    for sv_idx in main_sv_indices:
+        lay.svar_endpoint[sv_idx] = (lay.main_node, op_name_main, lay.sv_safe[sv_idx])
+    return op_name_main, main_local_in_edges
+
+
+def _copy_needed_partner_eqs(
+    ctx: _NodeBuildCtx,
+    ex_free: Set[str],
+    p_eqs: List[str],
+    p_vars: Dict[str, Any],
+) -> None:
+    if not (any(ct in ex_free for ct in ctx.lay.ct_safe) or any(iv in ex_free for iv in ctx.inter_vars)):
+        return
+    for ieq in ctx.ct_eqs + ctx.inter_eqs:
+        lhs_v = ieq.split("=", 1)[0].strip()
+        if lhs_v in ex_free:
+            p_eqs.append(ieq)
+            p_vars[lhs_v] = "variable"
+            ex_free |= _free_names_in_expr(ieq.split("=", 1)[1])
+
+
+def _register_single_partner_node(
+    builder: _ExportBuilder,
+    ctx: _NodeBuildCtx,
+    ex_idx: int,
+    partner_local_in_edges: List[Tuple[str, str, int, str]],
+) -> None:
+    lay = ctx.lay
+    ex_s = lay.sv_safe[ex_idx]
+    pnode, pop_pref, _ = lay.svar_endpoint[ex_idx]
+    ex_rhs = ctx.rhs_by_sv[ex_s]
+    p_eqs: List[str] = []
+    p_vars: Dict[str, Any] = {ex_s: f"output({_fmt_float(ctx.ic_sub[ex_idx, ctx.ni, 0])})"}
+
+    ex_free = _free_names_in_expr(ex_rhs)
+    _copy_needed_partner_eqs(ctx, ex_free, p_eqs, p_vars)
+
+    p_eqs.append(f"d/dt * {ex_s} = {ex_rhs}")
+    p_used = set(ctx.used)
+    p_in_rename: Dict[str, str] = {}
+    for sv_idx2, sv_s2 in enumerate(lay.sv_safe):
+        if sv_idx2 != ex_idx and sv_s2 in ex_free:
+            in_port = _sanitize_ident(f"{sv_s2}_in", "in", p_used)
+            p_in_rename[sv_s2] = in_port
+            p_vars[in_port] = _INPUT_ZERO
+            partner_local_in_edges.append((pnode, in_port, sv_idx2, sv_s2))
+    p_eqs = _rewrite_eqs_with_rename(p_eqs, p_in_rename)
+
+    for k, v in ctx.node_params_safe.items():
+        if k in ex_free:
+            p_vars[k] = float(v)
+    for k, v in ctx.ct_input_vars.items():
+        if k in ex_free and k not in p_vars:
+            p_vars[k] = v
+
+    op_name_p = builder.register_op(pop_pref, p_eqs, p_vars)
+    nt_name_p = builder.register_node(f"{pnode}_tpl", [op_name_p])
+    builder.circuit_nodes[pnode] = nt_name_p
+    lay.svar_endpoint[ex_idx] = (pnode, op_name_p, ex_s)
+
+
+def _register_partner_nodes(
+    builder: _ExportBuilder,
+    ctx: _NodeBuildCtx,
+) -> List[Tuple[str, str, int, str]]:
+    partner_local_in_edges: List[Tuple[str, str, int, str]] = []
+    for ex_idx in ctx.lay.extra_svs:
+        _register_single_partner_node(builder, ctx, ex_idx, partner_local_in_edges)
+    return partner_local_in_edges
+
+
+def _record_node_outputs(
+    builder: _ExportBuilder,
+    sub: Dict[str, Any],
+    lay: _NodeLayout,
+) -> List[str]:
+    node_out_keys: List[str] = []
+    for sv_idx, sv_orig in enumerate(sub["svars"]):
+        ep_node, ep_op, ep_sv = lay.svar_endpoint[sv_idx]
+        out_key = f"{lay.main_node}_{sv_orig}"
+        builder.output_map[out_key] = f"{ep_node}/{ep_op}/{ep_sv}"
+        node_out_keys.append(out_key)
+    builder.state_variables[lay.main_node] = list(sub["svars"])
+    return node_out_keys
+
+
+def _build_single_node(builder: _ExportBuilder, ctx: _NodeBuildCtx) -> List[str]:
+    builder.canonical_node_names.append(ctx.lay.main_node)
+    _build_node_coupling(builder, ctx)
+    state_stim_add = _collect_state_stimuli(ctx)
+    _build_node_model_eqs(ctx, state_stim_add)
+
+    op_name_main, main_local_in_edges = _register_main_node(builder, ctx)
+    partner_local_in_edges = _register_partner_nodes(builder, ctx)
+
+    # Store pending edges + intra-pair zero-delay edges to resolve after all endpoints finalized
+    ctx.lay.pending_edges = (op_name_main, ctx.pending_edges_for_main)
+    ctx.lay.main_local_in_edges = (op_name_main, main_local_in_edges)
+    ctx.lay.partner_local_in_edges = partner_local_in_edges
+
+    return _record_node_outputs(builder, ctx.sub, ctx.lay)
+
+
+def _finalize_stim_group(
+    builder: _ExportBuilder,
+    op_by_node: Mapping[str, str],
+    stim_list: Sequence[Dict[str, Any]],
+    stim_targets: Sequence[Sequence[Tuple[str, str, float]]],
+) -> None:
+    for st_i, st in enumerate(stim_list):
+        resolved_tgts = [
+            (f"{mnode}/{op_by_node[mnode]}/{st_var}", w_sp)
+            for mnode, st_var, w_sp in stim_targets[st_i]
+            if mnode in op_by_node
+        ]
+        if resolved_tgts:
+            builder.stim_specs.append({
+                "expr": st["expr"],
+                "params": dict(st["params"]),
+                "targets": resolved_tgts,
+            })
+
+
+def _build_subnet(builder: _ExportBuilder, si: int, sub: Dict[str, Any], ic_raw: Any) -> None:
+    ic_sub = np.asarray(ic_raw, dtype=np.float64)
+    sm_out_keys: List[List[str]] = []
+    mosaic_stim_targets: List[List[Tuple[str, str, float]]] = [[] for _ in sub["stimuli"]]
+    state_stim_targets: List[List[Tuple[str, str, float]]] = [[] for _ in sub["state_stimuli"]]
+
+    for ni in range(sub["n"]):
+        lay = builder.node_layout[(si, ni)]
+        const_env, node_params_safe = _build_node_const_env(sub, lay, ni)
+        ctx = _NodeBuildCtx(
+            si=si,
+            ni=ni,
+            sub=sub,
+            ic_sub=ic_sub,
+            lay=lay,
+            used=set(lay.used_base),
+            const_env=const_env,
+            node_params_safe=node_params_safe,
+            mosaic_stim_targets=mosaic_stim_targets,
+            state_stim_targets=state_stim_targets,
+        )
+        sm_out_keys.append(_build_single_node(builder, ctx))
+
+    builder.subnet_meta.append({
+        "name": sub["orig_name"],
+        "svars": list(sub["svars"]),
+        "n_nodes": sub["n"],
+        "out_keys": sm_out_keys,
+    })
+
+    op_by_node = {
+        builder.node_layout[(si, ni)].main_node: builder.node_layout[(si, ni)].pending_edges[0]
+        for ni in range(sub["n"])
+    }
+    _finalize_stim_group(builder, op_by_node, sub["stimuli"], mosaic_stim_targets)
+    _finalize_stim_group(builder, op_by_node, sub["state_stimuli"], state_stim_targets)
+
+
+def _find_partner_op(lay: _NodeLayout, pnode: str) -> str:
+    for ex_idx in lay.extra_svs:
+        if lay.svar_endpoint[ex_idx][0] == pnode:
+            return lay.svar_endpoint[ex_idx][1]
+    raise AssertionError(f"Missing finalized operator for partner node {pnode!r}")
+
+
+def _append_node_local_edges(builder: _ExportBuilder, lay: _NodeLayout) -> None:
+    main_node = lay.main_node
+    op_main, _ = lay.pending_edges
+    for ex_idx, ex_s in lay.main_local_in_edges[1]:
+        s_node, s_op, s_sv = lay.svar_endpoint[ex_idx]
+        builder.circuit_edges.append([
+            f"{s_node}/{s_op}/{s_sv}",
+            f"{main_node}/{op_main}/{ex_s}",
+            None,
+            {"weight": 1.0},
+        ])
+    for pnode, in_sv, src_sv_idx, _ in lay.partner_local_in_edges:
+        s_node, s_op, s_sv = lay.svar_endpoint[src_sv_idx]
+        p_op = _find_partner_op(lay, pnode)
+        builder.circuit_edges.append([
+            f"{s_node}/{s_op}/{s_sv}",
+            f"{pnode}/{p_op}/{in_sv}",
+            None,
+            {"weight": 1.0},
+        ])
+
+
+def _resolve_local_edges(builder: _ExportBuilder, subs: Sequence[Dict[str, Any]]) -> None:
+    for si, sub in enumerate(subs):
+        for ni in range(sub["n"]):
+            _append_node_local_edges(builder, builder.node_layout[(si, ni)])
+
+
+def _append_node_proj_edges(
+    builder: _ExportBuilder,
+    lay: _NodeLayout,
+    prelim_to_final: Mapping[Tuple[str, str], Tuple[str, str, str]],
+) -> None:
+    main_node = lay.main_node
+    op_main, pend = lay.pending_edges
+    for src_path_prelim, tgt_in_var, weight, delay_ms in pend:
+        sparts = src_path_prelim.split("/")
+        fn, fo, fsv = prelim_to_final[(sparts[0], sparts[2])]
+        edge_meta: Dict[str, Any] = {"weight": float(weight)}
+        if delay_ms > 0.0:
+            edge_meta["delay"] = float(delay_ms)
+        builder.circuit_edges.append([
+            f"{fn}/{fo}/{fsv}",
+            f"{main_node}/{op_main}/{tgt_in_var}",
+            None,
+            edge_meta,
+        ])
+
+
+def _resolve_projection_edges(builder: _ExportBuilder, subs: Sequence[Dict[str, Any]]) -> None:
+    # Re-emit inter-node projection edges with finalized source/target op names
+    prelim_to_final: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+    for lay in builder.node_layout.values():
+        for enode, eop, esv in lay.svar_endpoint.values():
+            prelim_to_final[(enode, esv)] = (enode, eop, esv)
+
+    for si, sub in enumerate(subs):
+        for ni in range(sub["n"]):
+            _append_node_proj_edges(builder, builder.node_layout[(si, ni)], prelim_to_final)
 
 
 # ===========================================================================
@@ -1058,611 +1981,55 @@ def to_pyrates(
     subs: List[Dict[str, Any]] = ir["subnets"]
     projs: List[Dict[str, Any]] = ir["projections"]
 
-    # Validate unsupported features explicitly (never silently approximate)
-    for sub in subs:
-        if int(sub["n_modes"]) > 1 or sub.get("is_combined"):
-            raise NotImplementedError(
-                f"PyRates export does not support multi-mode model {sub['model']} "
-                f"(n_modes={sub['n_modes']})"
-            )
-        if sub.get("lc_mat") is not None:
-            raise NotImplementedError(
-                f"PyRates export does not support surface local_coupling on subnetwork {sub['orig_name']!r}"
-            )
-    for proj in projs:
-        ckind = proj["cfun"]["kind"]
-        if ckind in ("PreSigmoidalDynamic", "PreSigmoidalClassicDynamic"):
-            raise NotImplementedError(
-                f"PyRates export does not support dynamic PreSigmoidal coupling ({ckind})"
-            )
+    _validate_pyrates_ir(subs, projs)
+    circuit_name = _resolve_circuit_name(ir, name)
+    all_out_svars, delayed_out_svars, any_delays = _collect_outgoing_svars(projs)
+    node_layout = _plan_node_layouts(subs, all_out_svars, delayed_out_svars)
+    incoming_by_node = _collect_incoming_by_node(projs)
 
-    circuit_name = (
-        re.sub(r"[^0-9A-Za-z_]", "_", str(name)).strip("_")
-        if name
-        else derive_model_stem(ir, prefix="", suffix="circuit")
-    )
-    if not circuit_name or circuit_name[0].isdigit():
-        circuit_name = f"tvb_{circuit_name}"
-
-    # Determine which state variables of each (sub_idx, node_idx) leave on DELAYED edges.
-    # PyRates attaches one delay buffer per OperatorTemplate on a node, so if a single
-    # TVB node sends >= 2 distinct state variables along delayed edges, we split the
-    # extra delayed state variable(s) into partner NodeTemplates connected at zero delay.
-    delayed_out_svars: Dict[Tuple[int, int], List[int]] = {}
-    all_out_svars: Dict[Tuple[int, int], List[int]] = {}
-    any_delays = False
-
-    for proj in projs:
-        W = proj["W"]
-        has_d = proj["L"] is not None and proj["cv"] is not None and np.any(proj["D_used"] > 0)
-        if has_d:
-            any_delays = True
-        src_si = proj["src"]["idx"]
-        D_used = proj["D_used"]
-        n_tgt, n_src = W.shape
-        for ch_src_cvars, _tc, _tsc, _ts in proj["channels"]:
-            for j in range(n_src):
-                col = W[:, j]
-                nz = np.flatnonzero(col)
-                if nz.size == 0:
-                    continue
-                key = (src_si, j)
-                al = all_out_svars.setdefault(key, [])
-                for sc in ch_src_cvars:
-                    if sc not in al:
-                        al.append(sc)
-                if has_d and np.any(D_used[nz, j] > 0):
-                    dl = delayed_out_svars.setdefault(key, [])
-                    for sc in ch_src_cvars:
-                        if sc not in dl:
-                            dl.append(sc)
-
-    # Pre-plan safe variable names and PyRates node/operator layout per (sub_idx, node_idx).
-    # For each TVB node (si, ni):
-    #   primary_svar: first delayed outgoing svar (or first outgoing svar, or 0)
-    #   extra_delayed_svars: any additional delayed outgoing svars (each gets its own partner node)
-    node_layout: Dict[Tuple[int, int], Dict[str, Any]] = {}
-    multi_sub = len(subs) > 1
-
+    builder = _ExportBuilder(node_layout=node_layout, incoming_by_node=incoming_by_node)
     for si, sub in enumerate(subs):
-        used_base: Set[str] = set()
-        sv_safe = [_sanitize_ident(sv, "sv", used_base) for sv in sub["svars"]]
-        ct_safe = [_sanitize_ident(ct, "c", used_base) for ct in sub["coupling_terms"]]
-        pm_safe: Dict[str, str] = {}
-        for pname, _pval, _chg in sub["params"]:
-            pm_safe[pname] = _sanitize_ident(pname, "p", used_base)
-        const_safe: Dict[str, str] = {}
-        for cname in sub["consts"]:
-            const_safe[cname] = _sanitize_ident(cname, "k", used_base)
-        inter_safe: Dict[str, str] = {}
-        for iname, _iexpr in sub["intermediates"]:
-            inter_safe[iname] = _sanitize_ident(iname, "tmp", used_base)
+        _build_subnet(builder, si, sub, ics[si])
 
-        rename_base: Dict[str, str] = {}
-        for orig, safe in zip(sub["svars"], sv_safe):
-            rename_base[orig] = safe
-        for orig, safe in zip(sub["coupling_terms"], ct_safe):
-            rename_base[orig] = safe
-        rename_base.update(pm_safe)
-        rename_base.update(const_safe)
-        rename_base.update(inter_safe)
-
-        sn_prefix = camel_to_snake(sub["orig_name"]) if multi_sub else MODEL_SHORT_TAGS.get(
-            sub["model"], camel_to_snake(sub["model"])
-        )
-        if not sn_prefix or sn_prefix[0].isdigit():
-            sn_prefix = f"sn{si}"
-
-        for ni in range(sub["n"]):
-            key = (si, ni)
-            d_svs = delayed_out_svars.get(key, [])
-            a_svs = all_out_svars.get(key, [])
-            primary_sv = d_svs[0] if d_svs else (a_svs[0] if a_svs else 0)
-            extra_svs = [sv_i for sv_i in d_svs[1:] if sv_i != primary_sv]
-
-            main_node = f"{sn_prefix}" if (not multi_sub and sub["n"] == 1) else f"{sn_prefix}_{ni}"
-            main_op = f"{main_node}_op"
-            svar_endpoint: Dict[int, Tuple[str, str, str]] = {}
-            for sv_i in range(len(sub["svars"])):
-                if sv_i in extra_svs:
-                    pnode = f"{main_node}_{sv_safe[sv_i]}"
-                    pop = f"{pnode}_op"
-                    svar_endpoint[sv_i] = (pnode, pop, sv_safe[sv_i])
-                else:
-                    svar_endpoint[sv_i] = (main_node, main_op, sv_safe[sv_i])
-
-            node_layout[key] = dict(
-                main_node=main_node,
-                main_op=main_op,
-                primary_sv=primary_sv,
-                extra_svs=extra_svs,
-                svar_endpoint=svar_endpoint,
-                sv_safe=sv_safe,
-                ct_safe=ct_safe,
-                pm_safe=pm_safe,
-                const_safe=const_safe,
-                inter_safe=inter_safe,
-                rename_base=rename_base,
-                used_base=set(used_base),
-            )
-
-    # Assemble incoming projections per target TVB node (tgt_si, tgt_ni) and coupling slot tc
-    incoming_by_node: Dict[Tuple[int, int], Dict[int, List[Tuple[int, int, Dict[str, Any], Tuple[Any, ...]]]]] = {}
-    for p_idx, proj in enumerate(projs):
-        tgt_si = proj["tgt"]["idx"]
-        W = proj["W"]
-        for ch_idx, ch in enumerate(proj["channels"]):
-            _src_cvars, tc, _tsc, _ts = ch
-            for ti in range(W.shape[0]):
-                if np.count_nonzero(W[ti, :]):
-                    incoming_by_node.setdefault((tgt_si, ti), {}).setdefault(tc, []).append(
-                        (p_idx, ch_idx, proj, ch)
-                    )
-
-    yaml_doc: Dict[str, Any] = {}
-    circuit_nodes: Dict[str, str] = {}
-    circuit_edges: List[List[Any]] = []
-    output_map: Dict[str, str] = {}
-    state_variables: Dict[str, List[str]] = {}
-    subnet_meta: List[Dict[str, Any]] = []
-    stim_specs: List[Dict[str, Any]] = []
-    canonical_node_names: List[str] = []
-
-    # Cache identical (equations, variables) OperatorTemplates to keep YAML compact
-    op_dedup: Dict[Tuple[Tuple[str, ...], Tuple[Tuple[str, Any], ...]], str] = {}
-    node_dedup: Dict[Tuple[str, ...], str] = {}
-
-    def _register_op(preferred: str, eqs: List[str], variables: Dict[str, Any]) -> str:
-        sig = (tuple(eqs), tuple((k, repr(v)) for k, v in variables.items()))
-        if sig in op_dedup:
-            return op_dedup[sig]
-        op_name = preferred
-        k = 1
-        while op_name in yaml_doc:
-            op_name = f"{preferred}_{k}"
-            k += 1
-        yaml_doc[op_name] = {
-            "base": "OperatorTemplate",
-            "equations": list(eqs),
-            "variables": dict(variables),
-        }
-        op_dedup[sig] = op_name
-        return op_name
-
-    def _register_node(preferred: str, ops: Sequence[str]) -> str:
-        sig = tuple(ops)
-        if sig in node_dedup:
-            return node_dedup[sig]
-        nt_name = preferred
-        k = 1
-        while nt_name in yaml_doc:
-            nt_name = f"{preferred}_{k}"
-            k += 1
-        yaml_doc[nt_name] = {
-            "base": "NodeTemplate",
-            "operators": list(ops),
-        }
-        node_dedup[sig] = nt_name
-        return nt_name
-
-    # Build OperatorTemplates, NodeTemplates, and Circuit edges for every TVB node
-    for si, sub in enumerate(subs):
-        ic_sub = np.asarray(ics[si], dtype=np.float64)
-        sm_out_keys: List[List[str]] = []
-
-        # Collect stimuli specs for this subnet (target paths populated per node)
-        mosaic_stim_targets: List[List[Tuple[str, float]]] = [[] for _ in sub["stimuli"]]
-        state_stim_targets: List[List[Tuple[str, float]]] = [[] for _ in sub["state_stimuli"]]
-
-        for ni in range(sub["n"]):
-            key = (si, ni)
-            lay = node_layout[key]
-            used = set(lay["used_base"])
-            sv_safe = lay["sv_safe"]
-            ct_safe = lay["ct_safe"]
-            rename = dict(lay["rename_base"])
-            extra_svs: List[int] = lay["extra_svs"]
-            primary_sv: int = lay["primary_sv"]
-            main_node = lay["main_node"]
-            canonical_node_names.append(main_node)
-
-            # Build scalar constant environment for this node (used for constant `where` folding)
-            const_env: Dict[str, float] = {}
-            node_params_safe: Dict[str, float] = {}
-            for pname, pval, _chg in sub["params"]:
-                v = _node_param_value(pval, ni)
-                const_env[pname] = v
-                node_params_safe[lay["pm_safe"][pname]] = v
-            for cname, cval in sub["consts"].items():
-                const_env[cname] = float(cval)
-                node_params_safe[lay["const_safe"][cname]] = float(cval)
-
-            # Build coupling equations & input ports for each coupling slot tc
-            ct_eqs: List[str] = []
-            ct_input_vars: Dict[str, Any] = {}
-            pending_edges_for_main: List[Tuple[str, str, float, float]] = []
-
-            node_inc = incoming_by_node.get(key, {})
-            for tc, ct_name in enumerate(ct_safe):
-                slot_terms: List[str] = []
-                for p_idx, ch_idx, proj, ch in node_inc.get(tc, ()):
-                    src_cvars, _tc, tgt_svar, tgt_scale = ch
-                    cfun = proj["cfun"]
-                    W = proj["W"]
-                    D_used = proj["D_used"]
-                    has_d = proj["L"] is not None and proj["cv"] is not None
-                    src_si = proj["src"]["idx"]
-                    src_dt = float(proj["src"]["dt"])
-                    total_scale = float(proj["scale"]) * float(tgt_scale)
-
-                    nz_cols = np.flatnonzero(W[ni, :])
-                    if nz_cols.size == 0:
-                        continue
-
-                    if not cfun["has_pre"] or cfun["kind"] == "Difference":
-                        in_var = _sanitize_ident(f"in_p{p_idx}_c{ch_idx}", "in", used)
-                        ct_input_vars[in_var] = "input(0.0)"
-                        sc = src_cvars[0]
-                        for j in nz_cols:
-                            w_ij = float(W[ni, j])
-                            d_ms = float(D_used[ni, j] * src_dt) if (has_d and D_used[ni, j] > 0) else 0.0
-                            s_node, s_op, s_sv = node_layout[(src_si, int(j))]["svar_endpoint"][sc]
-                            pending_edges_for_main.append(
-                                (f"{s_node}/{s_op}/{s_sv}", in_var, w_ij, d_ms)
-                            )
-                        sum_expr = in_var
-                        if cfun["kind"] == "Difference":
-                            row_sum = float(np.sum(W[ni, nz_cols]))
-                            xi_safe = sv_safe[tgt_svar]
-                            sum_expr = f"({in_var} - {_fmt_float(row_sum)} * {xi_safe})"
-                        post_e = _post_coupling_expr(cfun, sum_expr)
-                        if not math.isclose(total_scale, 1.0, rel_tol=0.0, abs_tol=0.0):
-                            post_e = f"({_fmt_float(total_scale)} * ({post_e}))"
-                        slot_terms.append(post_e)
-                    else:
-                        # Nonlinear pre-coupling: one unweighted delayed edge per nonzero source
-                        pre_terms: List[str] = []
-                        xi_safe = sv_safe[tgt_svar] if cfun.get("needs_xi") else None
-                        for j in nz_cols:
-                            w_ij = float(W[ni, j])
-                            d_ms = float(D_used[ni, j] * src_dt) if (has_d and D_used[ni, j] > 0) else 0.0
-                            j_in_vars: List[str] = []
-                            for sk_i, sc in enumerate(src_cvars):
-                                in_v = _sanitize_ident(
-                                    f"in_p{p_idx}_c{ch_idx}_s{sk_i}_j{int(j)}", "in", used
-                                )
-                                ct_input_vars[in_v] = "input(0.0)"
-                                s_node, s_op, s_sv = node_layout[(src_si, int(j))]["svar_endpoint"][sc]
-                                pending_edges_for_main.append(
-                                    (f"{s_node}/{s_op}/{s_sv}", in_v, 1.0, d_ms)
-                                )
-                                j_in_vars.append(in_v)
-                            pe = _pre_coupling_expr(cfun, j_in_vars, xi_safe)
-                            pre_terms.append(f"({_fmt_float(w_ij)} * ({pe}))")
-                        sum_pre = " + ".join(pre_terms)
-                        post_e = _post_coupling_expr(cfun, sum_pre)
-                        if not math.isclose(total_scale, 1.0, rel_tol=0.0, abs_tol=0.0):
-                            post_e = f"({_fmt_float(total_scale)} * ({post_e}))"
-                        slot_terms.append(post_e)
-
-                # Mosaic coupling-slot stimuli
-                for st_i, st in enumerate(sub["stimuli"]):
-                    if tc in st["target_slots"]:
-                        w_sp = float(st["spatial"][ni]) * float(st["scale"])
-                        if not math.isclose(w_sp, 0.0, abs_tol=0.0):
-                            st_var = _sanitize_ident(f"stim_m{st_i}_c{tc}", "stim", used)
-                            ct_input_vars[st_var] = "input(0.0)"
-                            slot_terms.append(st_var)
-                            mosaic_stim_targets[st_i].append((main_node, st_var, w_sp))
-
-                if slot_terms:
-                    ct_eqs.append(f"{ct_name} = {' + '.join(slot_terms)}")
-                    ct_input_vars[ct_name] = "variable"
-                else:
-                    ct_input_vars[ct_name] = 0.0
-
-            # Classic state-derivative stimuli
-            state_stim_add: Dict[int, List[str]] = {}
-            for st_i, st in enumerate(sub["state_stimuli"]):
-                w_sp = float(st["spatial"][ni])
-                if not math.isclose(w_sp, 0.0, abs_tol=0.0):
-                    st_var = _sanitize_ident(f"stim_s{st_i}", "stim", used)
-                    ct_input_vars[st_var] = "input(0.0)"
-                    for sv_idx in st["stvars"]:
-                        state_stim_add.setdefault(sv_idx, []).append(st_var)
-                    state_stim_targets[st_i].append((main_node, st_var, w_sp))
-
-            # Build model equations (either NeuralODE MLP or stock dfun expressions)
-            inter_eqs: List[str] = []
-            inter_vars: Dict[str, Any] = {}
-            rhs_by_sv: Dict[str, str] = {}
-
-            if sub["nn"] is not None:
-                nn_eqs, nn_vars, rhs_by_sv = _neural_ode_equations(
-                    sub["nn"], ni, sv_safe, ct_safe, used
-                )
-                inter_eqs.extend(nn_eqs)
-                inter_vars.update(nn_vars)
-            else:
-                helpers = sub["helpers"]
-                for iname, iexpr in sub["intermediates"]:
-                    inlined = inline_dfun_helpers(iexpr, helpers)
-                    pr_expr = _py_expr_to_pyrates(inlined, rename, const_env)
-                    safe_i = lay["inter_safe"][iname]
-                    inter_eqs.append(f"{safe_i} = {pr_expr}")
-                    inter_vars[safe_i] = "variable"
-                for sv_orig, sv_s in zip(sub["svars"], sv_safe):
-                    inlined = inline_dfun_helpers(sub["dfuns"][sv_orig], helpers)
-                    rhs_by_sv[sv_s] = _py_expr_to_pyrates(inlined, rename, const_env)
-
-            # Add classic state-derivative stimuli into target state variable RHS
-            for sv_idx, st_vars in state_stim_add.items():
-                sv_s = sv_safe[sv_idx]
-                rhs_by_sv[sv_s] = f"({rhs_by_sv[sv_s]}) + {' + '.join(st_vars)}"
-
-            # Partition equations between main_node (primary_sv + non-extra svars) and
-            # any partner nodes (one per extra delayed outgoing state variable).
-            main_sv_indices = [k for k in range(len(sub["svars"])) if k not in extra_svs]
-            main_eqs: List[str] = []
-            main_vars: Dict[str, Any] = {}
-            main_eqs.extend(ct_eqs)
-            main_eqs.extend(inter_eqs)
-
-            for sv_idx in main_sv_indices:
-                sv_s = sv_safe[sv_idx]
-                main_eqs.append(f"d/dt * {sv_s} = {rhs_by_sv[sv_s]}")
-
-            # Populate variables dict for main operator
-            for sv_idx in main_sv_indices:
-                sv_s = sv_safe[sv_idx]
-                ic_val = _fmt_float(ic_sub[sv_idx, ni, 0])
-                if sv_idx == primary_sv:
-                    main_vars[sv_s] = f"output({ic_val})"
-                else:
-                    main_vars[sv_s] = f"variable({ic_val})"
-
-            # Any extra_sv referenced in main_eqs becomes a uniquely named input on main_node
-            main_free: Set[str] = set()
-            for eq in main_eqs:
-                rhs_part = eq.split("=", 1)[1]
-                main_free |= _free_names_in_expr(rhs_part)
-
-            main_local_in_edges: List[Tuple[int, str]] = []
-            main_partner_rename: Dict[str, str] = {}
-            for ex_idx in extra_svs:
-                ex_s = sv_safe[ex_idx]
-                if ex_s in main_free:
-                    in_port = _sanitize_ident(f"{ex_s}_in", "in", used)
-                    main_partner_rename[ex_s] = in_port
-                    main_vars[in_port] = "input(0.0)"
-                    main_local_in_edges.append((ex_idx, in_port))
-            if main_partner_rename:
-                rewritten_main_eqs: List[str] = []
-                for eq in main_eqs:
-                    lhs_p, rhs_p = eq.split("=", 1)
-                    rhs_new = _py_expr_to_pyrates(rhs_p.strip(), main_partner_rename, {})
-                    rewritten_main_eqs.append(f"{lhs_p.strip()} = {rhs_new}")
-                main_eqs = rewritten_main_eqs
-
-            for k, v in ct_input_vars.items():
-                if k in main_free or k in ct_safe or str(v).startswith("input"):
-                    main_vars[k] = v
-            for k, v in inter_vars.items():
-                main_vars[k] = v
-            for k, v in node_params_safe.items():
-                if k in main_free:
-                    main_vars[k] = float(v)
-
-            op_name_main = _register_op(f"{lay['main_op']}", main_eqs, main_vars)
-            nt_name_main = _register_node(f"{main_node}_tpl", [op_name_main])
-            circuit_nodes[main_node] = nt_name_main
-
-            # Update actual op name in svar_endpoint for main svars
-            for sv_idx in main_sv_indices:
-                lay["svar_endpoint"][sv_idx] = (main_node, op_name_main, sv_safe[sv_idx])
-
-            # Register partner nodes for any extra delayed outgoing state variables
-            partner_local_in_edges: List[Tuple[str, str, int, str]] = []
-            for ex_idx in extra_svs:
-                ex_s = sv_safe[ex_idx]
-                pnode, pop_pref, _ = lay["svar_endpoint"][ex_idx]
-                ex_rhs = rhs_by_sv[ex_s]
-                p_eqs = []
-                p_vars: Dict[str, Any] = {ex_s: f"output({_fmt_float(ic_sub[ex_idx, ni, 0])})"}
-
-                # Include any intermediates / coupling terms referenced by ex_rhs
-                ex_free = _free_names_in_expr(ex_rhs)
-                if any(ct in ex_free for ct in ct_safe) or any(iv in ex_free for iv in inter_vars):
-                    # Copy needed coupling / intermediate equations into partner if referenced
-                    for ieq in ct_eqs + inter_eqs:
-                        lhs_v = ieq.split("=", 1)[0].strip()
-                        if lhs_v in ex_free:
-                            p_eqs.append(ieq)
-                            p_vars[lhs_v] = "variable"
-                            ex_free |= _free_names_in_expr(ieq.split("=", 1)[1])
-
-                p_eqs.append(f"d/dt * {ex_s} = {ex_rhs}")
-                p_used = set(used)
-                p_in_rename: Dict[str, str] = {}
-                for sv_idx2, sv_s2 in enumerate(sv_safe):
-                    if sv_idx2 != ex_idx and sv_s2 in ex_free:
-                        in_port = _sanitize_ident(f"{sv_s2}_in", "in", p_used)
-                        p_in_rename[sv_s2] = in_port
-                        p_vars[in_port] = "input(0.0)"
-                        partner_local_in_edges.append((pnode, in_port, sv_idx2, sv_s2))
-                if p_in_rename:
-                    rewritten_p_eqs: List[str] = []
-                    for peq in p_eqs:
-                        lhs_p, rhs_p = peq.split("=", 1)
-                        rhs_new = _py_expr_to_pyrates(rhs_p.strip(), p_in_rename, {})
-                        rewritten_p_eqs.append(f"{lhs_p.strip()} = {rhs_new}")
-                    p_eqs = rewritten_p_eqs
-                for k, v in node_params_safe.items():
-                    if k in ex_free:
-                        p_vars[k] = float(v)
-                for k, v in ct_input_vars.items():
-                    if k in ex_free and k not in p_vars:
-                        p_vars[k] = v
-
-                op_name_p = _register_op(pop_pref, p_eqs, p_vars)
-                nt_name_p = _register_node(f"{pnode}_tpl", [op_name_p])
-                circuit_nodes[pnode] = nt_name_p
-                lay["svar_endpoint"][ex_idx] = (pnode, op_name_p, ex_s)
-
-            # Store pending edges + intra-pair zero-delay edges to resolve after all endpoints finalized
-            lay["_pending_edges"] = (op_name_main, pending_edges_for_main)
-            lay["_main_local_in_edges"] = (op_name_main, main_local_in_edges)
-            lay["_partner_local_in_edges"] = partner_local_in_edges
-
-            # Record outputs for this TVB node (in original TVB svar order)
-            node_out_keys: List[str] = []
-            for sv_idx, sv_orig in enumerate(sub["svars"]):
-                ep_node, ep_op, ep_sv = lay["svar_endpoint"][sv_idx]
-                out_key = f"{main_node}_{sv_orig}"
-                output_map[out_key] = f"{ep_node}/{ep_op}/{ep_sv}"
-                node_out_keys.append(out_key)
-            sm_out_keys.append(node_out_keys)
-            state_variables[main_node] = list(sub["svars"])
-
-        subnet_meta.append(dict(
-            name=sub["orig_name"],
-            svars=list(sub["svars"]),
-            n_nodes=sub["n"],
-            out_keys=sm_out_keys,
-        ))
-
-        # Finalize stimulus specs with resolved operator names
-        for st_i, st in enumerate(sub["stimuli"]):
-            resolved_tgts = []
-            for mnode, st_var, w_sp in mosaic_stim_targets[st_i]:
-                # Look up main op name for mnode
-                for ni in range(sub["n"]):
-                    if node_layout[(si, ni)]["main_node"] == mnode:
-                        op_m = node_layout[(si, ni)]["_pending_edges"][0]
-                        resolved_tgts.append((f"{mnode}/{op_m}/{st_var}", w_sp))
-                        break
-            if resolved_tgts:
-                stim_specs.append(dict(
-                    expr=st["expr"],
-                    params=dict(st["params"]),
-                    targets=resolved_tgts,
-                ))
-        for st_i, st in enumerate(sub["state_stimuli"]):
-            resolved_tgts = []
-            for mnode, st_var, w_sp in state_stim_targets[st_i]:
-                for ni in range(sub["n"]):
-                    if node_layout[(si, ni)]["main_node"] == mnode:
-                        op_m = node_layout[(si, ni)]["_pending_edges"][0]
-                        resolved_tgts.append((f"{mnode}/{op_m}/{st_var}", w_sp))
-                        break
-            if resolved_tgts:
-                stim_specs.append(dict(
-                    expr=st["expr"],
-                    params=dict(st["params"]),
-                    targets=resolved_tgts,
-                ))
-
-    # Second pass: resolve all circuit edges using finalized deduplicated operator names
-    # (note: pending_edges stored preliminary source op names; re-resolve from node_layout)
-    for si, sub in enumerate(subs):
-        for ni in range(sub["n"]):
-            lay = node_layout[(si, ni)]
-            main_node = lay["main_node"]
-            op_main, _ = lay["_pending_edges"]
-
-            # Local zero-delay edges between main_node and partner nodes
-            for ex_idx, ex_s in lay["_main_local_in_edges"][1]:
-                s_node, s_op, s_sv = lay["svar_endpoint"][ex_idx]
-                circuit_edges.append([
-                    f"{s_node}/{s_op}/{s_sv}",
-                    f"{main_node}/{op_main}/{ex_s}",
-                    None,
-                    {"weight": 1.0},
-                ])
-            for pnode, in_sv, src_sv_idx, _ in lay["_partner_local_in_edges"]:
-                s_node, s_op, s_sv = lay["svar_endpoint"][src_sv_idx]
-                # Find partner's finalized op name
-                p_op = None
-                for ex_idx in lay["extra_svs"]:
-                    if lay["svar_endpoint"][ex_idx][0] == pnode:
-                        p_op = lay["svar_endpoint"][ex_idx][1]
-                        break
-                assert p_op is not None
-                circuit_edges.append([
-                    f"{s_node}/{s_op}/{s_sv}",
-                    f"{pnode}/{p_op}/{in_sv}",
-                    None,
-                    {"weight": 1.0},
-                ])
-
-    # Re-emit inter-node projection edges with finalized source/target op names
-    # Map old preliminary op name -> finalized op name via svar_endpoint
-    prelim_to_final: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
-    for (si, ni), lay in node_layout.items():
-        for sv_i, (enode, eop, esv) in lay["svar_endpoint"].items():
-            # Preliminary node name was enode, preliminary svar was esv
-            prelim_to_final[(enode, esv)] = (enode, eop, esv)
-
-    for si, sub in enumerate(subs):
-        for ni in range(sub["n"]):
-            lay = node_layout[(si, ni)]
-            main_node = lay["main_node"]
-            op_main, pend = lay["_pending_edges"]
-            for src_path_prelim, tgt_in_var, weight, delay_ms in pend:
-                sparts = src_path_prelim.split("/")
-                s_node, s_sv = sparts[0], sparts[2]
-                fn, fo, fsv = prelim_to_final[(s_node, s_sv)]
-                edge_meta: Dict[str, Any] = {"weight": float(weight)}
-                if delay_ms > 0.0:
-                    edge_meta["delay"] = float(delay_ms)
-                circuit_edges.append([
-                    f"{fn}/{fo}/{fsv}",
-                    f"{main_node}/{op_main}/{tgt_in_var}",
-                    None,
-                    edge_meta,
-                ])
+    _resolve_local_edges(builder, subs)
+    _resolve_projection_edges(builder, subs)
 
     circuit_spec: Dict[str, Any] = {
         "base": "CircuitTemplate",
-        "nodes": circuit_nodes,
+        "nodes": builder.circuit_nodes,
     }
-    if circuit_edges:
-        circuit_spec["edges"] = circuit_edges
-    yaml_doc[circuit_name] = circuit_spec
+    if builder.circuit_edges:
+        circuit_spec["edges"] = builder.circuit_edges
+    builder.yaml_doc[circuit_name] = circuit_spec
 
-    yaml_text = _dump_yaml(yaml_doc)
+    yaml_text = _dump_yaml(builder.yaml_doc)
     sim_dt = float(ir["dt0"])
     sim_len = float(ir["n_steps"] * sim_dt) if ir["n_steps"] > 0 else float(100.0 * sim_dt)
-    python_text = _emit_python_script(
-        yaml_doc,
-        circuit_name=circuit_name,
-        output_map=output_map,
-        dt=sim_dt,
-        simulation_length=sim_len,
-        has_delays=any_delays,
-    )
-
     single_node_tpl = (
-        next(iter(circuit_nodes.values()))
-        if len(circuit_nodes) == 1 and len(canonical_node_names) == 1
+        next(iter(builder.circuit_nodes.values()))
+        if len(builder.circuit_nodes) == 1 and len(builder.canonical_node_names) == 1
         else None
     )
 
-    exp = PyRatesExport(
-        yaml_text,
-        yaml_doc=yaml_doc,
-        python_text=python_text,
+    meta = _PyRatesMeta(
         circuit_name=circuit_name,
-        node_names=canonical_node_names,
-        state_variables=state_variables,
-        output_map=output_map,
+        node_names=builder.canonical_node_names,
+        state_variables=builder.state_variables,
+        output_map=builder.output_map,
         has_delays=any_delays,
         dt=sim_dt,
         simulation_length=sim_len,
         any_multirate=bool(ir["any_multirate"]),
-        subnet_meta=subnet_meta,
-        stim_specs=stim_specs,
+        subnet_meta=builder.subnet_meta,
+        stim_specs=builder.stim_specs,
         node_template_name=single_node_tpl,
+    )
+    python_text = _emit_python_script(builder.yaml_doc, meta)
+    exp = PyRatesExport(
+        yaml_text,
+        yaml_doc=builder.yaml_doc,
+        python_text=python_text,
+        meta=meta,
     )
     if path is not None:
         exp.save(path)

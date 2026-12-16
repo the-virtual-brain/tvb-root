@@ -79,10 +79,12 @@ _NP_CONST_MAP = {
     "nan": "NaN",
 }
 
+_NUMPY_MATH_MODS = ("np", "numpy", "math")
+
 
 def sanitize_matlab_ident(raw_name: str, used: Set[str]) -> str:
     """Return a unique, MATLAB/Octave-valid identifier for ``raw_name``."""
-    cand = re.sub(r"[^0-9A-Za-z_]", "_", str(raw_name)).lstrip("_")
+    cand = re.sub(r"\W", "_", str(raw_name), flags=re.ASCII).lstrip("_")
     if not cand or cand[0].isdigit():
         cand = f"sn_{cand}"
     if cand in _MATLAB_RESERVED:
@@ -98,7 +100,7 @@ def sanitize_matlab_ident(raw_name: str, used: Set[str]) -> str:
 
 def validate_matlab_filename_ident(stem: str) -> None:
     """Validate that a ``.m`` file stem is a valid MATLAB function identifier."""
-    if not stem or not re.match(r"^[A-Za-z][A-Za-z0-9_]*$", stem) or stem in _MATLAB_KEYWORDS:
+    if not stem or not re.match(r"^[A-Za-z]\w*$", stem, flags=re.ASCII) or stem in _MATLAB_KEYWORDS:
         raise ValueError(
             f"MATLAB/Octave function file stem {stem!r} must start with a letter, "
             "contain only letters/digits/underscores, and not be a MATLAB keyword"
@@ -194,7 +196,7 @@ class _MatlabExprTranslator:
         if isinstance(node, ast.Name):
             eff = self.rename.get(node.id, node.id)
             return eff in self.scalar_names
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in ("np", "numpy", "math"):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in _NUMPY_MATH_MODS:
             return node.attr in _NP_CONST_MAP
         if isinstance(node, ast.UnaryOp):
             return self.is_scalar_node(node.operand)
@@ -204,7 +206,7 @@ class _MatlabExprTranslator:
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in _UNARY_PASS_FUNCS:
                 return all(self.is_scalar_node(a) for a in node.args)
-            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in ("np", "numpy", "math"):
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in _NUMPY_MATH_MODS:
                 return all(self.is_scalar_node(a) for a in node.args)
         return False
 
@@ -212,127 +214,112 @@ class _MatlabExprTranslator:
         """Return ``(matlab_expr_str, precedence)``."""
         if isinstance(node, ast.Expression):
             return self.emit(node.body)
-
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, bool):
-                return ("true" if node.value else "false"), 100
-            if isinstance(node.value, (int, float)):
-                kind = "f" if isinstance(node.value, float) else "i"
-                return fmt_matlab_num(node.value, kind), 100
-            raise NotImplementedError(f"Unsupported constant {node.value!r} in matlab_ref")
-
-        if isinstance(node, ast.Name):
-            eff = self.rename.get(node.id, node.id)
-            if eff not in self.scalar_names and eff not in ("Inf", "NaN", "true", "false"):
-                self.uses_array_name = True
-            return eff, 100
-
-        if isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Name) and node.value.id in ("np", "numpy", "math") and node.attr in _NP_CONST_MAP:
-                return _NP_CONST_MAP[node.attr], 100
-            raise NotImplementedError(f"Unsupported attribute {ast.unparse(node)!r} in matlab_ref")
-
-        if isinstance(node, ast.UnaryOp):
-            s_op, p_op = self.emit(node.operand)
-            if isinstance(node.op, ast.UAdd):
-                return s_op, p_op
-            sym = "-" if isinstance(node.op, ast.USub) else "~"
-            prec = 75
-            if p_op < prec:
-                s_op = f"({s_op})"
-            return f"{sym}{s_op}", prec
-
-        if isinstance(node, ast.BinOp):
-            return self._emit_binop(node)
-
-        if isinstance(node, ast.BoolOp):
-            sym = " & " if isinstance(node.op, ast.And) else " | "
-            prec = 20 if isinstance(node.op, ast.And) else 10
-            parts = []
-            for v in node.values:
-                vs, vp = self.emit(v)
-                parts.append(f"({vs})" if vp <= prec or isinstance(v, ast.Compare) else vs)
-            return sym.join(parts), prec
-
-        if isinstance(node, ast.Compare):
-            return self._emit_compare(node)
-
-        if isinstance(node, ast.IfExp):
-            self.needs_where = True
-            cs, _ = self.emit(node.test)
-            ts, _ = self.emit(node.body)
-            es, _ = self.emit(node.orelse)
-            return f"tvb_where({cs}, {ts}, {es})", 100
-
-        if isinstance(node, ast.Call):
-            return self._emit_call(node)
-
+        handler = _EXPR_DISPATCH.get(type(node))
+        if handler is not None:
+            return handler(self, node)
         raise NotImplementedError(
             f"Unsupported AST node {type(node).__name__} in matlab_ref expression"
         )
+
+    def _emit_constant(self, node: ast.Constant) -> Tuple[str, int]:
+        if isinstance(node.value, bool):
+            return ("true" if node.value else "false"), 100
+        if isinstance(node.value, (int, float)):
+            kind = "f" if isinstance(node.value, float) else "i"
+            return fmt_matlab_num(node.value, kind), 100
+        raise NotImplementedError(f"Unsupported constant {node.value!r} in matlab_ref")
+
+    def _emit_name(self, node: ast.Name) -> Tuple[str, int]:
+        eff = self.rename.get(node.id, node.id)
+        if eff not in self.scalar_names and eff not in ("Inf", "NaN", "true", "false"):
+            self.uses_array_name = True
+        return eff, 100
+
+    def _emit_attribute(self, node: ast.Attribute) -> Tuple[str, int]:
+        if isinstance(node.value, ast.Name) and node.value.id in _NUMPY_MATH_MODS and node.attr in _NP_CONST_MAP:
+            return _NP_CONST_MAP[node.attr], 100
+        raise NotImplementedError(f"Unsupported attribute {ast.unparse(node)!r} in matlab_ref")
+
+    def _emit_unaryop(self, node: ast.UnaryOp) -> Tuple[str, int]:
+        s_op, p_op = self.emit(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return s_op, p_op
+        sym = "-" if isinstance(node.op, ast.USub) else "~"
+        prec = 75
+        if p_op < prec:
+            s_op = f"({s_op})"
+        return f"{sym}{s_op}", prec
+
+    def _emit_boolop(self, node: ast.BoolOp) -> Tuple[str, int]:
+        sym = " & " if isinstance(node.op, ast.And) else " | "
+        prec = 20 if isinstance(node.op, ast.And) else 10
+        parts = []
+        for v in node.values:
+            vs, vp = self.emit(v)
+            parts.append(f"({vs})" if vp <= prec or isinstance(v, ast.Compare) else vs)
+        return sym.join(parts), prec
+
+    def _emit_ifexp(self, node: ast.IfExp) -> Tuple[str, int]:
+        self.needs_where = True
+        cs, _ = self.emit(node.test)
+        ts, _ = self.emit(node.body)
+        es, _ = self.emit(node.orelse)
+        return f"tvb_where({cs}, {ts}, {es})", 100
+
+    def _format_pow(self, left: ast.AST, ls: str, lp: int, rs: str, rp: int) -> Tuple[str, int]:
+        # Unary minus left of .^ requires parens because -x.^2 means -(x.^2).
+        if lp < 80 or isinstance(left, ast.UnaryOp):
+            ls = f"({ls})"
+        if rp <= 80:
+            rs = f"({rs})"
+        return f"{ls}.^{rs}", 80
+
+    def _emit_binop_pow(self, node: ast.BinOp, ls: str, lp: int, rs: str, rp: int) -> Tuple[str, int]:
+        return self._format_pow(node.left, ls, lp, rs, rp)
+
+    def _emit_binop_mult(self, node: ast.BinOp, ls: str, lp: int, rs: str, rp: int) -> Tuple[str, int]:
+        prec = 60
+        sym = " * " if (self.is_scalar_node(node.left) or self.is_scalar_node(node.right)) else " .* "
+        ls = f"({ls})" if lp < prec else ls
+        rs = f"({rs})" if rp < prec else rs
+        return f"{ls}{sym}{rs}", prec
+
+    def _emit_binop_div(self, node: ast.BinOp, ls: str, lp: int, rs: str, rp: int) -> Tuple[str, int]:
+        prec = 60
+        sym = " / " if self.is_scalar_node(node.right) else " ./ "
+        ls = f"({ls})" if lp < prec else ls
+        rs = f"({rs})" if rp <= prec else rs
+        return f"{ls}{sym}{rs}", prec
+
+    def _emit_binop_add_sub(self, node: ast.BinOp, ls: str, lp: int, rs: str, rp: int) -> Tuple[str, int]:
+        prec = 50
+        is_sub = isinstance(node.op, ast.Sub)
+        sym = " - " if is_sub else " + "
+        ls = f"({ls})" if lp < prec else ls
+        rs = f"({rs})" if (rp < prec or (is_sub and rp <= prec)) else rs
+        return f"{ls}{sym}{rs}", prec
+
+    def _emit_binop_bitwise(self, node: ast.BinOp, ls: str, lp: int, rs: str, rp: int) -> Tuple[str, int]:
+        is_and = isinstance(node.op, ast.BitAnd)
+        prec = 20 if is_and else 10
+        sym = " & " if is_and else " | "
+        if lp <= prec or isinstance(node.left, ast.Compare):
+            ls = f"({ls})"
+        if rp <= prec or isinstance(node.right, ast.Compare):
+            rs = f"({rs})"
+        return f"{ls}{sym}{rs}", prec
 
     def _emit_binop(self, node: ast.BinOp) -> Tuple[str, int]:
         op = node.op
         ls, lp = self.emit(node.left)
         rs, rp = self.emit(node.right)
-
-        if isinstance(op, ast.Pow):
-            # Unary minus left of .^ requires parens because -x.^2 means -(x.^2).
-            if lp < 80 or isinstance(node.left, ast.UnaryOp):
-                ls = f"({ls})"
-            if rp <= 80:
-                rs = f"({rs})"
-            return f"{ls}.^{rs}", 80
-
         if isinstance(op, ast.Mod):
             return f"mod({ls}, {rs})", 100
-
-        if isinstance(op, ast.Mult):
-            prec = 60
-            sym = " * " if (self.is_scalar_node(node.left) or self.is_scalar_node(node.right)) else " .* "
-            if lp < prec:
-                ls = f"({ls})"
-            if rp < prec:
-                rs = f"({rs})"
-            return f"{ls}{sym}{rs}", prec
-
-        if isinstance(op, ast.Div):
-            prec = 60
-            sym = " / " if self.is_scalar_node(node.right) else " ./ "
-            if lp < prec:
-                ls = f"({ls})"
-            if rp <= prec:
-                rs = f"({rs})"
-            return f"{ls}{sym}{rs}", prec
-
         if isinstance(op, ast.FloorDiv):
             return f"floor({ls} ./ {rs})", 100
-
-        if isinstance(op, (ast.Add, ast.Sub)):
-            prec = 50
-            sym = " + " if isinstance(op, ast.Add) else " - "
-            if lp < prec:
-                ls = f"({ls})"
-            if rp < prec or (isinstance(op, ast.Sub) and rp <= prec):
-                rs = f"({rs})"
-            return f"{ls}{sym}{rs}", prec
-
-        if isinstance(op, ast.BitAnd):
-            prec = 20
-            if lp <= prec or isinstance(node.left, ast.Compare):
-                ls = f"({ls})"
-            if rp <= prec or isinstance(node.right, ast.Compare):
-                rs = f"({rs})"
-            return f"{ls} & {rs}", prec
-
-        if isinstance(op, ast.BitOr):
-            prec = 10
-            if lp <= prec or isinstance(node.left, ast.Compare):
-                ls = f"({ls})"
-            if rp <= prec or isinstance(node.right, ast.Compare):
-                rs = f"({rs})"
-            return f"{ls} | {rs}", prec
-
+        handler = _BINOP_DISPATCH.get(type(op))
+        if handler is not None:
+            return handler(self, node, ls, lp, rs, rp)
         raise NotImplementedError(f"Unsupported binary op {type(op).__name__} in matlab_ref")
 
     def _emit_compare(self, node: ast.Compare) -> Tuple[str, int]:
@@ -362,47 +349,83 @@ class _MatlabExprTranslator:
             return parts[0], 30
         return " & ".join(f"({p})" for p in parts), 20
 
-    def _emit_call(self, node: ast.Call) -> Tuple[str, int]:
-        if node.keywords:
-            raise NotImplementedError("Keyword calls are not supported in matlab_ref expressions")
-        args = [self.emit(a)[0] for a in node.args]
-        fn = node.func
-        fname = None
+    def _resolve_call_name(self, fn: ast.AST) -> str:
         if isinstance(fn, ast.Name):
-            fname = fn.id
-        elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in ("np", "numpy", "math"):
-            fname = _NP_FUNC_MAP.get(fn.attr, fn.attr)
-        else:
-            raise NotImplementedError(f"Unsupported call {ast.unparse(fn)!r} in matlab_ref")
+            return fn.id
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in _NUMPY_MATH_MODS:
+            return _NP_FUNC_MAP.get(fn.attr, fn.attr)
+        raise NotImplementedError(f"Unsupported call {ast.unparse(fn)!r} in matlab_ref")
 
+    def _emit_call_where(self, args: list[str]) -> Tuple[str, int]:
+        self.needs_where = True
+        return f"tvb_where({', '.join(args)})", 100
+
+    def _emit_call_power(self, node: ast.Call) -> Tuple[str, int]:
+        ls, lp = self.emit(node.args[0])
+        rs, rp = self.emit(node.args[1])
+        return self._format_pow(node.args[0], ls, lp, rs, rp)
+
+    def _emit_call_square(self, node: ast.Call) -> Tuple[str, int]:
+        ls, lp = self.emit(node.args[0])
+        if lp < 80 or isinstance(node.args[0], ast.UnaryOp):
+            ls = f"({ls})"
+        return f"{ls}.^2", 80
+
+    def _emit_call_heaviside(self, args: list[str]) -> Tuple[str, int]:
+        self.needs_where = True
+        return f"tvb_where({args[0]} > 0, 1.0, tvb_where({args[0]} < 0, 0.0, {args[1]}))", 100
+
+    def _emit_special_call(self, fname: str, node: ast.Call, args: list[str]) -> Optional[Tuple[str, int]]:
         if fname == "where":
-            self.needs_where = True
-            return f"tvb_where({', '.join(args)})", 100
+            return self._emit_call_where(args)
         if fname == "clip" and len(args) == 3:
             return f"min(max({args[0]}, {args[1]}), {args[2]})", 100
         if fname == "power" and len(args) == 2:
-            ls, lp = self.emit(node.args[0])
-            rs, rp = self.emit(node.args[1])
-            if lp < 80 or isinstance(node.args[0], ast.UnaryOp):
-                ls = f"({ls})"
-            if rp <= 80:
-                rs = f"({rs})"
-            return f"{ls}.^{rs}", 80
+            return self._emit_call_power(node)
         if fname == "square" and len(args) == 1:
-            ls, lp = self.emit(node.args[0])
-            if lp < 80 or isinstance(node.args[0], ast.UnaryOp):
-                ls = f"({ls})"
-            return f"{ls}.^2", 80
+            return self._emit_call_square(node)
         if fname == "cbrt" and len(args) == 1:
             return f"nthroot({args[0]}, 3)", 100
         if fname == "fabs":
             return f"abs({args[0]})", 100
         if fname == "heaviside" and len(args) == 2:
-            self.needs_where = True
-            return f"tvb_where({args[0]} > 0, 1.0, tvb_where({args[0]} < 0, 0.0, {args[1]}))", 100
+            return self._emit_call_heaviside(args)
+        return None
+
+    def _emit_call(self, node: ast.Call) -> Tuple[str, int]:
+        if node.keywords:
+            raise NotImplementedError("Keyword calls are not supported in matlab_ref expressions")
+        args = [self.emit(a)[0] for a in node.args]
+        fname = self._resolve_call_name(node.func)
+        special = self._emit_special_call(fname, node, args)
+        if special is not None:
+            return special
         if fname in _UNARY_PASS_FUNCS or fname in ("min", "max", "atan2") or fname in self.helper_names:
             return f"{fname}({', '.join(args)})", 100
         raise NotImplementedError(f"Unsupported function call {fname!r} in matlab_ref")
+
+
+_EXPR_DISPATCH = {
+    ast.Constant: _MatlabExprTranslator._emit_constant,
+    ast.Name: _MatlabExprTranslator._emit_name,
+    ast.Attribute: _MatlabExprTranslator._emit_attribute,
+    ast.UnaryOp: _MatlabExprTranslator._emit_unaryop,
+    ast.BinOp: _MatlabExprTranslator._emit_binop,
+    ast.BoolOp: _MatlabExprTranslator._emit_boolop,
+    ast.Compare: _MatlabExprTranslator._emit_compare,
+    ast.IfExp: _MatlabExprTranslator._emit_ifexp,
+    ast.Call: _MatlabExprTranslator._emit_call,
+}
+
+_BINOP_DISPATCH = {
+    ast.Pow: _MatlabExprTranslator._emit_binop_pow,
+    ast.Mult: _MatlabExprTranslator._emit_binop_mult,
+    ast.Div: _MatlabExprTranslator._emit_binop_div,
+    ast.Add: _MatlabExprTranslator._emit_binop_add_sub,
+    ast.Sub: _MatlabExprTranslator._emit_binop_add_sub,
+    ast.BitAnd: _MatlabExprTranslator._emit_binop_bitwise,
+    ast.BitOr: _MatlabExprTranslator._emit_binop_bitwise,
+}
 
 
 def py_expr_to_matlab(

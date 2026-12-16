@@ -114,11 +114,12 @@ class ParityReport:
             + "  status",
         ]
         for m in self.monitors:
-            py_col = (
-                f"  {m.gen_vs_py_rel:>10.2e}"
-                if m.gen_vs_py_rel is not None
-                else ("  " + "-".rjust(10) if has_py else "")
-            )
+            if m.gen_vs_py_rel is not None:
+                py_col = f"  {m.gen_vs_py_rel:>10.2e}"
+            elif has_py:
+                py_col = "  " + "-".rjust(10)
+            else:
+                py_col = ""
             lines.append(
                 f"  {m.kind:<32}{m.n_samples:>6}  {m.cpp_vs_gen_rel:>10.2e}  {m.cpp_vs_gen_time_abs:>9.1e}"
                 f"{py_col}  {'PASS' if m.passed else 'FAIL'}"
@@ -137,7 +138,12 @@ class ParityReport:
         sep = "|---|---:|---:|---:|" + ("---:|" if has_py else "") + "---|"
         rows = [f"**ParityReport: {status}** ({t_parts}; `{self.generated_lines}` lines)", "", hdr, sep]
         for m in self.monitors:
-            py_c = f" `{m.gen_vs_py_rel:.2e}` |" if m.gen_vs_py_rel is not None else (" - |" if has_py else "")
+            if m.gen_vs_py_rel is not None:
+                py_c = f" `{m.gen_vs_py_rel:.2e}` |"
+            elif has_py:
+                py_c = " - |"
+            else:
+                py_c = ""
             st_c = "PASS" if m.passed else "FAIL"
             rows.append(f"| `{m.kind}` | {m.n_samples} | `{m.cpp_vs_gen_rel:.2e}` | `{m.cpp_vs_gen_time_abs:.1e}` |{py_c} {st_c} |")
         return "\n".join(rows)
@@ -264,6 +270,30 @@ def _run_fresh_mosaic(
         _restore_rng_mosaic(sim_template.nets, rng_snap)
 
 
+def _snapshot_rng_classic(integrator: Any) -> Tuple[Any, Any]:
+    from tvb.simulator import integrators as tvb_integ
+
+    if not isinstance(integrator, tvb_integ.IntegratorStochastic):
+        return None, None
+    noise_obj = integrator.noise
+    rs = noise_obj.random_stream.get_state() if getattr(noise_obj, "random_stream", None) is not None else None
+    eta = None if getattr(noise_obj, "_eta", None) is None else np.array(noise_obj._eta, copy=True)
+    return rs, eta
+
+
+def _restore_rng_classic(integrator: Any, snap: Tuple[Any, Any]) -> None:
+    from tvb.simulator import integrators as tvb_integ
+
+    if not isinstance(integrator, tvb_integ.IntegratorStochastic):
+        return
+    rs, eta = snap
+    noise_obj = integrator.noise
+    if rs is not None:
+        noise_obj.random_stream.set_state(rs)
+    if eta is not None:
+        noise_obj._eta = np.array(eta, copy=True)
+
+
 def _run_fresh_classic(
     sim_template: Any,
     backend: str,
@@ -273,18 +303,12 @@ def _run_fresh_classic(
     coupling_schedule: Optional[str] = None,
 ) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], float]:
     """Run classic ``Simulator`` on ``backend`` while preserving history, current_state, and RNG."""
-    from tvb.simulator import integrators as tvb_integ
-
     orig_backend = sim_template.backend
     orig_sched = getattr(sim_template, "coupling_schedule", "once_per_step")
     orig_state = np.array(sim_template.current_state, copy=True)
     orig_step = int(sim_template.current_step)
     orig_hist = np.array(sim_template.history.buffer, copy=True)
-    rs_snap = eta_snap = None
-    if isinstance(sim_template.integrator, tvb_integ.IntegratorStochastic):
-        n = sim_template.integrator.noise
-        rs_snap = n.random_stream.get_state() if getattr(n, "random_stream", None) is not None else None
-        eta_snap = None if getattr(n, "_eta", None) is None else np.array(n._eta, copy=True)
+    rng_snap = _snapshot_rng_classic(sim_template.integrator)
 
     try:
         sim_template.backend = backend
@@ -295,12 +319,7 @@ def _run_fresh_classic(
         sim_template.current_state = np.array(orig_state, copy=True)
         sim_template.current_step = orig_step
         sim_template.history.buffer[:] = orig_hist
-        if isinstance(sim_template.integrator, tvb_integ.IntegratorStochastic):
-            n = sim_template.integrator.noise
-            if rs_snap is not None:
-                n.random_stream.set_state(rs_snap)
-            if eta_snap is not None:
-                n._eta = np.array(eta_snap, copy=True)
+        _restore_rng_classic(sim_template.integrator, rng_snap)
         t0 = time.perf_counter()
         raw = sim_template.run(simulation_length=simulation_length, n_steps=n_steps)
         elapsed = time.perf_counter() - t0
@@ -311,12 +330,292 @@ def _run_fresh_classic(
         sim_template.current_state = orig_state
         sim_template.current_step = orig_step
         sim_template.history.buffer[:] = orig_hist
-        if isinstance(sim_template.integrator, tvb_integ.IntegratorStochastic):
-            n = sim_template.integrator.noise
-            if rs_snap is not None:
-                n.random_stream.set_state(rs_snap)
-            if eta_snap is not None:
-                n._eta = np.array(eta_snap, copy=True)
+        _restore_rng_classic(sim_template.integrator, rng_snap)
+
+
+_PY_POINT_SAMPLE_NOTE = "py uses point-sample vs C++/gen window-average"
+_POINT_SAMPLE_MONITORS = ("GlobalAverage", "SpatialAverage")
+
+
+@dataclasses.dataclass
+class _CompareCppOptions:
+    also_python: bool = False
+    isolated: bool = True
+    rtol_cpp: float = 5e-4
+    atol_cpp: float = 5e-4
+    time_tol: float = 1e-3
+    rtol_py: float = 1e-7
+    check_switches: bool = False
+    inline_limit: int = 16
+    legacy_python_quirks: bool = False
+
+    @classmethod
+    def from_kwargs(cls, kwargs: Dict[str, Any]) -> "_CompareCppOptions":
+        valid = {f.name for f in dataclasses.fields(cls)}
+        for key in kwargs:
+            if key not in valid:
+                raise TypeError(f"compare_cpp() got an unexpected keyword argument {key!r}")
+        return cls(**kwargs)
+
+
+def _append_note(note: Optional[str], extra: str) -> str:
+    return f"{note}; {extra}" if note else extra
+
+
+def _run_backend_outputs(
+    sim: Any,
+    backend: str,
+    *,
+    is_classic: bool,
+    ics: List[np.ndarray],
+    simulation_length: Optional[float],
+    n_steps: Optional[int],
+    coupling_schedule: Optional[str] = None,
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]], float]:
+    if is_classic:
+        outs, elapsed = _run_fresh_classic(
+            sim,
+            backend,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            coupling_schedule=coupling_schedule,
+        )
+        return outs, [], elapsed
+    return _run_fresh_mosaic(
+        sim,
+        backend,
+        ics,
+        simulation_length=simulation_length,
+        n_steps=n_steps,
+        coupling_schedule=coupling_schedule,
+    )
+
+
+def _compare_block_diag_py(
+    cpp_pair: Tuple[np.ndarray, np.ndarray],
+    gen_pair: Tuple[np.ndarray, np.ndarray],
+    py_pair: Tuple[np.ndarray, np.ndarray],
+    subs: Sequence[Dict[str, Any]],
+) -> Tuple[float, float]:
+    p_t, p_d = py_pair
+    g_t, g_d = gen_pair
+    k_v = len(subs[0]["voi"])
+    mask = np.zeros(p_d.shape[1:3], dtype=bool)
+    g_bd = np.zeros(p_d.shape, dtype=float)
+    c_bd = np.zeros(p_d.shape, dtype=float)
+    c_arr = cpp_pair[1].reshape(g_d.shape)
+    c0 = 0
+    for s_i, sn in enumerate(subs):
+        n_nodes = sn["n"]
+        v_slice = slice(s_i * k_v, (s_i + 1) * k_v)
+        n_slice = slice(c0, c0 + n_nodes)
+        g_bd[:, v_slice, n_slice, 0] = g_d[:, :, n_slice]
+        c_bd[:, v_slice, n_slice, 0] = c_arr[:, :, n_slice]
+        mask[v_slice, n_slice] = True
+        c0 += n_nodes
+    _, _, _, _, gen_py_rel, _ = _cmp_arrays((g_t, g_bd), (p_t, p_d), mask=mask)
+    _, _, _, _, cpp_py_rel, _ = _cmp_arrays((cpp_pair[0], c_bd), (p_t, p_d), mask=mask)
+    return gen_py_rel, cpp_py_rel
+
+
+def _compare_global_monitor_py(
+    cpp_pair: Tuple[np.ndarray, np.ndarray],
+    gen_pair: Tuple[np.ndarray, np.ndarray],
+    py_pair: Tuple[np.ndarray, np.ndarray],
+    kind: str,
+    *,
+    is_classic: bool,
+    net: Dict[str, Any],
+    rtol_py: float,
+    note: Optional[str],
+) -> Tuple[bool, Optional[float], Optional[float], Optional[str]]:
+    if not is_classic and kind in _POINT_SAMPLE_MONITORS:
+        return True, None, None, _append_note(note, _PY_POINT_SAMPLE_NOTE)
+
+    gen_py_rel: Optional[float] = None
+    cpp_py_rel: Optional[float] = None
+    subs = net["subnets"]
+    if py_pair[1].size == gen_pair[1].size:
+        _, _, _, _, gen_py_rel, _ = _cmp_arrays(gen_pair, py_pair)
+        _, _, _, _, cpp_py_rel, _ = _cmp_arrays(cpp_pair, py_pair)
+    elif not is_classic and net["all_same_voi"] and not net["merged"] and len(subs) > 1:
+        gen_py_rel, cpp_py_rel = _compare_block_diag_py(cpp_pair, gen_pair, py_pair, subs)
+
+    if gen_py_rel is not None and gen_py_rel > rtol_py:
+        return False, gen_py_rel, cpp_py_rel, _append_note(note, f"gen-py {gen_py_rel:.2e} > {rtol_py:.1e}")
+    return True, gen_py_rel, cpp_py_rel, note
+
+
+def _compare_global_monitors(
+    net: Dict[str, Any],
+    cpp_outs: List[Tuple[np.ndarray, np.ndarray]],
+    gen_outs: List[Tuple[np.ndarray, np.ndarray]],
+    py_outs: Optional[List[Tuple[np.ndarray, np.ndarray]]],
+    *,
+    is_classic: bool,
+    opts: _CompareCppOptions,
+) -> List[MonitorComparison]:
+    results: List[MonitorComparison] = []
+    for i, m in enumerate(net["monitors"]):
+        ok_shape, n_s, t_err, d_abs, d_rel, note = _cmp_arrays(cpp_outs[i], gen_outs[i])
+        ok = ok_shape and t_err <= opts.time_tol and (d_rel <= opts.rtol_cpp or d_abs <= opts.atol_cpp)
+        gen_py_rel = cpp_py_rel = None
+        if py_outs is not None:
+            py_ok, gen_py_rel, cpp_py_rel, note = _compare_global_monitor_py(
+                cpp_outs[i],
+                gen_outs[i],
+                py_outs[i],
+                m["kind"],
+                is_classic=is_classic,
+                net=net,
+                rtol_py=opts.rtol_py,
+                note=note,
+            )
+            ok = ok and py_ok
+        results.append(
+            MonitorComparison(
+                index=i,
+                kind=m["kind"],
+                n_samples=n_s,
+                cpp_vs_gen_rel=d_rel,
+                cpp_vs_gen_abs=d_abs,
+                cpp_vs_gen_time_abs=t_err,
+                passed=ok,
+                gen_vs_py_rel=gen_py_rel,
+                cpp_vs_py_rel=cpp_py_rel,
+                note=note,
+            )
+        )
+    return results
+
+
+def _compare_local_monitor_py(
+    cpp_pair: Tuple[np.ndarray, np.ndarray],
+    gen_pair: Tuple[np.ndarray, np.ndarray],
+    py_pair: Tuple[np.ndarray, np.ndarray],
+    kind: str,
+    *,
+    rtol_py: float,
+    note: Optional[str],
+) -> Tuple[bool, Optional[float], Optional[float], Optional[str]]:
+    if kind in _POINT_SAMPLE_MONITORS:
+        return True, None, None, _append_note(note, _PY_POINT_SAMPLE_NOTE)
+    _, _, _, _, gen_py_rel, _ = _cmp_arrays(gen_pair, py_pair)
+    _, _, _, _, cpp_py_rel, _ = _cmp_arrays(cpp_pair, py_pair)
+    if gen_py_rel > rtol_py:
+        return False, gen_py_rel, cpp_py_rel, _append_note(note, f"gen-py {gen_py_rel:.2e} > {rtol_py:.1e}")
+    return True, gen_py_rel, cpp_py_rel, note
+
+
+def _compare_local_monitors(
+    net: Dict[str, Any],
+    cpp_local: List[Tuple[np.ndarray, np.ndarray]],
+    gen_local: List[Tuple[np.ndarray, np.ndarray]],
+    py_local: Optional[List[Tuple[np.ndarray, np.ndarray]]],
+    *,
+    opts: _CompareCppOptions,
+) -> List[MonitorComparison]:
+    results: List[MonitorComparison] = []
+    base_idx = len(net["monitors"])
+    for li, lm in enumerate(net["local_monitors"]):
+        label = f"{lm['subnet_name']}:{lm['kind']}"
+        if li >= len(cpp_local):
+            results.append(
+                MonitorComparison(
+                    index=base_idx + li,
+                    kind=label,
+                    n_samples=0,
+                    cpp_vs_gen_rel=0.0,
+                    cpp_vs_gen_abs=0.0,
+                    cpp_vs_gen_time_abs=0.0,
+                    passed=False,
+                    note="missing C++ local recorder output",
+                )
+            )
+            continue
+        ok_shape, n_s, t_err, d_abs, d_rel, note = _cmp_arrays(cpp_local[li], gen_local[li])
+        ok = ok_shape and t_err <= opts.time_tol and (d_rel <= opts.rtol_cpp or d_abs <= opts.atol_cpp)
+        gen_py_rel = cpp_py_rel = None
+        if py_local is not None and li < len(py_local):
+            py_ok, gen_py_rel, cpp_py_rel, note = _compare_local_monitor_py(
+                cpp_local[li],
+                gen_local[li],
+                py_local[li],
+                lm["kind"],
+                rtol_py=opts.rtol_py,
+                note=note,
+            )
+            ok = ok and py_ok
+        results.append(
+            MonitorComparison(
+                index=base_idx + li,
+                kind=label,
+                n_samples=n_s,
+                cpp_vs_gen_rel=d_rel,
+                cpp_vs_gen_abs=d_abs,
+                cpp_vs_gen_time_abs=t_err,
+                passed=ok,
+                gen_vs_py_rel=gen_py_rel,
+                cpp_vs_py_rel=cpp_py_rel,
+                note=note,
+            )
+        )
+    return results
+
+
+def _classify_switch_effect(err_on: float, err_off: float) -> str:
+    if err_on < err_off / 3.0:
+        return "legacy"
+    if err_off < err_on / 3.0:
+        return "textbook"
+    return "indistinguishable"
+
+
+def _attribute_switches(
+    src: GeneratedScript,
+    ics_dict: Dict[str, np.ndarray],
+    monitors: Sequence[Dict[str, Any]],
+    cpp_outs: List[Tuple[np.ndarray, np.ndarray]],
+    gen_outs: List[Tuple[np.ndarray, np.ndarray]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    switch_attr: Dict[str, List[Dict[str, Any]]] = {}
+    with tempfile.TemporaryDirectory(prefix="tvb_npref_sw_") as tmp:
+        sp = Path(tmp) / "sw.py"
+        src.save(sp, overwrite=True)
+        ns: Dict[str, Any] = {"__file__": str(sp)}
+        exec(compile(sp.read_text(encoding="utf-8"), str(sp), "exec"), ns)
+        for sw in sorted(k for k in ns if k.startswith("LEGACY_") and ns[k] is True):
+            ns[sw] = False
+            alt_outs = ns["simulate"](ics_dict)[1]
+            ns[sw] = True
+            rows = []
+            for i, m in enumerate(monitors):
+                _, _, _, _, eff, _ = _cmp_arrays(alt_outs[i], gen_outs[i])
+                _, _, _, _, err_on, _ = _cmp_arrays(cpp_outs[i], gen_outs[i])
+                _, _, _, _, err_off, _ = _cmp_arrays(cpp_outs[i], alt_outs[i])
+                rows.append(
+                    {
+                        "monitor": m["kind"],
+                        "effect": eff,
+                        "err_on": err_on,
+                        "err_off": err_off,
+                        "cpp_follows": _classify_switch_effect(err_on, err_off),
+                    }
+                )
+            switch_attr[sw] = rows
+    return switch_attr
+
+
+def _save_compare_outputs(
+    save_dir: str,
+    cpp_outs: List[Tuple[np.ndarray, np.ndarray]],
+    gen_outs: List[Tuple[np.ndarray, np.ndarray]],
+    py_outs: Optional[List[Tuple[np.ndarray, np.ndarray]]],
+) -> None:
+    _save_npz(os.path.join(save_dir, "cpp.npz"), cpp_outs)
+    _save_npz(os.path.join(save_dir, "gen.npz"), gen_outs)
+    if py_outs is not None:
+        _save_npz(os.path.join(save_dir, "py.npz"), py_outs)
 
 
 def compare_cpp(
@@ -328,24 +627,28 @@ def compare_cpp(
     coupling_schedule: Optional[str] = None,
     delay_interp: str = "nearest",
     random_state: Any = None,
-    also_python: bool = False,
-    isolated: bool = True,
-    rtol_cpp: float = 5e-4,
-    atol_cpp: float = 5e-4,
-    time_tol: float = 1e-3,
-    rtol_py: float = 1e-7,
     save_dir: Optional[str] = None,
-    check_switches: bool = False,
-    inline_limit: int = 16,
-    legacy_python_quirks: bool = False,
+    **options: Any,
 ) -> ParityReport:
     """Compare C++ backend outputs against the standalone pure-NumPy generated reference.
 
     Works for both mosaic and classic simulators. By default executes the
     generated script in an isolated ``python -I`` subprocess (zero ``tvb`` imports).
+
+    Additional keyword ``options``:
+    - ``also_python`` (bool, default ``False``): also run the pure-Python backend.
+    - ``isolated`` (bool, default ``True``): run the generated script in ``python -I``.
+    - ``rtol_cpp`` (float, default ``5e-4``): relative tolerance for C++ vs generated.
+    - ``atol_cpp`` (float, default ``5e-4``): absolute tolerance for C++ vs generated.
+    - ``time_tol`` (float, default ``1e-3``): absolute tolerance on monitor timestamps.
+    - ``rtol_py`` (float, default ``1e-7``): relative tolerance for generated vs Python.
+    - ``check_switches`` (bool, default ``False``): toggle ``LEGACY_*`` switches to attribute diffs.
+    - ``inline_limit`` (int, default ``16``): max array size inlined in the generated script.
+    - ``legacy_python_quirks`` (bool, default ``False``): enable legacy Python parity quirks.
     """
     from tvb.simulator.backend import has_cpp
 
+    opts = _CompareCppOptions.from_kwargs(options)
     if not has_cpp():
         raise RuntimeError(
             "compare_cpp requires the compiled C++ backend (_cpp), which is not available"
@@ -376,152 +679,45 @@ def compare_cpp(
         n_steps=n_steps,
         coupling_schedule=coupling_schedule,
         delay_interp=delay_interp,
-        inline_limit=inline_limit,
+        inline_limit=opts.inline_limit,
         sidecar_path=sidecar_path,
         include_main=True,
-        legacy_python_quirks=legacy_python_quirks,
+        legacy_python_quirks=opts.legacy_python_quirks,
     )
-    _, gen_outs, gen_local, t_gen = _run_generated_source(src, ics_dict, isolated=isolated, script_path=script_path)
-
-    if is_classic:
-        cpp_outs, t_cpp = _run_fresh_classic(
-            sim, "cpp", simulation_length=simulation_length, n_steps=n_steps, coupling_schedule=coupling_schedule
-        )
-        cpp_local: List[Tuple[np.ndarray, np.ndarray]] = []
-    else:
-        cpp_outs, cpp_local, t_cpp = _run_fresh_mosaic(
-            sim,
-            "cpp",
-            ics,
-            simulation_length=simulation_length,
-            n_steps=n_steps,
-            coupling_schedule=coupling_schedule,
-        )
+    _, gen_outs, gen_local, t_gen = _run_generated_source(
+        src, ics_dict, isolated=opts.isolated, script_path=script_path
+    )
+    cpp_outs, cpp_local, t_cpp = _run_backend_outputs(
+        sim,
+        "cpp",
+        is_classic=is_classic,
+        ics=ics,
+        simulation_length=simulation_length,
+        n_steps=n_steps,
+        coupling_schedule=coupling_schedule,
+    )
 
     seconds: Dict[str, float] = {"cpp": t_cpp, "gen": t_gen}
     py_outs = py_local = None
-    if also_python:
-        if is_classic:
-            py_outs, t_py = _run_fresh_classic(
-                sim, "python", simulation_length=simulation_length, n_steps=n_steps
-            )
-            py_local = []
-        else:
-            py_outs, py_local, t_py = _run_fresh_mosaic(
-                sim,
-                "python",
-                ics,
-                simulation_length=simulation_length,
-                n_steps=n_steps,
-            )
+    if opts.also_python:
+        py_outs, py_local, t_py = _run_backend_outputs(
+            sim,
+            "python",
+            is_classic=is_classic,
+            ics=ics,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+        )
         seconds["py"] = t_py
 
-    mon_results: List[MonitorComparison] = []
-    subs = net["subnets"]
+    mon_results = _compare_global_monitors(net, cpp_outs, gen_outs, py_outs, is_classic=is_classic, opts=opts)
+    mon_results.extend(_compare_local_monitors(net, cpp_local, gen_local, py_local, opts=opts))
 
-    for i, m in enumerate(net["monitors"]):
-        ok_shape, n_s, t_err, d_abs, d_rel, msg = _cmp_arrays(cpp_outs[i], gen_outs[i])
-        ok = ok_shape and t_err <= time_tol and (d_rel <= rtol_cpp or d_abs <= atol_cpp)
-        note = msg
-        gen_py_rel = cpp_py_rel = None
-        if py_outs is not None:
-            kind = m["kind"]
-            if not is_classic and kind in ("GlobalAverage", "SpatialAverage"):
-                note = (note + "; " if note else "") + "py uses point-sample vs C++/gen window-average"
-            else:
-                p_t, p_d = py_outs[i]
-                g_t, g_d = gen_outs[i]
-                if p_d.size == g_d.size:
-                    _, _, _, _, gen_py_rel, _ = _cmp_arrays((g_t, g_d), (p_t, p_d))
-                    _, _, _, _, cpp_py_rel, _ = _cmp_arrays(cpp_outs[i], (p_t, p_d))
-                elif not is_classic and net["all_same_voi"] and not net["merged"] and len(subs) > 1:
-                    k_v = len(subs[0]["voi"])
-                    mask = np.zeros(p_d.shape[1:3], dtype=bool)
-                    g_bd = np.zeros(p_d.shape, dtype=float)
-                    c_bd = np.zeros(p_d.shape, dtype=float)
-                    c_arr = cpp_outs[i][1].reshape(g_d.shape)
-                    c0 = 0
-                    for s_i, sn in enumerate(subs):
-                        g_bd[:, s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"], 0] = g_d[:, :, c0 : c0 + sn["n"]]
-                        c_bd[:, s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"], 0] = c_arr[:, :, c0 : c0 + sn["n"]]
-                        mask[s_i * k_v : (s_i + 1) * k_v, c0 : c0 + sn["n"]] = True
-                        c0 += sn["n"]
-                    _, _, _, _, gen_py_rel, _ = _cmp_arrays((g_t, g_bd), (p_t, p_d), mask=mask)
-                    _, _, _, _, cpp_py_rel, _ = _cmp_arrays((cpp_outs[i][0], c_bd), (p_t, p_d), mask=mask)
-                if gen_py_rel is not None and gen_py_rel > rtol_py:
-                    ok = False
-                    note = (note + "; " if note else "") + f"gen-py {gen_py_rel:.2e} > {rtol_py:.1e}"
-
-        mon_results.append(
-            MonitorComparison(
-                index=i, kind=m["kind"], n_samples=n_s,
-                cpp_vs_gen_rel=d_rel, cpp_vs_gen_abs=d_abs, cpp_vs_gen_time_abs=t_err,
-                passed=ok, gen_vs_py_rel=gen_py_rel, cpp_vs_py_rel=cpp_py_rel, note=note,
-            )
-        )
-
-    # Local subnet Recorder comparisons
-    for li, lm in enumerate(net["local_monitors"]):
-        if li >= len(cpp_local):
-            mon_results.append(
-                MonitorComparison(
-                    index=len(net["monitors"]) + li,
-                    kind=f"{lm['subnet_name']}:{lm['kind']}",
-                    n_samples=0,
-                    cpp_vs_gen_rel=0.0, cpp_vs_gen_abs=0.0, cpp_vs_gen_time_abs=0.0,
-                    passed=False, note="missing C++ local recorder output",
-                )
-            )
-            continue
-        ok_shape, n_s, t_err, d_abs, d_rel, msg = _cmp_arrays(cpp_local[li], gen_local[li])
-        ok = ok_shape and t_err <= time_tol and (d_rel <= rtol_cpp or d_abs <= atol_cpp)
-        note = msg
-        gen_py_rel = cpp_py_rel = None
-        if py_local is not None and li < len(py_local):
-            if lm["kind"] in ("GlobalAverage", "SpatialAverage"):
-                note = (note + "; " if note else "") + "py uses point-sample vs C++/gen window-average"
-            else:
-                _, _, _, _, gen_py_rel, _ = _cmp_arrays(gen_local[li], py_local[li])
-                _, _, _, _, cpp_py_rel, _ = _cmp_arrays(cpp_local[li], py_local[li])
-                if gen_py_rel is not None and gen_py_rel > rtol_py:
-                    ok = False
-                    note = (note + "; " if note else "") + f"gen-py {gen_py_rel:.2e} > {rtol_py:.1e}"
-        mon_results.append(
-            MonitorComparison(
-                index=len(net["monitors"]) + li,
-                kind=f"{lm['subnet_name']}:{lm['kind']}",
-                n_samples=n_s,
-                cpp_vs_gen_rel=d_rel, cpp_vs_gen_abs=d_abs, cpp_vs_gen_time_abs=t_err,
-                passed=ok, gen_vs_py_rel=gen_py_rel, cpp_vs_py_rel=cpp_py_rel, note=note,
-            )
-        )
-
-    switch_attr: Dict[str, List[Dict[str, Any]]] = {}
-    if check_switches:
-        with tempfile.TemporaryDirectory(prefix="tvb_npref_sw_") as tmp:
-            sp = Path(tmp) / "sw.py"
-            src.save(sp, overwrite=True)
-            ns: Dict[str, Any] = {"__file__": str(sp)}
-            exec(compile(sp.read_text(encoding="utf-8"), str(sp), "exec"), ns)
-            for sw in sorted(k for k in ns if k.startswith("LEGACY_") and ns[k] is True):
-                ns[sw] = False
-                alt_res = ns["simulate"](ics_dict)
-                alt_outs = alt_res[1]
-                ns[sw] = True
-                rows = []
-                for i, m in enumerate(net["monitors"]):
-                    _, _, _, _, eff, _ = _cmp_arrays(alt_outs[i], gen_outs[i])
-                    _, _, _, _, err_on, _ = _cmp_arrays(cpp_outs[i], gen_outs[i])
-                    _, _, _, _, err_off, _ = _cmp_arrays(cpp_outs[i], alt_outs[i])
-                    who = "legacy" if err_on < err_off / 3.0 else ("textbook" if err_off < err_on / 3.0 else "indistinguishable")
-                    rows.append(dict(monitor=m["kind"], effect=eff, err_on=err_on, err_off=err_off, cpp_follows=who))
-                switch_attr[sw] = rows
-
+    switch_attr = (
+        _attribute_switches(src, ics_dict, net["monitors"], cpp_outs, gen_outs) if opts.check_switches else {}
+    )
     if save_dir is not None:
-        _save_npz(os.path.join(save_dir, "cpp.npz"), cpp_outs)
-        _save_npz(os.path.join(save_dir, "gen.npz"), gen_outs)
-        if py_outs is not None:
-            _save_npz(os.path.join(save_dir, "py.npz"), py_outs)
+        _save_compare_outputs(save_dir, cpp_outs, gen_outs, py_outs)
 
     return ParityReport(
         passed=all(m.passed for m in mon_results),

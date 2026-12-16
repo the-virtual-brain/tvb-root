@@ -31,7 +31,7 @@ import ast
 import copy
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 MODEL_SHORT_TAGS: Dict[str, str] = {
@@ -64,8 +64,45 @@ MODEL_SHORT_TAGS: Dict[str, str] = {
 def camel_to_snake(name: str) -> str:
     """Convert a ``CamelCase`` model or subnetwork name into lowercase ``snake_case``."""
     s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name))
-    s2 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s1)
+    s2 = re.sub(r"([A-Z])(?=[A-Z][a-z])", r"\1_", s1)
     return re.sub(r"[^0-9A-Za-z]+", "_", s2).strip("_").lower()
+
+
+def _model_short_tag(model: str, fallback_len: Optional[int] = None) -> str:
+    if model in MODEL_SHORT_TAGS:
+        return MODEL_SHORT_TAGS[model]
+    snake = camel_to_snake(model)
+    return snake[:fallback_len] if fallback_len is not None else snake
+
+
+def _derive_single_subnet_base(sub: Dict[str, Any], max_len: int) -> str:
+    sn = camel_to_snake(sub["orig_name"])
+    m_full = camel_to_snake(sub["model"])
+    m_short = _model_short_tag(sub["model"])
+    if sn in (m_full, m_short) or sn.endswith(f"_{m_short}"):
+        return sn
+    long_cand = f"{sn}_{m_full}"
+    return long_cand if len(long_cand) <= (max_len - 8) else f"{sn}_{m_short}"
+
+
+def _derive_multi_subnet_base(subs: Sequence[Dict[str, Any]]) -> str:
+    if len(subs) > 4:
+        return f"{'_'.join(camel_to_snake(s['orig_name']) for s in subs[:2])}_{len(subs)}pop"
+    models_list = [s["model"] for s in subs]
+    if len(set(models_list)) == 1:
+        tag = _model_short_tag(models_list[0])
+        return f"{'_'.join(camel_to_snake(s['orig_name']) for s in subs)}_{tag}"
+    parts: List[str] = []
+    for s in subs:
+        sn = camel_to_snake(s["orig_name"])
+        tag = _model_short_tag(s["model"])
+        parts.append(sn if sn == tag or sn.endswith(f"_{tag}") else f"{sn}_{tag}")
+    return "_".join(parts)
+
+
+def _assemble_stem(prefix: str, core: str, suffix: str) -> str:
+    pieces = [p for p in (prefix, core, suffix) if p]
+    return "_".join(pieces) if pieces else "sim"
 
 
 def derive_model_stem(
@@ -80,42 +117,15 @@ def derive_model_stem(
     if ir.get("is_classic"):
         base = camel_to_snake(subs[0]["model"])
     elif len(subs) == 1:
-        s = subs[0]
-        sn = camel_to_snake(s["orig_name"])
-        m_full = camel_to_snake(s["model"])
-        m_short = MODEL_SHORT_TAGS.get(s["model"], m_full)
-        if sn in (m_full, m_short) or sn.endswith(f"_{m_short}"):
-            base = sn
-        else:
-            long_cand = f"{sn}_{m_full}"
-            base = long_cand if len(long_cand) <= (max_len - 8) else f"{sn}_{m_short}"
+        base = _derive_single_subnet_base(subs[0], max_len)
     else:
-        models_list = [s["model"] for s in subs]
-        if len(set(models_list)) == 1 and len(subs) <= 4:
-            tag = MODEL_SHORT_TAGS.get(models_list[0], camel_to_snake(models_list[0]))
-            base = f"{'_'.join(camel_to_snake(s['orig_name']) for s in subs)}_{tag}"
-        elif len(subs) <= 4:
-            parts: List[str] = []
-            for s in subs:
-                sn = camel_to_snake(s["orig_name"])
-                tag = MODEL_SHORT_TAGS.get(s["model"], camel_to_snake(s["model"]))
-                if sn == tag or sn.endswith(f"_{tag}"):
-                    parts.append(sn)
-                else:
-                    parts.append(f"{sn}_{tag}")
-            base = "_".join(parts)
-        else:
-            base = f"{'_'.join(camel_to_snake(s['orig_name']) for s in subs[:2])}_{len(subs)}pop"
+        base = _derive_multi_subnet_base(subs)
 
-    def _assemble(core: str) -> str:
-        pieces = [p for p in (prefix, core, suffix) if p]
-        return "_".join(pieces) if pieces else "sim"
-
-    cand = _assemble(base)
+    cand = _assemble_stem(prefix, base, suffix)
     if len(cand) > max_len:
-        tags = [MODEL_SHORT_TAGS.get(s["model"], camel_to_snake(s["model"])[:6]) for s in subs]
+        tags = [_model_short_tag(s["model"], fallback_len=6) for s in subs]
         core = "_".join(tags) if len(subs) <= 4 else f"{'_'.join(tags[:2])}_{len(subs)}pop"
-        cand = _assemble(core)
+        cand = _assemble_stem(prefix, core, suffix)
     return cand
 
 

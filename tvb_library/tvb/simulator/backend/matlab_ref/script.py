@@ -207,6 +207,108 @@ def _parse_shape_vec(arr: Any) -> Tuple[int, ...]:
     return tuple(int(x) for x in np.asarray(arr).ravel())
 
 
+def _prepare_matlab_script(
+    src: Union[str, GeneratedMatlabScript],
+    tmp: str,
+    script_path: Optional[str],
+) -> Tuple[Path, Dict[str, str], Dict[str, Tuple[int, int, int]], bool]:
+    sp = Path(script_path) if script_path else Path(tmp) / "sim_ref.m"
+    if sp.suffix != ".m":
+        sp = sp.with_suffix(".m")
+    if isinstance(src, GeneratedMatlabScript):
+        src.save(sp, overwrite=True)
+        return sp, src.subnet_field_map, src.subnet_shapes, src.any_multimode
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    sp.write_text(str(src), encoding="utf-8")
+    return sp, {}, {}, False
+
+
+def _format_ic_array(
+    arr: np.ndarray,
+    field: str,
+    shapes: Dict[str, Tuple[int, int, int]],
+    any_mm: bool,
+) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float64)
+    if not any_mm and a.ndim == 3 and a.shape[-1] == 1:
+        a = a[..., 0]
+    if field in shapes:
+        sh = shapes[field]
+        n_svar, n_nodes = sh[0], sh[1]
+        n_modes = sh[2] if len(sh) >= 3 else 1
+        if any_mm:
+            a = np.transpose(a.reshape(n_svar, n_nodes, n_modes), (1, 2, 0))
+        else:
+            a = a.reshape(n_svar, n_nodes).T
+    elif a.ndim == 2:
+        a = a.T
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
+def _write_ics_mat(
+    ics_dict: Optional[Dict[str, np.ndarray]],
+    ics_mat: Path,
+    field_map: Dict[str, str],
+    shapes: Dict[str, Tuple[int, int, int]],
+    any_mm: bool,
+) -> str:
+    if ics_dict is None:
+        return "[]"
+    from scipy.io import savemat
+
+    mat_ics: Dict[str, np.ndarray] = {}
+    for k, arr in ics_dict.items():
+        field = field_map.get(k, k)
+        mat_ics[field] = _format_ic_array(arr, field, shapes, any_mm)
+    savemat(ics_mat, mat_ics, format="5")
+    return f"load('{_matlab_quote_path(ics_mat)}')"
+
+
+def _load_indexed_monitors(
+    mat_dict: Dict[str, Any],
+    prefix: str,
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    pattern = re.compile(rf"^{prefix}(\d+)_times$")
+    indices = sorted(
+        int(m.group(1))
+        for k in mat_dict
+        for m in [pattern.match(k)]
+        if m
+    )
+    items: List[Tuple[np.ndarray, np.ndarray]] = []
+    for i in indices:
+        t_arr = np.asarray(mat_dict[f"{prefix}{i}_times"], dtype=np.float64).ravel()
+        sh = _parse_shape_vec(mat_dict[f"{prefix}{i}_shape"])
+        y_arr = np.asarray(mat_dict[f"{prefix}{i}_data"], dtype=np.float64).reshape(sh, order="F")
+        items.append((t_arr, y_arr))
+    return items
+
+
+def _load_matlab_outputs(
+    out_mat: Path,
+    field_map: Dict[str, str],
+) -> Tuple[
+    Dict[str, np.ndarray],
+    List[Tuple[np.ndarray, np.ndarray]],
+    List[Tuple[np.ndarray, np.ndarray]],
+]:
+    from scipy.io import loadmat
+
+    d = loadmat(out_mat)
+    rev_map = {v: k for k, v in field_map.items()}
+    trajs: Dict[str, np.ndarray] = {}
+    for k, val in d.items():
+        if k.startswith("traj_") and not k.endswith("_shape"):
+            raw_name = k[5:]
+            orig_name = rev_map.get(raw_name, raw_name)
+            sh_key = f"{k}_shape"
+            sh = _parse_shape_vec(d[sh_key]) if sh_key in d else val.shape
+            trajs[orig_name] = np.asarray(val, dtype=np.float64).reshape(sh, order="F")
+    outs = _load_indexed_monitors(d, "monitor")
+    local_outs = _load_indexed_monitors(d, "local")
+    return trajs, outs, local_outs
+
+
 def _run_generated_matlab(
     src: Union[str, GeneratedMatlabScript],
     ics_dict: Optional[Dict[str, np.ndarray]] = None,
@@ -221,59 +323,21 @@ def _run_generated_matlab(
 ]:
     """Execute generated ``.m`` code via GNU Octave or MATLAB and load ``out.mat``."""
     eng_kind, eng_bin = _resolve_engine(engine)
-    is_gs = isinstance(src, GeneratedMatlabScript)
 
     with tempfile.TemporaryDirectory(prefix="tvb_mref_") as tmp:
-        sp = Path(script_path) if script_path else Path(tmp) / "sim_ref.m"
-        if sp.suffix != ".m":
-            sp = sp.with_suffix(".m")
-        if is_gs:
-            src.save(sp, overwrite=True)
-            field_map = src.subnet_field_map
-            shapes = src.subnet_shapes
-            any_mm = src.any_multimode
-        else:
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            sp.write_text(str(src), encoding="utf-8")
-            field_map = {}
-            shapes = {}
-            any_mm = False
-
+        sp, field_map, shapes, any_mm = _prepare_matlab_script(src, tmp, script_path)
         out_mat = Path(tmp) / "out.mat"
-        ics_mat = Path(tmp) / "ics.mat"
-        if ics_dict is not None:
-            from scipy.io import savemat
-
-            mat_ics: Dict[str, np.ndarray] = {}
-            for k, arr in ics_dict.items():
-                field = field_map.get(k, k)
-                a = np.asarray(arr, dtype=np.float64)
-                if not any_mm and a.ndim == 3 and a.shape[-1] == 1:
-                    a = a[..., 0]
-                if field in shapes:
-                    sh = shapes[field]
-                    n_svar, n_nodes = sh[0], sh[1]
-                    n_modes = sh[2] if len(sh) >= 3 else 1
-                    if any_mm:
-                        a = np.transpose(a.reshape(n_svar, n_nodes, n_modes), (1, 2, 0))
-                    else:
-                        a = a.reshape(n_svar, n_nodes).T
-                elif a.ndim == 2:
-                    a = a.T
-                mat_ics[field] = np.ascontiguousarray(a, dtype=np.float64)
-            savemat(ics_mat, mat_ics, format="5")
-            ic_arg = f"load('{_matlab_quote_path(ics_mat)}')"
-        else:
-            ic_arg = "[]"
+        ic_arg = _write_ics_mat(ics_dict, Path(tmp) / "ics.mat", field_map, shapes, any_mm)
 
         eval_cmd = (
             f"addpath('{_matlab_quote_path(sp.parent)}'); "
             f"{sp.stem}({ic_arg}, '{_matlab_quote_path(out_mat)}');"
         )
-        if eng_kind == "octave":
-            cmd = [eng_bin, "--no-gui", "--quiet", "--eval", eval_cmd]
-        else:
-            cmd = [eng_bin, "-batch", eval_cmd]
+        cmd = (
+            [eng_bin, "--no-gui", "--quiet", "--eval", eval_cmd]
+            if eng_kind == "octave"
+            else [eng_bin, "-batch", eval_cmd]
+        )
 
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(sp.parent), capture_output=True, text=True)
@@ -284,44 +348,5 @@ def _run_generated_matlab(
                 f"{proc.stderr or proc.stdout}"[-2000:]
             )
 
-        from scipy.io import loadmat
-
-        d = loadmat(out_mat)
-        rev_map = {v: k for k, v in field_map.items()}
-        trajs: Dict[str, np.ndarray] = {}
-        for k in d:
-            if k.startswith("traj_") and not k.endswith("_shape"):
-                raw_name = k[5:]
-                orig_name = rev_map.get(raw_name, raw_name)
-                sh_key = f"{k}_shape"
-                sh = _parse_shape_vec(d[sh_key]) if sh_key in d else d[k].shape
-                arr = np.asarray(d[k], dtype=np.float64).reshape(sh, order="F")
-                trajs[orig_name] = arr
-
-        mon_indices = sorted(
-            int(m.group(1))
-            for k in d
-            for m in [re.match(r"^monitor(\d+)_times$", k)]
-            if m
-        )
-        outs: List[Tuple[np.ndarray, np.ndarray]] = []
-        for i in mon_indices:
-            t_arr = np.asarray(d[f"monitor{i}_times"], dtype=np.float64).ravel()
-            sh = _parse_shape_vec(d[f"monitor{i}_shape"])
-            y_arr = np.asarray(d[f"monitor{i}_data"], dtype=np.float64).reshape(sh, order="F")
-            outs.append((t_arr, y_arr))
-
-        loc_indices = sorted(
-            int(m.group(1))
-            for k in d
-            for m in [re.match(r"^local(\d+)_times$", k)]
-            if m
-        )
-        local_outs: List[Tuple[np.ndarray, np.ndarray]] = []
-        for i in loc_indices:
-            t_arr = np.asarray(d[f"local{i}_times"], dtype=np.float64).ravel()
-            sh = _parse_shape_vec(d[f"local{i}_shape"])
-            y_arr = np.asarray(d[f"local{i}_data"], dtype=np.float64).reshape(sh, order="F")
-            local_outs.append((t_arr, y_arr))
-
+        trajs, outs, local_outs = _load_matlab_outputs(out_mat, field_map)
         return trajs, outs, local_outs, elapsed

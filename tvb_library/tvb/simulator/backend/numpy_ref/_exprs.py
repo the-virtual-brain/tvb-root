@@ -118,44 +118,52 @@ _SAFE_NODES = (
 )
 
 
+def _is_allowlisted_np_attr(node: ast.Attribute, allowlist: frozenset) -> bool:
+    return isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in allowlist
+
+
+def _check_safe_call(node: ast.Call, src: str, allowed_name_calls: frozenset) -> None:
+    if node.keywords:
+        raise NotImplementedError(f"Keyword arguments are not supported in {src!r}")
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        if fn.id not in allowed_name_calls:
+            raise NotImplementedError(
+                f"Unsupported function call {fn.id!r} in model expression {src!r}"
+            )
+    elif isinstance(fn, ast.Attribute):
+        if not _is_allowlisted_np_attr(fn, _NP_FUNC_ALLOWLIST):
+            raise NotImplementedError(
+                f"Unsupported function call {ast.unparse(fn)!r} in model expression {src!r}"
+            )
+    else:
+        raise NotImplementedError(
+            f"Unsupported call target {ast.unparse(fn)!r} in model expression {src!r}"
+        )
+
+
+def _check_safe_node(node: ast.AST, src: str, allowed_name_calls: frozenset) -> None:
+    if not isinstance(node, _SAFE_NODES):
+        raise NotImplementedError(
+            f"Unsupported syntax {type(node).__name__} in model expression {src!r}"
+        )
+    if isinstance(node, ast.Name) and node.id.startswith("__"):
+        raise NotImplementedError(f"Illegal name {node.id!r} in model expression {src!r}")
+    if isinstance(node, ast.Attribute) and not _is_allowlisted_np_attr(node, _NP_ATTR_ALLOWLIST):
+        raise NotImplementedError(
+            f"Unsupported attribute access {ast.unparse(node)!r} in model expression {src!r}"
+        )
+    if isinstance(node, ast.Call):
+        _check_safe_call(node, src, allowed_name_calls)
+    if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, bool, type(None))):
+        raise NotImplementedError(f"Unsupported literal {node.value!r} in {src!r}")
+
+
 def _check_safe_expr(tree: ast.AST, src: str, allowed_calls: Iterable[str] = ()) -> None:
     """Raise ``NotImplementedError`` if ``tree`` contains anything but plain arithmetic/calls."""
     allowed_name_calls = _NAME_CALL_ALLOWLIST | frozenset(allowed_calls)
     for node in ast.walk(tree):
-        if not isinstance(node, _SAFE_NODES):
-            raise NotImplementedError(
-                f"Unsupported syntax {type(node).__name__} in model expression {src!r}"
-            )
-        if isinstance(node, ast.Name) and node.id.startswith("__"):
-            raise NotImplementedError(f"Illegal name {node.id!r} in model expression {src!r}")
-        if isinstance(node, ast.Attribute):
-            # only ``np.<allowlisted math/array name>`` is allowed
-            if not (isinstance(node.value, ast.Name) and node.value.id == "np"
-                    and node.attr in _NP_ATTR_ALLOWLIST):
-                raise NotImplementedError(
-                    f"Unsupported attribute access {ast.unparse(node)!r} in model expression {src!r}"
-                )
-        if isinstance(node, ast.Call):
-            if node.keywords:
-                raise NotImplementedError(f"Keyword arguments are not supported in {src!r}")
-            fn = node.func
-            if isinstance(fn, ast.Name):
-                if fn.id not in allowed_name_calls:
-                    raise NotImplementedError(
-                        f"Unsupported function call {fn.id!r} in model expression {src!r}"
-                    )
-            elif isinstance(fn, ast.Attribute):
-                if not (isinstance(fn.value, ast.Name) and fn.value.id == "np"
-                        and fn.attr in _NP_FUNC_ALLOWLIST):
-                    raise NotImplementedError(
-                        f"Unsupported function call {ast.unparse(fn)!r} in model expression {src!r}"
-                    )
-            else:
-                raise NotImplementedError(
-                    f"Unsupported call target {ast.unparse(fn)!r} in model expression {src!r}"
-                )
-        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, bool, type(None))):
-            raise NotImplementedError(f"Unsupported literal {node.value!r} in {src!r}")
+        _check_safe_node(node, src, allowed_name_calls)
 
 
 def _validate_helper_signature(hn: str, hargs: str) -> None:
@@ -254,6 +262,27 @@ def _fmt_scalar_or_array(arr: np.ndarray) -> str:
     return _fmt_array(a.ravel())
 
 
+def _reshape_mosaic_nsig(arr: np.ndarray, n_svar: int, n_nodes: int, n_modes: int) -> np.ndarray:
+    if arr.ndim == 1:
+        for dim, target in (
+            (n_svar, (n_svar, 1, 1)),
+            (n_nodes, (1, n_nodes, 1)),
+            (n_modes, (1, 1, n_modes)),
+        ):
+            if arr.shape[0] == dim:
+                return arr.reshape(target)
+    elif arr.ndim == 2:
+        for shp, target in (
+            ((n_svar, n_nodes), (n_svar, n_nodes, 1)),
+            ((n_svar, 1), (n_svar, 1, 1)),
+            ((1, n_nodes), (1, n_nodes, 1)),
+            ((n_nodes, n_modes), (1, n_nodes, n_modes)),
+        ):
+            if arr.shape == shp:
+                return arr.reshape(target)
+    return arr
+
+
 def _broadcast_nsig(
     nsig_raw: Any,
     n_svar: int,
@@ -283,22 +312,7 @@ def _broadcast_nsig(
         return out
 
     if not classic_broadcast:
-        if arr.ndim == 1:
-            if arr.shape[0] == n_svar:
-                arr = arr.reshape(n_svar, 1, 1)
-            elif arr.shape[0] == n_nodes:
-                arr = arr.reshape(1, n_nodes, 1)
-            elif arr.shape[0] == n_modes:
-                arr = arr.reshape(1, 1, n_modes)
-        elif arr.ndim == 2:
-            if arr.shape == (n_svar, n_nodes):
-                arr = arr.reshape(n_svar, n_nodes, 1)
-            elif arr.shape == (n_svar, 1):
-                arr = arr.reshape(n_svar, 1, 1)
-            elif arr.shape == (1, n_nodes):
-                arr = arr.reshape(1, n_nodes, 1)
-            elif arr.shape == (n_nodes, n_modes):
-                arr = arr.reshape(1, n_nodes, n_modes)
+        arr = _reshape_mosaic_nsig(arr, n_svar, n_nodes, n_modes)
 
     out = np.array(np.broadcast_to(arr, (n_svar, n_nodes, n_modes)), dtype=np.float64)
     if has_nonint:
