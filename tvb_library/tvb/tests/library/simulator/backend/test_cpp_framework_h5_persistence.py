@@ -139,9 +139,8 @@ def _make_manifold_surface_6():
     )
     surf = CorticalSurface(vertices=vertices, triangles=triangles)
     surf.configure()
-    try:
-        import gdist as _gdist  # noqa: F401
-    except ImportError:
+    from tvb import gdist as _tvb_gdist
+    if not _tvb_gdist.is_available():
         def _euclid_geodesic(sources, max_distance=None, targets=None):
             src_pts = surf.vertices[np.asarray(sources, dtype=np.intp)]
             dists = np.linalg.norm(

@@ -105,7 +105,7 @@ class InterProjection(BaseProjection):
 
     source: Subnetwork = t.Attr(Subnetwork, required=False, default=None)
     target: Subnetwork = t.Attr(Subnetwork, required=False, default=None)
-    mode_map = t.NArray(dtype=np.int_, required=False, default=None)
+    mode_map = t.NArray(dtype=np.float64, required=False, default=None)
 
     def __init__(self, **kwargs):
         """Resolve cvar names eagerly or defer until :meth:`configure`.
@@ -232,7 +232,7 @@ class InterProjection(BaseProjection):
             self.target.model.number_of_modes,
         )
         if self.mode_map is None:
-            self.mode_map = np.ones(expected_shape, dtype=np.int_)
+            self.mode_map = np.ones(expected_shape, dtype=np.float64)
         elif self.mode_map.shape != expected_shape:
             raise ValueError(
                 f"Provided mode_map shape {self.mode_map.shape} does not match "

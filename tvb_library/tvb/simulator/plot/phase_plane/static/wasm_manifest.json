@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "emcc_version": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 4.0.9 (bbf1caa6e24f64fca9eb6a13a9e02d3f42123e77)",
-  "inputs_sha256": "7c579b473f3f23a77a7ebed8c0ea10af6e9eb9542b233a10518a56a5563b9f32",
+  "inputs_sha256": "a24a60a9bccba98d2ce6a0bace1e655118c3981659799d41eee2b68a1664592f",
   "artifacts_sha256": {
-    "tvb_dyn_core.wasm": "95122bd36bdb3606a952dceaacceb233f8de2a6dc27debab5c2d95aa80992c8c",
+    "tvb_dyn_core.wasm": "f9e8d0c73b658f92216eb092685353a73357c7e0d8872cc44c66459e52fed5bf",
     "tvb_dyn_core.mjs": "e0427c39320dee2a82fa5520460b61dda21e83f3d5b6e9dfcb18cb3cb9ecfadf"
   },
   "artifacts_sizes": {
     "tvb_dyn_core.wasm": {
-      "raw_bytes": 1064975,
-      "gzip_bytes": 392885
+      "raw_bytes": 1066898,
+      "gzip_bytes": 393893
     },
     "tvb_dyn_core.mjs": {
       "raw_bytes": 61351,

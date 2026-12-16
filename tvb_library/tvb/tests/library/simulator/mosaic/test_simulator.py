@@ -114,7 +114,7 @@ class TestSimulator(BaseMosaicTest):
         sim.configure()
         ((t, y),) = sim.run()
         self.assert_equal(10, len(t))
-        expected_vois = 2 if sim.backend == "cpp" else 4
+        expected_vois = 2 if sim.backend in ("cpp", "numpy_ref") else 4
         self.assert_equal((10, expected_vois, 76, 1), y.shape)
 
     def test_sim_jrmon(self):
@@ -215,7 +215,7 @@ class TestSimulator(BaseMosaicTest):
         # The output shape is (time_steps, variables_of_interest, total_nodes, modes)
         # Equal VOI counts concatenate along nodes on compiled backends (2 VOIs),
         # while pure Python stacks block-diagonally (4 VOIs).
-        expected_vois = 2 if sim.backend == "cpp" else 4
+        expected_vois = 2 if sim.backend in ("cpp", "numpy_ref") else 4
         self.assert_equal((100, expected_vois, 152, 1), y.shape)
 
     def test_backend_invalid_raises(self):

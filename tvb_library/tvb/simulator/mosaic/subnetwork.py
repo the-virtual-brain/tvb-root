@@ -58,6 +58,23 @@ from tvb.simulator.monitors import (
 
 from .recorder import Recorder
 from .stimulus import Stim
+
+
+if not hasattr(Model, "to_pyrates"):
+    def _model_to_pyrates(self, *, n_nodes=1, dt=0.1, initial_conditions=None, name=None, path=None):
+        """Export this neural mass model to PyRates YAML/Python templates."""
+        from tvb.simulator.backend.numpy_ref.pyrates import to_pyrates as _to_pyrates
+
+        return _to_pyrates(
+            self,
+            n_nodes=n_nodes,
+            dt=dt,
+            initial_conditions=initial_conditions,
+            name=name,
+            path=path,
+        )
+
+    Model.to_pyrates = _model_to_pyrates
 from .base_projection import _deepcopy_mosaic_hastraits
 from .intra_projection import IntraProjection
 from .local_projection import (

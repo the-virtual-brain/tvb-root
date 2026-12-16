@@ -254,18 +254,18 @@ function mountEditor({ model, controller, document: doc }) {
     const state_vars = {};
     editorStateTable.querySelectorAll("tr").forEach((tr) => {
       const name = tr.dataset.name;
-      const lo = parseFloat(tr.querySelector(".ppw-ed-svmin").value);
-      const hi = parseFloat(tr.querySelector(".ppw-ed-svmax").value);
+      const lo = Number.parseFloat(tr.querySelector(".ppw-ed-svmin").value);
+      const hi = Number.parseFloat(tr.querySelector(".ppw-ed-svmax").value);
       state_vars[name] = { default: (lo + hi) / 2, range: [lo, hi] };
     });
 
     const parameters = {};
     editorParamTable.querySelectorAll("tr").forEach((tr) => {
       const name = tr.dataset.name;
-      const defVal = parseFloat(tr.querySelector(".ppw-ed-pdef").value);
-      const lo = parseFloat(tr.querySelector(".ppw-ed-pmin").value);
-      const hi = parseFloat(tr.querySelector(".ppw-ed-pmax").value);
-      const step = parseFloat(tr.querySelector(".ppw-ed-pstep").value);
+      const defVal = Number.parseFloat(tr.querySelector(".ppw-ed-pdef").value);
+      const lo = Number.parseFloat(tr.querySelector(".ppw-ed-pmin").value);
+      const hi = Number.parseFloat(tr.querySelector(".ppw-ed-pmax").value);
+      const step = Number.parseFloat(tr.querySelector(".ppw-ed-pstep").value);
       parameters[name] = { default: defVal, range: [lo, hi], step };
     });
 

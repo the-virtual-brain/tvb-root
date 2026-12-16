@@ -235,6 +235,8 @@ exclude = [
     "tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp",
     "tvb/simulator/backend/cpp/third_party/auto2000",
     "tvb/simulator/backend/cpp/third_party/auto2000/**",
+    "tvb/simulator/backend/cpp/third_party/geodesic",
+    "tvb/simulator/backend/cpp/third_party/geodesic/**",
     "tvb/tests/library/simulator/mosaic/classic_cpp_trajectories_notes.md",
     "tvb/simulator/plot/phase_plane/frontend",
     "tvb/simulator/plot/phase_plane/frontend/**",

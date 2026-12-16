@@ -7808,6 +7808,10 @@ namespace tvb::cde {
 void bind_cde_and_infer_modules(nanobind::module_ &m);
 }  // namespace tvb::cde
 
+namespace tvb::gdist {
+void bind_gdist_module(nanobind::module_ &m);
+}  // namespace tvb::gdist
+
 NB_MODULE(_cpp, m) {
   m.doc() = "TVB C++ simulator core (typed IR + runtime SIMD kernels)";
   m.def("active_isa", &tvb::active_isa_name);
@@ -7860,5 +7864,6 @@ NB_MODULE(_cpp, m) {
         nb::arg("params") = tvb::FeatureParams{}, nb::arg("times_ms") = nb::none());
 
   tvb::cde::bind_cde_and_infer_modules(m);
+  tvb::gdist::bind_gdist_module(m);
   tvb::ir::bind_bifurcation_module(m);
 }

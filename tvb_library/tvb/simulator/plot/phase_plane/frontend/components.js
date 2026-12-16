@@ -133,9 +133,9 @@ function canvasSurface(canvas, scope, draw, { width = 500, ratio = 1, minHeight 
       const siblings = [...parent.children].filter(child => child !== canvas && !child.hidden);
       const occupied = siblings.reduce((sum, child) => {
         const css = view.getComputedStyle(child);
-        return sum + child.getBoundingClientRect().height + (parseFloat(css.marginTop) || 0) + (parseFloat(css.marginBottom) || 0);
+        return sum + child.getBoundingClientRect().height + (Number.parseFloat(css.marginTop) || 0) + (Number.parseFloat(css.marginBottom) || 0);
       }, 0);
-      h = Math.max(100, parent.clientHeight - occupied - parseFloat(style.paddingTop || 0) - parseFloat(style.paddingBottom || 0) - 4);
+      h = Math.max(100, parent.clientHeight - occupied - Number.parseFloat(style.paddingTop || 0) - Number.parseFloat(style.paddingBottom || 0) - 4);
     }
     const dpr = canvas.ownerDocument.defaultView.devicePixelRatio || 1;
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);

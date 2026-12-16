@@ -51,6 +51,7 @@ try:
         balloon_windkessel_nominal_params,
         compute_features,
         cpp_executor_supported,
+        gdist,
         generic_model_table,
         ir,
     )
@@ -120,6 +121,7 @@ __all__ = [
         "cpp_executor_supported",
         "encode_crn_seed",
         "eval_model_dfun",
+        "gdist",
         "generic_model_table",
         "has_hardware_gpu_device",
         "has_metal_device",

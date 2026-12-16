@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Callable, Sequence
 
 import numpy as np
@@ -285,7 +286,7 @@ class Graph:
             x_off = x_ref[0]
             y_off = y_ref[0]
             if uop == O.U_AFFINE:
-                if alpha != 0.0:
+                if not math.isclose(float(alpha), 0.0, abs_tol=0.0):
                     self._acc_copy(dy.off, dx.off, n, alpha)
             elif uop == O.U_TANH:
                 self._e(O.PID_BIN, [dy.off, y_off, dx.off, n, O.B_TANH_BWD | O.ACC, n, fbits(1.0), n], n)
@@ -601,7 +602,7 @@ class Graph:
                     x.size,
                 )
             else:
-                if scale != 1.0:
+                if not math.isclose(float(scale), 1.0, rel_tol=0.0, abs_tol=0.0):
                     dy_s = self.tensor(y.shape, name + ".dys")
                     self._e(O.PID_UN, [dy.off, dy_s.off, y.size, O.U_AFFINE, fbits(scale), fbits(0.0)], y.size)
                 else:
