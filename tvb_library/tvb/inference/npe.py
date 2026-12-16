@@ -1053,86 +1053,56 @@ class NPE(ReprHTMLMixin):
             npe.prior.names = list(dt.param_names)
         return npe
 
-    def _tvb_visual_block_(self):
-        """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        trained = self.is_trained
-        status = ("ready", "Trained") if trained else ("unready", "Untrained")
+    def _attach_visual_training_summary(self, cde_details: Dict[str, Any]):
+        final_train = None
+        final_val = None
+        if not self.is_trained:
+            return final_train, final_val
+        try:
+            lhs = self.loss_histories
+            vhs = self.val_loss_histories
+            ends = [float(h[-1]) for h in (lhs or ()) if len(h) > 0]
+            if ends:
+                final_train = float(np.mean(ends))
+                cde_details["final_train_loss"] = format_value(final_train)
+            vends = [float(h[-1]) for h in (vhs or ()) if len(h) > 0]
+            if vends:
+                final_val = float(np.mean(vends))
+                cde_details["final_val_loss"] = format_value(final_val)
+            if lhs and len(lhs[0]) >= 2:
+                val_curve = vhs[0] if (vhs and len(vhs[0]) >= 2) else None
+                lc = svg_loss_curve(lhs[0], secondary=val_curve, title="train NLL", secondary_label="val", x_label="epoch")
+                if lc is not None:
+                    cde_details["_plots"] = PlotGallery((lc,))
+        except Exception:
+            pass
+        return final_train, final_val
 
-        top_details: Dict[str, Any] = {
-            "estimator_kind": self.estimator_kind,
-            "ensemble_size": self.ensemble_size,
-            "backend": self.backend,
-            "token_mode": self.is_token_mode,
-        }
-        if self._param_dim:
-            top_details["param_dim"] = self._param_dim
-        if self._feature_dim:
-            top_details["feature_dim"] = self._feature_dim
-        if self._is_token_mode and (self._seq_len or self._token_dim):
-            top_details["token_shape"] = f"({self._seq_len}, {self._token_dim})"
-        if self._n_train:
-            top_details["n_train"] = self._n_train
-
+    def _build_cde_visual_block(self, status):
         cde_details: Dict[str, Any] = {
             "estimator_kind": self.estimator_kind,
             "ensemble_size": self.ensemble_size,
             "backend": self.backend,
         }
-        if self._param_dim:
-            cde_details["param_dim"] = self._param_dim
-        if self._feature_dim:
-            cde_details["feature_dim"] = self._feature_dim
+        for key, val in (("param_dim", self._param_dim), ("feature_dim", self._feature_dim), ("n_train", self._n_train)):
+            if val:
+                cde_details[key] = val
         if self._is_token_mode and (self._seq_len or self._token_dim):
             cde_details["seq_len"] = self._seq_len
             cde_details["token_dim"] = self._token_dim
-        if self._n_train:
-            cde_details["n_train"] = self._n_train
         if self.estimator_kwargs:
-            filtered_kw = {
-                k: v
-                for k, v in self.estimator_kwargs.items()
-                if k != "attn_bias"
-            }
+            filtered_kw = {k: v for k, v in self.estimator_kwargs.items() if k != "attn_bias"}
             if filtered_kw:
                 cde_details["estimator_kwargs"] = format_value(filtered_kw)
 
-        final_train = None
-        final_val = None
-        if trained:
-            try:
-                lhs = self.loss_histories
-                vhs = self.val_loss_histories
-                if lhs:
-                    ends = [float(h[-1]) for h in lhs if len(h) > 0]
-                    if ends:
-                        final_train = float(np.mean(ends))
-                        cde_details["final_train_loss"] = format_value(final_train)
-                if vhs:
-                    vends = [float(h[-1]) for h in vhs if len(h) > 0]
-                    if vends:
-                        final_val = float(np.mean(vends))
-                        cde_details["final_val_loss"] = format_value(final_val)
-                if lhs and len(lhs[0]) >= 2:
-                    val_curve = vhs[0] if (vhs and len(vhs[0]) >= 2) else None
-                    lc = svg_loss_curve(
-                        lhs[0],
-                        secondary=val_curve,
-                        title="train NLL",
-                        secondary_label="val",
-                        x_label="epoch",
-                    )
-                    if lc is not None:
-                        cde_details["_plots"] = PlotGallery((lc,))
-            except Exception:
-                pass
-
+        final_train, final_val = self._attach_visual_training_summary(cde_details)
         cde_sub_parts = [f"ensemble={self.ensemble_size}", f"backend={self.backend}"]
         if final_val is not None:
             cde_sub_parts.append(f"val={format_value(final_val)}")
         elif final_train is not None:
             cde_sub_parts.append(f"loss={format_value(final_train)}")
 
-        cde_block = VisualBlock(
+        return VisualBlock(
             "single",
             (),
             names=f"{self.estimator_kind} Ensemble" if self.ensemble_size > 1 else self.estimator_kind,
@@ -1141,31 +1111,39 @@ class NPE(ReprHTMLMixin):
             status=status,
         )
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        status = ("ready", "Trained") if self.is_trained else ("unready", "Untrained")
+
+        top_details: Dict[str, Any] = {
+            "estimator_kind": self.estimator_kind,
+            "ensemble_size": self.ensemble_size,
+            "backend": self.backend,
+            "token_mode": self.is_token_mode,
+        }
+        for key, val in (("param_dim", self._param_dim), ("feature_dim", self._feature_dim), ("n_train", self._n_train)):
+            if val:
+                top_details[key] = val
+        if self._is_token_mode and (self._seq_len or self._token_dim):
+            top_details["token_shape"] = f"({self._seq_len}, {self._token_dim})"
+
         serial_children: List[Any] = []
         if self.prior is not None:
             serial_children.append(self.prior)
 
-        std_items = []
-        std_names = []
-        if self._u_std is not None:
-            std_items.append(self._u_std)
-            std_names.append("u_std")
-        if self._x_std is not None:
-            std_items.append(self._x_std)
-            std_names.append("x_std")
-        if std_items:
+        std_pairs = [(n, s) for n, s in (("u_std", self._u_std), ("x_std", self._x_std)) if s is not None]
+        if std_pairs:
             serial_children.append(
                 VisualBlock(
                     "parallel",
-                    std_items,
-                    names=std_names,
+                    [s for _, s in std_pairs],
+                    names=[n for n, _ in std_pairs],
                     title="Standardizers",
                     status="neutral",
                     dash_wrapped=True,
                 )
             )
-
-        serial_children.append(cde_block)
+        serial_children.append(self._build_cde_visual_block(status))
 
         sub_parts = [self.estimator_kind, f"K={self.ensemble_size}", self.backend]
         if self._n_train:

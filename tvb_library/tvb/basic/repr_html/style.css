@@ -423,7 +423,7 @@ html[data-theme="light"] #tvb-root-id {
   font-size: 11.5px;
   color: var(--tvb-color-text);
   padding: 3px 2px;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   vertical-align: top;
   border: none;
   background: transparent;

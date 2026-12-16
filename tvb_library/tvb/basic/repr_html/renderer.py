@@ -32,6 +32,7 @@ from collections.abc import Mapping as AbcMapping, Sequence as AbcSequence
 from dataclasses import dataclass
 from html import escape
 import itertools
+import math
 from pathlib import Path
 import re
 import threading
@@ -165,9 +166,12 @@ class VisualBlock:
         self.details = details
         self.status = status
         self.dash_wrapped = bool(dash_wrapped)
-        self.expanded: Union[bool, str] = (
-            "root" if expanded == "root" else (bool(expanded) if expanded is not None else False)
-        )
+        if expanded == "root":
+            self.expanded: Union[bool, str] = "root"
+        elif expanded is None:
+            self.expanded = False
+        else:
+            self.expanded = bool(expanded)
 
 
 class ReprHTMLMixin:
@@ -248,23 +252,113 @@ def _format_float(val: float) -> str:
         f = float(val)
     except Exception:
         return str(val)
-    if f != f:
+    if math.isnan(f):
         return "NaN"
-    if f == float("inf"):
-        return "inf"
-    if f == float("-inf"):
-        return "-inf"
+    if math.isinf(f):
+        return "inf" if f > 0 else "-inf"
     return f"{f:.4g}"
 
 
-def format_value(
-    val: Any,
-    *,
-    max_len: int = 80,
-    max_items: int = 6,
-    _depth: int = 0,
-) -> str:
-    """Format a scientific/Python value into a compact single-line string."""
+def _truncate_line(text: str, max_len: int) -> str:
+    clean = " ".join(text.splitlines())
+    if len(clean) > max_len:
+        return clean[: max_len - 1] + "\u2026"
+    return clean
+
+
+def _format_sparse_matrix(val: Any) -> str:
+    fmt = getattr(val, "format", "sparse")
+    shape = val.shape
+    nnz = val.nnz
+    density_part = ""
+    if len(shape) == 2 and shape[0] > 0 and shape[1] > 0:
+        density = 100.0 * float(nnz) / float(shape[0] * shape[1])
+        density_part = f" ({density:.1f}%)"
+    return f"sparse {fmt} {shape} nnz={nnz}{density_part}"
+
+
+def _format_numeric_ndarray(val: Any, shape: tuple, dtype: str, kind: str) -> str:
+    try:
+        import numpy as np
+
+        arr_f = np.asarray(val)
+        has_nan = bool(np.isnan(arr_f).any()) if kind == "f" else False
+        if has_nan:
+            finite = arr_f[np.isfinite(arr_f)]
+            if finite.size > 0:
+                lo, hi = _format_float(finite.min()), _format_float(finite.max())
+                return f"{shape} {dtype} [{lo}, {hi}] (NaN)"
+            tag = "(all NaN)" if bool(np.isnan(arr_f).all()) else "(non-finite)"
+            return f"{shape} {dtype} {tag}"
+        lo, hi = _format_float(arr_f.min()), _format_float(arr_f.max())
+        return f"{shape} {dtype} [{lo}, {hi}]"
+    except Exception:
+        return f"{shape} {dtype}"
+
+
+def _format_ndarray(val: Any, max_len: int, max_items: int, _depth: int) -> str:
+    shape = val.shape
+    dtype = str(val.dtype)
+    size = int(val.size)
+    if size == 0:
+        return f"shape={shape} {dtype} (empty)"
+    if type(val).__module__.startswith("jax") or size > _MAX_ARRAY_SCAN_SIZE:
+        return f"{shape} {dtype}"
+    if len(shape) <= 1 and size == 1:
+        try:
+            return format_value(
+                val.reshape(()).item(),
+                max_len=max_len,
+                max_items=max_items,
+                _depth=_depth + 1,
+            )
+        except Exception:
+            pass
+    kind = getattr(val.dtype, "kind", "")
+    if len(shape) == 1 and size <= 4 and kind in ("i", "u", "f", "b"):
+        try:
+            elems = ", ".join(format_value(x, _depth=_depth + 1) for x in val.tolist())
+            return f"[{elems}]"
+        except Exception:
+            pass
+    if kind in ("i", "u", "f"):
+        return _format_numeric_ndarray(val, shape, dtype, kind)
+    return f"{shape} {dtype}"
+
+
+def _format_collection(val: Any, max_len: int, max_items: int, _depth: int) -> str:
+    open_b, close_b = ("(", ")") if isinstance(val, tuple) else ("[", "]")
+    n = len(val)
+    if n == 0:
+        return f"{open_b}{close_b}"
+    if _depth >= _MAX_FORMAT_DEPTH:
+        return f"{open_b}\u2026 ({n} items){close_b}"
+    items = list(val)
+    shown = [
+        format_value(x, max_len=24, max_items=3, _depth=_depth + 1)
+        for x in items[:max_items]
+    ]
+    suffix = f", \u2026 (+{n - max_items})" if n > max_items else ""
+    out = f"{open_b}{', '.join(shown)}{suffix}{close_b}"
+    return _truncate_line(out, max_len)
+
+
+def _format_mapping(val: AbcMapping, max_len: int, max_items: int, _depth: int) -> str:
+    n = len(val)
+    if n == 0:
+        return "{}"
+    if _depth >= _MAX_FORMAT_DEPTH:
+        return f"{{\u2026 ({n} keys)}}"
+    parts = []
+    for idx, (k, v) in enumerate(val.items()):
+        if idx >= max_items:
+            parts.append(f"\u2026 (+{n - max_items})")
+            break
+        parts.append(f"{k}={format_value(v, max_len=24, max_items=2, _depth=_depth + 1)}")
+    return _truncate_line("{" + ", ".join(parts) + "}", max_len)
+
+
+def _format_scalar_or_simple(val: Any, max_len: int) -> Optional[str]:
     if val is None:
         return "None"
     if isinstance(val, bool):
@@ -275,113 +369,36 @@ def format_value(
         return _format_float(val)
     if isinstance(val, type):
         return f"{val.__name__} (default)"
+    if isinstance(val, str):
+        return _truncate_line(val, max_len)
+    return None
 
-    # Duck-typed numpy scalar (checked before _is_ndarray so scalars hit item())
+
+def format_value(
+    val: Any,
+    *,
+    max_len: int = 80,
+    max_items: int = 6,
+    _depth: int = 0,
+) -> str:
+    """Format a scientific/Python value into a compact single-line string."""
+    simple = _format_scalar_or_simple(val, max_len)
+    if simple is not None:
+        return simple
+
     if _is_numpy_scalar(val):
         try:
             return format_value(val.item(), max_len=max_len, max_items=max_items, _depth=_depth + 1)
         except Exception:
             pass
-
     if _is_sparse_matrix(val):
-        fmt = getattr(val, "format", "sparse")
-        shape = val.shape
-        nnz = val.nnz
-        density_part = ""
-        if len(shape) == 2 and shape[0] > 0 and shape[1] > 0:
-            density = 100.0 * float(nnz) / float(shape[0] * shape[1])
-            density_part = f" ({density:.1f}%)"
-        return f"sparse {fmt} {shape} nnz={nnz}{density_part}"
-
+        return _format_sparse_matrix(val)
     if _is_ndarray(val):
-        shape = val.shape
-        dtype = str(val.dtype)
-        size = int(val.size)
-        if size == 0:
-            return f"shape={shape} {dtype} (empty)"
-        # Avoid forcing host materialization on lazy JAX arrays or O(N) scans on huge arrays
-        if type(val).__module__.startswith("jax") or size > _MAX_ARRAY_SCAN_SIZE:
-            return f"{shape} {dtype}"
-        # Compact scalar for 0-D or 1-D single-element TVB trait parameters
-        if len(shape) <= 1 and size == 1:
-            try:
-                return format_value(
-                    val.reshape(()).item(),
-                    max_len=max_len,
-                    max_items=max_items,
-                    _depth=_depth + 1,
-                )
-            except Exception:
-                pass
-        kind = getattr(val.dtype, "kind", "")
-        if len(shape) == 1 and size <= 4 and kind in ("i", "u", "f", "b"):
-            try:
-                elems = ", ".join(format_value(x, _depth=_depth + 1) for x in val.tolist())
-                return f"[{elems}]"
-            except Exception:
-                pass
-        if kind in ("i", "u", "f"):
-            try:
-                import numpy as np
-
-                arr_f = np.asarray(val)
-                has_nan = bool(np.isnan(arr_f).any()) if kind == "f" else False
-                if has_nan:
-                    finite = arr_f[np.isfinite(arr_f)]
-                    if finite.size > 0:
-                        lo, hi = _format_float(finite.min()), _format_float(finite.max())
-                        return f"{shape} {dtype} [{lo}, {hi}] (NaN)"
-                    tag = "(all NaN)" if bool(np.isnan(arr_f).all()) else "(non-finite)"
-                    return f"{shape} {dtype} {tag}"
-                lo, hi = _format_float(arr_f.min()), _format_float(arr_f.max())
-                return f"{shape} {dtype} [{lo}, {hi}]"
-            except Exception:
-                return f"{shape} {dtype}"
-        return f"{shape} {dtype}"
-
-    if isinstance(val, str):
-        clean = " ".join(val.splitlines())
-        if len(clean) > max_len:
-            return clean[: max_len - 1] + "\u2026"
-        return clean
-
+        return _format_ndarray(val, max_len, max_items, _depth)
     if isinstance(val, (list, tuple, set, frozenset)):
-        open_b, close_b = ("(", ")") if isinstance(val, tuple) else ("[", "]")
-        n = len(val)
-        if n == 0:
-            return f"{open_b}{close_b}"
-        if _depth >= _MAX_FORMAT_DEPTH:
-            return f"{open_b}\u2026 ({n} items){close_b}"
-        items = list(val)
-        shown = [
-            format_value(x, max_len=24, max_items=3, _depth=_depth + 1)
-            for x in items[:max_items]
-        ]
-        suffix = f", \u2026 (+{n - max_items})" if n > max_items else ""
-        out = f"{open_b}{', '.join(shown)}{suffix}{close_b}"
-        if len(out) > max_len:
-            return out[: max_len - 1] + "\u2026"
-        return out
-
+        return _format_collection(val, max_len, max_items, _depth)
     if isinstance(val, AbcMapping):
-        n = len(val)
-        if n == 0:
-            return "{}"
-        if _depth >= _MAX_FORMAT_DEPTH:
-            return f"{{\u2026 ({n} keys)}}"
-        parts = []
-        for idx, (k, v) in enumerate(val.items()):
-            if idx >= max_items:
-                parts.append(f"\u2026 (+{n - max_items})")
-                break
-            parts.append(
-                f"{k}={format_value(v, max_len=24, max_items=2, _depth=_depth + 1)}"
-            )
-        out = "{" + ", ".join(parts) + "}"
-        if len(out) > max_len:
-            return out[: max_len - 1] + "\u2026"
-        return out
-
+        return _format_mapping(val, max_len, max_items, _depth)
     if hasattr(val, "_tvb_visual_block_") or hasattr(val, "declarative_attrs"):
         return type(val).__name__
 
@@ -389,9 +406,22 @@ def format_value(
         text = repr(val)
     except Exception:
         text = f"<{type(val).__name__}>"
-    text = " ".join(text.splitlines())
-    if len(text) > max_len:
-        return text[: max_len - 1] + "\u2026"
+    return _truncate_line(text, max_len)
+
+
+def _format_generic_fallback(obj: Any) -> str:
+    try:
+        text = repr(obj)
+    except Exception:
+        return f"<{type(obj).__name__}>"
+    if not (text.startswith("<") and text.endswith(">") and " object at 0x" in text):
+        return text
+    try:
+        str_text = str(obj)
+    except Exception:
+        return text
+    if str_text and not (str_text.startswith("<") and " object at 0x" in str_text):
+        return str_text
     return text
 
 
@@ -403,22 +433,12 @@ def _safe_text_fallback(obj: Any) -> str:
         cls_name = type(obj).__name__
         if not details:
             return f"{cls_name}()"
-        lines = [f"{cls_name}("]
-        for k, v in details.items():
-            lines.append(f"  {k}={v}")
-        lines.append(")")
+        lines = [f"{cls_name}("] + [f"  {k}={v}" for k, v in details.items()] + [")"]
         text = "\n".join(lines)
     else:
-        try:
-            text = repr(obj)
-            if text.startswith("<") and text.endswith(">") and " object at 0x" in text:
-                str_text = str(obj)
-                if str_text and not (str_text.startswith("<") and " object at 0x" in str_text):
-                    text = str_text
-        except Exception:
-            text = f"<{type(obj).__name__}>"
+        text = _format_generic_fallback(obj)
     if len(text) > _MAX_FALLBACK_CHARS:
-        text = text[: _MAX_FALLBACK_CHARS - 20] + "\n... (truncated)"
+        return text[: _MAX_FALLBACK_CHARS - 20] + "\n... (truncated)"
     return text
 
 
@@ -444,27 +464,26 @@ def _extract_hastraits_subtitle(obj: Any) -> Optional[str]:
     return None
 
 
+def _format_trait_detail_value(val: Any) -> str:
+    if isinstance(val, type):
+        return f"{val.__name__} (default)"
+    if callable(val) and not _is_ndarray(val):
+        return f"{getattr(val, '__name__', type(val).__name__)} (default)"
+    if hasattr(val, "declarative_attrs") and not isinstance(val, type):
+        return type(val).__name__
+    return format_value(val)
+
+
 def _extract_hastraits_details(obj: Any) -> dict:
     """Strictly read-only summary of a classic HasTraits object without mutating __dict__."""
-    cls = type(obj)
-    declarative = getattr(cls, "declarative_attrs", ())
+    declarative = getattr(type(obj), "declarative_attrs", ())
     details: dict = {}
-
-    if declarative:
-        for attr_name in declarative:
-            if attr_name in ("gid", "title"):
-                continue
-            val = peek_trait(obj, attr_name)
-            if val is None:
-                continue
-            if isinstance(val, type):
-                details[attr_name] = f"{val.__name__} (default)"
-            elif callable(val) and not _is_ndarray(val):
-                details[attr_name] = f"{getattr(val, '__name__', type(val).__name__)} (default)"
-            elif hasattr(val, "declarative_attrs") and not isinstance(val, type):
-                details[attr_name] = type(val).__name__
-            else:
-                details[attr_name] = format_value(val)
+    for attr_name in declarative:
+        if attr_name in ("gid", "title"):
+            continue
+        val = peek_trait(obj, attr_name)
+        if val is not None:
+            details[attr_name] = _format_trait_detail_value(val)
     return details
 
 
@@ -505,14 +524,18 @@ def _generic_visual_block(obj: Any) -> VisualBlock:
     )
 
 
+def _visual_block_brief(vb: VisualBlock, fallback_name: str) -> Tuple[str, str]:
+    label = vb.title or fallback_name
+    sub = vb.subtitle or ""
+    if not sub and isinstance(vb.status, tuple) and vb.status[1]:
+        sub = str(vb.status[1])
+    return str(label), str(sub)
+
+
 def _describe_item_brief(obj: Any, role_name: Optional[str] = None) -> Tuple[str, str]:
     """Produce (name, summary) for overflow summary tables."""
     if isinstance(obj, VisualBlock):
-        name = obj.title or role_name or obj.kind
-        summary = obj.subtitle or ""
-        if not summary and isinstance(obj.status, tuple) and obj.status[1]:
-            summary = str(obj.status[1])
-        return str(name), str(summary)
+        return _visual_block_brief(obj, role_name or obj.kind)
     if isinstance(obj, type):
         return role_name or obj.__name__, "default"
     name = role_name or type(obj).__name__
@@ -520,11 +543,7 @@ def _describe_item_brief(obj: Any, role_name: Optional[str] = None) -> Tuple[str
         try:
             vb = obj._tvb_visual_block_()
             if isinstance(vb, VisualBlock):
-                label = vb.title or name
-                sub = vb.subtitle or ""
-                if not sub and isinstance(vb.status, tuple) and vb.status[1]:
-                    sub = str(vb.status[1])
-                return str(label), str(sub)
+                return _visual_block_brief(vb, name)
         except Exception:
             pass
     if hasattr(type(obj), "declarative_attrs"):
@@ -573,8 +592,53 @@ def _render_plot_gallery(gallery: PlotGallery) -> str:
     return f'<div class="tvb-plot-gallery">{"".join(valid)}</div>'
 
 
-def _render_details_html(details: Any) -> str:
-    """Render structured details (dict, pairs, DetailTable, plots, or str) into safe HTML."""
+def _collect_detail_pair(k: Any, v: Any, kv_rows: list, subtables: list, galleries: list) -> None:
+    if isinstance(v, DetailTable):
+        if v.rows:
+            subtables.append(_render_detail_table(v))
+    elif isinstance(v, PlotGallery):
+        g_html = _render_plot_gallery(v)
+        if g_html:
+            galleries.append(g_html)
+    elif isinstance(v, HtmlSnippet):
+        if v.html:
+            kv_rows.append((str(k), v))
+    else:
+        v_str = v if isinstance(v, str) else format_value(v)
+        kv_rows.append((str(k), v_str))
+
+
+def _collect_detail_item(item: Any, kv_rows: list, subtables: list, galleries: list) -> None:
+    if isinstance(item, DetailTable):
+        if item.rows:
+            subtables.append(_render_detail_table(item))
+    elif isinstance(item, PlotGallery):
+        g_html = _render_plot_gallery(item)
+        if g_html:
+            galleries.append(g_html)
+    elif isinstance(item, HtmlSnippet):
+        if item.html:
+            galleries.append(f'<div class="tvb-plot-gallery">{item.html}</div>')
+    elif isinstance(item, tuple) and len(item) == 2:
+        _collect_detail_pair(item[0], item[1], kv_rows, subtables, galleries)
+    elif isinstance(item, AbcMapping):
+        for k, v in item.items():
+            _collect_detail_pair(k, v, kv_rows, subtables, galleries)
+
+
+def _render_kv_table(kv_rows: list) -> str:
+    chunks = ['<table class="tvb-kv-table"><tbody>']
+    for k, v in kv_rows:
+        esc_k = escape(k, quote=True)
+        if isinstance(v, HtmlSnippet):
+            chunks.append(f'<tr><th>{esc_k}</th><td class="tvb-cell-plot">{v.html}</td></tr>')
+        else:
+            chunks.append(f"<tr><th>{esc_k}</th><td>{escape(v, quote=True)}</td></tr>")
+    chunks.append("</tbody></table>")
+    return "".join(chunks)
+
+
+def _render_single_detail(details: Any) -> Optional[str]:
     if details is None:
         return ""
     if isinstance(details, HtmlSnippet):
@@ -584,13 +648,15 @@ def _render_details_html(details: Any) -> str:
     if isinstance(details, DetailTable):
         return _render_detail_table(details) if details.rows else ""
     if isinstance(details, str):
-        if not details.strip():
-            return ""
-        return f'<pre class="tvb-detail-pre">{escape(details, quote=True)}</pre>'
+        return f'<pre class="tvb-detail-pre">{escape(details, quote=True)}</pre>' if details.strip() else ""
+    return None
 
-    kv_rows = []
-    subtables = []
-    galleries = []
+
+def _render_details_html(details: Any) -> str:
+    """Render structured details (dict, pairs, DetailTable, plots, or str) into safe HTML."""
+    direct = _render_single_detail(details)
+    if direct is not None:
+        return direct
 
     if isinstance(details, AbcMapping):
         items = list(details.items())
@@ -599,64 +665,15 @@ def _render_details_html(details: Any) -> str:
     else:
         return f'<pre class="tvb-detail-pre">{escape(format_value(details, max_len=300), quote=True)}</pre>'
 
+    kv_rows: list = []
+    subtables: list = []
+    galleries: list = []
     for item in items:
-        if isinstance(item, DetailTable):
-            if item.rows:
-                subtables.append(_render_detail_table(item))
-        elif isinstance(item, PlotGallery):
-            g_html = _render_plot_gallery(item)
-            if g_html:
-                galleries.append(g_html)
-        elif isinstance(item, HtmlSnippet):
-            if item.html:
-                galleries.append(f'<div class="tvb-plot-gallery">{item.html}</div>')
-        elif isinstance(item, tuple) and len(item) == 2:
-            k, v = item
-            if isinstance(v, DetailTable):
-                if v.rows:
-                    subtables.append(_render_detail_table(v))
-            elif isinstance(v, PlotGallery):
-                g_html = _render_plot_gallery(v)
-                if g_html:
-                    galleries.append(g_html)
-            elif isinstance(v, HtmlSnippet):
-                if v.html:
-                    kv_rows.append((str(k), v))
-            else:
-                v_str = v if isinstance(v, str) else format_value(v)
-                kv_rows.append((str(k), v_str))
-        elif isinstance(item, AbcMapping):
-            for k, v in item.items():
-                if isinstance(v, DetailTable):
-                    if v.rows:
-                        subtables.append(_render_detail_table(v))
-                elif isinstance(v, PlotGallery):
-                    g_html = _render_plot_gallery(v)
-                    if g_html:
-                        galleries.append(g_html)
-                elif isinstance(v, HtmlSnippet):
-                    if v.html:
-                        kv_rows.append((str(k), v))
-                else:
-                    v_str = v if isinstance(v, str) else format_value(v)
-                    kv_rows.append((str(k), v_str))
+        _collect_detail_item(item, kv_rows, subtables, galleries)
 
-    chunks = []
-    chunks.extend(galleries)
+    chunks = list(galleries)
     if kv_rows:
-        chunks.append('<table class="tvb-kv-table"><tbody>')
-        for k, v in kv_rows:
-            if isinstance(v, HtmlSnippet):
-                chunks.append(
-                    f"<tr><th>{escape(k, quote=True)}</th>"
-                    f'<td class="tvb-cell-plot">{v.html}</td></tr>'
-                )
-            else:
-                chunks.append(
-                    f"<tr><th>{escape(k, quote=True)}</th>"
-                    f"<td>{escape(v, quote=True)}</td></tr>"
-                )
-        chunks.append("</tbody></table>")
+        chunks.append(_render_kv_table(kv_rows))
     chunks.extend(subtables)
     return "".join(chunks)
 
@@ -673,6 +690,28 @@ def _render_status_badge(status_label: Optional[str]) -> str:
     )
 
 
+def _render_cycle_ref(obj: Any, role_name: Optional[str]) -> str:
+    raw_label = peek_trait(obj, "name") if hasattr(type(obj), "declarative_attrs") else getattr(obj, "name", None)
+    label = raw_label if isinstance(raw_label, str) and raw_label else None
+    cls_name = obj.__name__ if isinstance(obj, type) else type(obj).__name__
+    ref_text = f"\u21a9 {cls_name} ({label})" if label else f"\u21a9 {cls_name}"
+    inner = f'<div class="tvb-cycle-ref">{escape(ref_text, quote=True)}</div>'
+    return _wrap_role(inner, role_name)
+
+
+def _resolve_object_visual_block(obj: Any, depth: int) -> VisualBlock:
+    if isinstance(obj, type) or not hasattr(obj, "_tvb_visual_block_"):
+        return _generic_visual_block(obj)
+    if depth == 0:
+        block = obj._tvb_visual_block_()
+        return block if isinstance(block, VisualBlock) else _generic_visual_block(obj)
+    try:
+        block = obj._tvb_visual_block_()
+        return block if isinstance(block, VisualBlock) else _generic_visual_block(obj)
+    except Exception:
+        return _generic_visual_block(obj)
+
+
 def _render_node(
     obj: Any,
     ctx: _RenderContext,
@@ -681,34 +720,15 @@ def _render_node(
     role_name: Optional[str] = None,
     override_subtitle: Optional[str] = None,
 ) -> str:
-    # Cycle & depth protection on non-VisualBlock Python objects
-    if not isinstance(obj, VisualBlock):
-        obj_id = id(obj)
-        if obj_id in ancestors or depth > _MAX_DEPTH:
-            raw_label = peek_trait(obj, "name") if hasattr(type(obj), "declarative_attrs") else getattr(obj, "name", None)
-            label = raw_label if isinstance(raw_label, str) and raw_label else None
-            cls_name = obj.__name__ if isinstance(obj, type) else type(obj).__name__
-            ref_text = f"\u21a9 {cls_name} ({label})" if label else f"\u21a9 {cls_name}"
-            inner = f'<div class="tvb-cycle-ref">{escape(ref_text, quote=True)}</div>'
-            return _wrap_role(inner, role_name)
-        next_ancestors = ancestors | {obj_id}
-        if not isinstance(obj, type) and hasattr(obj, "_tvb_visual_block_"):
-            if depth == 0:
-                block = obj._tvb_visual_block_()
-                if not isinstance(block, VisualBlock):
-                    block = _generic_visual_block(obj)
-            else:
-                try:
-                    block = obj._tvb_visual_block_()
-                    if not isinstance(block, VisualBlock):
-                        block = _generic_visual_block(obj)
-                except Exception:
-                    block = _generic_visual_block(obj)
-        else:
-            block = _generic_visual_block(obj)
-    else:
+    if isinstance(obj, VisualBlock):
         next_ancestors = ancestors
         block = obj
+    else:
+        obj_id = id(obj)
+        if obj_id in ancestors or depth > _MAX_DEPTH:
+            return _render_cycle_ref(obj, role_name)
+        next_ancestors = ancestors | {obj_id}
+        block = _resolve_object_visual_block(obj, depth)
 
     html_block = _render_visual_block(
         block, ctx, next_ancestors, depth, override_subtitle=override_subtitle
@@ -727,6 +747,131 @@ def _wrap_role(inner_html: str, role_name: Optional[str]) -> str:
     )
 
 
+def _child_slot(seq: Optional[Tuple[str, ...]], idx: int) -> Optional[str]:
+    if seq is not None and idx < len(seq):
+        return seq[idx]
+    return None
+
+
+def _render_serial_children(block: VisualBlock, ctx: _RenderContext, ancestors: frozenset, depth: int) -> str:
+    items_html = []
+    for idx, child in enumerate(block.children):
+        rendered = _render_node(
+            child,
+            ctx,
+            ancestors,
+            depth + 1,
+            role_name=_child_slot(block.child_names, idx),
+            override_subtitle=_child_slot(block.child_subtitles, idx),
+        )
+        items_html.append(f'<div class="tvb-serial-item">{rendered}</div>')
+    return f'<div class="tvb-serial">{"".join(items_html)}</div>' if items_html else ""
+
+
+def _build_overflow_block(block: VisualBlock, shown_count: int, total: int) -> VisualBlock:
+    hidden_children = block.children[shown_count:]
+    overflow_rows = [
+        _describe_item_brief(hidden_child, role_name=_child_slot(block.child_names, shown_count + rel_idx))
+        for rel_idx, hidden_child in enumerate(hidden_children)
+    ]
+    return VisualBlock(
+        "single",
+        (),
+        names=f"+{len(hidden_children)} more",
+        subtitles=f"{total} total",
+        details=DetailTable(headers=("Item", "Summary"), rows=tuple(overflow_rows)),
+        status="neutral",
+    )
+
+
+def _render_parallel_children(block: VisualBlock, ctx: _RenderContext, ancestors: frozenset, depth: int) -> str:
+    children = block.children
+    total = len(children)
+    overflow_block: Optional[VisualBlock] = None
+    if total > ctx.max_parallel_items:
+        shown_count = max(1, ctx.max_parallel_items - 1)
+        visible_children = children[:shown_count]
+        overflow_block = _build_overflow_block(block, shown_count, total)
+    else:
+        visible_children = children
+
+    items_html = []
+    for idx, child in enumerate(visible_children):
+        rendered = _render_node(
+            child,
+            ctx,
+            ancestors,
+            depth + 1,
+            role_name=_child_slot(block.child_names, idx),
+            override_subtitle=_child_slot(block.child_subtitles, idx),
+        )
+        items_html.append(f'<div class="tvb-parallel-item">{rendered}</div>')
+
+    if overflow_block is not None:
+        rendered_ov = _render_visual_block(overflow_block, ctx, ancestors, depth + 1)
+        items_html.append(f'<div class="tvb-parallel-item">{rendered_ov}</div>')
+
+    if not items_html:
+        return ""
+    multi_cls = " tvb-parallel-multi" if len(items_html) > 1 else ""
+    return f'<div class="tvb-parallel{multi_cls}">{"".join(items_html)}</div>'
+
+
+def _render_block_header_and_details(
+    block: VisualBlock,
+    title: Optional[str],
+    subtitle: Optional[str],
+    status_label: Optional[str],
+    details_html: str,
+    ctx: _RenderContext,
+    depth: int,
+) -> str:
+    has_header = bool(title or subtitle or status_label)
+    if not has_header:
+        return f'<div class="tvb-details tvb-details-always">{details_html}</div>' if details_html else ""
+
+    title_html = f'<span class="tvb-title">{escape(str(title or ""), quote=True)}</span>'
+    sub_html = f'<span class="tvb-subtitle">{escape(str(subtitle), quote=True)}</span>' if subtitle else ""
+    badge_html = _render_status_badge(status_label)
+
+    if not details_html:
+        return (
+            f'<div class="tvb-header">'
+            f'<span class="tvb-header-main"><span class="tvb-header-text">{title_html}{sub_html}</span></span>'
+            f"{badge_html}</div>"
+        )
+
+    chk_id = ctx.next_checkbox_id()
+    is_expanded = block.expanded is True or (block.expanded == "root" and depth == 0)
+    checked_attr = " checked" if is_expanded else ""
+    return (
+        f'<input class="tvb-toggle" id="{chk_id}" type="checkbox"{checked_attr}>'
+        f'<label class="tvb-header" for="{chk_id}">'
+        f'<span class="tvb-header-main">'
+        f'<span class="tvb-caret" aria-hidden="true"></span>'
+        f'<span class="tvb-header-text">{title_html}{sub_html}</span>'
+        f"</span>{badge_html}</label>"
+        f'<div class="tvb-details">{details_html}</div>'
+    )
+
+
+def _render_block_children(
+    block: VisualBlock, ctx: _RenderContext, ancestors: frozenset, depth: int
+) -> str:
+    if block.kind == "serial":
+        return _render_serial_children(block, ctx, ancestors, depth)
+    if block.kind == "parallel":
+        return _render_parallel_children(block, ctx, ancestors, depth)
+    return ""
+
+
+def _resolve_single_title(block: VisualBlock, title: Optional[str]) -> Optional[str]:
+    if block.kind == "single" and title is None and len(block.children) == 1:
+        child0 = block.children[0]
+        return child0.__name__ if isinstance(child0, type) else type(child0).__name__
+    return title
+
+
 def _render_visual_block(
     block: VisualBlock,
     ctx: _RenderContext,
@@ -735,104 +880,24 @@ def _render_visual_block(
     override_subtitle: Optional[str] = None,
 ) -> str:
     state, status_label = _parse_status(block.status)
-    title = block.title
     subtitle = override_subtitle if override_subtitle is not None else block.subtitle
     details_html = _render_details_html(block.details)
 
-    children_html = ""
-    if block.kind == "single":
-        if len(block.children) == 1 and title is None and not details_html and block.status is None:
-            return _render_node(
-                block.children[0],
-                ctx,
-                ancestors,
-                depth + 1,
-                override_subtitle=subtitle,
-            )
-        if title is None and len(block.children) == 1:
-            child0 = block.children[0]
-            title = child0.__name__ if isinstance(child0, type) else type(child0).__name__
-    elif block.kind == "serial":
-        items_html = []
-        for idx, child in enumerate(block.children):
-            c_role = (
-                block.child_names[idx]
-                if block.child_names is not None and idx < len(block.child_names)
-                else None
-            )
-            c_sub = (
-                block.child_subtitles[idx]
-                if block.child_subtitles is not None and idx < len(block.child_subtitles)
-                else None
-            )
-            rendered = _render_node(
-                child, ctx, ancestors, depth + 1, role_name=c_role, override_subtitle=c_sub
-            )
-            items_html.append(f'<div class="tvb-serial-item">{rendered}</div>')
-        if items_html:
-            children_html = f'<div class="tvb-serial">{"".join(items_html)}</div>'
-    elif block.kind == "parallel":
-        children = block.children
-        total = len(children)
-        cap = ctx.max_parallel_items
-        visible_children = children
-        overflow_block: Optional[VisualBlock] = None
+    is_transparent_single = (
+        block.kind == "single"
+        and len(block.children) == 1
+        and block.title is None
+        and not details_html
+        and block.status is None
+    )
+    if is_transparent_single:
+        return _render_node(block.children[0], ctx, ancestors, depth + 1, override_subtitle=subtitle)
 
-        if total > cap:
-            shown_count = max(1, cap - 1)
-            visible_children = children[:shown_count]
-            hidden_children = children[shown_count:]
-            overflow_rows = []
-            for rel_idx, hidden_child in enumerate(hidden_children):
-                orig_idx = shown_count + rel_idx
-                h_role = (
-                    block.child_names[orig_idx]
-                    if block.child_names is not None and orig_idx < len(block.child_names)
-                    else None
-                )
-                b_name, b_sum = _describe_item_brief(hidden_child, role_name=h_role)
-                overflow_rows.append((b_name, b_sum))
-            overflow_block = VisualBlock(
-                "single",
-                (),
-                names=f"+{len(hidden_children)} more",
-                subtitles=f"{total} total",
-                details=DetailTable(
-                    headers=("Item", "Summary"),
-                    rows=tuple(overflow_rows),
-                ),
-                status="neutral",
-            )
-
-        items_html = []
-        for idx, child in enumerate(visible_children):
-            c_role = (
-                block.child_names[idx]
-                if block.child_names is not None and idx < len(block.child_names)
-                else None
-            )
-            c_sub = (
-                block.child_subtitles[idx]
-                if block.child_subtitles is not None and idx < len(block.child_subtitles)
-                else None
-            )
-            rendered = _render_node(
-                child, ctx, ancestors, depth + 1, role_name=c_role, override_subtitle=c_sub
-            )
-            items_html.append(f'<div class="tvb-parallel-item">{rendered}</div>')
-
-        if overflow_block is not None:
-            rendered_ov = _render_visual_block(overflow_block, ctx, ancestors, depth + 1)
-            items_html.append(f'<div class="tvb-parallel-item">{rendered_ov}</div>')
-
-        if items_html:
-            multi_cls = " tvb-parallel-multi" if len(items_html) > 1 else ""
-            children_html = f'<div class="tvb-parallel{multi_cls}">{"".join(items_html)}</div>'
+    title = _resolve_single_title(block, block.title)
+    children_html = _render_block_children(block, ctx, ancestors, depth)
 
     has_header = bool(title or subtitle or status_label)
     has_body = bool(children_html)
-
-    # Pure structural wrapper with no header, no details, and dash_wrapped=False
     if not has_header and not details_html and not block.dash_wrapped:
         return children_html
 
@@ -842,49 +907,9 @@ def _render_visual_block(
         if block.dash_wrapped:
             classes.append("tvb-dashed")
 
-    parts = [f'<div class="{" ".join(classes)}">']
-
-    if has_header:
-        title_html = f'<span class="tvb-title">{escape(str(title or ""), quote=True)}</span>'
-        sub_html = (
-            f'<span class="tvb-subtitle">{escape(str(subtitle), quote=True)}</span>'
-            if subtitle
-            else ""
-        )
-        badge_html = _render_status_badge(status_label)
-
-        if details_html:
-            chk_id = ctx.next_checkbox_id()
-            is_expanded = block.expanded is True or (block.expanded == "root" and depth == 0)
-            checked_attr = " checked" if is_expanded else ""
-            parts.append(
-                f'<input class="tvb-toggle" id="{chk_id}" type="checkbox"{checked_attr}>'
-                f'<label class="tvb-header" for="{chk_id}">'
-                f'<span class="tvb-header-main">'
-                f'<span class="tvb-caret" aria-hidden="true"></span>'
-                f'<span class="tvb-header-text">{title_html}{sub_html}</span>'
-                f"</span>"
-                f"{badge_html}"
-                f"</label>"
-                f'<div class="tvb-details">{details_html}</div>'
-            )
-        else:
-            parts.append(
-                f'<div class="tvb-header">'
-                f'<span class="tvb-header-main">'
-                f'<span class="tvb-header-text">{title_html}{sub_html}</span>'
-                f"</span>"
-                f"{badge_html}"
-                f"</div>"
-            )
-    elif details_html:
-        parts.append(f'<div class="tvb-details tvb-details-always">{details_html}</div>')
-
-    if has_body:
-        parts.append(f'<div class="tvb-body">{children_html}</div>')
-
-    parts.append("</div>")
-    return "".join(parts)
+    header_html = _render_block_header_and_details(block, title, subtitle, status_label, details_html, ctx, depth)
+    body_html = f'<div class="tvb-body">{children_html}</div>' if has_body else ""
+    return f'<div class="{" ".join(classes)}">{header_html}{body_html}</div>'
 
 
 def html_repr(obj: Any, *, max_parallel_items: int = _MAX_PARALLEL_ITEMS) -> str:

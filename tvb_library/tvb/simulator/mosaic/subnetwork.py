@@ -688,9 +688,54 @@ class Subnetwork(t.HasTraits):
         self.stimuli.append(stim)
         return stim
 
+    def _visual_rows(self, intra_projs, stims, recs):
+        from tvb.basic.repr_html import VisualBlock, peek_trait
+
+        core_pairs = [
+            (role, val)
+            for role, val in (("Model", peek_trait(self, "model")), ("Integrator", peek_trait(self, "scheme")))
+            if val is not None
+        ]
+        rows = []
+        if core_pairs:
+            rows.append(
+                VisualBlock(
+                    "parallel",
+                    [v for _, v in core_pairs],
+                    names=[r for r, _ in core_pairs],
+                    dash_wrapped=False,
+                )
+            )
+        local_conn = peek_trait(self, "local_connectivity")
+        for group_title, items in (("Intra-Projections", intra_projs), ("Stimuli", stims), ("Recorders", recs)):
+            if group_title == "Stimuli" and local_conn is not None:
+                rows.append(local_conn)
+            if items:
+                rows.append(VisualBlock("parallel", items, title=group_title, status="neutral", dash_wrapped=True))
+        return rows
+
+    def _visual_details(self, name, nnodes, n_vertices, n_rois, intra_projs, stims, recs):
+        from tvb.basic.repr_html import format_value, peek_trait
+
+        details = {"name": name}
+        for key, val in (
+            ("nnodes", nnodes),
+            ("n_vertices", n_vertices or None),
+            ("n_rois", n_rois or None),
+            ("intra_projections", len(intra_projs) or None),
+            ("stimuli", len(stims) or None),
+            ("recorders", len(recs) or None),
+        ):
+            if val is not None:
+                details[key] = val
+        node_indices = peek_trait(self, "node_indices")
+        if node_indices is not None:
+            details["node_indices"] = format_value(node_indices)
+        return details
+
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+        from tvb.basic.repr_html import VisualBlock, peek_trait
 
         name = peek_trait(self, "name") or "Subnetwork"
         nnodes = peek_trait(self, "nnodes")
@@ -698,99 +743,18 @@ class Subnetwork(t.HasTraits):
 
         n_vertices = peek_trait(self, "n_vertices", 0) or 0
         n_rois = peek_trait(self, "n_rois", 0) or 0
-        sub_parts = []
-        if n_vertices:
-            sub_parts.append(f"{n_vertices} vertices")
-        if n_rois:
-            sub_parts.append(f"{n_rois} ROIs")
-        subtitle = ", ".join(sub_parts) if sub_parts else None
+        sub_parts = [p for cond, p in ((n_vertices, f"{n_vertices} vertices"), (n_rois, f"{n_rois} ROIs")) if cond]
 
         intra_projs = list(peek_trait(self, "projections") or ())
         stims = list(peek_trait(self, "stimuli") or ())
         recs = list(peek_trait(self, "monitors") or ())
-        node_indices = peek_trait(self, "node_indices")
-        model = peek_trait(self, "model")
-        scheme = peek_trait(self, "scheme")
-        local_conn = peek_trait(self, "local_connectivity")
-
-        details = {"name": name}
-        if nnodes is not None:
-            details["nnodes"] = nnodes
-        if n_vertices:
-            details["n_vertices"] = n_vertices
-        if n_rois:
-            details["n_rois"] = n_rois
-        if node_indices is not None:
-            details["node_indices"] = format_value(node_indices)
-        if intra_projs:
-            details["intra_projections"] = len(intra_projs)
-        if stims:
-            details["stimuli"] = len(stims)
-        if recs:
-            details["recorders"] = len(recs)
-
-        core_items = []
-        core_names = []
-        if model is not None:
-            core_items.append(model)
-            core_names.append("Model")
-        if scheme is not None:
-            core_items.append(scheme)
-            core_names.append("Integrator")
-
-        rows = []
-        if core_items:
-            rows.append(
-                VisualBlock(
-                    "parallel",
-                    core_items,
-                    names=core_names,
-                    dash_wrapped=False,
-                )
-            )
-
-        extras = []
-        if intra_projs:
-            extras.append(
-                VisualBlock(
-                    "parallel",
-                    intra_projs,
-                    title="Intra-Projections",
-                    status="neutral",
-                    dash_wrapped=True,
-                )
-            )
-        if local_conn is not None:
-            extras.append(local_conn)
-        if stims:
-            extras.append(
-                VisualBlock(
-                    "parallel",
-                    stims,
-                    title="Stimuli",
-                    status="neutral",
-                    dash_wrapped=True,
-                )
-            )
-        if recs:
-            extras.append(
-                VisualBlock(
-                    "parallel",
-                    recs,
-                    title="Recorders",
-                    status="neutral",
-                    dash_wrapped=True,
-                )
-            )
-
-        rows.extend(extras)
 
         return VisualBlock(
             "serial",
-            rows,
+            self._visual_rows(intra_projs, stims, recs),
             title=title,
-            subtitles=subtitle,
-            details=details,
+            subtitles=", ".join(sub_parts) if sub_parts else None,
+            details=self._visual_details(name, nnodes, n_vertices, n_rois, intra_projs, stims, recs),
             status="neutral",
             dash_wrapped=True,
         )

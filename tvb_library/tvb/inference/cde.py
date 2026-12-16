@@ -2298,10 +2298,33 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
     def from_bytes(cls, blob: bytes, backend: str = "auto") -> "ConditionalDensityEstimator":
         return estimator_from_bytes(blob, backend=backend, expected_cls=cls)
 
+    def _attach_visual_loss_curve(self, details: Dict[str, Any], sub_parts: List[str]) -> None:
+        if not self.is_trained or self._impl is None:
+            return
+        try:
+            lh = self.loss_history
+            vh = self.val_loss_history
+            if lh.size > 0:
+                details["final_train_loss"] = format_value(float(lh[-1]))
+                sub_parts.append(f"loss={format_value(float(lh[-1]))}")
+            if vh.size > 0:
+                details["final_val_loss"] = format_value(float(vh[-1]))
+            if lh.size >= 2:
+                lc = svg_loss_curve(
+                    lh,
+                    secondary=vh if vh.size >= 2 else None,
+                    title="train NLL",
+                    secondary_label="val",
+                    x_label="epoch",
+                )
+                if lc is not None:
+                    details["_plots"] = PlotGallery((lc,))
+        except Exception:
+            pass
+
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        trained = self.is_trained
-        status = ("ready", "Trained") if trained else ("unready", "Untrained")
+        status = ("ready", "Trained") if self.is_trained else ("unready", "Untrained")
 
         details: Dict[str, Any] = {
             "estimator_kind": self.estimator_kind or type(self).__name__,
@@ -2331,27 +2354,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
                 details[attr] = format_value(val)
 
         sub_parts = [f"p={self.param_dim}", f"x={self.feature_dim}", self.backend]
-        if trained and self._impl is not None:
-            try:
-                lh = self.loss_history
-                vh = self.val_loss_history
-                if lh.size > 0:
-                    details["final_train_loss"] = format_value(float(lh[-1]))
-                    sub_parts.append(f"loss={format_value(float(lh[-1]))}")
-                if vh.size > 0:
-                    details["final_val_loss"] = format_value(float(vh[-1]))
-                if lh.size >= 2:
-                    lc = svg_loss_curve(
-                        lh,
-                        secondary=vh if vh.size >= 2 else None,
-                        title="train NLL",
-                        secondary_label="val",
-                        x_label="epoch",
-                    )
-                    if lc is not None:
-                        details["_plots"] = PlotGallery((lc,))
-            except Exception:
-                pass
+        self._attach_visual_loss_curve(details, sub_parts)
 
         return VisualBlock(
             "single",

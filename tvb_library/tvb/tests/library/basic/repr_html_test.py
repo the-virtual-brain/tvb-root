@@ -93,7 +93,8 @@ class _StructuralHTMLValidator(HTMLParser):
 
 def assert_valid_tvb_html(html_str: str) -> None:
     """Validate structure, zero-JS policy, fallback presence, and ID uniqueness."""
-    assert isinstance(html_str, str) and len(html_str) > 0
+    assert isinstance(html_str, str)
+    assert len(html_str) > 0
     assert "<style>" in html_str
     assert "#tvb-root-id" not in html_str
     assert "$id" not in html_str
@@ -138,7 +139,9 @@ def test_core_layouts_and_scoped_ids():
 
     m1 = re.search(r'id="(tvb-container-[0-9a-f]+-\d+)"', html1)
     m2 = re.search(r'id="(tvb-container-[0-9a-f]+-\d+)"', html2)
-    assert m1 and m2 and m1.group(1) != m2.group(1)
+    assert m1 is not None
+    assert m2 is not None
+    assert m1.group(1) != m2.group(1)
     assert f"#{m1.group(1)}" in html1
     assert "tvb-serial" in html1
     assert "tvb-parallel-multi" in html1
@@ -170,7 +173,8 @@ def test_cross_kernel_uuid_prevents_dom_collisions():
 
     ids1 = set(re.findall(r'id="(tvb-[^"]+)"', h1))
     ids2 = set(re.findall(r'id="(tvb-[^"]+)"', h2))
-    assert ids1 and ids2
+    assert ids1
+    assert ids2
     assert ids1.isdisjoint(ids2)
 
 
@@ -210,7 +214,8 @@ def test_cycle_guard_and_shared_dag():
     out = a._repr_html_()
     assert_valid_tvb_html(out)
     assert "tvb-cycle-ref" in out
-    assert "A" in out and "B" in out
+    assert "A" in out
+    assert "B" in out
 
     # Non-cyclic shared DAG leaf should render normally in both branches
     shared = Node("Shared")
@@ -258,7 +263,8 @@ def test_repr_html_mixin_dataclass_and_abc():
         html_out = obj._repr_html_()
         assert_valid_tvb_html(html_out)
         bundle = obj._repr_mimebundle_()
-        assert "text/plain" in bundle and "text/html" in bundle
+        assert "text/plain" in bundle
+        assert "text/html" in bundle
         assert_valid_tvb_html(bundle["text/html"])
 
 
@@ -273,7 +279,9 @@ def test_format_value_types():
     assert "(NaN)" in format_value(np.array([[1.0, np.nan], [2.0, 3.0]]))
     mat = sp.csr_matrix(np.eye(5))
     s = format_value(mat)
-    assert "sparse csr" in s and "(5, 5)" in s and "nnz=5" in s
+    assert "sparse csr" in s
+    assert "(5, 5)" in s
+    assert "nnz=5" in s
     assert format_value("x" * 120, max_len=20).endswith("\u2026")
 
 
@@ -514,7 +522,8 @@ def test_fit_value_and_result_objects():
     ):
         assert_valid_tvb_html(obj._repr_html_())
         bundle = obj._repr_mimebundle_()
-        assert "text/html" in bundle and "text/plain" in bundle
+        assert "text/html" in bundle
+        assert "text/plain" in bundle
 
     assert "Converged" in res_ok._repr_html_()
     assert "Not converged" in res_fail._repr_html_()
@@ -948,7 +957,9 @@ def test_connectivity_rich_html_heatmaps_and_read_only():
     for b64 in png_b64s:
         raw = base64.b64decode(b64)
         assert raw.startswith(b"\x89PNG\r\n\x1a\n")
-        assert b"IHDR" in raw and b"IDAT" in raw and b"IEND" in raw
+        assert b"IHDR" in raw
+        assert b"IDAT" in raw
+        assert b"IEND" in raw
 
 
 def test_matrix_heatmap_dense_sparse_negative_and_nan():
@@ -1000,16 +1011,19 @@ def test_distribution_and_histogram_svg_sparklines():
         dict(dist_kind="laplace", mu=0.0, sigma=0.5),
     ):
         snip = svg_distribution_pdf(**kw, show_bounds=True)
-        assert snip is not None and '<svg class="tvb-dist-svg"' in snip.html
+        assert snip is not None
+        assert '<svg class="tvb-dist-svg"' in snip.html
 
     assert svg_distribution_pdf("normal", mu=0.0, sigma=-1.0) is None
     assert svg_sample_histogram(np.array([])) is None
 
     # Constant samples and NaN-mixed samples
     h_const = svg_sample_histogram(np.ones(10), map_val=1.0, q05=1.0, q95=1.0)
-    assert h_const is not None and "tvb-dist-marker" in h_const.html
+    assert h_const is not None
+    assert "tvb-dist-marker" in h_const.html
     h_nan = svg_sample_histogram(np.array([0.1, np.nan, 0.5, 0.9]), uniform_ref=True)
-    assert h_nan is not None and "tvb-dist-ref" in h_nan.html
+    assert h_nan is not None
+    assert "tvb-dist-ref" in h_nan.html
 
     # End-to-end integration in ProductPrior (>8), PosteriorResult, and PosteriorCalibrationReport
     big_prior = ProductPrior([Normal(0.0, 1.0, name=f"p{i}") for i in range(9)])
@@ -1169,7 +1183,9 @@ def test_networkset_combined_block_sparsity_spy_plot():
     assert m is not None
     raw = base64.b64decode(m.group(1))
     assert raw.startswith(b"\x89PNG\r\n\x1a\n")
-    assert b"IHDR" in raw and b"IDAT" in raw and b"IEND" in raw
+    assert b"IHDR" in raw
+    assert b"IDAT" in raw
+    assert b"IEND" in raw
 
     # Direct XSS escaping test on network_sparsity_spy_html
     from types import SimpleNamespace

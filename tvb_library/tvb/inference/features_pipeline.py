@@ -1488,28 +1488,10 @@ class FeaturePipeline(ReprHTMLMixin):
             soft_peak_temp=data.get("soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP),
         )
 
-    def _tvb_visual_block_(self):
-        """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        details: Dict[str, Any] = {
-            "burn_in_ms": f"{format_value(self.burn_in_ms)} ms",
-        }
-        if self.windows_ms is not None:
-            details["windows_ms"] = format_value(self.windows_ms)
-        if self.spatial_reduction is not None:
-            details["spatial_reduction"] = self.spatial_reduction
-        if self.fs is not None:
-            details["fs"] = format_value(self.fs)
-        if self.nan_fill_value is not None:
-            details["nan_fill_value"] = format_value(self.nan_fill_value)
-        if self.roi_indices is not None:
-            details["roi_indices"] = format_value(self.roi_indices)
-        if self.voi_indices is not None:
-            details["voi_indices"] = format_value(self.voi_indices)
-        if self.last_token_shape is not None:
-            details["last_token_shape"] = str(self.last_token_shape)
-
+    def _visual_entry_blocks(self):
         entry_blocks = []
         total_feats = 0
+        single_unlabeled = len(self._entries) == 1
         for entry in self._entries:
             mon = entry.get("monitor")
             feats = entry.get("features", [])
@@ -1519,35 +1501,38 @@ class FeaturePipeline(ReprHTMLMixin):
                 for f in feats
             ]
             total_feats += len(feat_labels)
-            e_details: Dict[str, Any] = {
-                "features": ", ".join(feat_labels),
-            }
+            if single_unlabeled and mon is None:
+                entry_blocks.extend(VisualBlock("single", (), names=fname, status="neutral") for fname in feat_labels)
+                continue
+            e_details: Dict[str, Any] = {"features": ", ".join(feat_labels)}
             if vois is not None:
                 e_details["voi_indices"] = format_value(vois)
-
-            if len(self._entries) == 1 and mon is None:
-                for fname in feat_labels:
-                    entry_blocks.append(
-                        VisualBlock(
-                            "single",
-                            (),
-                            names=fname,
-                            status="neutral",
-                        )
-                    )
-            else:
-                mon_title = f"monitor: {mon}" if mon is not None else "default monitor"
-                entry_blocks.append(
-                    VisualBlock(
-                        "single",
-                        (),
-                        names=mon_title,
-                        subtitles=", ".join(feat_labels[:3])
-                        + (f" (+{len(feat_labels) - 3})" if len(feat_labels) > 3 else ""),
-                        details=e_details,
-                        status="neutral",
-                    )
+            extra = f" (+{len(feat_labels) - 3})" if len(feat_labels) > 3 else ""
+            entry_blocks.append(
+                VisualBlock(
+                    "single",
+                    (),
+                    names=f"monitor: {mon}" if mon is not None else "default monitor",
+                    subtitles=", ".join(feat_labels[:3]) + extra,
+                    details=e_details,
+                    status="neutral",
                 )
+            )
+        return entry_blocks, total_feats
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {"burn_in_ms": f"{format_value(self.burn_in_ms)} ms"}
+        for attr in ("windows_ms", "fs", "nan_fill_value", "roi_indices", "voi_indices"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                details[attr] = format_value(val)
+        if self.spatial_reduction is not None:
+            details["spatial_reduction"] = self.spatial_reduction
+        if self.last_token_shape is not None:
+            details["last_token_shape"] = str(self.last_token_shape)
+
+        entry_blocks, total_feats = self._visual_entry_blocks()
 
         sub_parts = [f"{total_feats} features"]
         if self.burn_in_ms > 0:
