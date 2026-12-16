@@ -791,3 +791,62 @@ html[data-theme="light"] #tvb-root-id {
 #tvb-root-id svg.tvb-curve-svg .tvb-curve-dot {
   fill: var(--tvb-block-accent);
 }
+
+/* Combined NetworkSet block-sparsity spy plot */
+#tvb-root-id svg.tvb-spy-svg {
+  display: block;
+  overflow: visible;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-bg {
+  fill: var(--tvb-color-bg);
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-img {
+  image-rendering: pixelated;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-grid {
+  stroke: var(--tvb-color-line);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-frame {
+  fill: none;
+  stroke: var(--tvb-color-border);
+  stroke-width: 1.2;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-label {
+  fill: var(--tvb-color-text-muted);
+  font-family: var(--tvb-font-sans);
+  font-size: 10px;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-row-label {
+  text-anchor: end;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-col-label {
+  text-anchor: start;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-hit {
+  fill: var(--tvb-block-accent);
+  fill-opacity: 0;
+  stroke: transparent;
+  stroke-width: 1;
+  transition: fill-opacity 0.1s ease, stroke 0.1s ease;
+}
+
+#tvb-root-id svg.tvb-spy-svg .tvb-spy-hit:hover {
+  fill-opacity: 0.14;
+  stroke: var(--tvb-block-accent);
+}
+
+#tvb-root-id .tvb-plot-hint {
+  font-size: 9.5px;
+  color: var(--tvb-color-text-muted);
+  white-space: nowrap;
+}

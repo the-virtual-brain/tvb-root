@@ -147,6 +147,28 @@ def _encode_rgb_png_b64(rgb) -> str:
     return base64.b64encode(png).decode("ascii")
 
 
+def _encode_rgba_png_b64(rgba) -> str:
+    """Encode an (H, W, 4) uint8 RGBA array to a base64 PNG string using stdlib only."""
+    import numpy as np
+
+    arr = np.ascontiguousarray(rgba, dtype=np.uint8)
+    h, w, c = arr.shape
+    if c != 4 or h <= 0 or w <= 0:
+        raise ValueError(f"Expected (H, W, 4) uint8 image, got {arr.shape}")
+
+    raw = bytearray()
+    row_bytes = arr.tobytes()
+    stride = w * 4
+    for y in range(h):
+        raw.append(0)
+        raw.extend(row_bytes[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
 def _fmt_tick(val: float) -> str:
     if not math.isfinite(val):
         return "NaN" if math.isnan(val) else ("inf" if val > 0 else "-inf")
@@ -644,8 +666,13 @@ def svg_sample_histogram(
             bx = pad_x + i * bar_w + gap * 0.5
             bw = max(1.0, bar_w - gap)
             by = base_y - h_px
+            b_tip = escape(
+                f"[{_fmt_tick(float(edges[i]))}, {_fmt_tick(float(edges[i + 1]))}]: {int(counts[i])}",
+                quote=True,
+            )
             elems.append(
-                f'<rect class="tvb-dist-bar" x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{h_px:.1f}"/>'
+                f'<rect class="tvb-dist-bar" x="{bx:.1f}" y="{by:.1f}" '
+                f'width="{bw:.1f}" height="{h_px:.1f}"><title>{b_tip}</title></rect>'
             )
 
     if uniform_ref and arr.size > 0:
@@ -658,14 +685,18 @@ def svg_sample_histogram(
     if q05 is not None and q95 is not None and math.isfinite(q05) and math.isfinite(q95):
         x05 = pad_x + max(0.0, min(1.0, (float(q05) - lo) / span)) * plot_w
         x95 = pad_x + max(0.0, min(1.0, (float(q95) - lo) / span)) * plot_w
+        ci_tip = escape(f"5%-95% CI: [{_fmt_tick(q05)}, {_fmt_tick(q95)}]", quote=True)
         elems.append(
-            f'<line class="tvb-dist-ci" x1="{x05:.1f}" y1="{base_y + 1.5:.1f}" x2="{x95:.1f}" y2="{base_y + 1.5:.1f}"/>'
+            f'<line class="tvb-dist-ci" x1="{x05:.1f}" y1="{base_y + 1.5:.1f}" '
+            f'x2="{x95:.1f}" y2="{base_y + 1.5:.1f}"><title>{ci_tip}</title></line>'
         )
 
     if map_val is not None and math.isfinite(map_val):
         xm = pad_x + max(0.0, min(1.0, (float(map_val) - lo) / span)) * plot_w
+        map_tip = escape(f"MAP: {_fmt_tick(map_val)}", quote=True)
         elems.append(
-            f'<line class="tvb-dist-marker" x1="{xm:.1f}" y1="{pad_top:.1f}" x2="{xm:.1f}" y2="{base_y:.1f}"/>'
+            f'<line class="tvb-dist-marker" x1="{xm:.1f}" y1="{pad_top:.1f}" '
+            f'x2="{xm:.1f}" y2="{base_y:.1f}"><title>{map_tip}</title></line>'
         )
 
     svg = (
@@ -857,6 +888,300 @@ def svg_loss_curve(
         '<div class="tvb-spark-bounds">'
         f"<span>0</span><span>{primary.size - 1} {escape(x_label, quote=True)}</span>"
         "</div>"
+        "</div>"
+    )
+    return HtmlSnippet(html)
+
+
+# ---------------------------------------------------------------------------
+# Combined NetworkSet block-sparsity ("spy") plot with zero-JS SVG tooltips
+# ---------------------------------------------------------------------------
+
+_SPY_EDGE_RGBA = (59, 130, 246, 235)   # Crisp blue-500 visible in light & dark mode
+_SPY_LOCAL_RGBA = (100, 116, 139, 185)  # Subtle slate-500 for local surface coupling
+
+
+def _paint_matrix_spy(rgba, mat: Any, y0: int, x0: int, bh: int, bw: int, color_rgba: Tuple[int, int, int, int]) -> int:
+    """Paint non-zero entries of a sparse/dense 2D matrix into rgba[y0:y0+bh, x0:x0+bw].
+
+    Returns the count of strictly non-zero entries (ignoring structural CSR zeros).
+    """
+    import numpy as np
+
+    if mat is None or bh <= 0 or bw <= 0:
+        return 0
+
+    is_sparse = (
+        hasattr(mat, "nnz")
+        and hasattr(mat, "shape")
+        and hasattr(mat, "tocoo")
+        and isinstance(getattr(mat, "shape", None), tuple)
+    )
+
+    if is_sparse:
+        shape = mat.shape
+        if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+            return 0
+        nr, nc = int(shape[0]), int(shape[1])
+        coo = mat.tocoo()
+        if coo.nnz == 0:
+            return 0
+        data = np.asarray(coo.data)
+        nz_mask = (data != 0) | np.isnan(data)
+        rows = coo.row[nz_mask].astype(np.int64)
+        cols = coo.col[nz_mask].astype(np.int64)
+        nz_count = int(rows.size)
+        if nz_count == 0:
+            return 0
+    else:
+        arr = np.asarray(mat)
+        if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+            return 0
+        nr, nc = int(arr.shape[0]), int(arr.shape[1])
+        if nr * nc > 2_000_000:
+            step_r = max(1, nr // (bh * 2))
+            step_c = max(1, nc // (bw * 2))
+            sub = arr[::step_r, ::step_c]
+            rows, cols = np.nonzero(sub)
+            nz_count = int(rows.size)
+            nr, nc = sub.shape
+        else:
+            rows, cols = np.nonzero(arr)
+            nz_count = int(rows.size)
+        if nz_count == 0:
+            return 0
+
+    r_px = y0 + np.clip((rows * bh) // nr, 0, bh - 1)
+    c_px = x0 + np.clip((cols * bw) // nc, 0, bw - 1)
+    rgba[r_px, c_px] = color_rgba
+    return nz_count
+
+
+def network_sparsity_spy_html(
+    subnets: Sequence[Any],
+    inter_projections: Sequence[Any],
+    *,
+    title: str = "effective connectivity",
+) -> Optional[HtmlSnippet]:
+    """Build a combined inter+intra block-sparsity spy plot with log-scaled subnetwork blocks.
+
+    Rows represent target subnetworks and columns represent source subnetworks
+    (matching TVB's ``weights[target, source]`` convention). Subnetwork block
+    widths follow ``log1p(nnodes)`` (with a minimum floor per subnetwork) so
+    surface and subcortical subnetworks remain simultaneously legible. Each
+    ``(target, source)`` block carries a native zero-JS SVG ``<title>`` hover
+    tooltip summarizing all contributing projections.
+    """
+    import numpy as np
+    from .renderer import peek_trait
+
+    sn_list = list(subnets or ())
+    if not sn_list:
+        return None
+
+    n_sn = len(sn_list)
+    sn_names = []
+    sn_nnodes = []
+    sn_id_to_idx = {}
+    sn_name_to_idx = {}
+
+    for idx, sn in enumerate(sn_list):
+        nm = str(peek_trait(sn, "name") or f"subnet_{idx}")
+        nn = int(peek_trait(sn, "nnodes", 0) or 0)
+        sn_names.append(nm)
+        sn_nnodes.append(nn)
+        sn_id_to_idx[id(sn)] = idx
+        sn_name_to_idx.setdefault(nm, idx)
+
+    # Log-scaled block widths (with min 18px floor so small subnetworks remain clear)
+    target_px = min(192, max(108, 40 * n_sn))
+    log_weights = [math.log1p(max(1, nn)) for nn in sn_nnodes]
+    w_sum = sum(log_weights) or float(n_sn)
+    min_block = 18 if n_sn <= 8 else 10
+    block_px = [max(min_block, int(round(target_px * lw / w_sum))) for lw in log_weights]
+    offsets = [0]
+    for sz in block_px:
+        offsets.append(offsets[-1] + sz)
+    total_px = offsets[-1]
+
+    rgba = np.zeros((total_px, total_px, 4), dtype=np.uint8)
+    block_notes: dict = {(r, c): [] for r in range(n_sn) for c in range(n_sn)}
+    total_edges = 0
+    total_projs = 0
+
+    def _proj_summary(label: str, mat: Any, nz: int, proj: Any = None) -> str:
+        sh = getattr(mat, "shape", None)
+        sh_str = f"{sh[0]}\u00d7{sh[1]}" if (isinstance(sh, tuple) and len(sh) == 2) else "?"
+        parts = [f"{label} ({sh_str}, nnz={nz})"]
+        if proj is not None:
+            sc = peek_trait(proj, "scale", None)
+            if sc is not None and sc != 1.0:
+                parts.append(f"scale={_fmt_tick(float(sc))}")
+            cfun = peek_trait(proj, "cfun", None)
+            if cfun is not None:
+                parts.append(type(cfun).__name__)
+        return " ".join(parts)
+
+    # 1. Diagonal blocks: LocalConnectivityProjection + IntraProjections
+    for i, sn in enumerate(sn_list):
+        y0, x0, bh, bw = offsets[i], offsets[i], block_px[i], block_px[i]
+        loc = peek_trait(sn, "local_connectivity")
+        if loc is not None:
+            lmat = getattr(loc, "_effective_matrix", None)
+            if lmat is None:
+                lmat = peek_trait(loc, "matrix")
+            if lmat is not None:
+                nz = _paint_matrix_spy(rgba, lmat, y0, x0, bh, bw, _SPY_LOCAL_RGBA)
+                total_edges += nz
+                total_projs += 1
+                block_notes[(i, i)].append(_proj_summary("local", lmat, nz))
+
+        intra_list = list(peek_trait(sn, "projections") or ())
+        for k, proj in enumerate(intra_list):
+            wmat = peek_trait(proj, "weights")
+            if wmat is not None:
+                nz = _paint_matrix_spy(rgba, wmat, y0, x0, bh, bw, _SPY_EDGE_RGBA)
+                total_edges += nz
+                total_projs += 1
+                block_notes[(i, i)].append(_proj_summary(f"intra[{k}]", wmat, nz, proj))
+
+    # 2. Off-diagonal (or inter) projections: target row -> source col
+    for proj in (inter_projections or ()):
+        src = peek_trait(proj, "source")
+        tgt = peek_trait(proj, "target")
+        c_idx = sn_id_to_idx.get(id(src))
+        if c_idx is None and src is not None:
+            c_idx = sn_name_to_idx.get(str(peek_trait(src, "name") or ""))
+        r_idx = sn_id_to_idx.get(id(tgt))
+        if r_idx is None and tgt is not None:
+            r_idx = sn_name_to_idx.get(str(peek_trait(tgt, "name") or ""))
+        if r_idx is None or c_idx is None:
+            continue
+        wmat = peek_trait(proj, "weights")
+        if wmat is not None:
+            nz = _paint_matrix_spy(
+                rgba,
+                wmat,
+                offsets[r_idx],
+                offsets[c_idx],
+                block_px[r_idx],
+                block_px[c_idx],
+                _SPY_EDGE_RGBA,
+            )
+            total_edges += nz
+            total_projs += 1
+            block_notes[(r_idx, c_idx)].append(
+                _proj_summary(f"{sn_names[c_idx]} \u2192 {sn_names[r_idx]}", wmat, nz, proj)
+            )
+
+    if total_projs == 0:
+        return None
+
+    b64 = _encode_rgba_png_b64(rgba)
+
+    # Compute SVG geometry with room for row labels & -45 deg rotated column labels
+    def _short_lbl(nm: str, nn: int) -> str:
+        base = nm if len(nm) <= 13 else nm[:12] + "\u2026"
+        return f"{base} ({nn})" if nn > 0 else base
+
+    disp_labels = [_short_lbl(nm, nn) for nm, nn in zip(sn_names, sn_nnodes)]
+    max_lbl = max((len(s) for s in disp_labels), default=6)
+    show_labels = n_sn <= 12
+
+    mat_disp = float(min(184, max(112, total_px)))
+    scale = mat_disp / float(total_px)
+
+    if show_labels:
+        pad_l = float(min(120, max(54, max_lbl * 6 + 14)))
+        pad_t = float(min(94, max(46, int(max_lbl * 4.5) + 18)))
+        pad_r = float(min(74, max(24, int(max_lbl * 4.3) + 6)))
+    else:
+        pad_l = 12.0
+        pad_t = 12.0
+        pad_r = 12.0
+    pad_b = 10.0
+
+    svg_w = int(math.ceil(pad_l + mat_disp + pad_r))
+    svg_h = int(math.ceil(pad_t + mat_disp + pad_b))
+
+    elems = [
+        f'<rect class="tvb-spy-bg" x="{pad_l:.1f}" y="{pad_t:.1f}" '
+        f'width="{mat_disp:.1f}" height="{mat_disp:.1f}"/>',
+        f'<image class="tvb-spy-img" href="data:image/png;base64,{b64}" '
+        f'x="{pad_l:.1f}" y="{pad_t:.1f}" width="{mat_disp:.1f}" height="{mat_disp:.1f}" '
+        'preserveAspectRatio="none"/>',
+    ]
+
+    # Internal block boundary lines
+    for off in offsets[1:-1]:
+        pos = off * scale
+        elems.append(
+            f'<line class="tvb-spy-grid" x1="{pad_l + pos:.1f}" y1="{pad_t:.1f}" '
+            f'x2="{pad_l + pos:.1f}" y2="{pad_t + mat_disp:.1f}"/>'
+        )
+        elems.append(
+            f'<line class="tvb-spy-grid" x1="{pad_l:.1f}" y1="{pad_t + pos:.1f}" '
+            f'x2="{pad_l + mat_disp:.1f}" y2="{pad_t + pos:.1f}"/>'
+        )
+
+    # Outer border frame
+    elems.append(
+        f'<rect class="tvb-spy-frame" x="{pad_l:.1f}" y="{pad_t:.1f}" '
+        f'width="{mat_disp:.1f}" height="{mat_disp:.1f}"/>'
+    )
+
+    # Row (target) & column (source) labels
+    if show_labels:
+        for i, lbl in enumerate(disp_labels):
+            mid = (offsets[i] + 0.5 * block_px[i]) * scale
+            esc_lbl = escape(lbl, quote=True)
+            elems.append(
+                f'<text class="tvb-spy-label tvb-spy-row-label" '
+                f'x="{pad_l - 6.0:.1f}" y="{pad_t + mid + 3.5:.1f}">{esc_lbl}</text>'
+            )
+            tx = pad_l + mid
+            ty = pad_t - 6.0
+            elems.append(
+                f'<text class="tvb-spy-label tvb-spy-col-label" '
+                f'x="{tx:.1f}" y="{ty:.1f}" '
+                f'transform="rotate(-45 {tx:.1f} {ty:.1f})">{esc_lbl}</text>'
+            )
+
+    # Per-block transparent hover targets with native zero-JS <title> tooltips
+    for r in range(n_sn):
+        ry = pad_t + offsets[r] * scale
+        rh = block_px[r] * scale
+        for c in range(n_sn):
+            rx = pad_l + offsets[c] * scale
+            rw = block_px[c] * scale
+            notes = block_notes[(r, c)]
+            if notes:
+                tip = f"{sn_names[c]} \u2192 {sn_names[r]}: " + "; ".join(notes)
+            else:
+                tip = f"{sn_names[c]} \u2192 {sn_names[r]}: no projections"
+            elems.append(
+                f'<rect class="tvb-spy-hit" x="{rx:.1f}" y="{ry:.1f}" '
+                f'width="{rw:.1f}" height="{rh:.1f}">'
+                f"<title>{escape(tip, quote=True)}</title></rect>"
+            )
+
+    meta_parts = [f"{total_projs} projs", f"{total_edges:,} edges"]
+    if n_sn > 1:
+        meta_parts.append("log-size")
+    aria = f"{title}: {n_sn} subnetworks, {total_projs} projections, {total_edges} edges"
+
+    svg = (
+        f'<svg class="tvb-spy-svg" viewBox="0 0 {svg_w} {svg_h}" '
+        f'width="{svg_w}" height="{svg_h}" role="img" aria-label="{escape(aria, quote=True)}">'
+        + "".join(elems)
+        + "</svg>"
+    )
+    html = (
+        '<div class="tvb-plot-card">'
+        f'<div class="tvb-plot-title">{escape(title, quote=True)}'
+        f' <span class="tvb-plot-meta">{escape(", ".join(meta_parts), quote=True)}</span></div>'
+        f"{svg}"
+        '<div class="tvb-plot-hint">rows: target, cols: source \u2022 hover block for details</div>'
         "</div>"
     )
     return HtmlSnippet(html)

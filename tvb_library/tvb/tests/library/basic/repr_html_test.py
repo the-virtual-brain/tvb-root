@@ -1107,4 +1107,85 @@ def test_svg_loss_curves_on_fit_result_and_inference():
     assert "tvb-curve-secondary" in ap_html
 
 
+def test_networkset_combined_block_sparsity_spy_plot():
+    import base64
+    from tvb.simulator import integrators, models
+    from tvb.simulator.mosaic import (
+        InterProjection,
+        IntraProjection,
+        Linear,
+        LocalConnectivityProjection,
+        NetworkSet,
+        Subnetwork,
+    )
+
+    # Empty NetworkSet produces no spy plot and still renders cleanly
+    empty_nets = NetworkSet()
+    empty_html = empty_nets._repr_html_()
+    assert_valid_tvb_html(empty_html)
+    assert "tvb-spy-svg" not in empty_html.split("</style>", 1)[1]
+
+    # 3-subnetwork example with huge node-count disparity (log-scale block sizing)
+    w_ctx = sp.diags([np.ones(64)], [1], shape=(64, 64), format="csr")
+    w_thal = sp.csr_matrix(np.eye(6))
+    w_ctx_stn = sp.csr_matrix(np.array([[1.0] * 64, [0.0] * 64]))
+    w_stn_ctx = sp.csr_matrix(np.vstack([np.ones((4, 2)), np.zeros((60, 2))]))
+
+    ctx = Subnetwork(
+        name="ctx",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=64,
+        projections=[IntraProjection(weights=w_ctx, source_cvar=np.array([0]), target_cvar=np.array([0]))],
+        local_connectivity=LocalConnectivityProjection(matrix=sp.eye(64, format="csr"), n_vertices=64),
+    )
+    thal = Subnetwork(
+        name="thalamus",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=6,
+        projections=[IntraProjection(weights=w_thal, source_cvar=np.array([0]), target_cvar=np.array([0]))],
+    )
+    stn = Subnetwork(
+        name="STN",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    )
+    p1 = InterProjection(source=ctx, target=stn, weights=w_ctx_stn, source_cvar=np.array([0]), target_cvar=np.array([0]), cfun=Linear(a=0.3))
+    p2 = InterProjection(source=stn, target=ctx, weights=w_stn_ctx, source_cvar=np.array([0]), target_cvar=np.array([0]))
+
+    nets = NetworkSet(subnets=[ctx, thal, stn], projections=[p1, p2])
+    out = nets._repr_html_()
+    assert_valid_tvb_html(out)
+    assert 'class="tvb-spy-svg"' in out
+    assert "log-size" in out
+    assert " checked>" in out  # auto-expanded at root
+    assert "no projections" in out
+    assert "ctx \u2192 STN" in out
+
+    # Verify embedded RGBA PNG is valid
+    m = re.search(r'href="data:image/png;base64,([A-Za-z0-9+/=]+)"', out)
+    assert m is not None
+    raw = base64.b64decode(m.group(1))
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+    assert b"IHDR" in raw and b"IDAT" in raw and b"IEND" in raw
+
+    # Direct XSS escaping test on network_sparsity_spy_html
+    from types import SimpleNamespace
+    from tvb.basic.repr_html import network_sparsity_spy_html
+
+    fake_sn = SimpleNamespace(
+        name='STN<"&>',
+        nnodes=4,
+        local_connectivity=None,
+        projections=[SimpleNamespace(weights=sp.eye(4, format="csr"), scale=1.0, cfun=None)],
+    )
+    xss_snip = network_sparsity_spy_html([fake_sn], [], title='<script>"spy"</script>')
+    assert xss_snip is not None
+    assert "<script>" not in xss_snip.html
+    assert "STN&lt;&quot;&amp;&gt;" in xss_snip.html
+
+
+
 

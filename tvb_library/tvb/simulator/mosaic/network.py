@@ -1309,17 +1309,25 @@ class NetworkSet(t.HasTraits):
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import VisualBlock, peek_trait
+        from tvb.basic.repr_html import (
+            PlotGallery,
+            VisualBlock,
+            network_sparsity_spy_html,
+            peek_trait,
+        )
 
         subnets = list(peek_trait(self, "subnets") or ())
         projections = list(peek_trait(self, "projections") or ())
         total_nodes = sum(int(peek_trait(sn, "nnodes", 0) or 0) for sn in subnets)
 
-        details = {
-            "subnetworks": len(subnets),
-            "total_nodes": total_nodes,
-            "inter_projections": len(projections),
-        }
+        details = {}
+        spy = network_sparsity_spy_html(subnets, projections)
+        if spy is not None:
+            details["_plots"] = PlotGallery((spy,))
+        details["subnetworks"] = len(subnets)
+        details["total_nodes"] = total_nodes
+        details["inter_projections"] = len(projections)
+
         sub_parts = [f"{len(subnets)} subnets", f"{total_nodes} nodes"]
         if projections:
             sub_parts.append(f"{len(projections)} projections")
@@ -1352,6 +1360,7 @@ class NetworkSet(t.HasTraits):
             details=details,
             status="neutral",
             dash_wrapped=True,
+            expanded="root" if spy is not None else False,
         )
 
 
