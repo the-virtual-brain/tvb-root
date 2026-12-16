@@ -222,40 +222,40 @@ class Stim(t.HasTraits):
         # Stimulus(temporal_indices=step) returns spatial pattern at that time
         temporal_value = self.stimulus(temporal_indices=step)
 
-        # temporal_value shape from StimuliRegion: (n_stim_regions, 1)
-        # But target subnet may have fewer nodes
-        # Extract only the relevant nodes for the target subnet
-
-        # Apply spatial weights
-        # If weights is None, create identity (no spatial weighting)
-        if self.weights is None:
-            temporal_value = self.stimulus(temporal_indices=step)
-            scaled_value = self.projection_scale * temporal_value
-        else:
-            # weights: (n_nodes, n_nodes) @ temporal_value: (n_nodes, 1) -> (n_nodes, 1)
-            weighted_value = self.weights @ temporal_value
-
-            # Apply projection scale
-            scaled_value = self.projection_scale * weighted_value
-
-        # Broadcast to shape (n_cvar, n_nodes, n_modes)
-        # target_cvar defines which coupling variables receive stimulus
-        # Get number of modes from target
-        n_modes = self.target.nmodes if hasattr(self.target, "nmodes") else 1
-
-        # Create coupling array: (n_cvar, n_nodes, n_modes)
         n_cvar = len(self.target_cvar)
         n_nodes = self.target.nnodes
 
-        # scaled_value may have shape (n_stim_regions, 1) from StimuliRegion
-        # where n_stim_regions could be larger than target.nnodes
-        # Extract only the first n_nodes if necessary
-        if scaled_value.shape[0] > n_nodes:
-            scaled_value = scaled_value[:n_nodes, :]
+        # Slice a full-connectome StimuliRegion by target.node_indices before applying weights
+        if temporal_value.shape[0] != n_nodes:
+            node_indices = getattr(self.target, "node_indices", None)
+            node_idx_arr = (
+                np.asarray(node_indices, dtype=np.intp).ravel()
+                if node_indices is not None
+                else None
+            )
+            if (
+                node_idx_arr is not None
+                and temporal_value.shape[0] > n_nodes
+                and node_idx_arr.size == n_nodes
+                and int(np.min(node_idx_arr)) >= 0
+                and int(np.max(node_idx_arr)) < temporal_value.shape[0]
+            ):
+                temporal_value = temporal_value[node_idx_arr, :]
+            else:
+                raise ValueError(
+                    f"Stimulus spatial size {temporal_value.shape[0]} != n_nodes ({n_nodes}) "
+                    f"for target subnetwork; set matching node_indices to slice a "
+                    "full-connectome stimulus."
+                )
 
-        # scaled_value is now (n_nodes, 1)
-        # We need to broadcast to (n_cvar, n_nodes, n_modes)
-        # Tile scaled_value to match target shape
+        # Apply spatial weights and projection scale
+        if self.weights is None:
+            scaled_value = self.projection_scale * temporal_value
+        else:
+            # weights: (n_nodes, n_nodes) @ temporal_value: (n_nodes, 1) -> (n_nodes, 1)
+            scaled_value = self.projection_scale * (self.weights @ temporal_value)
+
+        # Tile scaled_value (n_nodes, 1) to (n_cvar, n_nodes, 1)
         coupling = np.tile(scaled_value, (n_cvar, 1, 1))
 
         return coupling

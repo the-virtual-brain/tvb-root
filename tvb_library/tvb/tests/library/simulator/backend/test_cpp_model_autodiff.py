@@ -621,3 +621,40 @@ def test_kionex_ad_kernel_clamps_nonpositive_concentrations_like_forward():
     assert np.all(np.isfinite(dx_ad))
     assert np.all(np.isfinite(jx))
     np.testing.assert_allclose(dx_ad, dx_fwd, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "model_name", ["ReducedSetFitzHughNagumo", "ReducedSetHindmarshRose"]
+)
+def test_models_reduced_set_jvp_per_node_derived_tangents(model_name):
+    """eval_model_jvp must compute ReducedSet* derived-parameter tangents per node."""
+    cls = ModelsEnum(model_name).get_class()
+    m = cls()
+    m.configure()
+    info = ir.find_model_by_name(model_name)
+    n_nodes, n_modes = 2, info.n_modes
+    x = np.linspace(
+        -0.4, 0.4, len(m.state_variables) * n_nodes * n_modes, dtype=np.float64
+    ).reshape(len(m.state_variables), n_nodes, n_modes)
+    c = np.zeros((info.n_cvar, n_nodes, n_modes), dtype=np.float64)
+    p = _pack_model_params(m, n_nodes, model_info=info).astype(np.float64)
+    drv = np.asarray(
+        ir.recompute_reduced_set_derived(
+            model_name, p[0], n_modes, 1500, 1500, True, False
+        ),
+        dtype=np.float64,
+    )
+    mu_idx = list(info.parm_names).index("mu")
+    J_p = ir.eval_model_jacobian(
+        model_name, x, c, p, derived=drv, wrt="params", dtype="float64"
+    )["J_p"]
+
+    for active_node in (0, 1):
+        tp = np.zeros_like(p)
+        tp[active_node, mu_idx] = 1.0
+        _, tdx = ir.eval_model_jvp(
+            model_name, x, c, p, tp=tp, derived=drv, dtype="float64"
+        )
+        expected = np.einsum("nmsp,np->snm", J_p, tp)
+        np.testing.assert_allclose(tdx, expected, rtol=1e-6, atol=1e-8)
+

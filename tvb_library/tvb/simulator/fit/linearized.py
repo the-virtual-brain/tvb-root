@@ -160,6 +160,56 @@ def _resolve_cvar_indices(
     return out
 
 
+def _resolve_local_coupling_sources(
+    model_name: str,
+    n_lc_channels: int,
+    cvar_indices: Sequence[int],
+    n_svar: int,
+) -> List[Tuple[str, int, int]]:
+    """Return local-coupling source specs ``(kind, svar_a, svar_b)`` matching TVB / C++ IR."""
+    if n_lc_channels <= 0:
+        return []
+    if model_name == "JansenRit":
+        return [("diff", 1, 2)]
+    if model_name == "ZetterbergJansen":
+        return [("svar", 10, -1)]
+    if model_name == "LarterBreakspear":
+        return [("lb_qv", 0, -1)]
+    if model_name in (
+        "WilsonCowan",
+        "ZerlautAdaptationFirstOrder",
+        "ZerlautAdaptationSecondOrder",
+    ):
+        return [("svar", 0, -1), ("svar", 1, -1)][:n_lc_channels]
+    if model_name == "EpileptorRestingState":
+        return [("svar", 0, -1), ("svar", 6, -1)][:n_lc_channels]
+    sources: List[Tuple[str, int, int]] = []
+    for q in range(n_lc_channels):
+        if q < len(cvar_indices):
+            sv = cvar_indices[q]
+        elif q < n_svar:
+            sv = q
+        else:
+            sv = 0
+        sources.append(("svar", int(sv), -1))
+    return sources
+
+
+def _larter_breakspear_qv_and_deriv(
+    v: np.ndarray, info: Any, p_arr: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Evaluate LarterBreakspear local-coupling sigmoid ``QV(V)`` and ``dQV/dV``."""
+    pnames = list(info.parm_names)
+    vt = p_arr[:, pnames.index("VT")]
+    d_v = p_arr[:, pnames.index("d_V")]
+    qv_max = p_arr[:, pnames.index("QV_max")]
+    arg = (v - vt) / d_v
+    th = np.tanh(arg)
+    qv = 0.5 * qv_max * (1.0 + th)
+    dqv_dv = 0.5 * qv_max * (1.0 - th * th) / d_v
+    return qv, dqv_dv
+
+
 def _build_c_lc_arrays(
     x_cur: np.ndarray,
     info: Any,
@@ -169,8 +219,9 @@ def _build_c_lc_arrays(
     coupling_a: float,
     coupling_scale: float,
     coupling_b: float,
+    p_arr: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    n_nodes = int(x_cur.shape[1])
+    n_svar, n_nodes = int(x_cur.shape[0]), int(x_cur.shape[1])
     n_cvar = int(info.n_cvar)
     if n_cvar == 0:
         c_arr = None
@@ -183,10 +234,70 @@ def _build_c_lc_arrays(
     lc_arr = None
     n_lc = int(info.n_lc_channels)
     if lc_mat is not None and n_lc > 0:
+        lc_sources = _resolve_local_coupling_sources(
+            str(info.name), n_lc, cvar_indices, n_svar
+        )
         lc_arr = np.zeros((n_lc, n_nodes, 1), dtype=np.float64)
-        for q in range(min(len(cvar_indices), n_lc)):
-            lc_arr[q, :, 0] = lc_mat @ x_cur[cvar_indices[q], :, 0]
+        for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
+            if kind == "diff":
+                src = x_cur[sv_a, :, 0] - x_cur[sv_b, :, 0]
+            elif kind == "lb_qv" and p_arr is not None:
+                src, _ = _larter_breakspear_qv_and_deriv(x_cur[sv_a, :, 0], info, p_arr)
+            else:
+                src = x_cur[sv_a, :, 0]
+            lc_arr[q, :, 0] = lc_mat @ src
     return c_arr, lc_arr
+
+
+def _normalize_4d_jac(arr: np.ndarray, n_nodes: int, n_svar: int, label: str) -> np.ndarray:
+    jac = np.asarray(arr, dtype=np.float64)
+    if jac.ndim == 3 and jac.shape[:2] == (n_nodes, n_svar):
+        jac = jac[:, None, :, :]
+    if jac.ndim != 4:
+        raise ValueError(f"Expected 4D or single-mode 3D {label}, got shape {jac.shape}")
+    return jac
+
+
+def _add_local_coupling_row(
+    a0_row: np.ndarray,
+    jlc_row: np.ndarray,
+    lc_row: np.ndarray,
+    lc_sources: Sequence[Tuple[str, int, int]],
+    lb_dqv_dv: Optional[np.ndarray],
+    n_nodes: int,
+) -> None:
+    for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
+        jlc_val = float(jlc_row[q])
+        if abs(jlc_val) <= 0.0:
+            continue
+        if kind == "diff":
+            a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * lc_row
+            a0_row[sv_b * n_nodes : (sv_b + 1) * n_nodes] -= jlc_val * lc_row
+        elif kind == "lb_qv" and lb_dqv_dv is not None:
+            a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * (lc_row * lb_dqv_dv)
+        else:
+            a0_row[sv_a * n_nodes : (sv_a + 1) * n_nodes] += jlc_val * lc_row
+
+
+def _prepare_lc_jacobian_meta(
+    j_lc: Optional[np.ndarray],
+    lc_mat: Optional[np.ndarray],
+    n_lc_channels: int,
+    cvar_indices: Sequence[int],
+    n_svar: int,
+    info: Optional[Any],
+    x_cur: Optional[np.ndarray],
+    p_arr: Optional[np.ndarray],
+) -> Tuple[List[Tuple[str, int, int]], Optional[np.ndarray]]:
+    if j_lc is None or lc_mat is None:
+        return [], None
+    n_lc_active = min(int(n_lc_channels), int(j_lc.shape[3]))
+    mname = str(info.name) if info is not None else ""
+    lc_sources = _resolve_local_coupling_sources(mname, n_lc_active, cvar_indices, n_svar)
+    if any(k == "lb_qv" for k, _, _ in lc_sources) and info is not None and x_cur is not None and p_arr is not None:
+        _, lb_dqv_dv = _larter_breakspear_qv_and_deriv(x_cur[0, :, 0], info, p_arr)
+        return lc_sources, lb_dqv_dv
+    return lc_sources, None
 
 
 def _assemble_network_jacobians(
@@ -199,57 +310,41 @@ def _assemble_network_jacobians(
     coupling_a: float,
     coupling_scale: float,
     n_lc_channels: int,
+    *,
+    info: Optional[Any] = None,
+    x_cur: Optional[np.ndarray] = None,
+    p_arr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    Jx = np.asarray(res["J_x"], dtype=np.float64)
-    if Jx.ndim == 3 and Jx.shape == (n_nodes, n_svar, n_svar):
-        Jx = Jx[:, None, :, :]
-    if Jx.ndim != 4:
-        raise ValueError(
-            f"Expected 4D or single-mode 3D J_x, got shape {Jx.shape}"
-        )
-    Jc = np.asarray(res["J_c"], dtype=np.float64)
-    if Jc.ndim == 3 and Jc.shape[0] == n_nodes and Jc.shape[1] == n_svar:
-        Jc = Jc[:, None, :, :]
-    if Jc.ndim != 4:
-        raise ValueError(
-            f"Expected 4D or single-mode 3D J_c, got shape {Jc.shape}"
-        )
-    Jlc = (
+    j_x = _normalize_4d_jac(res["J_x"], n_nodes, n_svar, "J_x")
+    j_c = _normalize_4d_jac(res["J_c"], n_nodes, n_svar, "J_c")
+    j_lc = (
         np.asarray(res["J_lc"], dtype=np.float64)
         if "J_lc" in res and lc_mat is not None
         else None
     )
 
     dim = n_svar * n_nodes
-    A0 = np.zeros((dim, dim), dtype=np.float64)
-    Ac = np.zeros((dim, dim), dtype=np.float64)
-    n_c_active = min(len(cvar_indices), int(Jc.shape[3]))
-    n_lc_active = (
-        min(len(cvar_indices), int(n_lc_channels), int(Jlc.shape[3]))
-        if Jlc is not None and lc_mat is not None
-        else 0
+    a0 = np.zeros((dim, dim), dtype=np.float64)
+    ac = np.zeros((dim, dim), dtype=np.float64)
+    n_c_active = min(len(cvar_indices), int(j_c.shape[3]))
+    lc_sources, lb_dqv_dv = _prepare_lc_jacobian_meta(
+        j_lc, lc_mat, n_lc_channels, cvar_indices, n_svar, info, x_cur, p_arr
     )
+    c_scale = coupling_scale * coupling_a
     for j in range(n_nodes):
         for r in range(n_svar):
             row_idx = r * n_nodes + j
-            for sc in range(n_svar):
-                A0[row_idx, sc * n_nodes + j] = float(Jx[j, 0, r, sc])
+            a0[row_idx, j::n_nodes] = j_x[j, 0, r, :]
             for q in range(n_c_active):
-                jc_val = float(Jc[j, 0, r, q]) * coupling_scale * coupling_a
+                jc_val = float(j_c[j, 0, r, q]) * c_scale
                 if abs(jc_val) > 0.0:
                     sv_q = cvar_indices[q]
-                    Ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += (
-                        jc_val * w_mat[j, :]
-                    )
-            if Jlc is not None and lc_mat is not None:
-                for q in range(n_lc_active):
-                    jlc_val = float(Jlc[j, 0, r, q])
-                    if abs(jlc_val) > 0.0:
-                        sv_q = cvar_indices[q]
-                        A0[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += (
-                            jlc_val * lc_mat[j, :]
-                        )
-    return A0, Ac
+                    ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += jc_val * w_mat[j, :]
+            if lc_sources:
+                _add_local_coupling_row(
+                    a0[row_idx], j_lc[j, 0, r, :], lc_mat[j, :], lc_sources, lb_dqv_dv, n_nodes
+                )
+    return a0, ac
 
 
 def model_jacobian(
@@ -351,7 +446,15 @@ def find_fixed_point(
             x_cand[:, :, 0] += alpha * step.reshape(n_svar, n_nodes)
             x_cand = _clip_state(x_cand)
             c_cand, lc_cand = _build_c_lc_arrays(
-                x_cand, info, w_mat, lc_mat, cvar_indices, coupling_a, coupling_scale, coupling_b
+                x_cand,
+                info,
+                w_mat,
+                lc_mat,
+                cvar_indices,
+                coupling_a,
+                coupling_scale,
+                coupling_b,
+                p_arr=p_arr,
             )
             r_c = _ir.eval_model_jacobian(
                 mname_eff, x_cand, c_cand, p_arr, lc=lc_cand, wrt="state", dtype="float64", **rs_kwargs
@@ -365,7 +468,15 @@ def find_fixed_point(
     x = _clip_state(x)
     for _ in range(max_iter):
         c_arr, lc_arr = _build_c_lc_arrays(
-            x, info, w_mat, lc_mat, cvar_indices, coupling_a, coupling_scale, coupling_b
+            x,
+            info,
+            w_mat,
+            lc_mat,
+            cvar_indices,
+            coupling_a,
+            coupling_scale,
+            coupling_b,
+            p_arr=p_arr,
         )
         res = _ir.eval_model_jacobian(
             mname_eff, x, c_arr, p_arr, lc=lc_arr, wrt="all", dtype="float64", **rs_kwargs
@@ -387,6 +498,9 @@ def find_fixed_point(
             coupling_a,
             coupling_scale,
             int(info.n_lc_channels),
+            info=info,
+            x_cur=x,
+            p_arr=p_arr,
         )
         A = A0 + Ac
 
@@ -467,7 +581,15 @@ def network_jacobian(
     rs_kwargs = _model_rs_kwargs(model_name, mname_eff, p_arr, 1)
 
     c_arr, lc_arr = _build_c_lc_arrays(
-        x, info, w_mat, lc_mat, cvar_indices, coupling_a, coupling_scale, coupling_b
+        x,
+        info,
+        w_mat,
+        lc_mat,
+        cvar_indices,
+        coupling_a,
+        coupling_scale,
+        coupling_b,
+        p_arr=p_arr,
     )
     res = _ir.eval_model_jacobian(
         mname_eff, x, c_arr, p_arr, lc=lc_arr, wrt="all", dtype="float64", **rs_kwargs
@@ -482,6 +604,9 @@ def network_jacobian(
         coupling_a,
         coupling_scale,
         int(info.n_lc_channels),
+        info=info,
+        x_cur=x,
+        p_arr=p_arr,
     )
 
 

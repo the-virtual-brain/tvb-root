@@ -430,25 +430,6 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
       p_d[i].dot[0] = (!disc && tp != nullptr) ? tp[i] : Scalar(0);
     }
   }
-  if (auto_rs_drv && !p_d.empty()) {
-    if (model_id == 120 && np >= 8u) {
-      recompute_rsfhn_derived<D>(p_d.data(), n_modes, rs_nu, rs_nv,
-                                 drv_d.data());
-    } else if (model_id == 121 && np >= 12u) {
-      recompute_rshr_derived<D>(p_d.data(), n_modes, rs_nu, rs_nv,
-                                rs_corrected_d_p, drv_d.data());
-    }
-    if (derived != nullptr) {
-      for (size_t i = 0; i < derived_size; ++i) {
-        drv_d[i].val = derived[i];
-      }
-    }
-  } else {
-    for (size_t i = 0; i < derived_size; ++i) {
-      drv_d[i].val = (derived != nullptr) ? derived[i] : Scalar(0);
-      drv_d[i].dot[0] = (t_derived != nullptr) ? t_derived[i] : Scalar(0);
-    }
-  }
   const bool use_lc = (nlc > 0u && (lc != nullptr || tlc != nullptr));
   if (use_lc) {
     for (size_t i = 0; i < nlc * nn * nm; ++i) {
@@ -457,13 +438,63 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
     }
   }
 
-  eval_model_ad<D>(model_id, n_node, n_modes, n_parm, n_cvar, x_d.data(),
-                   c_d.empty() ? nullptr : c_d.data(),
-                   p_d.empty() ? nullptr : p_d.data(),
-                   ((derived != nullptr || auto_rs_drv) && !drv_d.empty())
-                       ? drv_d.data()
-                       : nullptr,
-                   use_lc ? lc_d.data() : nullptr, dx_d.data());
+  if (auto_rs_drv && !p_d.empty()) {
+    // Recompute ReducedSet* derived tangents per node so each node uses its own
+    // (p[j], tp[j]) rather than broadcasting node 0's derived tangents.
+    std::vector<D> x_node(sv * nm), dx_node(sv * nm);
+    std::vector<D> c_node(cv * nm), lc_node(use_lc ? nlc * nm : 0u);
+    for (size_t j = 0; j < nn; ++j) {
+      for (size_t s = 0; s < sv; ++s) {
+        for (size_t m = 0; m < nm; ++m) {
+          x_node[s * nm + m] = x_d[(s * nn + j) * nm + m];
+        }
+      }
+      for (size_t q = 0; q < cv; ++q) {
+        for (size_t m = 0; m < nm; ++m) {
+          c_node[q * nm + m] = c_d[(q * nn + j) * nm + m];
+        }
+      }
+      if (use_lc) {
+        for (size_t q = 0; q < nlc; ++q) {
+          for (size_t m = 0; m < nm; ++m) {
+            lc_node[q * nm + m] = lc_d[(q * nn + j) * nm + m];
+          }
+        }
+      }
+      const D *p_node = p_d.data() + j * np;
+      if (model_id == 120 && np >= 8u) {
+        recompute_rsfhn_derived<D>(p_node, n_modes, rs_nu, rs_nv, drv_d.data());
+      } else if (model_id == 121 && np >= 12u) {
+        recompute_rshr_derived<D>(p_node, n_modes, rs_nu, rs_nv,
+                                  rs_corrected_d_p, drv_d.data());
+      }
+      if (derived != nullptr) {
+        for (size_t i = 0; i < derived_size; ++i) {
+          drv_d[i].val = derived[i];
+        }
+      }
+      eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_node.data(),
+                       c_node.empty() ? nullptr : c_node.data(), p_node,
+                       drv_d.empty() ? nullptr : drv_d.data(),
+                       use_lc ? lc_node.data() : nullptr, dx_node.data());
+      for (size_t s = 0; s < sv; ++s) {
+        for (size_t m = 0; m < nm; ++m) {
+          dx_d[(s * nn + j) * nm + m] = dx_node[s * nm + m];
+        }
+      }
+    }
+  } else {
+    for (size_t i = 0; i < derived_size; ++i) {
+      drv_d[i].val = (derived != nullptr) ? derived[i] : Scalar(0);
+      drv_d[i].dot[0] = (t_derived != nullptr) ? t_derived[i] : Scalar(0);
+    }
+    eval_model_ad<D>(model_id, n_node, n_modes, n_parm, n_cvar, x_d.data(),
+                     c_d.empty() ? nullptr : c_d.data(),
+                     p_d.empty() ? nullptr : p_d.data(),
+                     (derived != nullptr && !drv_d.empty()) ? drv_d.data()
+                                                            : nullptr,
+                     use_lc ? lc_d.data() : nullptr, dx_d.data());
+  }
 
   for (size_t i = 0; i < sv * nn * nm; ++i) {
     if (dx_out != nullptr) dx_out[i] = dx_d[i].val;

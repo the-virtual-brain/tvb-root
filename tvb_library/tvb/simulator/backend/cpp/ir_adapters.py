@@ -1862,7 +1862,7 @@ def _extract_bold_hrf_kernel(mon, dt_fallback: Optional[float] = None) -> Tuple[
     stock_steps = int(math.ceil(sample_rate * hrf_length))
     stock_time_max = hrf_length / 1000.0
     stock_time_step = stock_time_max / float(stock_steps)
-    stock_time = np.arange(0.0, stock_time_max, stock_time_step)
+    stock_time = np.arange(stock_steps, dtype=np.float64) * stock_time_step
     g = np.asarray(mon.hrf_kernel.evaluate(stock_time), dtype=np.float64).ravel()
     hrf_arr = np.ascontiguousarray(g[::-1], dtype=np.float64)
     if dt_fallback is not None and dt_fallback > 0.0:
@@ -6360,9 +6360,10 @@ def lower_sweep_overrides(
                 return None
             return proj_lookup[int(entry["index"])]
 
+    has_py_monitors = monitors is not None or subnet_monitors is not None
     mon_registry = _build_monitor_registry(
-        monitors=(monitors if monitors is not None else mon_specs),
-        subnet_monitors=(subnet_monitors if monitors is not None else None),
+        monitors=(monitors if has_py_monitors else mon_specs),
+        subnet_monitors=(subnet_monitors if has_py_monitors else None),
         network_set=(None if is_classic else network_set),
     )
     stoch_subnet_indices = [
@@ -7678,6 +7679,28 @@ def _recompute_banded_welch_from_trace(
     }
 
 
+def _rescale_spectrum_stats_and_moments(
+    fdict: Dict[str, np.ndarray], ratio: float, has_windows: bool
+) -> None:
+    """Rescale unbanded spectrum_stats / spectrum_moments along the component axis."""
+    if "spectrum_stats" in fdict:
+        ss = fdict["spectrum_stats"].copy()
+        ax = 2 if (has_windows and ss.ndim >= 6) else 1
+        view = np.moveaxis(ss, ax, 0)
+        view[0] *= ratio
+        view[1] *= ratio
+        view[2] /= ratio
+        fdict["spectrum_stats"] = ss
+    if "spectrum_moments" in fdict:
+        sm = fdict["spectrum_moments"].copy()
+        ax = 2 if (has_windows and sm.ndim >= 6) else 1
+        view = np.moveaxis(sm, ax, 0)
+        view[0] /= ratio
+        for k_ord in range(1, view.shape[0]):
+            view[k_ord] *= ratio ** k_ord
+        fdict["spectrum_moments"] = sm
+
+
 def run_ir_sweep_result(
     network_set,
     nstep: Optional[int] = None,
@@ -8688,18 +8711,9 @@ def run_ir_sweep_result(
                             recomp_needed.append("soft_peak_freq")
                         if "spectrum_auc" in fdict:
                             fdict["spectrum_auc"] = fdict["spectrum_auc"] / ratio
-                        if "spectrum_stats" in fdict:
-                            ss = fdict["spectrum_stats"].copy()
-                            ss[:, 0, ...] *= ratio
-                            ss[:, 1, ...] *= ratio
-                            ss[:, 2, ...] /= ratio
-                            fdict["spectrum_stats"] = ss
-                        if "spectrum_moments" in fdict:
-                            sm = fdict["spectrum_moments"].copy()
-                            sm[:, 0, ...] /= ratio
-                            for k_ord in range(1, sm.shape[1]):
-                                sm[:, k_ord, ...] *= ratio ** k_ord
-                            fdict["spectrum_moments"] = sm
+                        _rescale_spectrum_stats_and_moments(
+                            fdict, ratio, bool(eff_fp.windows_ms)
+                        )
                     else:
                         recomp_needed = list(welch_present)
 

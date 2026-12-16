@@ -3921,22 +3921,41 @@ class AttnEncoder {
 
           if (attn_type_ == AttnType::Softmax) {
             const T *pr_p = bc.probs.data() + nh * TS * TS;
+            const T *bptr = nullptr;
+            if (cache.eff_bias_ptr != nullptr && cache.eff_bias_heads > 0) {
+              const int bh = (cache.eff_bias_heads == 1) ? 0 : head;
+              bptr = cache.eff_bias_ptr + static_cast<size_t>(bh) * TS * TS;
+            }
             linalg::gemm_nt<T>(TS, TS, dh, bo_p, vh_p, bar_p.data());
             linalg::gemm_tn<T>(TS, dh, TS, pr_p, bo_p, bar_v.data());
             for (int i = 0; i < TS; ++i) {
               const T *pr_i = pr_p + static_cast<size_t>(i) * TS;
               const T *bp_i = bar_p.data() + static_cast<size_t>(i) * TS;
               T *dl_i = d_logits.data() + static_cast<size_t>(i) * TS;
+              bool row_const = false;
+              if (bptr != nullptr) {
+                const T *b_i = bptr + static_cast<size_t>(i) * TS;
+                bool any_finite = false;
+                bool any_pos_inf = false;
+                for (int j = 0; j < TS; ++j) {
+                  if (std::isfinite(b_i[j])) {
+                    any_finite = true;
+                  } else if (b_i[j] > T(0)) {
+                    any_pos_inf = true;
+                  }
+                }
+                row_const = (!any_finite || any_pos_inf);
+              }
+              if (row_const) {
+                std::fill(dl_i, dl_i + TS, T(0));
+                continue;
+              }
               T dot = T(0);
               for (int j = 0; j < TS; ++j) dot += bp_i[j] * pr_i[j];
               for (int j = 0; j < TS; ++j) dl_i[j] = pr_i[j] * (bp_i[j] - dot);
             }
-            if (cache.eff_bias_ptr != nullptr && cache.eff_bias_heads > 0 &&
-                compute_weight_grads && dbias_scale != nullptr &&
-                !bias_scale_.empty()) {
-              const int bh = (cache.eff_bias_heads == 1) ? 0 : head;
-              const T *bptr =
-                  cache.eff_bias_ptr + static_cast<size_t>(bh) * TS * TS;
+            if (bptr != nullptr && compute_weight_grads &&
+                dbias_scale != nullptr && !bias_scale_.empty()) {
               T acc = T(0);
               const size_t tt = static_cast<size_t>(TS) * TS;
               for (size_t i = 0; i < tt; ++i) {

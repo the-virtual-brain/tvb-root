@@ -1705,6 +1705,12 @@ class _AttnEncoderBlock:
             dot = np.sum(bar_probs * probs, axis=-1, keepdims=True)
             bar_scores = probs * (bar_probs - dot)
             if bias_4d is not None:
+                # Rows where every entry is non-finite (e.g. all -inf) or any entry is +inf
+                # hit the constant fallback in _softmax, so d(probs)/d(scores) == 0.
+                row_const = (~np.any(np.isfinite(bias_4d), axis=-1, keepdims=True)) | np.any(
+                    np.isposinf(bias_4d), axis=-1, keepdims=True
+                )
+                bar_scores = np.where(row_const, 0.0, bar_scores)
                 with np.errstate(invalid="ignore"):
                     g_bias_scale = np.sum(
                         np.where(np.isfinite(bias_4d), bar_scores * bias_4d, 0.0),
