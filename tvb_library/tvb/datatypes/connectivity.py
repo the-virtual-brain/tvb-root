@@ -809,3 +809,92 @@ class Connectivity(HasTraits):
                 raise ValidationException("Invalid size for vector hemispheres. "
                                           "Expected the same as region-centers number %d" % expected_number_of_nodes)
             self.hemispheres = hemispheres
+
+    @staticmethod
+    def _is_nonempty_2d(arr):
+        return arr is not None and hasattr(arr, "shape") and len(arr.shape) == 2 and arr.size > 0
+
+    def _visual_plots_and_details(self, weights, tract_lengths, has_weights, has_lengths, n_regions, n_conns):
+        from tvb.basic.repr_html import PlotGallery, format_value, matrix_heatmap_html, peek_trait
+
+        plots = []
+        if has_weights:
+            w_plot = matrix_heatmap_html(weights, title="weights", scale="log1p", cmap="viridis")
+            if w_plot is not None:
+                plots.append(w_plot)
+        if has_lengths:
+            l_plot = matrix_heatmap_html(tract_lengths, title="tract_lengths", scale="linear", cmap="plasma", unit="mm")
+            if l_plot is not None:
+                plots.append(l_plot)
+
+        details = {}
+        if plots:
+            details["_plots"] = PlotGallery(tuple(plots))
+        if n_regions > 0:
+            details["regions"] = n_regions
+        if has_weights:
+            details["connections"] = n_conns
+            details["weights"] = format_value(weights)
+        if has_lengths:
+            details["tract_lengths"] = format_value(tract_lengths)
+        undirected = peek_trait(self, "undirected")
+        speed = peek_trait(self, "speed")
+        areas = peek_trait(self, "areas")
+        if undirected is not None:
+            details["undirected"] = bool(undirected)
+        if speed is not None:
+            details["speed"] = f"{format_value(speed)} mm/ms"
+        if areas is not None and getattr(areas, "size", 0) > 0:
+            details["areas"] = format_value(areas)
+        return plots, details
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram with weights/lengths heatmaps."""
+        from tvb.basic.repr_html import VisualBlock, peek_trait
+
+        weights = peek_trait(self, "weights")
+        tract_lengths = peek_trait(self, "tract_lengths")
+        delays = peek_trait(self, "delays")
+        undirected = peek_trait(self, "undirected")
+
+        has_weights = self._is_nonempty_2d(weights)
+        has_lengths = self._is_nonempty_2d(tract_lengths)
+        is_configured = delays is not None and getattr(delays, "size", 0) > 0
+
+        if is_configured:
+            status = ("ready", "Configured")
+        elif has_weights:
+            status = ("neutral", None)
+        else:
+            status = ("unready", "Empty")
+
+        if has_weights:
+            n_regions = int(weights.shape[0])
+        elif has_lengths:
+            n_regions = int(tract_lengths.shape[0])
+        else:
+            n_regions = 0
+        n_conns = int(numpy.count_nonzero(weights)) if has_weights else 0
+
+        sub_parts = []
+        if n_regions > 0:
+            sub_parts.append(f"{n_regions} regions")
+        if has_weights and n_regions > 0:
+            density = 100.0 * float(n_conns) / float(n_regions * n_regions)
+            sub_parts.append(f"{n_conns:,} conns ({density:.1f}%)")
+        if undirected is True:
+            sub_parts.append("undirected")
+
+        plots, details = self._visual_plots_and_details(
+            weights, tract_lengths, has_weights, has_lengths, n_regions, n_conns
+        )
+
+        return VisualBlock(
+            "single",
+            (),
+            names="Connectivity",
+            subtitles=", ".join(sub_parts) if sub_parts else "uninitialized",
+            details=details or None,
+            status=status,
+            expanded="root" if plots else False,
+        )

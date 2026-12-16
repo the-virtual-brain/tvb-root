@@ -437,3 +437,49 @@ class LocalConnectivityProjection(t.HasTraits):
         proj = cls(**kwargs)
         proj.configure(n_nodes=n_nodes)
         return proj
+
+    @staticmethod
+    def _matrix_subtitle(matrix):
+        if matrix is None or not hasattr(matrix, "shape") or len(matrix.shape) != 2:
+            return None
+        sub = f"{matrix.shape[0]}\u00d7{matrix.shape[1]}"
+        nnz = getattr(matrix, "nnz", None)
+        return f"{sub}, nnz={nnz}" if nnz is not None else sub
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import PlotGallery, VisualBlock, format_value, matrix_heatmap_html, peek_trait
+
+        eff = getattr(self, "_effective_matrix", None)
+        status = ("ready", "Configured") if eff is not None else ("unready", "Unconfigured")
+        matrix = peek_trait(self, "matrix")
+
+        details = {}
+        plot_mat = eff if eff is not None else matrix
+        if plot_mat is not None:
+            m_plot = matrix_heatmap_html(
+                plot_mat, title="local_connectivity", scale="log1p", cmap="viridis", display_size=72
+            )
+            if m_plot is not None:
+                details["_plots"] = PlotGallery((m_plot,))
+        for attr in ("n_vertices", "n_rois"):
+            val = peek_trait(self, attr, 0) or 0
+            if val:
+                details[attr] = val
+        for key, val in (
+            ("matrix", matrix),
+            ("coupling_strength", peek_trait(self, "coupling_strength")),
+            ("region_mapping", peek_trait(self, "region_mapping")),
+            ("effective_matrix", eff),
+        ):
+            if val is not None:
+                details[key] = format_value(val)
+
+        return VisualBlock(
+            "single",
+            (),
+            names="LocalConnectivityProjection",
+            subtitles=self._matrix_subtitle(matrix),
+            details=details,
+            status=status,
+        )

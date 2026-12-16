@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 import numpy as np
 from scipy import stats
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from tvb.inference.cde import _logsumexp
 
 __all__ = [
@@ -66,7 +67,7 @@ def _get_cpp_infer():
         return None
 
 
-class GaussianObservationLikelihood:
+class GaussianObservationLikelihood(ReprHTMLMixin):
     """
     Parametric Gaussian observation likelihood ``y_obs | theta ~ N(f(theta), Sigma)``.
 
@@ -163,8 +164,32 @@ class GaussianObservationLikelihood:
     def __call__(self, theta: np.ndarray) -> np.ndarray:
         return self.log_likelihood(theta)
 
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        fwd_name = getattr(self.forward_model, "__name__", type(self.forward_model).__name__)
+        details: Dict[str, Any] = {
+            "obs_dim": self.obs_dim,
+            "y_obs": format_value(self.y_obs),
+            "noise_mode": self._mode,
+            "forward_model": fwd_name,
+            "vectorized": self.vectorized,
+        }
+        if self._mode == "diag" and self._inv_std is not None:
+            std_arr = 1.0 / self._inv_std
+            details["sigma_obs"] = format_value(std_arr)
+        elif self._chol is not None:
+            details["chol_shape"] = str(self._chol.shape)
+        return VisualBlock(
+            "single",
+            (),
+            names="GaussianObservationLikelihood",
+            subtitles=f"obs_dim={self.obs_dim}, {self._mode}",
+            details=details,
+            status="neutral",
+        )
 
-class LogPosterior:
+
+class LogPosterior(ReprHTMLMixin):
     """
     Vectorized unnormalized log-posterior in the prior's unconstrained space ``u``.
 
@@ -197,6 +222,31 @@ class LogPosterior:
             ll = np.asarray(self.log_likelihood(theta[good]), dtype=np.float64).reshape(-1)
             out[good] = np.where(np.isfinite(ll), lp[good] + ll, -np.inf)
         return out
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        ll_name = getattr(self.log_likelihood, "__name__", type(self.log_likelihood).__name__)
+        ll_child = (
+            self.log_likelihood
+            if hasattr(self.log_likelihood, "_tvb_visual_block_")
+            else VisualBlock(
+                "single",
+                (),
+                names=ll_name,
+                status="neutral",
+            )
+        )
+        dim = getattr(self.prior, "dim", None)
+        subtitle = f"dim={dim}" if dim is not None else None
+        return VisualBlock(
+            "parallel",
+            [self.prior, ll_child],
+            names=["Prior", "Log-Likelihood"],
+            title="LogPosterior",
+            subtitles=subtitle,
+            status="neutral",
+            dash_wrapped=True,
+        )
 
 
 def student_t_proposal(

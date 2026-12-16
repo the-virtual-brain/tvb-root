@@ -1230,3 +1230,92 @@ class Simulator(HasTraits):
             path=path,
             simulation_length=simulation_length,
         )
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+
+        is_configured = (
+            getattr(self, "current_state", None) is not None
+            and self.history is not None
+        )
+        status = ("ready", "Configured") if is_configured else ("unready", "Unconfigured")
+
+        sim_len = peek_trait(self, "simulation_length", 1000.0)
+        cond_speed = peek_trait(self, "conduction_speed", 3.0)
+        backend = peek_trait(self, "backend", "auto")
+        sci_profile = peek_trait(self, "scientific_profile", "classic_compat")
+        cpl_sched = peek_trait(self, "coupling_schedule", "once_per_step")
+        rng_mode = peek_trait(self, "rng_mode", "numpy")
+
+        details = {
+            "simulation_length": f"{format_value(sim_len)} ms",
+            "conduction_speed": f"{format_value(cond_speed)} mm/ms",
+            "backend": backend,
+            "scientific_profile": sci_profile,
+            "coupling_schedule": cpl_sched,
+            "rng_mode": rng_mode,
+        }
+        if self.number_of_nodes is not None:
+            details["number_of_nodes"] = self.number_of_nodes
+
+        subtitle_parts = []
+        if self.number_of_nodes is not None:
+            subtitle_parts.append(f"{self.number_of_nodes} nodes")
+        subtitle_parts.append(f"{format_value(sim_len)} ms")
+        subtitle_parts.append(f"backend={backend}")
+
+        comp_items = []
+        comp_names = []
+        for role, attr in (
+            ("Model", "model"),
+            ("Connectivity", "connectivity"),
+            ("Coupling", "coupling"),
+            ("Integrator", "integrator"),
+            ("Surface", "surface"),
+            ("Stimulus", "stimulus"),
+        ):
+            val = peek_trait(self, attr)
+            if val is not None:
+                comp_items.append(val)
+                comp_names.append(role)
+
+        serial_children = []
+        if comp_items:
+            serial_children.append(
+                VisualBlock(
+                    "parallel",
+                    comp_items,
+                    names=comp_names,
+                    dash_wrapped=False,
+                )
+            )
+
+        raw_monitors = peek_trait(self, "monitors")
+        if raw_monitors is None:
+            mon_list = []
+        elif isinstance(raw_monitors, (list, tuple)):
+            mon_list = [m for m in raw_monitors if m is not None]
+        else:
+            mon_list = [raw_monitors]
+
+        if mon_list:
+            serial_children.append(
+                VisualBlock(
+                    "parallel",
+                    mon_list,
+                    title="Monitors",
+                    status="neutral",
+                    dash_wrapped=True,
+                )
+            )
+
+        return VisualBlock(
+            "serial",
+            serial_children,
+            title="Simulator",
+            subtitles=", ".join(subtitle_parts),
+            details=details,
+            status=status,
+            dash_wrapped=True,
+        )

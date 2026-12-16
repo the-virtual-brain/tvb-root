@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
 from tvb.simulator.backend.feature_schema import (
     DEFAULT_FC_SHRINKAGE,
     DEFAULT_SOFT_PEAK_TEMP,
@@ -330,7 +331,7 @@ def _normalize_times_spec(raw_times: Any) -> Optional[Union[np.ndarray, Dict[Any
     return np.asarray(raw_times, dtype=np.float64).ravel()
 
 
-class FeaturePipeline:
+class FeaturePipeline(ReprHTMLMixin):
     """Unified offline + online C++ Monte Carlo feature extraction pipeline.
 
     Supports Tier-1 streaming stats, peak metrics, FC/FC-SC, Tier-2 FCD,
@@ -1485,6 +1486,68 @@ class FeaturePipeline:
             welch_noverlap=data.get("welch_noverlap", DEFAULT_WELCH_NOVERLAP),
             welch_log=data.get("welch_log", DEFAULT_WELCH_LOG),
             soft_peak_temp=data.get("soft_peak_temp", DEFAULT_SOFT_PEAK_TEMP),
+        )
+
+    def _visual_entry_blocks(self):
+        entry_blocks = []
+        total_feats = 0
+        single_unlabeled = len(self._entries) == 1
+        for entry in self._entries:
+            mon = entry.get("monitor")
+            feats = entry.get("features", [])
+            vois = entry.get("voi_indices")
+            feat_labels = [
+                getattr(f, "__name__", type(f).__name__) if callable(f) else str(f)
+                for f in feats
+            ]
+            total_feats += len(feat_labels)
+            if single_unlabeled and mon is None:
+                entry_blocks.extend(VisualBlock("single", (), names=fname, status="neutral") for fname in feat_labels)
+                continue
+            e_details: Dict[str, Any] = {"features": ", ".join(feat_labels)}
+            if vois is not None:
+                e_details["voi_indices"] = format_value(vois)
+            extra = f" (+{len(feat_labels) - 3})" if len(feat_labels) > 3 else ""
+            entry_blocks.append(
+                VisualBlock(
+                    "single",
+                    (),
+                    names=f"monitor: {mon}" if mon is not None else "default monitor",
+                    subtitles=", ".join(feat_labels[:3]) + extra,
+                    details=e_details,
+                    status="neutral",
+                )
+            )
+        return entry_blocks, total_feats
+
+    def _tvb_visual_block_(self):
+        """Return a declarative VisualBlock diagram for rich Jupyter display."""
+        details: Dict[str, Any] = {"burn_in_ms": f"{format_value(self.burn_in_ms)} ms"}
+        for attr in ("windows_ms", "fs", "nan_fill_value", "roi_indices", "voi_indices"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                details[attr] = format_value(val)
+        if self.spatial_reduction is not None:
+            details["spatial_reduction"] = self.spatial_reduction
+        if self.last_token_shape is not None:
+            details["last_token_shape"] = str(self.last_token_shape)
+
+        entry_blocks, total_feats = self._visual_entry_blocks()
+
+        sub_parts = [f"{total_feats} features"]
+        if self.burn_in_ms > 0:
+            sub_parts.append(f"burn_in={format_value(self.burn_in_ms)} ms")
+        if self.spatial_reduction:
+            sub_parts.append(self.spatial_reduction)
+
+        return VisualBlock(
+            "parallel",
+            entry_blocks,
+            title="FeaturePipeline",
+            subtitles=", ".join(sub_parts),
+            details=details,
+            status="neutral",
+            dash_wrapped=True,
         )
 
 
