@@ -44,6 +44,7 @@ from tvb.simulator.backend.feature_schema import (
     DEFAULT_WELCH_NOVERLAP,
     DEFAULT_WELCH_NPERSEG,
     _get_cpp_ir,
+    canonicalize_feature_name,
     normalize_feature_options,
 )
 
@@ -170,7 +171,10 @@ def _normalize_feature_spec_entries(
             entries.append(
                 {
                     "monitor": mkey,
-                    "features": [f if callable(f) else str(f) for f in fnames],
+                    "features": [
+                        f if callable(f) else canonicalize_feature_name(str(f))
+                        for f in fnames
+                    ],
                     "voi_indices": None if vois is None else [int(v) for v in vois],
                 }
             )
@@ -181,6 +185,10 @@ def _normalize_feature_spec_entries(
     fnames = [features] if isinstance(features, str) else list(features)
     if not fnames:
         raise ValueError("features must not be empty.")
+    norm_fnames = [
+        f if callable(f) else canonicalize_feature_name(str(f))
+        for f in fnames
+    ]
 
     if monitor_names is None:
         mon_list: List[Any] = [None]
@@ -197,7 +205,7 @@ def _normalize_feature_spec_entries(
         entries.append(
             {
                 "monitor": mkey,
-                "features": list(fnames),
+                "features": list(norm_fnames),
                 "voi_indices": None if vois is None else [int(v) for v in vois],
             }
         )

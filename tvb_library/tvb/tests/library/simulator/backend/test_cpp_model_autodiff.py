@@ -586,3 +586,38 @@ def test_review_model_ad_regressions():
             derived=np.zeros(2),
             dtype="float64",
         )
+
+
+def test_kionex_ad_kernel_clamps_nonpositive_concentrations_like_forward():
+    """Bug 1: KIonEx AD kernel must clamp non-positive concentrations via tvb_ad_pos_log_ratio."""
+    m, info, x, c, p, drv, lc = _build_inputs("KIonEx", n_nodes=1)
+    svar_names = list(m.state_variables)
+    x = np.zeros_like(x)
+    # DKi=-130 => K_i = 130 + DKi = 0; Kg=-394.8 => K_o = 4.8 - 3*DKi + Kg = 0
+    x[svar_names.index("V"), 0, 0] = -60.0
+    x[svar_names.index("n"), 0, 0] = 0.2
+    x[svar_names.index("DKi"), 0, 0] = -130.0
+    x[svar_names.index("Kg"), 0, 0] = -394.8
+    c = np.zeros_like(c)
+
+    dx_fwd = np.asarray(
+        ir.eval_model_dfun(
+            info.id,
+            x.astype(np.float32),
+            c.astype(np.float32),
+            p.astype(np.float32),
+            derived=drv.astype(np.float32) if drv is not None else None,
+            lc=lc.astype(np.float32) if lc is not None else None,
+        ),
+        dtype=np.float64,
+    )
+    jac = ir.eval_model_jacobian(
+        "KIonEx", x, c, p, derived=drv, lc=lc, wrt="state", dtype="float64"
+    )
+    dx_ad = np.asarray(jac["dx"], dtype=np.float64)
+    jx = np.asarray(jac["J_x"], dtype=np.float64)
+
+    assert np.all(np.isfinite(dx_fwd))
+    assert np.all(np.isfinite(dx_ad))
+    assert np.all(np.isfinite(jx))
+    np.testing.assert_allclose(dx_ad, dx_fwd, rtol=1e-4, atol=1e-4)

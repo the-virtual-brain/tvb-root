@@ -1703,10 +1703,20 @@ class SweepWorkerState {
           const double len = static_cast<double>(p.lengths[e]);
           uint32_t *dst_d = pw.idelays_w.data() + e * static_cast<size_t>(W);
           for (int l = 0; l < W; ++l) {
-            const long long d_ll = std::llround(
+            const double raw_d =
                 len / static_cast<double>(pw.cv_w[static_cast<size_t>(l)]) *
-                inv_dt);
-            dst_d[l] = (d_ll > 0) ? static_cast<uint32_t>(d_ll) : 0u;
+                inv_dt;
+            if (raw_d > 0.0) {
+              const double fl = std::floor(raw_d);
+              const double frac = raw_d - fl;
+              const double rounded =
+                  (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0))
+                      ? (fl + 1.0)
+                      : fl;
+              dst_d[l] = static_cast<uint32_t>(rounded);
+            } else {
+              dst_d[l] = 0u;
+            }
           }
         }
       }

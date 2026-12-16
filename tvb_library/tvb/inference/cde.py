@@ -177,6 +177,28 @@ def _parse_train_kwargs(config: Any = None, **kwargs: Any) -> Dict[str, Any]:
     for k in list(cfg.keys()):
         if k in kwargs and kwargs[k] is not None:
             cfg[k] = kwargs[k]
+
+    n_epochs = int(cfg["n_epochs"])
+    if n_epochs <= 0:
+        raise ValueError(f"CDE::fit: n_epochs must be > 0, got {cfg['n_epochs']!r}.")
+    lr = float(cfg["learning_rate"])
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError(
+            f"CDE::fit: learning_rate must be finite > 0, got {cfg['learning_rate']!r}."
+        )
+    val_frac = float(cfg["validation_fraction"])
+    if not math.isfinite(val_frac) or val_frac < 0.0 or val_frac >= 1.0:
+        raise ValueError(
+            f"CDE::fit: validation_fraction must be in [0, 1), got {cfg['validation_fraction']!r}."
+        )
+    eval_every = int(cfg["eval_every"])
+    if eval_every <= 0:
+        raise ValueError(f"CDE::fit: eval_every must be >= 1, got {cfg['eval_every']!r}.")
+    weight_decay = float(cfg["weight_decay"])
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError(
+            f"CDE::fit: weight_decay must be >= 0, got {cfg['weight_decay']!r}."
+        )
     return cfg
 
 
@@ -510,6 +532,10 @@ def _run_adam_fit(
     rng = np.random.default_rng(int(cfg["seed"]))
 
     val_frac = float(cfg["validation_fraction"])
+    if not math.isfinite(val_frac) or val_frac < 0.0 or val_frac >= 1.0:
+        raise ValueError(
+            f"CDE::fit: validation_fraction must be in [0, 1), got {val_frac!r}."
+        )
     if val_frac > 0.0 and n_total >= 4:
         n_val = max(1, min(n_total - 1, int(round(n_total * val_frac))))
     else:
@@ -525,11 +551,19 @@ def _run_adam_fit(
 
     n_train = train_idx.size
     batch_size = max(1, min(int(cfg["batch_size"]), n_train))
-    n_epochs = max(1, int(cfg["n_epochs"]))
+    n_epochs = int(cfg["n_epochs"])
+    if n_epochs <= 0:
+        raise ValueError(f"CDE::fit: n_epochs must be > 0, got {n_epochs!r}.")
     lr = float(cfg["learning_rate"])
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError(f"CDE::fit: learning_rate must be finite > 0, got {lr!r}.")
     weight_decay = float(cfg["weight_decay"])
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError(f"CDE::fit: weight_decay must be >= 0, got {weight_decay!r}.")
     clip_norm = float(cfg["clip_norm"])
-    eval_every = max(1, int(cfg["eval_every"]))
+    eval_every = int(cfg["eval_every"])
+    if eval_every <= 0:
+        raise ValueError(f"CDE::fit: eval_every must be >= 1, got {eval_every!r}.")
     patience = int(cfg["patience"])
 
     params_info = model.parameters()
@@ -569,11 +603,6 @@ def _run_adam_fit(
             if not math.isfinite(loss_val) or any(not np.all(np.isfinite(g)) for g in grads):
                 continue
 
-            if weight_decay > 0.0:
-                for idx, (p, is_weight) in enumerate(params_info):
-                    if is_weight:
-                        grads[idx] = grads[idx] + weight_decay * p
-
             if clip_norm > 0.0:
                 sq_sum = sum(float(np.sum(g * g)) for g in grads)
                 gnorm = math.sqrt(sq_sum)
@@ -584,12 +613,14 @@ def _run_adam_fit(
             step += 1
             b1_corr = 1.0 - (beta1 ** step)
             b2_corr = 1.0 - (beta2 ** step)
-            for idx, (p, _) in enumerate(params_info):
+            for idx, (p, is_weight) in enumerate(params_info):
                 g = grads[idx]
                 m_buf[idx] = beta1 * m_buf[idx] + (1.0 - beta1) * g
                 v_buf[idx] = beta2 * v_buf[idx] + (1.0 - beta2) * (g * g)
                 m_hat = m_buf[idx] / b1_corr
                 v_hat = v_buf[idx] / b2_corr
+                if weight_decay > 0.0 and is_weight:
+                    p *= (1.0 - lr * weight_decay)
                 p -= lr * m_hat / (np.sqrt(v_hat) + eps)
 
             epoch_loss += loss_val * b_idx.size
@@ -1764,6 +1795,7 @@ class _AttnEncoder:
         s_in = math.sqrt(2.0 / (self.token_dim + self.d_model))
         self.w_in = rng.normal(0.0, s_in, (self.token_dim, self.d_model)).astype(np.float64)
         self.b_in = np.zeros(self.d_model, dtype=np.float64)
+        self.pos = rng.normal(0.0, 0.02, (self.seq_len, self.d_model)).astype(np.float64)
         self.blocks = [
             _AttnEncoderBlock(self.d_model, self.n_heads, self.ffn_mult, self.attn_type, rng)
             for _ in range(self.enc_blocks)
@@ -1772,7 +1804,11 @@ class _AttnEncoder:
         self.beta_f = np.zeros(self.d_model, dtype=np.float64)
 
     def parameters(self) -> List[Tuple[np.ndarray, bool]]:
-        out: List[Tuple[np.ndarray, bool]] = [(self.w_in, True), (self.b_in, False)]
+        out: List[Tuple[np.ndarray, bool]] = [
+            (self.w_in, True),
+            (self.b_in, False),
+            (self.pos, False),
+        ]
         for blk in self.blocks:
             out.extend(blk.parameters())
         out.extend([(self.gamma_f, False), (self.beta_f, False)])
@@ -1781,7 +1817,7 @@ class _AttnEncoder:
     def forward(
         self, x_seq: np.ndarray, bias_4d: Optional[np.ndarray]
     ) -> Tuple[np.ndarray, Tuple[Any, ...]]:
-        h = x_seq @ self.w_in + self.b_in
+        h = x_seq @ self.w_in + self.b_in + self.pos[None, :, :]
         block_caches: List[Any] = []
         for blk in self.blocks:
             h, bc = blk.forward(h, bias_4d)
@@ -1804,8 +1840,9 @@ class _AttnEncoder:
 
         gw_in = np.einsum("ntk,ntd->kd", x_seq, bar_h)
         gb_in = np.sum(bar_h, axis=(0, 1))
+        g_pos = np.sum(bar_h, axis=0)
 
-        grads: List[np.ndarray] = [gw_in, gb_in]
+        grads: List[np.ndarray] = [gw_in, gb_in, g_pos]
         for bg in block_grads_rev:
             grads.extend(bg)
         grads.extend([g_gamma_f, g_beta_f])

@@ -391,6 +391,44 @@ def validate_feature_options(
             f"got welch_noverlap={welch_noverlap!r}, welch_nperseg={welch_nperseg!r}"
         )
 
+    fcd_win_raw = opt.get("fcd_win_samples")
+    fcd_win_samples = DEFAULT_FCD_WIN_SAMPLES if fcd_win_raw is None else int(fcd_win_raw)
+    if fcd_win_samples < 2:
+        raise ValueError(
+            f"fcd_win_samples must be >= 2; got {fcd_win_samples!r}"
+        )
+
+    fcd_step_raw = opt.get("fcd_step_samples")
+    fcd_step_samples = DEFAULT_FCD_STEP_SAMPLES if fcd_step_raw is None else int(fcd_step_raw)
+    if fcd_step_samples < 1:
+        raise ValueError(
+            f"fcd_step_samples must be >= 1; got {fcd_step_samples!r}"
+        )
+
+    stft_win_raw = opt.get("stft_win_samples")
+    if stft_win_raw is not None:
+        stft_win_samples = int(stft_win_raw)
+        if stft_win_samples < 2:
+            raise ValueError(
+                f"stft_win_samples must be >= 2; got {stft_win_samples!r}"
+            )
+
+    stft_hop_raw = opt.get("stft_hop_samples")
+    if stft_hop_raw is not None:
+        stft_hop_samples = int(stft_hop_raw)
+        if stft_hop_samples < 1:
+            raise ValueError(
+                f"stft_hop_samples must be >= 1; got {stft_hop_samples!r}"
+            )
+
+    stft_fmax_raw = opt.get("stft_f_max_hz")
+    if stft_fmax_raw is not None:
+        stft_f_max_hz = float(stft_fmax_raw)
+        if not np.isfinite(stft_f_max_hz) or stft_f_max_hz <= 0.0:
+            raise ValueError(
+                f"stft_f_max_hz must be finite and > 0; got {stft_fmax_raw!r}"
+            )
+
     if features is not None:
         feat_iter = [features] if isinstance(features, str) else list(features)
         needs_fs = any(

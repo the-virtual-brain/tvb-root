@@ -1220,17 +1220,22 @@ class Expr2Cpp(ast.NodeVisitor):
                     if self.precision == "float":
                         return f"(-expm1f({u}))"
                     return f"(-expm1({u}))"
-            if not self.ad_mode:
-                log_a = _extract_log_arg(node.left)
-                log_b = _extract_log_arg(node.right)
-                if log_a is not None and log_b is not None:
-                    a_code = self.visit(log_a)
-                    b_code = self.visit(log_b)
-                    if self.precision == "float":
-                        fn = "tvb_pos_log_ratio_f" if self.pos_log_ratio else "tvb_log_ratio_f"
-                    else:
-                        fn = "tvb_pos_log_ratio" if self.pos_log_ratio else "tvb_log_ratio"
-                    return f"{fn}({a_code}, {b_code})"
+            log_a = _extract_log_arg(node.left)
+            log_b = _extract_log_arg(node.right)
+            if log_a is not None and log_b is not None:
+                a_code = self.visit(log_a)
+                b_code = self.visit(log_b)
+                if self.ad_mode:
+                    fn = (
+                        "tvb::ad::tvb_ad_pos_log_ratio"
+                        if self.pos_log_ratio
+                        else "tvb::ad::tvb_ad_log_ratio"
+                    )
+                elif self.precision == "float":
+                    fn = "tvb_pos_log_ratio_f" if self.pos_log_ratio else "tvb_log_ratio_f"
+                else:
+                    fn = "tvb_pos_log_ratio" if self.pos_log_ratio else "tvb_log_ratio"
+                return f"{fn}({a_code}, {b_code})"
 
         if op in (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift):
             raise ValueError(
@@ -2678,6 +2683,8 @@ def _emit_model_ad_kernel(name: str, model):
     if n_lc >= 2:
         known.add("lc_1")
 
+    pos_log_ratio = (name == "KIonEx")
+
     translated_inter = []
     translated_dx = []
     if not is_hopfield:
@@ -2687,7 +2694,8 @@ def _emit_model_ad_kernel(name: str, model):
                 translate(iexpr, known, ctx, helper_names,
                           allow_mode=is_combined, precision=precision,
                           helper_map=helper_map, ad_mode=True,
-                          ad_scalar_ty="Inner"),
+                          ad_scalar_ty="Inner",
+                          pos_log_ratio=pos_log_ratio),
             ))
             known.add(iname)
 
@@ -2700,12 +2708,14 @@ def _emit_model_ad_kernel(name: str, model):
             code = translate(svd[sv], known, ctx, helper_names,
                              allow_mode=is_combined, precision=precision,
                              helper_map=helper_map, name_subst=subst,
-                             ad_mode=True, ad_scalar_ty="Inner")
+                             ad_mode=True, ad_scalar_ty="Inner",
+                             pos_log_ratio=pos_log_ratio)
             if sv in lc_post_add_dx:
                 lc_code = translate(lc_post_add_dx[sv], known, ctx, helper_names,
                                     allow_mode=is_combined, precision=precision,
                                     helper_map=helper_map, name_subst=subst,
-                                    ad_mode=True, ad_scalar_ty="Inner")
+                                    ad_mode=True, ad_scalar_ty="Inner",
+                                    pos_log_ratio=pos_log_ratio)
                 code = f"({code} + {lc_code})"
             translated_dx.append((sv, code))
 
@@ -2715,7 +2725,8 @@ def _emit_model_ad_kernel(name: str, model):
         body = translate(hexpr, set(arg_names) | set(constants) | {"pi"} | helper_names,
                          ctx, helper_names, allow_mode=is_combined,
                          precision=precision, helper_map=helper_map,
-                         ad_mode=True, ad_scalar_ty="HScalar")
+                         ad_mode=True, ad_scalar_ty="HScalar",
+                         pos_log_ratio=pos_log_ratio)
         decls = (
             "  [[maybe_unused]] const HScalar pi = static_cast<HScalar>(tvb::ad::kPiD);\n"
             + "".join(

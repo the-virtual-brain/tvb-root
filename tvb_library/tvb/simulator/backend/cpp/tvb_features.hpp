@@ -602,6 +602,10 @@ struct OnlineFeatureAccum {
 
   void finalize_into(const std::string &name, double *out,
                      int order = 4) const {
+    if (!is_online_feature(name)) {
+      throw std::invalid_argument("OnlineFeatureAccum: unknown feature '" +
+                                  name + "'");
+    }
     const size_t total = num_series();
     const double nan_v = quiet_nan();
     if (name == "temporal_moments") {
@@ -2668,9 +2672,14 @@ inline void extract_spatial_reduced_window(
 template <typename T>
 std::vector<BatchFeatureOutput> compute_batch_features_nd(
     const T *ts, int n_outer, int n_space, int n_modes, int n_time,
-    const std::vector<std::string> &names,
+    const std::vector<std::string> &raw_names,
     const FeatureParams &params = FeatureParams{},
     const double *times_ms = nullptr) {
+  std::vector<std::string> names;
+  names.reserve(raw_names.size());
+  for (const auto &raw_name : raw_names) {
+    names.push_back(tvb::ir::FeatureRegistry::instance().canonicalize(raw_name));
+  }
   if (n_outer < 0 || n_space < 0 || n_modes <= 0 || n_time < 0) {
     throw std::invalid_argument(
         "compute_batch_features_nd: invalid dimensions");

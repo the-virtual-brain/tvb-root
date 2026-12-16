@@ -374,9 +374,7 @@ def test_public_global_average_selected_voi(route, monkeypatch):
     sample_steps = [4, 8] if route in ("classic", "python") else [2.5, 6.5]
     time_steps = [2, 6] if route == "cpp-native" else sample_steps
     np.testing.assert_array_equal(times, np.asarray(time_steps) * DT)
-    expected = _reduce("GlobalAverage", _trajectory(sample_steps))
-    if route in ("classic", "cpp-native"):
-        expected = expected[:, [1]]
+    expected = _reduce("GlobalAverage", _trajectory(sample_steps))[:, [1]]
     assert data.shape == expected.shape
     np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 

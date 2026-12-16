@@ -1042,6 +1042,62 @@ template <typename A, typename B,
   return tvb_ad_py_floordiv(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
 }
 
+template <typename S>
+[[maybe_unused]] static inline S tvb_ad_log_ratio(const S &a, const S &b) {
+  const auto pa = tvb_primal(a);
+  const auto pb = tvb_primal(b);
+  using P = std::decay_t<decltype(pa)>;
+  if (!(pa > P(0) && pb > P(0)) || !is_finite_primal(a) || !is_finite_primal(b)) {
+    return tvb_ad_log(a) - tvb_ad_log(b);
+  }
+  const P pd = pa - pb;
+  if (std::fabs(pd) <= P(0.5) * pb) {
+    return tvb_ad_log1p((a - b) / b);
+  }
+  const P q = pa / pb;
+  if (std::isfinite(q) && q > P(0)) {
+    return tvb_ad_log(a / b);
+  }
+  return tvb_ad_log(a) - tvb_ad_log(b);
+}
+
+template <typename A, typename B,
+          std::enable_if_t<!std::is_same_v<std::decay_t<A>, std::decay_t<B>>, int> = 0>
+[[maybe_unused]] static inline auto tvb_ad_log_ratio(const A &a, const B &b) {
+  using Out = std::conditional_t<(kDualDepth<A> >= kDualDepth<B>), A, B>;
+  return tvb_ad_log_ratio(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
+}
+
+template <typename S>
+[[maybe_unused]] static inline S tvb_ad_pos_log_ratio(const S &a, const S &b) {
+  if (!is_finite_primal(a) || !is_finite_primal(b)) {
+    return tvb_ad_log(a) - tvb_ad_log(b);
+  }
+  using P = typename DualTraits<S>::primal_t;
+  const P kFloor = static_cast<P>(1.0e-6);
+  const S floor_s = tvb_cast_scalar<S>(kFloor);
+  const S ap = (tvb_primal(a) > kFloor) ? a : floor_s;
+  const S bp = (tvb_primal(b) > kFloor) ? b : floor_s;
+  const P pap = tvb_primal(ap);
+  const P pbp = tvb_primal(bp);
+  const P pd = pap - pbp;
+  if (std::fabs(pd) <= P(0.5) * pbp) {
+    return tvb_ad_log1p((ap - bp) / bp);
+  }
+  const P q = pap / pbp;
+  if (std::isfinite(q) && q > P(0)) {
+    return tvb_ad_log(ap / bp);
+  }
+  return tvb_ad_log(ap) - tvb_ad_log(bp);
+}
+
+template <typename A, typename B,
+          std::enable_if_t<!std::is_same_v<std::decay_t<A>, std::decay_t<B>>, int> = 0>
+[[maybe_unused]] static inline auto tvb_ad_pos_log_ratio(const A &a, const B &b) {
+  using Out = std::conditional_t<(kDualDepth<A> >= kDualDepth<B>), A, B>;
+  return tvb_ad_pos_log_ratio(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
+}
+
 // Strength-reduction helpers usable across float / double / Dual<T, K>
 template <typename T>
 [[maybe_unused]] static inline T tvb_sq(const T &x) { return x * x; }

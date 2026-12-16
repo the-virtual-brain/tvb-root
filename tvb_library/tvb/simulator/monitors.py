@@ -1099,7 +1099,6 @@ class BoldRegionROI(Bold):
         if result:
             t, data = result
             # TODO use reduceat
-            data = data[self.voi, :]
             data = numpy.array([data[:, self.region_mapping == i, :].mean(axis=1)
                                 for i in range(self.no_regions)])
             data = numpy.swapaxes(data, 0, 1)

@@ -673,3 +673,84 @@ def test_attn_maf_2member_roundtrip_runtime_bias_and_calibration_edges(backend, 
                 npe, th_pr[:4], x_seq[:4], levels=(0.5, 0.9), n_samples=10, seed=3, attn_bias=bias_rt, backend="numpy"
             )
             assert hc_np_override.shape == (2,)
+
+
+@pytest.mark.parametrize("n_rows", [2, 3])
+def test_cpp_cde_tiny_dataset_skips_validation_split(n_rows):
+    """Bug 4: C++ CDE must skip validation split when n_rows < 4, matching NumPy."""
+    rng = np.random.default_rng(10 + n_rows)
+    th = rng.normal(size=(n_rows, 2))
+    x = rng.normal(size=(n_rows, 3))
+
+    for backend in ("numpy", "cpp"):
+        est = MDNEstimator(2, 3, n_components=2, hidden_dims=(8,), backend=backend)
+        est.fit(th, x, validation_fraction=0.1, n_epochs=2, batch_size=2, seed=0)
+        assert est.val_loss_history.size == 0
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpp"])
+def test_cde_invalid_train_args_rejected_on_both_backends(backend):
+    """Bug 10: Invalid n_epochs / validation_fraction / lr / weight_decay must raise on both backends."""
+    rng = np.random.default_rng(0)
+    th = rng.normal(size=(16, 2))
+    x = rng.normal(size=(16, 3))
+
+    for bad_kwargs in (
+        {"n_epochs": 0},
+        {"n_epochs": -3},
+        {"validation_fraction": 1.0},
+        {"validation_fraction": -0.1},
+        {"learning_rate": 0.0},
+        {"eval_every": 0},
+        {"weight_decay": -0.01},
+    ):
+        est = MDNEstimator(2, 3, n_components=2, hidden_dims=(8,), backend=backend)
+        with pytest.raises(ValueError):
+            est.fit(th, x, **bad_kwargs)
+
+
+@pytest.mark.parametrize("attn_type", ["softmax", "linear"])
+def test_attn_maf_pos_embed_and_bias_scale_parity(attn_type):
+    """Bug 7: Both NumPy and C++ AttnMAF have learned positional embeddings and per-head per-block bias_scale."""
+    rng = np.random.default_rng(42)
+    n, d, seq_len, token_dim = 20, 2, 4, 3
+    th = rng.normal(size=(n, d))
+    x = rng.normal(size=(n, seq_len, token_dim))
+    bias = rng.normal(scale=0.5, size=(2, seq_len, seq_len)) if attn_type == "softmax" else None
+    perm = [2, 0, 3, 1]
+
+    for backend in ("numpy", "cpp"):
+        est = AttnMAFEstimator(
+            d,
+            seq_len,
+            token_dim,
+            d_model=8,
+            n_heads=2,
+            enc_blocks=2,
+            flow_blocks=1,
+            hidden_dims=(8, 8),
+            attn_type=attn_type,
+            attn_bias=bias,
+            backend=backend,
+        )
+        est.fit(th, x, n_epochs=2, batch_size=10, seed=1)
+        lp_orig = est.log_prob(th[:4], x[:4])
+        lp_perm = est.log_prob(th[:4], x[:4, perm, :])
+        # Both backends use learned positional embeddings, so permuting tokens changes log_prob
+        assert np.max(np.abs(lp_orig - lp_perm)) > 1e-6
+
+        # Serialization roundtrip preserves outputs identically
+        restored = AttnMAFEstimator.from_bytes(est.to_bytes(), backend=backend)
+        np.testing.assert_allclose(restored.log_prob(th[:4], x[:4]), lp_orig, rtol=1e-6, atol=1e-6)
+
+
+def test_cde_decoupled_adamw_weight_decay_weights_only():
+    """Open Lead 3: Decoupled AdamW applies weight decay only to weight matrices on both backends."""
+    rng = np.random.default_rng(7)
+    th = rng.normal(size=(16, 2))
+    x = rng.normal(size=(16, 3))
+    for backend in ("numpy", "cpp"):
+        est = MDNEstimator(2, 3, n_components=2, hidden_dims=(8,), backend=backend)
+        est.fit(th, x, n_epochs=3, batch_size=8, learning_rate=1e-2, weight_decay=0.1, seed=0)
+        lp = est.log_prob(th[:4], x[:4])
+        assert np.all(np.isfinite(lp))

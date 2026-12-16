@@ -252,7 +252,9 @@ class Simulator(t.HasTraits):
             if hasattr(monitor, "_config_stock"):
                 if hasattr(monitor, "compute_hrf") and monitor._interim_istep is None:
                     monitor.compute_hrf()
-                monitor._config_stock(total_vois, num_nodes, 1)
+                vois = getattr(monitor, "variables_of_interest", None)
+                n_mon_vois = len(vois) if vois is not None else total_vois
+                monitor._config_stock(n_mon_vois, num_nodes, 1)
             elif isinstance(monitor, Projection) and (
                 getattr(monitor, "_gain_is_explicit", False)
                 or getattr(monitor, "_gain", None) is not None
@@ -360,7 +362,11 @@ class Simulator(t.HasTraits):
                 if vois is not None:
                     monitor.voi = np.asarray(vois, dtype=int)
             elif not isinstance(monitor, BalloonWindkessel):
-                monitor.voi = slice(None)  # all vars
+                vois = getattr(monitor, "variables_of_interest", None)
+                if vois is not None:
+                    monitor.voi = np.asarray(vois, dtype=int)
+                else:
+                    monitor.voi = slice(None)  # all vars
 
     def _validate_monitor_placement(self):
         if self.backend != "cpp" and any(

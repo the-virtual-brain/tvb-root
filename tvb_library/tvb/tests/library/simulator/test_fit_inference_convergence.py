@@ -2709,3 +2709,29 @@ def test_tier2_fit_mutation_budget_compute_grad_false_sweep_edge_cases_and_valid
     ):
         with pytest.raises(ValueError):
             FeatureTarget("welch_psd", np.zeros(1), options=bad_fm_opts).to_cpp_spec()
+
+
+def test_fit_target_fc_summary_constant_fc_has_zero_std():
+    """Bug 6: FeatureTarget('fc_summary') on 2 channels (M=1 pair) reports exact std == 0.0."""
+    times = np.arange(32, dtype=np.float64)
+    sig = np.sin(np.linspace(0.0, 4.0 * np.pi, 32))
+    ts = np.zeros((32, 1, 2, 1), dtype=np.float64)
+    ts[:, 0, 0, 0] = sig
+    ts[:, 0, 1, 0] = sig
+
+    tgt = FeatureTarget("fc_summary", np.zeros(5))
+    feats = np.asarray(tgt.extract((times, ts)), dtype=np.float64)
+    assert feats.shape == (5,)
+    assert feats[1] == 0.0
+    np.testing.assert_allclose(feats, np.array([1.0, 0.0, 0.0, 0.0, 1.0]), atol=1e-5, rtol=1e-5)
+
+
+def test_distribute_stage_steps_nonnegative_when_steps_lt_stages():
+    """_distribute_stage_steps must never produce negative budgets when n_steps < n_stages."""
+    from tvb.simulator.fit.neural_ode import _distribute_stage_steps
+
+    assert _distribute_stage_steps(2, 5) == [0, 0, 0, 1, 1]
+    assert _distribute_stage_steps(1, 3) == [0, 0, 1]
+    assert _distribute_stage_steps(0, 3) == [0, 0, 0]
+    assert _distribute_stage_steps(10, 3) == [3, 3, 4]
+    assert _distribute_stage_steps(6, 3) == [2, 2, 2]
