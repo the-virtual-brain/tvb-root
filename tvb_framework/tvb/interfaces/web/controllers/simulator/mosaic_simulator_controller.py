@@ -42,7 +42,8 @@ from tvb.adapters.forms.model_forms import get_form_for_model
 from tvb.adapters.forms.noise_forms import get_form_for_noise
 from tvb.adapters.forms.simulator_fragments import SimulatorIntegratorFragment, SimulatorModelFragment
 from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
-    IntegratorStochasticViewModel, MultiplicativeNoiseViewModel, RawViewModel, coupling_label
+    IntegratorStochasticViewModel, MultiplicativeNoiseViewModel, RawViewModel, coupling_label, \
+    MosaicProjectionDelaysEnum
 from tvb.core.entities.model.model_burst import BurstConfiguration
 from tvb.core.entities.storage import dao
 from tvb.core.neocom import h5
@@ -856,6 +857,9 @@ class MosaicSimulatorController(BurstBaseController):
         # the drop down can choose no coupling function, so a missing field must not read as that choice
         data.setdefault('coupling', coupling_label(projection.coupling) if projection.coupling is not None
                         else CouplingFunctionSelectField.missing_value)
+        # without delays the conduction speed is hidden and not used, so an empty one keeps the Projection's own
+        if data['delays'] == str(MosaicProjectionDelaysEnum.NONE) and not data.get('cv'):
+            data['cv'] = str(projection.cv)
         form.fill_from_post(data)
         is_valid = form.validate()
         candidate = copy.deepcopy(projection)
