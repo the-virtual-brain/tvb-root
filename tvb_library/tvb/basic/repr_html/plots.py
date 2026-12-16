@@ -961,7 +961,7 @@ def network_sparsity_spy_html(
     subnets: Sequence[Any],
     inter_projections: Sequence[Any],
     *,
-    title: str = "effective connectivity",
+    title: str = "aggregate connectivity",
 ) -> Optional[HtmlSnippet]:
     """Build a combined inter+intra block-sparsity spy plot with log-scaled subnetwork blocks.
 
