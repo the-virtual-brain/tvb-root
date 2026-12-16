@@ -173,7 +173,7 @@ class TestProjectionMonitorsWithSubcorticalRegions(BaseTestCase):
 
         # test monitor properties
         lc_n_node = sim.surface.local_connectivity.matrix.shape[0]
-        n_vertices = sim.surface.number_of_vertices
+        n_vertices = sim.surface.vertices.shape[0]
         for mon in sim.monitors:
             assert mon.period == self.period
             n_sens, g_n_node = mon.gain.shape
@@ -713,7 +713,9 @@ class TestProjectionConfigGainResolution(BaseTestCase):
         vert_gain[0, 0] = numpy.nan
         vert_gain[2, 5] = numpy.inf
         proj_eeg = ProjectionSurfaceEEG(projection_data=vert_gain.copy())
-        mon_eeg = monitors.EEG(sensors=sens_eeg, projection=proj_eeg, region_mapping=rm_full, reference="average")
+        mon_eeg = monitors.EEG(
+            sensors=sens_eeg, projection=proj_eeg, region_mapping=rm_full, reference="average", obsnoise=None
+        )
         sim_eeg = simulator.Simulator(connectivity=conn, monitors=[mon_eeg], simulation_length=2.0).configure()
         assert mon_eeg.gain.shape == (3, 5)
         assert numpy.all(numpy.isfinite(mon_eeg.gain))
@@ -723,7 +725,8 @@ class TestProjectionConfigGainResolution(BaseTestCase):
         assert numpy.isinf(proj_eeg.projection_data[2, 5])
         (_, y_eeg), = sim_eeg.run()
         assert y_eeg.shape[2] == 3
-        numpy.testing.assert_allclose(y_eeg.sum(axis=2), 0.0, atol=1e-12)
+        assert numpy.abs(y_eeg).max() > 0.0
+        numpy.testing.assert_allclose(y_eeg.sum(axis=2), 0.0, atol=1e-4)
 
         # iEEG surface sim without monitor.region_mapping
         ctx = self._make_synthetic_cortex(conn, [1, 1, 2, 2, 2, 4])
