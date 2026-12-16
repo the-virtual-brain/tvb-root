@@ -1110,3 +1110,35 @@ class TestSimulator(BaseMosaicTest):
         )
         out_eeg = msim_eeg.run(initial_conditions=[np.full((2, 2, 1), 0.1)])
         assert out_eeg[0][1].shape == (2, 1, 2, 1)
+
+    def test_multimode_global_monitors_match_cpp(self):
+        """NetworkSet.observe(flat=True) collapses modes to size 1 and matches C++."""
+        from tvb.simulator import integrators, models as sim_models, monitors
+
+        def _run(mon_cls, backend):
+            m = sim_models.ReducedSetFitzHughNagumo()
+            sn = Subnetwork(
+                name="s0",
+                model=m,
+                scheme=integrators.EulerDeterministic(dt=0.1),
+                nnodes=2,
+            )
+            net = NetworkSet(subnets=[sn], projections=[])
+            sim = Simulator(
+                nets=net,
+                monitors=[mon_cls(period=0.2)],
+                simulation_length=0.4,
+                backend=backend,
+            )
+            sim.configure()
+            ic = np.full((m.nvar, 2, m.number_of_modes), 0.1, dtype=np.float64)
+            return sim.run(initial_conditions=[ic])[0]
+
+        for mon_cls in (monitors.Raw, monitors.TemporalAverage):
+            t_py, y_py = _run(mon_cls, "python")
+            assert y_py.shape[-1] == 1
+            if _has_cpp_backend():
+                t_cpp, y_cpp = _run(mon_cls, "cpp")
+                np.testing.assert_allclose(t_py, t_cpp, atol=1e-6)
+                assert y_py.shape == y_cpp.shape
+                np.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)

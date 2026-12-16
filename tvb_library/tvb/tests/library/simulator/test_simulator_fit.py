@@ -2100,3 +2100,48 @@ def test_make_eeg_monitor_mosaic_python_and_subcortical_classic():
     np.testing.assert_allclose(eeg_sub.gain, gain_e)
     out_sub = sim_sub.run()
     assert len(out_sub) == 1 and out_sub[0][1].shape[2] == 2
+
+
+def test_fit_problem_mon_gain_parameter_init_and_grad():
+    """FitParameter('mon.0.gain') initializes cleanly and matches finite-difference gradients."""
+    from tvb.simulator import models as sim_models
+    from tvb.simulator.fit import simulate
+
+    rng = np.random.default_rng(0)
+    n_nodes = 4
+    w = rng.uniform(0.0, 0.2, size=(n_nodes, n_nodes))
+    np.fill_diagonal(w, 0.0)
+    conn = connectivity.Connectivity(
+        weights=w,
+        tract_lengths=np.zeros((n_nodes, n_nodes)),
+        region_labels=np.array([f"r{i}" for i in range(n_nodes)]),
+        centres=np.zeros((n_nodes, 3)),
+        cortical=np.ones(n_nodes, dtype=bool),
+        orientations=np.ones((n_nodes, 3)),
+        areas=np.ones(n_nodes),
+    )
+    conn.configure()
+    gain = rng.standard_normal((3, n_nodes))
+    eeg_mon = make_eeg_monitor(gain, period=1.0)
+    sim = classic_sim.Simulator(
+        model=sim_models.Generic2dOscillator(a=np.array([-1.5]), tau=np.array([2.0])),
+        connectivity=conn,
+        coupling=sim_coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg_mon,),
+        simulation_length=10.0,
+        initial_conditions=rng.uniform(-0.5, 0.5, size=(1, 2, n_nodes, 1)),
+    ).configure()
+    ref = simulate(sim)[0][1] * 0.9 + 0.05
+
+    prob = FitProblem(
+        sim,
+        targets=[TrajectoryTarget(ref)],
+        params=[FitParameter("mon.0.gain")],
+    )
+    z0 = prob.initial_z()
+    assert z0.shape == (gain.size,)
+    ev = prob.evaluate(z0, compute_grad=True)
+    assert np.isfinite(ev.loss)
+    fd = _fd_grad_array(lambda zv: prob.evaluate(zv, compute_grad=False).loss, z0, eps=1e-4)
+    np.testing.assert_allclose(ev.grad_z, fd, rtol=1e-3, atol=1e-4)

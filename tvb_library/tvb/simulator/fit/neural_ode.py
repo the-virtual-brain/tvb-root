@@ -1238,7 +1238,13 @@ def _broadcast_or_validate_stage_seq(
 
 
 def _distribute_stage_steps(n_steps: int, n_stages: int) -> List[int]:
-    per_stage = max(1, n_steps // n_stages)
+    if n_stages <= 0:
+        return []
+    if n_steps <= 0:
+        return [0 for _ in range(n_stages)]
+    if n_steps < n_stages:
+        return [0] * (n_stages - n_steps) + [1] * n_steps
+    per_stage = n_steps // n_stages
     stage_iters = [per_stage for _ in range(n_stages)]
     stage_iters[-1] += n_steps - sum(stage_iters)
     return stage_iters

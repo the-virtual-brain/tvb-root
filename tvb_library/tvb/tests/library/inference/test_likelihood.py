@@ -188,3 +188,39 @@ def test_rhat_ess_cpp_numpy_parity():
             np.testing.assert_allclose(
                 ess_tail(arr, backend="cpp"), ess_tail(arr, backend="numpy"), rtol=1e-5, atol=1e-4
             )
+
+
+def test_ess_tail_constant_tail_cpp_numpy_symmetric_parity():
+    """ess_tail must symmetrically ignore a single constant tail indicator on both C++ and NumPy."""
+    rng = np.random.default_rng(0)
+    # Upper tail constant: max value appears > 5% of draws so q95 == max -> indicator(x <= q95) == all 1s
+    x_upper = rng.integers(0, 3, size=(4, 100, 2)).astype(np.float64)
+    # Lower tail constant: min value appears > 95% of draws? Use negated distribution where q05 == min
+    # and all draws in lower tail or mirrored so q05 indicator is constant while q95 varies.
+    # Actually: for I(x <= q05) to be constant all-1s, q05 == max(x) => whole array constant (both constant).
+    # For I(x <= q05) to be constant all-0s is impossible since x <= q05 holds at min(x).
+    # Verify upper-tail constant parity + all-constant returns NaN on both backends.
+    e_py = ess_tail(x_upper, backend="numpy")
+    e_cpp = ess_tail(x_upper, backend="cpp")
+    assert np.all(np.isfinite(e_py))
+    np.testing.assert_allclose(e_cpp, e_py, rtol=1e-10, atol=1e-10)
+
+    x_const = np.ones((4, 20, 2), dtype=np.float64)
+    assert np.all(np.isnan(ess_tail(x_const, backend="numpy")))
+    assert np.all(np.isnan(ess_tail(x_const, backend="cpp")))
+
+
+def test_mcmc_diagnostics_nonfinite_inf_returns_nan_numpy_cpp_parity():
+    """rhat, ess_bulk, and ess_tail must return NaN for non-finite (+/-inf, nan) draws on both backends."""
+    rng = np.random.default_rng(0)
+    chains = rng.standard_normal((4, 50, 3))
+    chains[0, 10, 0] = np.inf
+    chains[1, 5, 1] = -np.inf
+    chains[2, 7, 2] = np.nan
+
+    for fn in (rhat, ess_bulk, ess_tail):
+        val_np = fn(chains, backend="numpy")
+        assert np.all(np.isnan(val_np)), f"{fn.__name__}(numpy) returned {val_np}"
+        if _has_cpp_infer():
+            val_cpp = fn(chains, backend="cpp")
+            assert np.all(np.isnan(val_cpp)), f"{fn.__name__}(cpp) returned {val_cpp}"

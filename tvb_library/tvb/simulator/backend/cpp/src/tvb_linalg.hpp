@@ -576,10 +576,12 @@ inline void adam_step(const std::vector<T *> &params,
                       const std::vector<T *> &m, const std::vector<T *> &v,
                       const std::vector<size_t> &sizes, int64_t step_1based,
                       double lr, double beta1 = 0.9, double beta2 = 0.999,
-                      double eps = 1e-8, double weight_decay = 0.0) {
+                      double eps = 1e-8, double weight_decay = 0.0,
+                      const std::vector<uint8_t> *is_weight = nullptr) {
   const size_t n_tensors = params.size();
   if (grads.size() != n_tensors || m.size() != n_tensors ||
-      v.size() != n_tensors || sizes.size() != n_tensors) {
+      v.size() != n_tensors || sizes.size() != n_tensors ||
+      (is_weight != nullptr && is_weight->size() != n_tensors)) {
     throw std::invalid_argument("adam_step: span length mismatch");
   }
   const double b1_t = std::pow(beta1, static_cast<double>(step_1based));
@@ -595,7 +597,10 @@ inline void adam_step(const std::vector<T *> &params,
     T *mt = m[ti];
     T *vt = v[ti];
     const size_t n = sizes[ti];
-    if (weight_decay > 0.0) {
+    const bool apply_wd =
+        (weight_decay > 0.0) &&
+        (is_weight == nullptr || ((*is_weight)[ti] != 0u));
+    if (apply_wd) {
       const double wd_factor = 1.0 - lr * weight_decay;
       #pragma omp simd
       for (size_t k = 0; k < n; ++k) {

@@ -447,7 +447,7 @@ def _resolve_cv_min(fp: "FitParameter", cv0: float, default_cv_min: float) -> fl
 
 def _sanitize_gain_base(ms: Any, compiled_plan: Optional[Any], mi: int) -> np.ndarray:
     n_sens = int(ms.n_sensors)
-    if compiled_plan is not None:
+    if compiled_plan is not None and hasattr(compiled_plan.monitors[mi], "gain"):
         return (
             np.asarray(compiled_plan.monitors[mi].gain, dtype=np.float64)
             .reshape(n_sens, -1)

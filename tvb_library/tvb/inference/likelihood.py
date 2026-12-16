@@ -531,6 +531,8 @@ def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
             raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
     def one(x: np.ndarray) -> float:
+        if not np.all(np.isfinite(x)):
+            return float("nan")
         bulk = _rhat_basic(_z_scale(_split_chains(x)))
         folded = np.abs(x - np.median(x))
         tail = _rhat_basic(_z_scale(_split_chains(folded)))
@@ -552,7 +554,12 @@ def ess_bulk(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
         if b == "cpp":
             raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
-    return _per_parameter(chains, lambda x: _ess_basic(_z_scale(_split_chains(x))))
+    def one(x: np.ndarray) -> float:
+        if not np.all(np.isfinite(x)):
+            return float("nan")
+        return _ess_basic(_z_scale(_split_chains(x)))
+
+    return _per_parameter(chains, one)
 
 
 def ess_tail(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
@@ -569,10 +576,17 @@ def ess_tail(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
             raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
     def one(x: np.ndarray) -> float:
+        if not np.all(np.isfinite(x)):
+            return float("nan")
         vals = []
         for q in (0.05, 0.95):
             ind = (x <= np.quantile(x, q)).astype(np.float64)
             vals.append(_ess_basic(_split_chains(ind)))
-        return float(min(vals))
+        e05, e95 = float(vals[0]), float(vals[1])
+        if math.isnan(e05):
+            return e95
+        if math.isnan(e95):
+            return e05
+        return min(e05, e95)
 
     return _per_parameter(chains, one)

@@ -606,3 +606,42 @@ def test_tier2_pipeline_edge_cases_noncontiguous_t1_fallback_moments_empty_and_b
         for bk in (["auto", "numpy", "cpp"] if has_cpp else ["auto", "numpy"]):
             with pytest.raises(TypeError, match="n_threads"):
                 fp_fb.transform(tr_small, backend=bk, n_threads=bad_nt)
+
+
+@pytest.mark.parametrize(
+    "alias,canon",
+    [
+        ("mean_abs_dev", "mad"),
+        ("kuramoto", "kuramoto_sync"),
+        ("coherence", "spectral_coherence"),
+        ("fc_corrcoef_tril", "fc_tril"),
+    ],
+)
+def test_feature_pipeline_canonicalizes_aliases_cpp_and_numpy(alias, canon):
+    """FeaturePipeline must accept documented feature aliases on both C++ and NumPy paths."""
+    rng = np.random.default_rng(7)
+    ts = rng.standard_normal((128, 1, 5, 1))
+    times_ms = np.arange(128, dtype=np.float64) * 10.0
+
+    # Sequence form
+    p_alias = FeaturePipeline([alias], fs=100.0, welch_nperseg=32)
+    p_canon = FeaturePipeline([canon], fs=100.0, welch_nperseg=32)
+    expected_py = p_canon.transform((times_ms, ts), use_cpp=False)
+    np.testing.assert_allclose(
+        p_alias.transform((times_ms, ts), use_cpp=False), expected_py, rtol=1e-5, atol=1e-5
+    )
+    if _has_cpp_infer():
+        expected_cpp = p_canon.transform((times_ms, ts), use_cpp=True)
+        np.testing.assert_allclose(
+            p_alias.transform((times_ms, ts), use_cpp=True), expected_cpp, rtol=1e-5, atol=1e-5
+        )
+
+    # Mapping form
+    pm_alias = FeaturePipeline({"Raw": [alias]}, fs=100.0, welch_nperseg=32)
+    np.testing.assert_allclose(
+        pm_alias.transform({"Raw": (times_ms, ts)}, use_cpp=False), expected_py, rtol=1e-5, atol=1e-5
+    )
+    if _has_cpp_infer():
+        np.testing.assert_allclose(
+            pm_alias.transform({"Raw": (times_ms, ts)}, use_cpp=True), expected_cpp, rtol=1e-5, atol=1e-5
+        )

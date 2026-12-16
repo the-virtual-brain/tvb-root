@@ -872,16 +872,42 @@ def _lower_obsnoise(
             arr = arr_f64.astype(np.float32, copy=False)
             if arr.size == 1:
                 spec.nsig = np.ascontiguousarray(arr.ravel(), dtype=np.float32)
-            elif arr.ndim == 1 and (arr.size == n_sensors or arr.size == n_voi):
-                spec.nsig = np.ascontiguousarray(arr, dtype=np.float32)
             elif n_voi > 0 and n_sensors > 0:
-                if arr.shape == (n_sensors, n_voi):
+                # Projection samples have shape (n_sensors, n_voi) in Python and
+                # (n_voi, n_sensors) in C++ ProjectionMon. Materializing non-scalar
+                # nsig into (n_voi, n_sensors) avoids axis ambiguity when
+                # n_sensors == n_voi (where C++ checks nsig_sz == n_sensors first).
+                if arr.ndim == 2 and arr.shape == (n_sensors, n_voi):
                     spec.nsig = np.ascontiguousarray(arr.T, dtype=np.float32).ravel()
+                elif arr.ndim == 2 and arr.shape == (n_sensors, 1):
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr, (n_sensors, n_voi)).T.copy(),
+                        dtype=np.float32,
+                    ).ravel()
+                elif arr.ndim == 2 and arr.shape == (1, n_voi):
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr, (n_sensors, n_voi)).T.copy(),
+                        dtype=np.float32,
+                    ).ravel()
+                elif arr.ndim == 1 and arr.size == n_voi:
+                    # 1-D length n_voi broadcasts along the trailing VOI axis of
+                    # (n_sensors, n_voi) in NumPy.
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr[:, None], (n_voi, n_sensors)).copy(),
+                        dtype=np.float32,
+                    ).ravel()
+                elif arr.ndim == 1 and arr.size == n_sensors:
+                    spec.nsig = np.ascontiguousarray(
+                        np.broadcast_to(arr[None, :], (n_voi, n_sensors)).copy(),
+                        dtype=np.float32,
+                    ).ravel()
                 else:
                     spec.nsig = np.ascontiguousarray(
                         np.broadcast_to(arr, (n_voi, n_sensors)).copy(),
                         dtype=np.float32,
                     ).ravel()
+            elif arr.ndim == 1 and (arr.size == n_sensors or arr.size == n_voi):
+                spec.nsig = np.ascontiguousarray(arr, dtype=np.float32)
             else:
                 spec.nsig = np.ascontiguousarray(arr.ravel(), dtype=np.float32)
 
@@ -6175,14 +6201,25 @@ def _set_model_param_scalar(model_clone, param_name: str, value: float) -> None:
 
 
 def _parse_subnet_param_key(raw_param: str) -> Tuple[str, int]:
-    """Parse optional ``param[node_idx]`` syntax, returning ``(param_name, node_idx)``."""
+    """Parse optional ``param[node_idx]`` syntax, returning ``(param_name, node_idx)``.
+
+    Returns ``-1`` only when no bracketed index is present. Explicit negative
+    indices (such as ``param[-1]``) raise :class:`ValueError` rather than
+    colliding with the whole-subnet sentinel.
+    """
     if raw_param.endswith("]") and "[" in raw_param:
         base, idx_part = raw_param[:-1].rsplit("[", 1)
         if base and idx_part:
             try:
-                return base, int(idx_part)
+                node_idx = int(idx_part)
             except ValueError:
                 pass
+            else:
+                if node_idx < 0:
+                    raise ValueError(
+                        f"Negative node index {node_idx} is not supported in sweep key {raw_param!r}."
+                    )
+                return base, node_idx
     return raw_param, -1
 
 

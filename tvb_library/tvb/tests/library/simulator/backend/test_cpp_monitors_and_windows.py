@@ -4585,3 +4585,135 @@ def test_local_only_resume_cannot_drop_strict_global_bold_or_tavg(native, width)
         with pytest.raises(ValueError, match="Incompatible snapshot"):
             cc_t.resume(snap_t, 2, subnet_monitors={"fast": [monitors.Raw()]})
         assert cc_t._last_runner.t_abs == t_before_t
+
+
+def test_mosaic_subsample_half_tick_period_matches_python_cadence():
+    """Bug 2: Monitor istep half-tie rounding must match Python half-even (2.5 -> 2)."""
+    from tvb.simulator.mosaic import NetworkSet, Simulator as MosaicSimulator, Subnetwork
+
+    dt = 0.1
+    ic = [np.array([[[0.5], [1.0]]], dtype=np.float64)]  # (1, 2, 1)
+
+    def _run(backend_name):
+        sn = Subnetwork(
+            name="s0",
+            nnodes=2,
+            model=models.Linear(gamma=np.array([-0.1])),
+            scheme=integrators.EulerDeterministic(dt=dt),
+        ).configure()
+        net = NetworkSet(subnets=[sn], projections=[]).configure()
+        sim = MosaicSimulator(
+            nets=net,
+            monitors=[monitors.SubSample(period=2.5 * dt)],
+            simulation_length=10.0 * dt,
+            backend=backend_name,
+        )
+        [(t, d)] = sim.run(initial_conditions=[ic[0].copy()])
+        return np.asarray(t, dtype=np.float64), np.asarray(d, dtype=np.float64)
+
+    t_py, d_py = _run("python")
+    t_cpp, d_cpp = _run("cpp")
+    np.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
+    assert d_cpp.shape == d_py.shape
+    np.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-5)
+
+
+def test_mosaic_cpp_bare_projection_noncommensurate_period_not_silently_rounded():
+    """Bug 5: Native C++ bare Projection must reject noncommensurate period instead of silently rounding."""
+    from tvb.simulator.mosaic import NetworkSet, Simulator as MosaicSimulator, Subnetwork
+
+    dt = 0.1
+    sn = Subnetwork(
+        name="s0",
+        nnodes=2,
+        model=models.Linear(gamma=np.array([-0.1])),
+        scheme=integrators.EulerDeterministic(dt=dt),
+    ).configure()
+    net = NetworkSet(subnets=[sn], projections=[]).configure()
+    proj = monitors.Projection(period=3.7 * dt, obsnoise=None)
+    proj.gain = np.array([[1.0, 0.5]], dtype=np.float64)
+    sim = MosaicSimulator(
+        nets=net,
+        monitors=[proj],
+        simulation_length=10.0 * dt,
+        backend="cpp",
+    )
+    ic = [np.ones((1, 2, 1), dtype=np.float64)]
+    with pytest.raises(ValueError, match="commensurate"):
+        sim.run(initial_conditions=ic)
+
+
+def test_obsnoise_nsig_axis_parity_when_n_sensors_equals_n_voi():
+    """Open Lead 1: 1-D nsig of length n_voi and 2-D (n_sensors, 1) must not swap axes when n_sensors == n_voi."""
+    from tvb.simulator.mosaic import NetworkSet, Simulator as MosaicSimulator, Subnetwork
+
+    dt = 0.1
+    n_nodes = 2
+    # Generic2dOscillator has 2 state variables (V, W); observe both VOIs on 2 sensors -> n_sensors == n_voi == 2.
+    def _run_with_nsig(nsig_arr):
+        sn = Subnetwork(
+            name="s0",
+            nnodes=n_nodes,
+            model=models.Generic2dOscillator(variables_of_interest=("V", "W")),
+            scheme=integrators.EulerDeterministic(dt=dt),
+        ).configure()
+        net = NetworkSet(subnets=[sn], projections=[]).configure()
+        obs = noise.Additive(nsig=nsig_arr, noise_seed=123)
+        proj = monitors.Projection(
+            period=dt,
+            variables_of_interest=np.array([0, 1]),
+            obsnoise=obs,
+        )
+        proj.gain = np.zeros((2, n_nodes), dtype=np.float64)
+        sim = MosaicSimulator(
+            nets=net,
+            monitors=[proj],
+            simulation_length=20.0 * dt,
+            backend="cpp",
+        )
+        [(t, d)] = sim.run(initial_conditions=[np.zeros((2, n_nodes, 1), dtype=np.float64)])
+        return np.asarray(d, dtype=np.float64)  # (T, n_voi, n_sensors, 1)
+
+    # 1-D length n_voi broadcasts along VOI axis: VOI 0 zero on both sensors, VOI 1 nonzero on both sensors
+    d_voi = _run_with_nsig(np.array([0.0, 0.25]))
+    assert np.all(d_voi[:, 0, :, :] == 0.0)
+    assert np.std(d_voi[:, 1, 0, 0]) > 0.0
+    assert np.std(d_voi[:, 1, 1, 0]) > 0.0
+
+    # 2-D shape (n_sensors, 1) broadcasts along sensor axis: sensor 0 zero on both VOIs, sensor 1 nonzero on both VOIs
+    d_sens = _run_with_nsig(np.array([[0.0], [0.25]]))
+    assert np.all(d_sens[:, :, 0, :] == 0.0)
+    assert np.std(d_sens[:, 0, 1, 0]) > 0.0
+    assert np.std(d_sens[:, 1, 1, 0]) > 0.0
+
+
+def test_mosaic_python_global_monitor_honors_variables_of_interest():
+    """Open Lead 2: MosaicSimulator Python global monitors must honor variables_of_interest like C++."""
+    from tvb.simulator.mosaic import NetworkSet, Simulator as MosaicSimulator, Subnetwork
+
+    dt = 0.1
+    ic = np.array([[[0.2], [0.4]], [[-0.5], [0.8]]], dtype=np.float64)  # (2, 2, 1)
+
+    def _run(backend_name):
+        sn = Subnetwork(
+            name="s0",
+            nnodes=2,
+            model=models.Generic2dOscillator(variables_of_interest=("V", "W")),
+            scheme=integrators.EulerDeterministic(dt=dt),
+        ).configure()
+        net = NetworkSet(subnets=[sn], projections=[]).configure()
+        sim = MosaicSimulator(
+            nets=net,
+            monitors=[monitors.TemporalAverage(period=2.0 * dt, variables_of_interest=np.array([1]))],
+            simulation_length=10.0 * dt,
+            backend=backend_name,
+        )
+        [(t, d)] = sim.run(initial_conditions=[ic.copy()])
+        return np.asarray(t, dtype=np.float64), np.asarray(d, dtype=np.float64)
+
+    t_py, d_py = _run("python")
+    t_cpp, d_cpp = _run("cpp")
+    assert d_py.shape == d_cpp.shape
+    assert d_py.shape[1] == 1
+    np.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)

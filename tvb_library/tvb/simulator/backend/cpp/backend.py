@@ -1239,6 +1239,13 @@ class CompiledCppSim:
                             ):
                                 can_native = False
                         if can_native:
+                            if is_bare_proj:
+                                _complete_window_istep(
+                                    m,
+                                    dt0,
+                                    scope="global",
+                                    clock_name=("master" if n_sn > 1 else "source"),
+                                )
                             if isinstance(m, SpatialAverage) and sm_raw is None:
                                 sm_eye = np.eye(max(1, t_nodes), dtype=np.float32)
                                 sp = ir.MonitorSpec()
@@ -1261,7 +1268,7 @@ class CompiledCppSim:
                                     mode_reduction=ir.ModeReduction.Sum,
                                     dt_fallback=dt0,
                                     rng_mode=rng_mode,
-                                    subnet_hint=subnets[0] if n_sn == 1 else None,
+                                    subnet_hint=subnets[0] if (n_sn == 1 or should_merge) else None,
                                 )
                             sidx = _append_spec(
                                 sp, proj_mon=(m if isinstance(m, Projection) else None)
@@ -1285,6 +1292,10 @@ class CompiledCppSim:
                             ):
                                 can_native = False
                         if can_native and same_dt:
+                            if is_bare_proj:
+                                _complete_window_istep(
+                                    m, dt0, scope="global", clock_name="master"
+                                )
                             sidxs = []
                             for si, sn_obj in enumerate(subnets):
                                 if isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is None:

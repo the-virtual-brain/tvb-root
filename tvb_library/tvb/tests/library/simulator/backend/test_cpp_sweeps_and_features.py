@@ -4413,3 +4413,148 @@ def test_multi_dt_spectral_coherence_and_online_feature_parity():
                 np.testing.assert_allclose(a_k, v_ref, rtol=1e-5, atol=1e-5)
 
 
+
+
+@pytest.mark.parametrize(
+    "alias,canon",
+    [
+        ("kuramoto", "kuramoto_sync"),
+        ("coherence", "spectral_coherence"),
+        ("mean_abs_dev", "mad"),
+        ("fc_corrcoef_tril", "fc_tril"),
+    ],
+)
+@pytest.mark.parametrize("use_cpp", [False, True])
+def test_compute_features_aliases_supported_on_both_backends(alias, canon, use_cpp):
+    """Bug 8: Documented feature aliases must resolve cleanly in compute_features on both backends."""
+    rng = np.random.default_rng(0)
+    ts = rng.normal(size=(64, 3))
+    out_alias = feat.compute_features(ts, [alias], fs=100.0, use_cpp=use_cpp)
+    out_canon = feat.compute_features(ts, [canon], fs=100.0, use_cpp=use_cpp)
+    assert len(out_alias) == 1 and len(out_canon) == 1
+    assert out_alias[0][0] == canon
+    np.testing.assert_allclose(out_alias[0][1], out_canon[0][1], rtol=1e-12, atol=1e-12)
+
+
+def test_online_feature_accum_rejects_unknown_feature_before_update():
+    """Bug 9: OnlineFeatureAccum.finalize must reject unsupported feature names even when n == 0."""
+    from tvb.simulator.backend.cpp import _cpp
+
+    acc = _cpp.OnlineFeatureAccum(8)
+    acc.reset(2, 1, 1.0)
+    with pytest.raises(ValueError, match="unknown feature"):
+        acc.finalize(["welch_psd"])
+    with pytest.raises(ValueError, match="unknown feature"):
+        acc.finalize(["bogus_feature"])
+
+
+@pytest.mark.parametrize("use_cpp", [False, True])
+@pytest.mark.parametrize(
+    "feature,bad_kw",
+    [
+        ("fcd_summary", {"fcd_win_samples": 1, "fcd_step_samples": 1}),
+        ("fcd_summary", {"fcd_win_samples": 4, "fcd_step_samples": 0}),
+        ("stft_tokens", {"stft_win_samples": 1, "fs": 100.0}),
+        ("stft_tokens", {"stft_hop_samples": 0, "fs": 100.0}),
+        ("stft_tokens", {"stft_f_max_hz": 0.0, "fs": 100.0}),
+    ],
+)
+def test_edge_feature_options_rejected_on_both_backends(use_cpp, feature, bad_kw):
+    """Bug 12: Invalid FCD/STFT edge options must raise ValueError on both Python and C++ backends."""
+    rng = np.random.default_rng(0)
+    ts = rng.normal(size=(64, 3))
+    with pytest.raises(ValueError):
+        feat.compute_features(ts, [feature], use_cpp=use_cpp, **bad_kw)
+
+
+@pytest.mark.parametrize("bad_key", ["s0.gamma[-1]", "s0.nsig[-1]", "s0.nsig.x[-1]"])
+def test_sweep_negative_node_index_rejected(bad_key):
+    """Negative node indices like [-1] must raise ValueError instead of colliding with whole-subnet sentinel."""
+    from tvb.simulator import integrators, models, noise
+    from tvb.simulator.backend.cpp import CppBackend
+    from tvb.simulator.mosaic import NetworkSet, Subnetwork
+
+    sn = Subnetwork(
+        name="s0",
+        nnodes=3,
+        model=models.Linear(gamma=np.array([-0.1])),
+        scheme=integrators.HeunStochastic(
+            dt=0.1, noise=noise.Additive(nsig=np.array([1e-3]))
+        ),
+    ).configure()
+    net = NetworkSet(subnets=[sn], projections=[]).configure()
+    be = CppBackend()
+    with pytest.raises(ValueError, match="Negative node index"):
+        be.sweep(net, {bad_key: [0.05, 0.1]}, nstep=4)
+
+
+def test_cpp_sweep_cv_half_integer_delay_matches_single_run():
+    """Sweep cv delay rounding must use round-half-to-even matching single-run np.round."""
+    from scipy import sparse as sp_mod
+    from tvb.simulator import integrators, models, monitors
+    from tvb.simulator.backend.cpp import CppBackend
+    from tvb.simulator.mosaic import IntraProjection, Linear, NetworkSet, Simulator, Subnetwork
+
+    w = sp_mod.csr_matrix([[0.0, 1.0], [0.0, 0.0]])
+    # 1.25 / (1.0 * 0.5) = 2.5 -> round-half-to-even gives 2 (not 3)
+    l = sp_mod.csr_matrix([[0.0, 1.25], [0.0, 0.0]])
+    ic = np.array([[[0.0], [1.0]]], dtype=np.float64)
+
+    def _make_net(cv):
+        proj = IntraProjection(
+            weights=w.copy(),
+            lengths=l.copy(),
+            cv=cv,
+            dt=0.5,
+            source_cvar=np.array([0]),
+            target_cvar=np.array([0]),
+            cfun=Linear(a=np.array([1.0]), b=np.array([0.0])),
+        )
+        sn = Subnetwork(
+            name="s0",
+            model=models.Linear(gamma=np.array([-1.0])),
+            scheme=integrators.EulerDeterministic(dt=0.5),
+            nnodes=2,
+            projections=[proj],
+        )
+        net = NetworkSet(subnets=[sn], projections=[])
+        net.configure()
+        sn.configure()
+        return net
+
+    (_, y_single), = Simulator(
+        nets=_make_net(1.0),
+        monitors=[monitors.Raw(period=0.5)],
+        simulation_length=3.0,
+        backend="cpp",
+    ).run(initial_conditions=[ic.copy()])
+
+    res_sw = CppBackend().sweep(
+        _make_net(2.0),
+        {"s0.intra.cv": [1.0]},
+        nstep=6,
+        monitor="raw",
+        initial_states=[ic.copy()],
+    )
+    y_sweep = res_sw.raw["s0"][0]
+    np.testing.assert_allclose(y_sweep, y_single, rtol=1e-6, atol=1e-6)
+
+
+def test_compute_features_indices_not_double_applied_in_python_fallback():
+    """compute_features(..., indices=...) must strip 'indices' after spatial slicing before calling sub-features."""
+    rng = np.random.default_rng(7)
+    ts = rng.standard_normal((128, 5))
+    idx = [0, 2, 4]
+
+    res_cpp = dict(feat.compute_features(ts, ["mean", "fc_tril"], fs=100.0, indices=idx, use_cpp=True))
+    res_py = dict(feat.compute_features(ts, ["mean", "fc_tril"], fs=100.0, indices=idx, use_cpp=False))
+    np.testing.assert_allclose(res_py["mean"], res_cpp["mean"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(res_py["fc_tril"], res_cpp["fc_tril"], rtol=1e-6, atol=1e-6)
+
+    # Custom callable on extended path accepting optional `indices` must not receive already-applied outer indices
+    def _custom_sum(x, indices=None):
+        assert indices is None
+        return np.sum(x, axis=0)
+
+    res_cb = dict(feat.compute_features(ts, ["fc_tril", _custom_sum], indices=idx, use_cpp=False))
+    np.testing.assert_allclose(res_cb[_custom_sum].reshape(-1), ts[:, idx].sum(axis=0), rtol=1e-12, atol=1e-12)

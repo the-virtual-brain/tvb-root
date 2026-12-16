@@ -309,7 +309,7 @@ class NetworkSet(t.HasTraits):
         if flat:
             if not self.subnets:
                 return np.empty((0, 0, 0))
-            total_modes = self.subnets[0].model.number_of_modes
+            total_modes = 1
             if self._is_merged_mode():
                 # All subnets carry node_indices and share the same VOI count:
                 # place each subnet's observations at its original connectome

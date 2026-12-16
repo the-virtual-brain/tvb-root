@@ -1049,6 +1049,34 @@ def _attach_obsnoise_gfun_scaling(obsnoise_obj: Any) -> None:
     obsnoise_obj._tvb_gfun_wrapped = True
 
 
+def _broadcast_nsig_for_override(
+    nsig_raw: Any,
+    n_svar: int,
+    n_nodes: int,
+    n_modes: int,
+) -> np.ndarray:
+    """Broadcast ``noise.nsig`` to ``(n_svar, n_nodes, n_modes)`` float64 for targeted overrides."""
+    target_shape = (int(n_svar), int(n_nodes), int(n_modes))
+    arr = np.asarray(nsig_raw, dtype=np.float64)
+    if arr.ndim == 0 or arr.size == 1:
+        return np.full(target_shape, float(arr.ravel()[0]), dtype=np.float64)
+    if arr.shape == target_shape:
+        return arr.copy()
+    if arr.ndim == 1:
+        if arr.size == n_svar:
+            return np.broadcast_to(arr[:, None, None], target_shape).copy()
+        if arr.size == n_nodes:
+            return np.broadcast_to(arr[None, :, None], target_shape).copy()
+    if arr.ndim == 2:
+        if arr.shape == (n_svar, 1):
+            return np.broadcast_to(arr[:, :, None], target_shape).copy()
+        if arr.shape == (n_svar, n_nodes):
+            return np.broadcast_to(arr[:, :, None], target_shape).copy()
+        if arr.shape == (1, n_nodes):
+            return np.broadcast_to(arr[:, :, None], target_shape).copy()
+    return np.broadcast_to(arr, target_shape).copy()
+
+
 def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndarray) -> bool:
     from tvb.simulator.backend.mosaic_common import _NAMED_PARAM_ALIASES
 
@@ -1098,22 +1126,32 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
         if "[" in base_and_idx and base_and_idx.endswith("]"):
             bname, idx_str = base_and_idx[:-1].split("[", 1)
             nidx = int(idx_str)
+            if nidx < 0:
+                raise ValueError(
+                    f"Negative node index {nidx} is not supported in parameter {key!r}."
+                )
         else:
             bname, nidx = base_and_idx, -1
 
         if key == "nsig" or (len(parts) >= 2 and parts[-2] == "nsig") or bname == "nsig":
             if cur_nsig is None:
                 raise ValueError(f"Parameter {key!r} requires a stochastic integrator with noise.")
-            if cur_nsig.ndim == 0:
-                cur_nsig = np.asarray(fval, dtype=np.float64)
-            elif len(parts) >= 2 and parts[-2] == "nsig" and bname in (getattr(model, "state_variables", ()) or ()):
-                sv_idx = list(model.state_variables).index(bname)
-                if nidx < 0:
-                    cur_nsig[sv_idx, ...] = fval
+            sv_names = list(getattr(model, "state_variables", ()) or ())
+            is_svar = len(parts) >= 2 and parts[-2] == "nsig" and bname in sv_names
+            if is_svar or nidx >= 0:
+                n_svar = max(1, len(sv_names))
+                n_modes = int(getattr(model, "number_of_modes", 1))
+                cur_nsig = _broadcast_nsig_for_override(cur_nsig, n_svar, n_nodes, n_modes)
+                if is_svar:
+                    sv_idx = sv_names.index(bname)
+                    if nidx < 0:
+                        cur_nsig[sv_idx, :, :] = fval
+                    else:
+                        cur_nsig[sv_idx, nidx, :] = fval
                 else:
-                    cur_nsig[sv_idx, nidx] = fval
-            elif nidx >= 0 and cur_nsig.ndim >= 2:
-                cur_nsig[:, nidx] = fval
+                    cur_nsig[:, nidx, :] = fval
+            elif cur_nsig.ndim == 0:
+                cur_nsig = np.asarray(fval, dtype=np.float64)
             else:
                 cur_nsig[...] = fval
             noise_dirty = True
@@ -1183,12 +1221,33 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
             raise ValueError(f"Unknown classic simulator parameter {pname!r}.")
 
         arr = np.asarray(getattr(target_obj, bname), dtype=np.float64).copy()
-        if arr.ndim == 0 or arr.size == 1:
+        if nidx >= 0:
+            if arr.ndim == 0 or arr.size == 1:
+                if nidx >= n_nodes:
+                    raise IndexError(
+                        f"Node index {nidx} out of bounds for {pname!r} (n_nodes={n_nodes})."
+                    )
+                fill = float(arr.reshape(-1)[0])
+                arr = np.full((n_nodes, 1), fill, dtype=np.float64)
+                arr[nidx, 0] = fval
+                setattr(target_obj, bname, arr)
+            elif arr.shape[0] == n_nodes:
+                if nidx >= n_nodes:
+                    raise IndexError(
+                        f"Node index {nidx} out of bounds for {pname!r} (n_nodes={n_nodes})."
+                    )
+                arr[nidx] = fval
+                setattr(target_obj, bname, arr)
+            else:
+                flat = arr.reshape(-1)
+                if nidx >= flat.size:
+                    raise IndexError(
+                        f"Node index {nidx} out of bounds for {pname!r} (size={flat.size})."
+                    )
+                flat[nidx] = fval
+                setattr(target_obj, bname, flat.reshape(arr.shape))
+        elif arr.ndim == 0 or arr.size == 1:
             setattr(target_obj, bname, np.asarray([fval], dtype=np.float64))
-        elif nidx >= 0:
-            flat = arr.reshape(-1)
-            flat[nidx] = fval
-            setattr(target_obj, bname, flat.reshape(arr.shape))
         else:
             if arr.shape[0] == n_nodes or arr.ndim >= 1:
                 arr[...] = fval
@@ -1255,9 +1314,33 @@ def _apply_mosaic_overrides(
             pname, node_idx = _parse_indexed_param_name(spec["param"])
             arr = np.asarray(getattr(sn.model, pname), dtype=np.float64).copy()
             if node_idx >= 0:
-                flat = arr.reshape(-1)
-                flat[node_idx] = val
-                setattr(sn.model, pname, flat.reshape(arr.shape))
+                if arr.ndim == 0 or arr.size == 1:
+                    if node_idx >= sn.nnodes:
+                        raise IndexError(
+                            f"Node index {node_idx} out of bounds for "
+                            f"{spec['subnet']}.{spec['param']} (nnodes={sn.nnodes})."
+                        )
+                    fill = float(arr.reshape(-1)[0])
+                    arr = np.full((sn.nnodes, 1), fill, dtype=np.float64)
+                    arr[node_idx, 0] = val
+                    setattr(sn.model, pname, arr)
+                elif arr.shape[0] == sn.nnodes:
+                    if node_idx >= sn.nnodes:
+                        raise IndexError(
+                            f"Node index {node_idx} out of bounds for "
+                            f"{spec['subnet']}.{spec['param']} (nnodes={sn.nnodes})."
+                        )
+                    arr[node_idx] = val
+                    setattr(sn.model, pname, arr)
+                else:
+                    flat = arr.reshape(-1)
+                    if node_idx >= flat.size:
+                        raise IndexError(
+                            f"Node index {node_idx} out of bounds for "
+                            f"{spec['subnet']}.{spec['param']} (size={flat.size})."
+                        )
+                    flat[node_idx] = val
+                    setattr(sn.model, pname, flat.reshape(arr.shape))
             elif arr.ndim == 0:
                 setattr(sn.model, pname, np.asarray(val, dtype=np.float64))
             else:
@@ -1307,18 +1390,27 @@ def _apply_mosaic_overrides(
                 nsig_scale_sq[sname] = np.ones_like(cur_nsig[sname], dtype=np.float64)
             node_idx = spec.get("node_idx", -1)
             svar = spec.get("svar")
+            if svar is not None or node_idx >= 0:
+                sv_names = list(getattr(sn.model, "state_variables", ()) or ())
+                n_svar = max(1, len(sv_names))
+                n_nodes_sn = int(sn.nnodes)
+                n_modes_sn = int(getattr(sn.model, "number_of_modes", 1))
+                cur_nsig[sname] = _broadcast_nsig_for_override(
+                    cur_nsig[sname], n_svar, n_nodes_sn, n_modes_sn
+                )
+                nsig_scale_sq[sname] = _broadcast_nsig_for_override(
+                    nsig_scale_sq[sname], n_svar, n_nodes_sn, n_modes_sn
+                )
             if stype == "nsig":
                 arr = cur_nsig[sname]
                 if svar is not None:
                     sv_idx = list(sn.model.state_variables).index(svar)
-                    if node_idx >= 0 and arr.ndim >= 2:
-                        arr[sv_idx, node_idx] = val
+                    if node_idx >= 0:
+                        arr[sv_idx, node_idx, :] = val
                     else:
-                        arr[sv_idx, ...] = val
-                elif node_idx >= 0 and arr.ndim >= 2:
-                    arr[:, node_idx] = val
+                        arr[sv_idx, :, :] = val
                 elif node_idx >= 0:
-                    arr.reshape(-1)[node_idx] = val
+                    arr[:, node_idx, :] = val
                 else:
                     arr[...] = val
             else:
@@ -1326,14 +1418,12 @@ def _apply_mosaic_overrides(
                 sq = val ** 2
                 if svar is not None:
                     sv_idx = list(sn.model.state_variables).index(svar)
-                    if node_idx >= 0 and sq_arr.ndim >= 2:
-                        sq_arr[sv_idx, node_idx] *= sq
+                    if node_idx >= 0:
+                        sq_arr[sv_idx, node_idx, :] *= sq
                     else:
-                        sq_arr[sv_idx, ...] *= sq
-                elif node_idx >= 0 and sq_arr.ndim >= 2:
-                    sq_arr[:, node_idx] *= sq
+                        sq_arr[sv_idx, :, :] *= sq
                 elif node_idx >= 0:
-                    sq_arr.reshape(-1)[node_idx] *= sq
+                    sq_arr[:, node_idx, :] *= sq
                 else:
                     sq_arr[...] *= sq
             dirty_noise.add(sname)
@@ -1493,6 +1583,9 @@ def _sample_prior_predictive_python(
             else:
                 sub_recs = [r for sn in base_net.subnets for r in (getattr(sn, "monitors", None) or ())]
                 eff_mons = _unwrap_mons(sub_recs) if sub_recs else None
+            if not eff_mons:
+                from tvb.simulator import monitors as _tvb_monitors
+                eff_mons = [_tvb_monitors.Raw()]
         elif isinstance(simulator_or_net, MosaicSimulator):
             base_net = simulator_or_net.nets
             dt0 = _validate_multi_dt(base_net)
@@ -1503,6 +1596,12 @@ def _sample_prior_predictive_python(
             )
             eff_steps = int(n_steps) if n_steps is not None else int(math.ceil(eff_len / dt0))
             eff_mons = _unwrap_mons(monitors if monitors is not None else simulator_or_net.monitors)
+            if not eff_mons:
+                sub_recs = [r for sn in base_net.subnets for r in (getattr(sn, "monitors", None) or ())]
+                eff_mons = _unwrap_mons(sub_recs) if sub_recs else None
+            if not eff_mons:
+                from tvb.simulator import monitors as _tvb_monitors
+                eff_mons = [_tvb_monitors.Raw()]
         elif isinstance(simulator_or_net, ClassicSimulator):
             dt0 = float(simulator_or_net.integrator.dt)
             eff_len = (
