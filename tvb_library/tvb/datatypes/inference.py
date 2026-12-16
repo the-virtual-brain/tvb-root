@@ -817,7 +817,7 @@ class PosteriorCalibrationReport(_InferenceDataType):
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import DetailTable, VisualBlock, format_value
+        from tvb.basic.repr_html import DetailTable, VisualBlock, format_value, svg_sample_histogram
 
         n_cal = int(self.n_calibration or 0)
         n_samp = int(self.n_posterior_samples or 0)
@@ -850,10 +850,17 @@ class PosteriorCalibrationReport(_InferenceDataType):
                 valid = np.abs(valid)
             return format_value(float(np.mean(valid)))
 
+        has_ranks = (
+            self.sbc_ranks is not None
+            and self.sbc_ranks.ndim == 2
+            and self.sbc_ranks.shape[0] > 0
+        )
+
         if n_dim > 0 and (
             ks_flat is not None
             or self.shrinkage is not None
             or self.zscore is not None
+            or has_ranks
         ):
             rows = []
             for j, nm in enumerate(pnames):
@@ -864,9 +871,27 @@ class PosteriorCalibrationReport(_InferenceDataType):
                 )
                 sh = _safe_col_mean(self.shrinkage, j, take_abs=False)
                 zs = _safe_col_mean(self.zscore, j, take_abs=True)
-                rows.append((nm, ks, sh, zs))
+                if has_ranks:
+                    r_spark = (
+                        svg_sample_histogram(
+                            self.sbc_ranks[:, j],
+                            n_bins=12,
+                            uniform_ref=True,
+                            aria_label=f"SBC ranks for {nm}",
+                        )
+                        if j < self.sbc_ranks.shape[1]
+                        else None
+                    )
+                    rows.append((nm, ks, sh, zs, r_spark if r_spark is not None else "-"))
+                else:
+                    rows.append((nm, ks, sh, zs))
+            headers = (
+                ("parameter", "KS p-value", "mean shrinkage", "mean |z|", "SBC ranks")
+                if has_ranks
+                else ("parameter", "KS p-value", "mean shrinkage", "mean |z|")
+            )
             details["per_param"] = DetailTable(
-                headers=("parameter", "KS p-value", "mean shrinkage", "mean |z|"),
+                headers=headers,
                 rows=tuple(rows),
                 caption="Calibration Diagnostics",
             )
@@ -879,6 +904,7 @@ class PosteriorCalibrationReport(_InferenceDataType):
             subtitles=subtitle,
             details=details,
             status=status,
+            expanded="root" if "per_param" in details else False,
         )
 
 
@@ -982,7 +1008,7 @@ class PosteriorResult(_InferenceDataType):
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import DetailTable, VisualBlock, format_value
+        from tvb.basic.repr_html import DetailTable, VisualBlock, format_value, svg_sample_histogram
 
         n_samples = (
             int(self.samples.shape[0])
@@ -1005,6 +1031,12 @@ class PosteriorResult(_InferenceDataType):
         q05_flat = np.ravel(self.posterior_q05) if self.posterior_q05 is not None else None
         q95_flat = np.ravel(self.posterior_q95) if self.posterior_q95 is not None else None
 
+        has_sample_cols = (
+            self.samples is not None
+            and self.samples.ndim == 2
+            and self.samples.shape[0] > 0
+        )
+
         pnames = list(self.param_names) if self.param_names else []
         n_dim = len(pnames)
         if n_dim == 0:
@@ -1018,14 +1050,16 @@ class PosteriorResult(_InferenceDataType):
             map_flat is not None
             or mean_flat is not None
             or q05_flat is not None
+            or has_sample_cols
         ):
             rows = []
             for j, nm in enumerate(pnames):
-                map_v = (
-                    format_value(float(map_flat[j]))
+                map_num = (
+                    float(map_flat[j])
                     if map_flat is not None and j < map_flat.size
-                    else "-"
+                    else None
                 )
+                map_v = format_value(map_num) if map_num is not None else "-"
                 if (
                     mean_flat is not None
                     and j < mean_flat.size
@@ -1037,18 +1071,44 @@ class PosteriorResult(_InferenceDataType):
                     ms_v = format_value(float(mean_flat[j]))
                 else:
                     ms_v = "-"
-                if (
-                    q05_flat is not None
-                    and j < q05_flat.size
-                    and q95_flat is not None
-                    and j < q95_flat.size
-                ):
-                    ci_v = f"[{format_value(float(q05_flat[j]))}, {format_value(float(q95_flat[j]))}]"
+                q05_num = (
+                    float(q05_flat[j])
+                    if q05_flat is not None and j < q05_flat.size
+                    else None
+                )
+                q95_num = (
+                    float(q95_flat[j])
+                    if q95_flat is not None and j < q95_flat.size
+                    else None
+                )
+                if q05_num is not None and q95_num is not None:
+                    ci_v = f"[{format_value(q05_num)}, {format_value(q95_num)}]"
                 else:
                     ci_v = "-"
-                rows.append((nm, map_v, ms_v, ci_v))
+
+                if has_sample_cols:
+                    dist_svg = (
+                        svg_sample_histogram(
+                            self.samples[:, j],
+                            map_val=map_num,
+                            q05=q05_num,
+                            q95=q95_num,
+                            aria_label=f"Posterior distribution for {nm}",
+                        )
+                        if j < self.samples.shape[1]
+                        else None
+                    )
+                    rows.append((nm, map_v, ms_v, ci_v, dist_svg if dist_svg is not None else "-"))
+                else:
+                    rows.append((nm, map_v, ms_v, ci_v))
+
+            headers = (
+                ("parameter", "MAP", "mean \u00b1 std", "5%\u201395% CI", "dist")
+                if has_sample_cols
+                else ("parameter", "MAP", "mean \u00b1 std", "5%\u201395% CI")
+            )
             details["summary"] = DetailTable(
-                headers=("parameter", "MAP", "mean \u00b1 std", "5%\u201395% CI"),
+                headers=headers,
                 rows=tuple(rows),
                 caption="Posterior Summary",
             )
@@ -1063,6 +1123,7 @@ class PosteriorResult(_InferenceDataType):
             subtitles=", ".join(sub_parts),
             details=details,
             status=status,
+            expanded="root" if "summary" in details else False,
         )
 
 

@@ -864,7 +864,7 @@ class BaseProjection(t.HasTraits):
         return str(val)
 
     def _projection_visual_details(self) -> dict:
-        from tvb.basic.repr_html import format_value, peek_trait
+        from tvb.basic.repr_html import PlotGallery, format_value, matrix_heatmap_html, peek_trait
 
         details = {}
         weights = peek_trait(self, "weights")
@@ -875,6 +875,31 @@ class BaseProjection(t.HasTraits):
         scale = peek_trait(self, "scale", 1.0)
         target_scales = peek_trait(self, "target_scales")
         cfun = peek_trait(self, "cfun")
+
+        plots = []
+        if weights is not None:
+            w_plot = matrix_heatmap_html(
+                weights,
+                title="weights",
+                scale="log1p",
+                cmap="viridis",
+                display_size=72,
+            )
+            if w_plot is not None:
+                plots.append(w_plot)
+        if lengths is not None:
+            l_plot = matrix_heatmap_html(
+                lengths,
+                title="lengths",
+                scale="linear",
+                cmap="plasma",
+                unit="mm",
+                display_size=72,
+            )
+            if l_plot is not None:
+                plots.append(l_plot)
+        if plots:
+            details["_plots"] = PlotGallery(tuple(plots))
 
         if weights is not None:
             details["weights"] = format_value(weights)

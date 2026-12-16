@@ -26,13 +26,27 @@
 
 """Rich HTML Jupyter representation primitives for TVB objects."""
 
+from .plots import (
+    HtmlSnippet,
+    PlotGallery,
+    matrix_heatmap_html,
+    prior_svg_thumbnail,
+    svg_distribution_pdf,
+    svg_sample_histogram,
+)
 from .renderer import DetailTable, ReprHTMLMixin, VisualBlock, format_value, html_repr, peek_trait
 
 __all__ = [
     "DetailTable",
+    "HtmlSnippet",
+    "PlotGallery",
     "ReprHTMLMixin",
     "VisualBlock",
     "format_value",
     "html_repr",
+    "matrix_heatmap_html",
     "peek_trait",
+    "prior_svg_thumbnail",
+    "svg_distribution_pdf",
+    "svg_sample_histogram",
 ]

@@ -191,15 +191,17 @@ class InferencePrior(BasePrior):
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import VisualBlock, format_value
+        from tvb.basic.repr_html import VisualBlock, format_value, prior_svg_thumbnail
 
         marg_name = type(self.marginal).__name__
         transforms = getattr(self.marginal, "transforms", None)
-        details = {
-            "param": self.param,
-            "marginal": marg_name,
-            "weight": format_value(self.weight),
-        }
+        details = {}
+        spark = prior_svg_thumbnail(self, show_bounds=True)
+        if spark is not None:
+            details["density"] = spark
+        details["param"] = self.param
+        details["marginal"] = marg_name
+        details["weight"] = format_value(self.weight)
         if transforms:
             details["transform"] = str(transforms[0])
         return VisualBlock(

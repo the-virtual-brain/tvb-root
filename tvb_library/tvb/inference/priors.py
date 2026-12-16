@@ -44,7 +44,13 @@ import math
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from tvb.basic.repr_html import DetailTable, ReprHTMLMixin, VisualBlock, format_value
+from tvb.basic.repr_html import (
+    DetailTable,
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    prior_svg_thumbnail,
+)
 
 import numpy as np
 from scipy import special, stats
@@ -590,6 +596,9 @@ class _PriorBase(ReprHTMLMixin):
             "dim": int(self.dim),
             "names": format_value(self.names),
         }
+        spark = prior_svg_thumbnail(self, show_bounds=True)
+        if spark is not None:
+            details["density"] = spark
         param_parts = []
         for attr in ("low", "high", "mu", "sigma", "shape", "rate"):
             val = getattr(self, attr, None)
@@ -1482,9 +1491,10 @@ class ProductPrior(_PriorBase):
                 val = getattr(m, attr, None)
                 if val is not None:
                     p_parts.append(f"{attr}={format_value(val)}")
-            rows.append((str(nm), type(m).__name__, ", ".join(p_parts), str(tk)))
+            spark = prior_svg_thumbnail(m, show_bounds=False)
+            rows.append((str(nm), type(m).__name__, ", ".join(p_parts), spark if spark is not None else "-", str(tk)))
         details["marginals"] = DetailTable(
-            headers=("name", "distribution", "params", "transform"),
+            headers=("name", "distribution", "params", "density", "transform"),
             rows=tuple(rows),
         )
         return VisualBlock(
@@ -1494,6 +1504,7 @@ class ProductPrior(_PriorBase):
             subtitles=f"dim={self.dim} marginals",
             details=details,
             status="neutral",
+            expanded="root",
         )
 
 

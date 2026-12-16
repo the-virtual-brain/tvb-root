@@ -595,3 +595,161 @@ html[data-theme="light"] #tvb-root-id {
   font-style: italic;
   white-space: nowrap;
 }
+
+/* Inline matrix heatmaps with colorbars */
+#tvb-root-id .tvb-plot-gallery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+#tvb-root-id .tvb-plot-gallery:last-child {
+  margin-bottom: 0;
+}
+
+#tvb-root-id .tvb-plot-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 12px 6px 8px;
+  border: 1px solid var(--tvb-color-line);
+  border-radius: 5px;
+  background-color: var(--tvb-color-surface);
+}
+
+#tvb-root-id .tvb-plot-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tvb-color-text);
+  white-space: nowrap;
+}
+
+#tvb-root-id .tvb-plot-meta {
+  font-weight: 400;
+  color: var(--tvb-color-text-muted);
+  font-family: var(--tvb-font-mono);
+  font-size: 10px;
+}
+
+#tvb-root-id .tvb-heatmap-row {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+
+#tvb-root-id img.tvb-heatmap-img {
+  display: block;
+  border: 1px solid var(--tvb-color-line);
+  border-radius: 2px;
+  image-rendering: pixelated;
+  max-width: none;
+  margin: 0;
+}
+
+#tvb-root-id .tvb-cbar {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+#tvb-root-id .tvb-cbar-bar {
+  width: 8px;
+  min-height: 24px;
+  border-radius: 2px;
+  border: 1px solid var(--tvb-color-line);
+}
+
+#tvb-root-id .tvb-cbar-viridis {
+  background: linear-gradient(to top, #440154, #3b528b, #21918c, #5ec962, #fde725);
+}
+
+#tvb-root-id .tvb-cbar-plasma {
+  background: linear-gradient(to top, #0d0887, #7e03a8, #cc4778, #f89540, #f0f921);
+}
+
+#tvb-root-id .tvb-cbar-rdbu {
+  background: linear-gradient(to top, #2166ac, #67a9cf, #f7f7f7, #ef8a62, #b2182b);
+}
+
+#tvb-root-id .tvb-cbar-ticks {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  flex-shrink: 0;
+  padding-right: 4px;
+  font-family: var(--tvb-font-mono);
+  font-size: 9.5px;
+  line-height: 1;
+  color: var(--tvb-color-text-muted);
+  white-space: nowrap;
+}
+
+/* Marimo-style inline SVG distribution & histogram sparklines */
+#tvb-root-id td.tvb-cell-plot {
+  vertical-align: middle;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+#tvb-root-id .tvb-spark-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+
+#tvb-root-id .tvb-spark-bounds {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--tvb-font-mono);
+  font-size: 9.5px;
+  color: var(--tvb-color-text-muted);
+  line-height: 1.1;
+}
+
+#tvb-root-id svg.tvb-dist-svg {
+  display: block;
+  overflow: visible;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-axis {
+  stroke: var(--tvb-color-line);
+  stroke-width: 1;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-area {
+  fill: var(--tvb-block-accent);
+  fill-opacity: 0.22;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-line {
+  fill: none;
+  stroke: var(--tvb-block-accent);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-bar {
+  fill: var(--tvb-block-accent);
+  fill-opacity: 0.55;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-ci {
+  stroke: var(--tvb-block-accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-marker {
+  stroke: var(--tvb-color-text);
+  stroke-width: 1.4;
+}
+
+#tvb-root-id svg.tvb-dist-svg .tvb-dist-ref {
+  stroke: var(--tvb-color-text-muted);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}

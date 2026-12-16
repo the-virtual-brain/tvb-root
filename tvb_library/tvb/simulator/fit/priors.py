@@ -9,7 +9,12 @@ from typing import Any, Iterable, Optional, Tuple, Union
 import numpy as np
 from scipy import sparse as sp_sparse
 
-from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
+from tvb.basic.repr_html import (
+    ReprHTMLMixin,
+    VisualBlock,
+    format_value,
+    prior_svg_thumbnail,
+)
 from ._ext import _cpp
 
 _cpp_fit = _cpp.fit
@@ -39,6 +44,9 @@ class BasePrior(ReprHTMLMixin):
         param = getattr(self, "param", None)
         title = f"{type(self).__name__}({param})" if param else type(self).__name__
         details = {}
+        spark = prior_svg_thumbnail(self, show_bounds=True)
+        if spark is not None:
+            details["density"] = spark
         for k, v in self.__dict__.items():
             if k.startswith("_"):
                 continue

@@ -39,6 +39,9 @@ from typing import Any, Optional, Sequence, Tuple, Union
 import uuid
 
 
+from .plots import HtmlSnippet, PlotGallery
+
+
 _VALID_KINDS = frozenset({"single", "serial", "parallel"})
 _VALID_STATES = frozenset({"neutral", "ready", "unready"})
 _MAX_PARALLEL_ITEMS = 8
@@ -130,7 +133,7 @@ class VisualBlock:
         subtitles: Optional[Union[str, Sequence[str]]] = None,
         status: Optional[Union[str, Tuple[str, str]]] = None,
         dash_wrapped: bool = True,
-        expanded: Optional[bool] = None,
+        expanded: Optional[Union[bool, str]] = None,
         title: Optional[str] = None,
     ) -> None:
         if kind not in _VALID_KINDS:
@@ -162,7 +165,9 @@ class VisualBlock:
         self.details = details
         self.status = status
         self.dash_wrapped = bool(dash_wrapped)
-        self.expanded = bool(expanded) if expanded is not None else False
+        self.expanded: Union[bool, str] = (
+            "root" if expanded == "root" else (bool(expanded) if expanded is not None else False)
+        )
 
 
 class ReprHTMLMixin:
@@ -551,17 +556,31 @@ def _render_detail_table(tbl: DetailTable) -> str:
     for row in tbl.rows:
         parts.append("<tr>")
         for cell in row:
-            cell_str = cell if isinstance(cell, str) else format_value(cell)
-            parts.append(f"<td>{escape(cell_str, quote=True)}</td>")
+            if isinstance(cell, HtmlSnippet):
+                parts.append(f'<td class="tvb-cell-plot">{cell.html}</td>')
+            else:
+                cell_str = cell if isinstance(cell, str) else format_value(cell)
+                parts.append(f"<td>{escape(cell_str, quote=True)}</td>")
         parts.append("</tr>")
     parts.append("</tbody></table></div>")
     return "".join(parts)
 
 
+def _render_plot_gallery(gallery: PlotGallery) -> str:
+    valid = [item.html for item in gallery.items if isinstance(item, HtmlSnippet) and item.html]
+    if not valid:
+        return ""
+    return f'<div class="tvb-plot-gallery">{"".join(valid)}</div>'
+
+
 def _render_details_html(details: Any) -> str:
-    """Render structured details (dict, pairs, DetailTable, or str) into safe HTML."""
+    """Render structured details (dict, pairs, DetailTable, plots, or str) into safe HTML."""
     if details is None:
         return ""
+    if isinstance(details, HtmlSnippet):
+        return f'<div class="tvb-plot-gallery">{details.html}</div>' if details.html else ""
+    if isinstance(details, PlotGallery):
+        return _render_plot_gallery(details)
     if isinstance(details, DetailTable):
         return _render_detail_table(details) if details.rows else ""
     if isinstance(details, str):
@@ -571,6 +590,7 @@ def _render_details_html(details: Any) -> str:
 
     kv_rows = []
     subtables = []
+    galleries = []
 
     if isinstance(details, AbcMapping):
         items = list(details.items())
@@ -583,11 +603,25 @@ def _render_details_html(details: Any) -> str:
         if isinstance(item, DetailTable):
             if item.rows:
                 subtables.append(_render_detail_table(item))
+        elif isinstance(item, PlotGallery):
+            g_html = _render_plot_gallery(item)
+            if g_html:
+                galleries.append(g_html)
+        elif isinstance(item, HtmlSnippet):
+            if item.html:
+                galleries.append(f'<div class="tvb-plot-gallery">{item.html}</div>')
         elif isinstance(item, tuple) and len(item) == 2:
             k, v = item
             if isinstance(v, DetailTable):
                 if v.rows:
                     subtables.append(_render_detail_table(v))
+            elif isinstance(v, PlotGallery):
+                g_html = _render_plot_gallery(v)
+                if g_html:
+                    galleries.append(g_html)
+            elif isinstance(v, HtmlSnippet):
+                if v.html:
+                    kv_rows.append((str(k), v))
             else:
                 v_str = v if isinstance(v, str) else format_value(v)
                 kv_rows.append((str(k), v_str))
@@ -596,18 +630,32 @@ def _render_details_html(details: Any) -> str:
                 if isinstance(v, DetailTable):
                     if v.rows:
                         subtables.append(_render_detail_table(v))
+                elif isinstance(v, PlotGallery):
+                    g_html = _render_plot_gallery(v)
+                    if g_html:
+                        galleries.append(g_html)
+                elif isinstance(v, HtmlSnippet):
+                    if v.html:
+                        kv_rows.append((str(k), v))
                 else:
                     v_str = v if isinstance(v, str) else format_value(v)
                     kv_rows.append((str(k), v_str))
 
     chunks = []
+    chunks.extend(galleries)
     if kv_rows:
         chunks.append('<table class="tvb-kv-table"><tbody>')
         for k, v in kv_rows:
-            chunks.append(
-                f"<tr><th>{escape(k, quote=True)}</th>"
-                f"<td>{escape(v, quote=True)}</td></tr>"
-            )
+            if isinstance(v, HtmlSnippet):
+                chunks.append(
+                    f"<tr><th>{escape(k, quote=True)}</th>"
+                    f'<td class="tvb-cell-plot">{v.html}</td></tr>'
+                )
+            else:
+                chunks.append(
+                    f"<tr><th>{escape(k, quote=True)}</th>"
+                    f"<td>{escape(v, quote=True)}</td></tr>"
+                )
         chunks.append("</tbody></table>")
     chunks.extend(subtables)
     return "".join(chunks)
@@ -807,7 +855,8 @@ def _render_visual_block(
 
         if details_html:
             chk_id = ctx.next_checkbox_id()
-            checked_attr = " checked" if block.expanded else ""
+            is_expanded = block.expanded is True or (block.expanded == "root" and depth == 0)
+            checked_attr = " checked" if is_expanded else ""
             parts.append(
                 f'<input class="tvb-toggle" id="{chk_id}" type="checkbox"{checked_attr}>'
                 f'<label class="tvb-header" for="{chk_id}">'

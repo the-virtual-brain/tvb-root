@@ -916,3 +916,136 @@ def test_inference_and_fit_edge_cases():
     assert "Non-finite" in nan_ev._repr_html_()
     assert "voi_indices" in fp_callable._repr_html_()
 
+
+# ---------------------------------------------------------------------------
+# Matrix heatmap PNG & distribution SVG sparkline tests
+# ---------------------------------------------------------------------------
+
+
+def test_connectivity_rich_html_heatmaps_and_read_only():
+    import base64
+    from tvb.datatypes.connectivity import Connectivity
+
+    empty_conn = Connectivity()
+    empty_dict = dict(empty_conn.__dict__)
+    empty_html = empty_conn._repr_html_()
+    assert_valid_tvb_html(empty_html)
+    assert "Empty" in empty_html
+    assert set(empty_conn.__dict__.keys()) == set(empty_dict.keys())
+
+    conn = Connectivity.from_file()
+    conn_dict = dict(conn.__dict__)
+    conn_html = conn._repr_html_()
+    assert_valid_tvb_html(conn_html)
+    assert set(conn.__dict__.keys()) == set(conn_dict.keys())
+    assert "log1p" in conn_html
+    assert "tvb-cbar-viridis" in conn_html
+    assert "tvb-cbar-plasma" in conn_html
+    assert " checked>" in conn_html  # expanded at root
+
+    png_b64s = re.findall(r'src="data:image/png;base64,([A-Za-z0-9+/=]+)"', conn_html)
+    assert len(png_b64s) == 2
+    for b64 in png_b64s:
+        raw = base64.b64decode(b64)
+        assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+        assert b"IHDR" in raw and b"IDAT" in raw and b"IEND" in raw
+
+
+def test_matrix_heatmap_dense_sparse_negative_and_nan():
+    from tvb.basic.repr_html import matrix_heatmap_html
+
+    # Empty returns None
+    assert matrix_heatmap_html(np.zeros((0, 0)), title="empty") is None
+
+    # Negative weights switch to diverging rdbu + ±log1p
+    signed = np.array([[-2.0, 0.5], [1.0, 0.0]])
+    snip_signed = matrix_heatmap_html(signed, title="signed", scale="log1p")
+    assert snip_signed is not None
+    assert "tvb-cbar-rdbu" in snip_signed.html
+    assert "\u00b1log1p" in snip_signed.html
+
+    # NaN handling & XSS escaping
+    with_nan = np.array([[1.0, np.nan], [0.0, 2.0]])
+    snip_nan = matrix_heatmap_html(with_nan, title='<script>"x"</script>', unit="mm")
+    assert snip_nan is not None
+    assert "<script>" not in snip_nan.html
+    assert "NaN" in snip_nan.html
+
+    # Large sparse matrix binned in O(nnz) without densifying
+    big_sp = sp.diags([np.ones(1500), np.full(1499, 0.5)], [0, 1], format="csr")
+    snip_sp = matrix_heatmap_html(big_sp, title="local", scale="log1p")
+    assert snip_sp is not None
+    assert "1500\u00d71500" in snip_sp.html
+
+
+def test_distribution_and_histogram_svg_sparklines():
+    from tvb.basic.repr_html import svg_distribution_pdf, svg_sample_histogram
+    from tvb.datatypes.inference import PosteriorCalibrationReport, PosteriorResult
+    from tvb.inference.priors import (
+        BoxUniform,
+        Gamma,
+        LogNormal,
+        Normal,
+        ProductPrior,
+        TruncatedNormal,
+    )
+
+    for kw in (
+        dict(dist_kind="boxuniform", low=0.0, high=2.0),
+        dict(dist_kind="normal", mu=-1.0, sigma=0.5),
+        dict(dist_kind="truncatednormal", mu=0.0, sigma=1.0, low=-1.5, high=1.5),
+        dict(dist_kind="lognormal", mu=0.0, sigma=0.4),
+        dict(dist_kind="gamma", shape=0.5, rate=1.0),
+        dict(dist_kind="gamma", shape=3.0, rate=1.5),
+        dict(dist_kind="laplace", mu=0.0, sigma=0.5),
+    ):
+        snip = svg_distribution_pdf(**kw, show_bounds=True)
+        assert snip is not None and '<svg class="tvb-dist-svg"' in snip.html
+
+    assert svg_distribution_pdf("normal", mu=0.0, sigma=-1.0) is None
+    assert svg_sample_histogram(np.array([])) is None
+
+    # Constant samples and NaN-mixed samples
+    h_const = svg_sample_histogram(np.ones(10), map_val=1.0, q05=1.0, q95=1.0)
+    assert h_const is not None and "tvb-dist-marker" in h_const.html
+    h_nan = svg_sample_histogram(np.array([0.1, np.nan, 0.5, 0.9]), uniform_ref=True)
+    assert h_nan is not None and "tvb-dist-ref" in h_nan.html
+
+    # End-to-end integration in ProductPrior (>8), PosteriorResult, and PosteriorCalibrationReport
+    big_prior = ProductPrior([Normal(0.0, 1.0, name=f"p{i}") for i in range(9)])
+    bp_html = big_prior._repr_html_()
+    assert_valid_tvb_html(bp_html)
+    assert '<svg class="tvb-dist-svg"' in bp_html
+
+    rng = np.random.default_rng(7)
+    samps = rng.normal(size=(80, 2))
+    post = PosteriorResult(
+        param_names=["a", "b"],
+        samples=samps,
+        map_estimate=np.array([0.0, 0.1]),
+        posterior_mean=samps.mean(axis=0),
+        posterior_std=samps.std(axis=0),
+        posterior_q05=np.quantile(samps, 0.05, axis=0),
+        posterior_q95=np.quantile(samps, 0.95, axis=0),
+    )
+    post_html = post._repr_html_()
+    assert_valid_tvb_html(post_html)
+    assert '<svg class="tvb-dist-svg"' in post_html
+    assert "tvb-dist-marker" in post_html
+    assert "tvb-dist-ci" in post_html
+
+    cal = PosteriorCalibrationReport(
+        param_names=["a", "b"],
+        n_calibration=30,
+        n_posterior_samples=100,
+        sbc_ranks=rng.integers(0, 100, size=(30, 2)),
+        ks_pvalues=np.array([0.5, 0.7]),
+        shrinkage=np.full((30, 2), 0.8),
+        zscore=np.zeros((30, 2)),
+    )
+    cal_html = cal._repr_html_()
+    assert_valid_tvb_html(cal_html)
+    assert "SBC ranks" in cal_html
+    assert "tvb-dist-ref" in cal_html
+
+

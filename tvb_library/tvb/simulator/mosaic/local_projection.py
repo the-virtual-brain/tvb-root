@@ -440,7 +440,13 @@ class LocalConnectivityProjection(t.HasTraits):
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
-        from tvb.basic.repr_html import VisualBlock, format_value, peek_trait
+        from tvb.basic.repr_html import (
+            PlotGallery,
+            VisualBlock,
+            format_value,
+            matrix_heatmap_html,
+            peek_trait,
+        )
 
         eff = getattr(self, "_effective_matrix", None)
         is_configured = eff is not None
@@ -462,6 +468,17 @@ class LocalConnectivityProjection(t.HasTraits):
                     subtitle += f", nnz={nnz}"
 
         details = {}
+        plot_mat = eff if eff is not None else matrix
+        if plot_mat is not None:
+            m_plot = matrix_heatmap_html(
+                plot_mat,
+                title="local_connectivity",
+                scale="log1p",
+                cmap="viridis",
+                display_size=72,
+            )
+            if m_plot is not None:
+                details["_plots"] = PlotGallery((m_plot,))
         if matrix is not None:
             details["matrix"] = format_value(matrix)
         if n_vertices:

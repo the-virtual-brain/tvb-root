@@ -1,0 +1,729 @@
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""Lightweight, zero-JS thumbnail generators (stdlib PNG heatmaps & inline SVG sparklines)."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from html import escape
+import math
+import struct
+from typing import Any, Optional, Sequence, Tuple
+import zlib
+
+
+@dataclass(frozen=True)
+class HtmlSnippet:
+    """Trusted, pre-escaped HTML fragment emitted by internal thumbnail helpers."""
+
+    html: str
+
+
+@dataclass(frozen=True)
+class PlotGallery:
+    """Horizontal row of compact plot thumbnails rendered inside a details panel."""
+
+    items: Tuple[HtmlSnippet, ...]
+
+
+# ---------------------------------------------------------------------------
+# Compact perceptually-uniform colormap LUTs (256 x 3 uint8, built lazily)
+# ---------------------------------------------------------------------------
+
+_VIRIDIS_ANCHORS = (
+    (68, 1, 84),
+    (72, 35, 116),
+    (64, 67, 135),
+    (52, 94, 141),
+    (41, 120, 142),
+    (32, 144, 140),
+    (34, 167, 132),
+    (68, 190, 112),
+    (121, 209, 81),
+    (189, 222, 38),
+    (253, 231, 37),
+)
+
+_PLASMA_ANCHORS = (
+    (13, 8, 135),
+    (70, 3, 159),
+    (114, 1, 168),
+    (156, 23, 158),
+    (189, 55, 134),
+    (216, 87, 107),
+    (237, 121, 83),
+    (251, 159, 58),
+    (253, 202, 38),
+    (240, 249, 33),
+)
+
+_RDBU_ANCHORS = (
+    (33, 102, 172),
+    (67, 147, 195),
+    (146, 197, 222),
+    (209, 229, 240),
+    (247, 247, 247),
+    (253, 219, 199),
+    (244, 165, 130),
+    (214, 96, 77),
+    (178, 24, 43),
+)
+
+_NAN_RGB = (236, 72, 153)  # Bright pink for NaN visibility
+_LUT_CACHE: dict = {}
+
+
+def _get_lut(name: str):
+    if name in _LUT_CACHE:
+        return _LUT_CACHE[name]
+    import numpy as np
+
+    anchors = {
+        "viridis": _VIRIDIS_ANCHORS,
+        "plasma": _PLASMA_ANCHORS,
+        "rdbu": _RDBU_ANCHORS,
+    }.get(name, _VIRIDIS_ANCHORS)
+
+    anc = np.asarray(anchors, dtype=np.float64)
+    x_anc = np.linspace(0.0, 1.0, anc.shape[0])
+    x_out = np.linspace(0.0, 1.0, 256)
+    lut = np.empty((256, 3), dtype=np.uint8)
+    for ch in range(3):
+        lut[:, ch] = np.clip(np.round(np.interp(x_out, x_anc, anc[:, ch])), 0, 255).astype(np.uint8)
+    _LUT_CACHE[name] = lut
+    return lut
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+
+def _encode_rgb_png_b64(rgb) -> str:
+    """Encode an (H, W, 3) uint8 RGB array to a base64 PNG string using stdlib only."""
+    import numpy as np
+
+    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w, c = arr.shape
+    if c != 3 or h <= 0 or w <= 0:
+        raise ValueError(f"Expected (H, W, 3) uint8 image, got {arr.shape}")
+
+    # Prefix each scanline with filter byte 0 (None)
+    raw = bytearray()
+    row_bytes = arr.tobytes()
+    stride = w * 3
+    for y in range(h):
+        raw.append(0)
+        raw.extend(row_bytes[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
+def _fmt_tick(val: float) -> str:
+    if not math.isfinite(val):
+        return "NaN" if math.isnan(val) else ("inf" if val > 0 else "-inf")
+    if val == 0.0:
+        return "0"
+    abs_v = abs(val)
+    if abs_v >= 1000.0 or abs_v < 1e-2:
+        return f"{val:.2g}"
+    return f"{val:.3g}"
+
+
+def _downsample_matrix(mat: Any, max_pixels: int = 80):
+    """Return a compact 2D float64 grid (<= max_pixels per side) without densifying sparse matrices."""
+    import numpy as np
+
+    is_sparse = (
+        hasattr(mat, "nnz")
+        and hasattr(mat, "shape")
+        and hasattr(mat, "tocoo")
+        and isinstance(getattr(mat, "shape", None), tuple)
+    )
+
+    if is_sparse:
+        shape = mat.shape
+        if len(shape) != 2 or shape[0] == 0 or shape[1] == 0:
+            return None
+        h, w = int(shape[0]), int(shape[1])
+        out_h = min(h, max_pixels)
+        out_w = min(w, max_pixels)
+        coo = mat.tocoo()
+        grid = np.zeros((out_h, out_w), dtype=np.float64)
+        if coo.nnz == 0:
+            return grid
+        r_bin = (coo.row.astype(np.int64) * out_h) // h
+        c_bin = (coo.col.astype(np.int64) * out_w) // w
+        data = np.asarray(coo.data, dtype=np.float64)
+
+        if out_h == h and out_w == w:
+            # Sum duplicates (standard COO semantics)
+            np.add.at(grid, (r_bin, c_bin), data)
+        else:
+            # Preserve thin sparse bands/diagonals using signed-magnitude max per bin
+            abs_grid = np.full((out_h, out_w), -1.0, dtype=np.float64)
+            for rb, cb, val in zip(r_bin.tolist(), c_bin.tolist(), data.tolist()):
+                if math.isnan(val):
+                    grid[rb, cb] = float("nan")
+                    abs_grid[rb, cb] = float("inf")
+                elif abs(val) > abs_grid[rb, cb]:
+                    abs_grid[rb, cb] = abs(val)
+                    grid[rb, cb] = val
+        return grid
+
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return None
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if h <= max_pixels and w <= max_pixels:
+        return arr
+
+    # Guard against huge dense matrices (> 4M elements) via fast striding first
+    if h * w > 4_000_000:
+        step_r = max(1, h // (max_pixels * 2))
+        step_c = max(1, w // (max_pixels * 2))
+        arr = arr[::step_r, ::step_c]
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+
+    out_h = min(h, max_pixels)
+    out_w = min(w, max_pixels)
+    r_bin = (np.arange(h, dtype=np.int64) * out_h) // h
+    c_bin = (np.arange(w, dtype=np.int64) * out_w) // w
+
+    # Fast separable block-mean: average along rows, then columns
+    nan_mask = np.isnan(arr)
+    safe = np.where(nan_mask, 0.0, arr)
+    valid = (~nan_mask).astype(np.float64)
+
+    row_sum = np.zeros((out_h, w), dtype=np.float64)
+    row_cnt = np.zeros((out_h, w), dtype=np.float64)
+    np.add.at(row_sum, r_bin, safe)
+    np.add.at(row_cnt, r_bin, valid)
+
+    grid_sum = np.zeros((out_h, out_w), dtype=np.float64)
+    grid_cnt = np.zeros((out_h, out_w), dtype=np.float64)
+    np.add.at(grid_sum.T, c_bin, row_sum.T)
+    np.add.at(grid_cnt.T, c_bin, row_cnt.T)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        grid = np.where(grid_cnt > 0.0, grid_sum / grid_cnt, np.nan)
+    return grid
+
+
+def matrix_heatmap_html(
+    mat: Any,
+    *,
+    title: str,
+    scale: str = "log1p",
+    cmap: str = "viridis",
+    unit: str = "",
+    max_pixels: int = 80,
+    display_size: int = 88,
+) -> Optional[HtmlSnippet]:
+    """Build a compact PNG matrix heatmap with a themed HTML/CSS colorbar.
+
+    Parameters
+    ----------
+    mat : ndarray or scipy.sparse matrix
+        2D matrix to visualize.
+    title : str
+        Short caption above the thumbnail (e.g. ``"weights"``).
+    scale : {"log1p", "linear"}, default="log1p"
+        Color mapping scale. Negative values under ``"log1p"`` automatically
+        use symmetric signed ``sign(x) * log1p(|x|)`` with a diverging ``rdbu``
+        colormap.
+    cmap : {"viridis", "plasma", "rdbu"}, default="viridis"
+        Colormap LUT name.
+    unit : str, optional
+        Optional unit suffix on colorbar max label (e.g. ``"mm"``).
+    max_pixels : int, default=80
+        Maximum internal PNG pixel dimension before downsampling.
+    display_size : int, default=88
+        Target display size in CSS pixels for the longer axis.
+    """
+    import numpy as np
+
+    grid = _downsample_matrix(mat, max_pixels=max_pixels)
+    if grid is None:
+        return None
+
+    h, w = grid.shape
+    nan_mask = ~np.isfinite(grid)
+    finite = grid[~nan_mask]
+    has_nan = bool(nan_mask.any())
+
+    if finite.size == 0:
+        vmin = 0.0
+        vmax = 0.0
+        eff_cmap = cmap
+        scale_tag = "all NaN"
+        norm = np.zeros_like(grid)
+    else:
+        vmin = float(finite.min())
+        vmax = float(finite.max())
+        if vmin < 0.0:
+            eff_cmap = "rdbu"
+            max_abs = max(abs(vmin), abs(vmax))
+            if scale == "log1p":
+                z = np.sign(grid) * np.log1p(np.abs(grid))
+                z_lim = math.log1p(max_abs)
+                scale_tag = "\u00b1log1p"
+            else:
+                z = grid
+                z_lim = max_abs
+                scale_tag = "linear"
+            if z_lim > 0.0:
+                norm = 0.5 + 0.5 * (z / z_lim)
+            else:
+                norm = np.full_like(grid, 0.5)
+            vmin = -max_abs
+            vmax = max_abs
+        else:
+            eff_cmap = cmap
+            if scale == "log1p":
+                z = np.log1p(np.maximum(grid, 0.0))
+                z_min = math.log1p(max(vmin, 0.0))
+                z_max = math.log1p(max(vmax, 0.0))
+                scale_tag = "log1p"
+            else:
+                z = grid
+                z_min = vmin
+                z_max = vmax
+                scale_tag = "linear"
+            span = z_max - z_min
+            if span > 0.0:
+                norm = (z - z_min) / span
+            else:
+                norm = np.zeros_like(grid)
+
+    lut = _get_lut(eff_cmap)
+    idx = np.clip(np.round(np.where(nan_mask, 0.0, norm) * 255.0), 0, 255).astype(np.uint8)
+    rgb = lut[idx]
+    if has_nan:
+        rgb = rgb.copy()
+        rgb[nan_mask] = _NAN_RGB
+
+    b64 = _encode_rgb_png_b64(rgb)
+
+    # Preserve rectangular aspect ratio while keeping both sides legible
+    if h >= w:
+        disp_h = display_size
+        disp_w = max(24, int(round(display_size * (w / float(h)))))
+    else:
+        disp_w = display_size
+        disp_h = max(24, int(round(display_size * (h / float(w)))))
+
+    raw_shape = getattr(mat, "shape", (h, w))
+    shape_txt = f"{raw_shape[0]}\u00d7{raw_shape[1]}"
+    meta_parts = [shape_txt]
+    if scale_tag != "linear":
+        meta_parts.append(scale_tag)
+    if has_nan:
+        meta_parts.append("NaN")
+
+    max_lbl = _fmt_tick(vmax) + (f" {unit}" if unit else "")
+    min_lbl = _fmt_tick(vmin)
+    cbar_cls = f"tvb-cbar-bar tvb-cbar-{eff_cmap}"
+    alt_txt = escape(f"{title} ({shape_txt}, {scale_tag})", quote=True)
+
+    html = (
+        '<div class="tvb-plot-card">'
+        f'<div class="tvb-plot-title">{escape(title, quote=True)}'
+        f' <span class="tvb-plot-meta">{escape(", ".join(meta_parts), quote=True)}</span></div>'
+        '<div class="tvb-heatmap-row">'
+        f'<img class="tvb-heatmap-img" src="data:image/png;base64,{b64}" '
+        f'width="{disp_w}" height="{disp_h}" alt="{alt_txt}">'
+        '<div class="tvb-cbar">'
+        f'<div class="{cbar_cls}"></div>'
+        '<div class="tvb-cbar-ticks">'
+        f'<span>{escape(max_lbl, quote=True)}</span>'
+        f'<span>{escape(min_lbl, quote=True)}</span>'
+        "</div>"
+        "</div>"
+        "</div>"
+        "</div>"
+    )
+    return HtmlSnippet(html)
+
+
+# ---------------------------------------------------------------------------
+# Inline SVG marimo-style distribution & histogram sparklines
+# ---------------------------------------------------------------------------
+
+
+def _build_pdf_svg(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    *,
+    x_min_lbl: str,
+    x_max_lbl: str,
+    aria_label: str,
+    width: int = 96,
+    height: int = 24,
+    show_bounds: bool = False,
+) -> HtmlSnippet:
+    pad_x = 3.0
+    pad_top = 3.0
+    pad_bot = 2.0
+    plot_w = width - 2.0 * pad_x
+    plot_h = height - pad_top - pad_bot
+
+    x_lo = float(xs[0])
+    x_hi = float(xs[-1])
+    x_span = x_hi - x_lo if x_hi > x_lo else 1.0
+    y_max = max((float(y) for y in ys if math.isfinite(y)), default=1.0)
+    if y_max <= 0.0:
+        y_max = 1.0
+
+    pts = []
+    for x, y in zip(xs, ys):
+        yv = float(y) if math.isfinite(y) and y > 0.0 else 0.0
+        px = pad_x + ((float(x) - x_lo) / x_span) * plot_w
+        py = pad_top + plot_h - (yv / y_max) * plot_h
+        pts.append((px, py))
+
+    base_y = pad_top + plot_h
+    line_d = "M " + " L ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+    area_d = f"M {pts[0][0]:.1f},{base_y:.1f} " + " ".join(f"L {px:.1f},{py:.1f}" for px, py in pts) + f" L {pts[-1][0]:.1f},{base_y:.1f} Z"
+
+    svg = (
+        f'<svg class="tvb-dist-svg" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}" role="img" aria-label="{escape(aria_label, quote=True)}">'
+        f'<line class="tvb-dist-axis" x1="{pad_x:.1f}" y1="{base_y:.1f}" x2="{width - pad_x:.1f}" y2="{base_y:.1f}"/>'
+        f'<path class="tvb-dist-area" d="{area_d}"/>'
+        f'<path class="tvb-dist-line" d="{line_d}"/>'
+        "</svg>"
+    )
+    if not show_bounds:
+        return HtmlSnippet(svg)
+
+    wrapped = (
+        '<div class="tvb-spark-wrap">'
+        f"{svg}"
+        '<div class="tvb-spark-bounds">'
+        f"<span>{escape(x_min_lbl, quote=True)}</span>"
+        f"<span>{escape(x_max_lbl, quote=True)}</span>"
+        "</div>"
+        "</div>"
+    )
+    return HtmlSnippet(wrapped)
+
+
+def svg_distribution_pdf(
+    dist_kind: str,
+    *,
+    low: Optional[float] = None,
+    high: Optional[float] = None,
+    mu: Optional[float] = None,
+    sigma: Optional[float] = None,
+    shape: Optional[float] = None,
+    rate: Optional[float] = None,
+    show_bounds: bool = False,
+    width: int = 96,
+    height: int = 24,
+) -> Optional[HtmlSnippet]:
+    """Generate an inline SVG analytical PDF sparkline for standard 1D distributions."""
+    n_pts = 48
+    kind = dist_kind.lower()
+
+    try:
+        if kind in ("boxuniform", "uniform"):
+            if low is None or high is None or not (math.isfinite(low) and math.isfinite(high)) or high <= low:
+                return None
+            span = high - low
+            m = 0.12 * span
+            xs = [low - m, low, low, high, high, high + m]
+            ys = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+            return _build_pdf_svg(
+                xs, ys,
+                x_min_lbl=_fmt_tick(low),
+                x_max_lbl=_fmt_tick(high),
+                aria_label=f"Uniform[{_fmt_tick(low)}, {_fmt_tick(high)}]",
+                width=width,
+                height=height,
+                show_bounds=show_bounds,
+            )
+
+        if kind in ("normal", "gaussian", "gaussianprior"):
+            if mu is None or sigma is None or not (math.isfinite(mu) and math.isfinite(sigma)) or sigma <= 0.0:
+                return None
+            lo = mu - 3.5 * sigma
+            hi = mu + 3.5 * sigma
+            xs = [lo + (hi - lo) * i / (n_pts - 1) for i in range(n_pts)]
+            ys = [math.exp(-0.5 * ((x - mu) / sigma) ** 2) for x in xs]
+            return _build_pdf_svg(
+                xs, ys,
+                x_min_lbl=_fmt_tick(lo),
+                x_max_lbl=_fmt_tick(hi),
+                aria_label=f"Normal({_fmt_tick(mu)}, {_fmt_tick(sigma)})",
+                width=width,
+                height=height,
+                show_bounds=show_bounds,
+            )
+
+        if kind == "truncatednormal":
+            if (
+                mu is None or sigma is None or low is None or high is None
+                or not all(math.isfinite(v) for v in (mu, sigma, low, high))
+                or sigma <= 0.0 or high <= low
+            ):
+                return None
+            span = high - low
+            m = 0.08 * span
+            inner_xs = [low + span * i / (n_pts - 1) for i in range(n_pts)]
+            inner_ys = [math.exp(-0.5 * ((x - mu) / sigma) ** 2) for x in inner_xs]
+            xs = [low - m, low] + inner_xs + [high, high + m]
+            ys = [0.0, 0.0] + inner_ys + [0.0, 0.0]
+            return _build_pdf_svg(
+                xs, ys,
+                x_min_lbl=_fmt_tick(low),
+                x_max_lbl=_fmt_tick(high),
+                aria_label=f"TruncatedNormal({_fmt_tick(mu)}, {_fmt_tick(sigma)}, [{_fmt_tick(low)}, {_fmt_tick(high)}])",
+                width=width,
+                height=height,
+                show_bounds=show_bounds,
+            )
+
+        if kind in ("laplace", "laplaceprior"):
+            if mu is None or sigma is None or not (math.isfinite(mu) and math.isfinite(sigma)) or sigma <= 0.0:
+                return None
+            lo = mu - 4.5 * sigma
+            hi = mu + 4.5 * sigma
+            xs = [lo + (hi - lo) * i / (n_pts - 1) for i in range(n_pts)]
+            ys = [math.exp(-abs(x - mu) / sigma) for x in xs]
+            return _build_pdf_svg(
+                xs, ys,
+                x_min_lbl=_fmt_tick(lo),
+                x_max_lbl=_fmt_tick(hi),
+                aria_label=f"Laplace({_fmt_tick(mu)}, {_fmt_tick(sigma)})",
+                width=width,
+                height=height,
+                show_bounds=show_bounds,
+            )
+
+        if kind == "lognormal":
+            if mu is None or sigma is None or not (math.isfinite(mu) and math.isfinite(sigma)) or sigma <= 0.0:
+                return None
+            # Plot up to ~98th percentile (capped for extreme sigma)
+            hi = math.exp(min(mu + 2.5 * sigma, 50.0))
+            lo = max(1e-12, math.exp(max(mu - 3.0 * sigma, -50.0)))
+            if hi <= lo:
+                return None
+            xs = [lo + (hi - lo) * i / (n_pts - 1) for i in range(n_pts)]
+            ys = []
+            for x in xs:
+                lx = math.log(x)
+                ys.append(math.exp(-0.5 * ((lx - mu) / sigma) ** 2) / x)
+            return _build_pdf_svg(
+                xs, ys,
+                x_min_lbl=_fmt_tick(lo),
+                x_max_lbl=_fmt_tick(hi),
+                aria_label=f"LogNormal({_fmt_tick(mu)}, {_fmt_tick(sigma)})",
+                width=width,
+                height=height,
+                show_bounds=show_bounds,
+            )
+
+        if kind == "gamma":
+            if shape is None or rate is None or not (math.isfinite(shape) and math.isfinite(rate)) or shape <= 0.0 or rate <= 0.0:
+                return None
+            mean = shape / rate
+            std = math.sqrt(shape) / rate
+            hi = max(mean + 3.5 * std, 1e-6)
+            lo = 0.0
+            eps = hi / (n_pts * 2.0)
+            xs = [lo + (hi - lo) * i / (n_pts - 1) for i in range(n_pts)]
+            ys = []
+            for x in xs:
+                xv = max(x, eps) if shape < 1.0 else x
+                if xv <= 0.0:
+                    ys.append(1.0 if shape == 1.0 else 0.0)
+                else:
+                    log_y = (shape - 1.0) * math.log(xv) - rate * xv
+                    ys.append(math.exp(max(min(log_y, 500.0), -500.0)))
+            return _build_pdf_svg(
+                xs, ys,
+                x_min_lbl="0",
+                x_max_lbl=_fmt_tick(hi),
+                aria_label=f"Gamma({_fmt_tick(shape)}, {_fmt_tick(rate)})",
+                width=width,
+                height=height,
+                show_bounds=show_bounds,
+            )
+    except Exception:
+        return None
+    return None
+
+
+def svg_sample_histogram(
+    samples: Any,
+    *,
+    map_val: Optional[float] = None,
+    q05: Optional[float] = None,
+    q95: Optional[float] = None,
+    n_bins: int = 18,
+    uniform_ref: bool = False,
+    aria_label: str = "Distribution",
+    width: int = 96,
+    height: int = 24,
+) -> Optional[HtmlSnippet]:
+    """Generate a compact marimo-style inline SVG histogram sparkline from 1D samples."""
+    import numpy as np
+
+    arr = np.asarray(samples, dtype=np.float64).ravel()
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return None
+
+    pad_x = 3.0
+    pad_top = 3.0
+    pad_bot = 3.0
+    plot_w = width - 2.0 * pad_x
+    plot_h = height - pad_top - pad_bot
+    base_y = pad_top + plot_h
+
+    lo = float(arr.min())
+    hi = float(arr.max())
+    if hi <= lo:
+        lo -= 0.5
+        hi += 0.5
+        counts = np.zeros(n_bins, dtype=np.float64)
+        counts[n_bins // 2] = float(arr.size)
+        edges = np.linspace(lo, hi, n_bins + 1)
+    else:
+        eff_bins = max(4, min(int(n_bins), int(arr.size)))
+        counts, edges = np.histogram(arr, bins=eff_bins, range=(lo, hi))
+        counts = counts.astype(np.float64)
+
+    c_max = float(counts.max()) if counts.size > 0 else 1.0
+    if c_max <= 0.0:
+        c_max = 1.0
+
+    span = hi - lo
+    n_b = counts.size
+    bar_w = plot_w / float(n_b)
+    gap = min(1.0, bar_w * 0.18)
+
+    elems = [
+        f'<line class="tvb-dist-axis" x1="{pad_x:.1f}" y1="{base_y:.1f}" x2="{width - pad_x:.1f}" y2="{base_y:.1f}"/>'
+    ]
+
+    for i in range(n_b):
+        h_px = (float(counts[i]) / c_max) * plot_h
+        if h_px < 0.5 and counts[i] > 0:
+            h_px = 0.8
+        if h_px > 0:
+            bx = pad_x + i * bar_w + gap * 0.5
+            bw = max(1.0, bar_w - gap)
+            by = base_y - h_px
+            elems.append(
+                f'<rect class="tvb-dist-bar" x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{h_px:.1f}"/>'
+            )
+
+    if uniform_ref and arr.size > 0:
+        exp_cnt = float(arr.size) / float(n_b)
+        ref_y = base_y - min(1.0, exp_cnt / c_max) * plot_h
+        elems.append(
+            f'<line class="tvb-dist-ref" x1="{pad_x:.1f}" y1="{ref_y:.1f}" x2="{width - pad_x:.1f}" y2="{ref_y:.1f}"/>'
+        )
+
+    if q05 is not None and q95 is not None and math.isfinite(q05) and math.isfinite(q95):
+        x05 = pad_x + max(0.0, min(1.0, (float(q05) - lo) / span)) * plot_w
+        x95 = pad_x + max(0.0, min(1.0, (float(q95) - lo) / span)) * plot_w
+        elems.append(
+            f'<line class="tvb-dist-ci" x1="{x05:.1f}" y1="{base_y + 1.5:.1f}" x2="{x95:.1f}" y2="{base_y + 1.5:.1f}"/>'
+        )
+
+    if map_val is not None and math.isfinite(map_val):
+        xm = pad_x + max(0.0, min(1.0, (float(map_val) - lo) / span)) * plot_w
+        elems.append(
+            f'<line class="tvb-dist-marker" x1="{xm:.1f}" y1="{pad_top:.1f}" x2="{xm:.1f}" y2="{base_y:.1f}"/>'
+        )
+
+    svg = (
+        f'<svg class="tvb-dist-svg" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}" role="img" aria-label="{escape(aria_label, quote=True)}">'
+        + "".join(elems)
+        + "</svg>"
+    )
+    return HtmlSnippet(svg)
+
+
+def prior_svg_thumbnail(prior_obj: Any, *, show_bounds: bool = False) -> Optional[HtmlSnippet]:
+    """Return an inline SVG PDF thumbnail for a 1D tvb.inference or tvb.simulator.fit prior."""
+    cls_name = type(prior_obj).__name__
+
+    def _scalar(attr: str) -> Optional[float]:
+        val = getattr(prior_obj, attr, None)
+        if val is None:
+            return None
+        try:
+            import numpy as np
+
+            arr = np.asarray(val, dtype=np.float64).ravel()
+            if arr.size != 1:
+                return None
+            return float(arr[0])
+        except Exception:
+            try:
+                return float(val)
+            except Exception:
+                return None
+
+    dim = getattr(prior_obj, "dim", 1)
+    if dim != 1:
+        return None
+
+    if cls_name == "BoxUniform":
+        return svg_distribution_pdf("boxuniform", low=_scalar("low"), high=_scalar("high"), show_bounds=show_bounds)
+    if cls_name == "Normal":
+        return svg_distribution_pdf("normal", mu=_scalar("mu"), sigma=_scalar("sigma"), show_bounds=show_bounds)
+    if cls_name == "TruncatedNormal":
+        return svg_distribution_pdf(
+            "truncatednormal",
+            mu=_scalar("mu"),
+            sigma=_scalar("sigma"),
+            low=_scalar("low"),
+            high=_scalar("high"),
+            show_bounds=show_bounds,
+        )
+    if cls_name == "LogNormal":
+        return svg_distribution_pdf("lognormal", mu=_scalar("mu"), sigma=_scalar("sigma"), show_bounds=show_bounds)
+    if cls_name == "Gamma":
+        return svg_distribution_pdf("gamma", shape=_scalar("shape"), rate=_scalar("rate"), show_bounds=show_bounds)
+    if cls_name == "GaussianPrior":
+        return svg_distribution_pdf("normal", mu=_scalar("mean"), sigma=_scalar("std"), show_bounds=show_bounds)
+    if cls_name == "LaplacePrior":
+        return svg_distribution_pdf("laplace", mu=_scalar("loc"), sigma=_scalar("scale"), show_bounds=show_bounds)
+    if cls_name == "InferencePrior":
+        marg = getattr(prior_obj, "marginal", None)
+        return prior_svg_thumbnail(marg, show_bounds=show_bounds) if marg is not None else None
+    return None
