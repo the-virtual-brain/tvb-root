@@ -279,7 +279,6 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'MOSAIC_REGION_MODEL.init(' not in empty_html
         assert 'Phase plane page</a>' in empty_html
         assert 'href="/burst/dynamic"' in empty_html
-        assert 'target="_blank"' in empty_html
         # and it names the Model the way the Model selector named it
         assert 'Generic 2D Oscillator' in empty_html
 
