@@ -625,3 +625,41 @@ class TestRecorder(BaseMosaicTest):
         # Verify number of regions in output samples
         assert samples.shape[2] == monitor.no_regions, \
             f"Sample shape {samples.shape} region dim should match number of ROIs {monitor.no_regions}"
+
+
+def test_mosaic_recorder_reconfigure_resets_stale_buffers():
+    ic = np.array([[[0.1], [0.2]], [[-0.1], [-0.2]]], dtype=np.float64)
+
+    outputs = {}
+    for backend in ("cpp", "python"):
+        sn = Subnetwork(
+            name="ctx",
+            model=Generic2dOscillator(),
+            scheme=HeunDeterministic(dt=0.1),
+            nnodes=2,
+        )
+        sn.add_monitor(TemporalAverage(period=1.0))
+        sim = Simulator(
+            nets=NetworkSet(subnets=[sn]),
+            simulation_length=5.0,
+            backend=backend,
+        )
+        sim.run(initial_conditions=[ic.copy()])
+        t1, y1 = sn.recorded[0]
+        assert y1.shape == (5, 1, 2, 1)
+
+        # Growing simulation_length and reconfiguring must reset stale buffers.
+        sim.simulation_length = 10.0
+        sim.configure()
+        assert sn.monitors[0].times is None
+        assert sn.monitors[0].samples is None
+        assert sn.monitors[0].shape is None
+
+        sim.run(initial_conditions=[ic.copy()])
+        t2, y2 = sn.recorded[0]
+        assert t2.shape == (10,)
+        assert y2.shape == (10, 1, 2, 1)
+        outputs[backend] = (t2, y2)
+
+    np.testing.assert_allclose(outputs["python"][0], outputs["cpp"][0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(outputs["python"][1], outputs["cpp"][1], rtol=1e-4, atol=1e-4)

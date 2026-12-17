@@ -756,3 +756,31 @@ def test_mosaic_stimulus_slices_by_node_indices_before_weights():
     cpp_weighted = run_backend("cpp", spatial_csr=I2)
     np.testing.assert_allclose(py_weighted, cpp_weighted, rtol=1e-5, atol=1e-6)
 
+
+def test_mosaic_stimulus_time_grid_matches_ceil_step_count():
+    """Stim.configure must allocate n_steps + 1 time points matching ceil(simulation_length / dt)."""
+    def run_backend(backend):
+        m = models.Generic2dOscillator()
+        m.configure()
+        sn = Subnetwork(
+            name="A",
+            model=m,
+            scheme=integrators.HeunDeterministic(dt=0.01),
+            nnodes=2,
+        ).configure()
+        sn.stimuli = [stimulus_utils.constant_stim(sn, amplitude=1.0)]
+        ns = NetworkSet(subnets=[sn], projections=[]).configure()
+        sim = Simulator(
+            nets=ns,
+            simulation_length=0.07,
+            monitors=[monitors.Raw()],
+            backend=backend,
+        ).configure()
+        return sim.run(initial_conditions=ns.zero_states())[0]
+
+    t_cpp, x_cpp = run_backend("cpp")
+    t_py, x_py = run_backend("python")
+    np.testing.assert_allclose(t_py, t_cpp, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(x_py, x_cpp, rtol=1e-5, atol=1e-6)
+
+

@@ -356,3 +356,196 @@ def test_monitors_bold_hrf_length_matches_stock_steps():
     assert out is not None
     assert out[1].shape == (1, 2, 1)
 
+
+def test_projection_surface_sim_without_monitor_region_mapping():
+    """Projection.rmap setter must accept surf.region_mapping when monitor.region_mapping is omitted."""
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(2)
+    conn.cortical = numpy.array([True, True])
+    conn.speed = numpy.array([4.0])
+
+    # 4 vertices, 2 cortical regions (2 vertices each so bincount > 1 marks all cortical)
+    surf = CorticalSurface(
+        vertices=numpy.array([
+            [0.0, 0.0, 1.0],
+            [0.2, 0.0, 0.98],
+            [0.0, 0.0, -1.0],
+            [0.2, 0.0, -0.98],
+        ]),
+        triangles=numpy.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]),
+    )
+    surf.vertex_normals = surf.vertices.copy()
+    surf_rm_arr = numpy.array([0, 0, 1, 1])
+    rm = RegionMapping(array_data=surf_rm_arr, surface=surf, connectivity=conn)
+    ctx = Cortex(region_mapping_data=rm, coupling_strength=numpy.array([0.0]))
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [2.0, 0.0, 0.0]]),
+        labels=numpy.array(['E0', 'E1']),
+    )
+    eeg = monitors.EEG(sensors=sens, obsnoise=None, period=1.0)
+    sim = simulator.Simulator(
+        connectivity=conn,
+        surface=ctx,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg,),
+        simulation_length=2.0,
+    )
+    sim.configure()
+    numpy.testing.assert_array_equal(eeg.rmap, surf_rm_arr)
+    (_, data), = sim.run()
+    assert data.shape[2] == 2
+
+
+def test_projection_surface_subcortical_gain_columns():
+    """Surface + subcortical Projection must place cortical vertex and subcortical gains at node indices."""
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.centres = numpy.array([
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.5],   # subcortical node 1
+        [-0.5, 0.0, 0.5],  # subcortical node 2
+        [0.0, 0.0, -1.0],
+    ])
+    conn.orientations = numpy.array([
+        [0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+    ])
+    conn.cortical = numpy.array([True, False, False, True])
+    conn.speed = numpy.array([4.0])
+
+    surf = CorticalSurface(
+        vertices=numpy.array([
+            [0.0, 0.0, 1.0],
+            [0.2, 0.0, 0.98],
+            [0.0, 0.0, -1.0],
+            [0.2, 0.0, -0.98],
+        ]),
+        triangles=numpy.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]),
+    )
+    surf.vertex_normals = surf.vertices.copy()
+    # 4 cortical vertices mapped to regions 0 and 3, plus 2 subcortical regions (1, 2)
+    rm_arr = numpy.array([0, 0, 3, 3, 1, 2])
+    rm = RegionMapping(array_data=rm_arr, surface=surf, connectivity=conn)
+    ctx = Cortex(region_mapping_data=rm, coupling_strength=numpy.array([0.0]))
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [2.0, 0.0, 0.0]]),
+        labels=numpy.array(['E0', 'E1']),
+    )
+    eeg = monitors.EEG(sensors=sens, obsnoise=None, period=1.0)
+    sim = simulator.Simulator(
+        connectivity=conn,
+        surface=ctx,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg,),
+        simulation_length=1.0,
+    )
+    sim.configure()
+
+    expected_cortical = eeg.analytic(surf.vertices, surf.vertex_normals)
+    expected_sub = eeg.analytic(conn.centres[[1, 2]], conn.orientations[[1, 2]])
+    assert eeg.gain.shape == (2, 6)
+    assert numpy.all(numpy.isfinite(eeg.gain))
+    assert numpy.any(eeg.gain != 0.0)
+    numpy.testing.assert_allclose(eeg.gain[:, :4], expected_cortical)
+    numpy.testing.assert_allclose(eeg.gain[:, 4:6], expected_sub)
+
+
+def test_monitors_afferent_coupling_tavg_default_period():
+    from tvb.simulator import coupling, integrators, models, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.configure()
+
+    default_mon = monitors.AfferentCouplingTemporalAverage()
+    assert default_mon.period == monitors.Monitor.period.default
+
+    dt = 2.0 ** -4
+    sim_len = default_mon.period * 2.0
+    outs = {}
+    for backend in ("python", "cpp"):
+        mon = monitors.AfferentCouplingTemporalAverage()
+        sim = simulator.Simulator(
+            model=models.Generic2dOscillator(),
+            connectivity=conn,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=dt),
+            monitors=(mon,),
+            simulation_length=sim_len,
+            backend=backend,
+        ).configure()
+        ic = numpy.full(sim.history.buffer.shape, 0.1, dtype=numpy.float64)
+        sim.history.buffer[:] = ic
+        sim.current_state[:] = 0.1
+        (t, d), = sim.run()
+        assert len(t) == 2
+        assert numpy.all(numpy.isfinite(d))
+        outs[backend] = (t, d)
+
+    numpy.testing.assert_allclose(outs["python"][0], outs["cpp"][0], rtol=1e-9, atol=1e-9)
+    numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
+
+
+def test_monitors_meg_analytic_sarvas_and_shift_invariance():
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.centres = numpy.array([
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ])
+    conn.orientations = numpy.array([
+        [0.0, 1.0, 0.0],   # tangential
+        [0.0, 1.0, 0.0],   # tangential
+        [1.0, 0.0, 0.0],   # tangential
+        [0.0, 0.0, 1.0],   # radial (Q || r_0 - centre) -> zero external B
+    ])
+    conn.cortical = numpy.array([True, True, True, True])
+    conn.configure()
+
+    sens = sensors.SensorsMEG(
+        locations=numpy.array([[0.0, 2.0, 0.0], [1.0, 1.0, 1.0]]),
+        orientations=numpy.array([[0.0, 1.0, 0.0], [1.0, 1.0, 1.0]]) / numpy.array([[1.0], [numpy.sqrt(3.0)]]),
+        labels=numpy.array(["M0", "M1"]),
+    )
+    rm = RegionMapping(array_data=numpy.arange(4), connectivity=conn)
+    meg = monitors.MEG(sensors=sens, region_mapping=rm, obsnoise=None)
+    simulator.Simulator(connectivity=conn, monitors=(meg,)).configure()
+
+    # Exact Sarvas (1987) Eq. 25 reference in sphere-centered coordinates
+    mu_0 = 1.25663706e-6
+    r_0, Q = conn.centres, conn.orientations
+    radius = 1.01 * numpy.max(numpy.linalg.norm(r_0, axis=1))
+    sloc = sens.locations / numpy.linalg.norm(sens.locations, axis=1, keepdims=True) * radius
+    B_ref = numpy.zeros((sloc.shape[0], r_0.shape[0], 3))
+    for k in range(sloc.shape[0]):
+        r = sloc[k][None, :]
+        a_vec = r - r_0
+        na = numpy.linalg.norm(a_vec, axis=1, keepdims=True)
+        nr = numpy.linalg.norm(r, axis=1, keepdims=True)
+        F = na * (nr * na + nr ** 2 - numpy.sum(r_0 * r, axis=1, keepdims=True))
+        adotr = numpy.sum((a_vec / na) * r, axis=1, keepdims=True)
+        delF = (na ** 2 / nr + adotr + 2.0 * na + 2.0 * nr) * r - (na + 2.0 * nr + adotr) * r_0
+        q_cross_r0 = numpy.cross(Q, r_0)
+        B_ref[k] = (mu_0 / (4.0 * numpy.pi * F ** 2)) * (
+            F * q_cross_r0 - numpy.sum(q_cross_r0 * r, axis=1, keepdims=True) * delF
+        )
+    expected_gain = numpy.linalg.norm(B_ref, axis=2)
+
+    direct = meg.analytic(r_0, Q)
+    assert numpy.all(numpy.isfinite(direct))
+    numpy.testing.assert_allclose(direct, expected_gain, rtol=1e-12, atol=1e-16)
+    numpy.testing.assert_allclose(meg.gain, expected_gain, rtol=1e-12, atol=1e-16)
+    assert numpy.all(meg.gain[:, :3] > 0.0)
+    numpy.testing.assert_allclose(meg.gain[:, 3], 0.0, atol=1e-16)
+
+    shifted = meg.analytic(r_0 + numpy.array([[10.0, -5.0, 3.0]]), Q)
+    numpy.testing.assert_allclose(shifted, expected_gain, rtol=1e-12, atol=1e-15)
+
+
+
+
+

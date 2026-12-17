@@ -4627,3 +4627,112 @@ def test_sweep_multi_dt_windowed_spectrum_stats_and_moments_parity():
             atol=1e-5,
         )
 
+
+def test_sweep_unseeded_philox_uses_subnet_noise_seed():
+    """Unseeded SweepRunner with Philox4x32 must seed from sn.noise.seed and match IrRunner."""
+    be = CppBackend()
+
+    def _make_ns(noise_seed):
+        m = MontbrioPazoRoxin()
+        m.configure()
+        sn = Subnetwork(
+            name="st",
+            model=m,
+            scheme=HeunStochastic(
+                dt=0.1,
+                noise=Additive(nsig=np.array([1e-2]), noise_seed=noise_seed),
+            ),
+            nnodes=2,
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure()
+
+    ir_123 = np.asarray(
+        be.run_ir(_make_ns(123), 10, monitors=[monitors.Raw()], rng_mode="philox")[0][1]
+    )
+    sw_123 = np.asarray(
+        be.sweep_ir(
+            _make_ns(123),
+            10,
+            {"st.tau": np.array([1.0], dtype=np.float32)},
+            monitors=[monitors.Raw()],
+            rng_mode="philox",
+            device="cpu",
+        ).monitor_outputs[0][1]
+    )[0]
+    sw_999 = np.asarray(
+        be.sweep_ir(
+            _make_ns(999),
+            10,
+            {"st.tau": np.array([1.0], dtype=np.float32)},
+            monitors=[monitors.Raw()],
+            rng_mode="philox",
+            device="cpu",
+        ).monitor_outputs[0][1]
+    )[0]
+
+    np.testing.assert_allclose(sw_123, ir_123, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(sw_123, sw_999)
+
+
+def test_sweep_result_features_online_multi_component_parity():
+    from tvb.simulator.backend.cpp import CppBackend
+
+    w = np.array([[0.0, 0.2], [0.2, 0.0]])
+    l = np.array([[0.0, 5.0], [5.0, 0.0]])
+    dt = 0.1
+    m = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    intra = IntraProjection(
+        weights=sp.csr_matrix(w),
+        lengths=sp.csr_matrix(l),
+        cv=1.0,
+        dt=dt,
+        scale=1.0,
+        source_cvar=np.array([0], dtype=int),
+        target_cvar=np.array([0], dtype=int),
+        cfun=mosaic_coupling.Linear(a=np.array([0.05]), b=np.array([0.0])),
+    )
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=dt),
+        nnodes=2,
+        projections=[intra],
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+    feats = ["temporal_moments", "welch_psd", "spectral_coherence"]
+    fs = 1000.0 / dt
+    res_onl = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=200,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        features=feats,
+        feature_params={"fs": fs, "welch_nperseg": 64},
+        device="cpu",
+    )
+    res_off = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=200,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        device="cpu",
+    )
+
+    for svar in (0, 1):
+        onl = res_onl.features(feats, svar=svar, fs=fs, welch_nperseg=64)
+        off = res_off.features(feats, svar=svar, fs=fs, welch_nperseg=64)
+        for k in feats:
+            assert onl[k].shape == off[k].shape
+            np.testing.assert_allclose(onl[k], off[k], rtol=1e-6, atol=1e-6)
+
+
+

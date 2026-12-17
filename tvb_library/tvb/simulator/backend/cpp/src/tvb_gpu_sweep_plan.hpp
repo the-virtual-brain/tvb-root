@@ -2203,7 +2203,11 @@ inline void populate_sim_arena(
         const uint64_t l_sidx = rs.eff_row;
         const bool row_crn_active = rs.crn_active;
         if (sl.eff_rng_kind == RngKind::Philox4x32) {
-          const uint64_t key = tvb::philox4x32_sweep_key(l_seed, l_sidx);
+          const uint64_t p_seed =
+              (!has_rseeds && !cfg.has_seed && !row_crn_active)
+                  ? sn.noise.seed
+                  : l_seed;
+          const uint64_t key = tvb::philox4x32_sweep_key(p_seed, l_sidx);
           sim_dst[sl.philox_key_off + 0u * B_stride + b] =
               static_cast<uint32_t>(key & 0xFFFFFFFFull);
           sim_dst[sl.philox_key_off + 1u * B_stride + b] =

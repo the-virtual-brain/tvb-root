@@ -450,8 +450,22 @@ class ScipyOptimizer(ReprHTMLMixin):
                         tgt_arr = _align_target_shape(tgt.target_data, sim_y, "TrajectoryTarget")
                         if w_eff is not None:
                             w_arr = np.asarray(w_eff, dtype=np.float64)
-                            if w_arr.ndim == 4 and w_arr.shape[1] == full_y.shape[1] and w_arr.shape[3] == full_y.shape[3]:
-                                w_eff = w_arr[:, v_sl, :, m_sl]
+                            if (
+                                w_arr.ndim == 4
+                                and w_arr.shape[1] in (full_y.shape[1], 1)
+                                and w_arr.shape[3] in (full_y.shape[3], 1)
+                            ):
+                                wv_sl = (
+                                    (0 if w_arr.shape[1] == 1 else int(tgt.voi))
+                                    if tgt.voi is not None
+                                    else slice(None)
+                                )
+                                wm_sl = (
+                                    (0 if w_arr.shape[3] == 1 else int(tgt.mode))
+                                    if tgt.mode is not None
+                                    else slice(None)
+                                )
+                                w_eff = w_arr[:, wv_sl, :, wm_sl]
                     else:
                         sim_y = full_y
                         tgt_arr = _align_target_shape(tgt.target_data, sim_y, "TrajectoryTarget")

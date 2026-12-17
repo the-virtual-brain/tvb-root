@@ -676,3 +676,49 @@ def test_features_pipeline_compile_mc_preserves_subnet_only_monitors():
     assert scfg["monitor_names"] == ["cortex.Raw", "thalamus.SubSample"]
     assert len(specs) == 2
 
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_feature_pipeline_integer_monitor_keys_roundtrip_compile_mc_and_record_fs():
+    import json
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.simulator import coupling, integrators, models, monitors
+    from tvb.simulator.simulator import Simulator
+
+    w = np.ones((4, 4)) - np.eye(4)
+    conn = Connectivity(
+        number_of_regions=4,
+        weights=w,
+        tract_lengths=w * 10.0,
+        region_labels=np.array(["R0", "R1", "R2", "R3"]),
+        centres=np.zeros((4, 3)),
+    )
+    conn.configure()
+    sim = Simulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunStochastic(dt=0.5),
+        monitors=(monitors.Raw(), monitors.TemporalAverage(period=2.0)),
+        simulation_length=10.0,
+    ).configure()
+
+    fp = FeaturePipeline({0: ["mean"], 1: ["std"]})
+    _, _, specs_orig, _ = compile_simulator_for_mc(sim, ["model.tau"], fp)
+
+    fp_rt = FeaturePipeline.from_dict(json.loads(json.dumps(fp.to_dict())))
+    _, _, specs_rt, scfg_rt = compile_simulator_for_mc(sim, ["model.tau"], fp_rt)
+    assert [(s.monitor_idx, s.feature_names) for s in specs_rt] == [
+        (s.monitor_idx, s.feature_names) for s in specs_orig
+    ]
+    assert fp_rt.monitor_fs[0] == pytest.approx(2000.0)
+    assert fp_rt.monitor_fs[1] == pytest.approx(500.0)
+
+    # _record_monitor_fs must also resolve stringified integer monitor keys
+    from tvb.simulator.backend.mosaic_common import _build_monitor_registry
+
+    mon_reg = _build_monitor_registry(monitors=list(sim.monitors))
+    fp_rec = FeaturePipeline.from_dict(json.loads(json.dumps(fp.to_dict())))
+    fp_rec._record_monitor_fs({0: 2000.0, 1: 500.0}, monitor_registry=mon_reg)
+    assert fp_rec.monitor_fs[0] == pytest.approx(2000.0)
+    assert fp_rec.monitor_fs[1] == pytest.approx(500.0)
+

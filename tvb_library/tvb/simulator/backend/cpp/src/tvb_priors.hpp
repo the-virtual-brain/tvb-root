@@ -144,6 +144,18 @@ inline double norm_cdf(double z) {
   return 0.5 * std::erfc(-z * TVB_M_SQRT1_2);
 }
 
+inline double asymptotic_mills_factor(double z) {
+  const double inv_z = 1.0 / z;
+  const double inv_z2 = inv_z * inv_z;
+  const double mills =
+      1.0 -
+      inv_z2 *
+          (1.0 -
+           inv_z2 *
+               (3.0 - inv_z2 * (15.0 - inv_z2 * (105.0 - inv_z2 * 945.0))));
+  return std::max(1e-300, mills);
+}
+
 inline double log_norm_cdf(double z) {
   if (std::isnan(z)) return z;
   if (z >= -10.0) {
@@ -157,11 +169,8 @@ inline double log_norm_cdf(double z) {
     return -std::numeric_limits<double>::infinity();
   }
   // Asymptotic log Mills ratio for deep negative tails.
-  const double inv_z = 1.0 / z;
-  const double inv_z2 = inv_z * inv_z;
-  const double mills =
-      1.0 - inv_z2 * (1.0 - inv_z2 * (3.0 - inv_z2 * 15.0));
-  return lpdf - std::log(-z) + std::log(std::max(1e-300, mills));
+  const double mills = asymptotic_mills_factor(z);
+  return lpdf - std::log(-z) + std::log(mills);
 }
 
 inline double log_norm_cdf_diff(double alpha, double beta) {
@@ -647,11 +656,6 @@ struct PriorSpec1D {
         const double z = (theta - param_a) / param_b;
         const double alpha = (low - param_a) / param_b;
         const double beta = (high - param_a) / param_b;
-        const double log_pdf = prior_detail::log_norm_pdf(z);
-        const double log_z = prior_detail::log_norm_cdf_diff(alpha, beta);
-        if (std::isfinite(log_pdf) && std::isfinite(log_z)) {
-          return -std::log(param_b) + log_pdf - log_z;
-        }
         if (!(alpha < beta)) {
           return -std::log(high - low);
         }
@@ -659,20 +663,20 @@ struct PriorSpec1D {
         const double a = flip ? -beta : alpha;
         const double b = flip ? -alpha : beta;
         const double z_f = flip ? -z : z;
-        if (!std::isfinite(log_z) && a < b && b < -10.0) {
-          const double diff_zb = 0.5 * (b - z_f) * (z_f + b);
+        const double log_z = prior_detail::log_norm_cdf_diff(alpha, beta);
+        const double log_pdf = prior_detail::log_norm_pdf(z);
+        if (b >= -37.0 && std::isfinite(log_pdf) && std::isfinite(log_z)) {
+          return -std::log(param_b) + log_pdf - log_z;
+        }
+        if (a < b && b < -10.0) {
+          const double diff_zb =
+              (b == z_f) ? 0.0 : (b - z_f) * (0.5 * z_f + 0.5 * b);
           if (!std::isfinite(diff_zb)) {
             return -std::numeric_limits<double>::infinity();
           }
-          const double inv_b = 1.0 / b;
-          const double inv_b2 = inv_b * inv_b;
-          const double mb = std::max(
-              1e-300, 1.0 - inv_b2 * (1.0 - inv_b2 * (3.0 - inv_b2 * 15.0)));
-          const double inv_a = 1.0 / a;
-          const double inv_a2 = inv_a * inv_a;
-          const double ma = std::max(
-              1e-300, 1.0 - inv_a2 * (1.0 - inv_a2 * (3.0 - inv_a2 * 15.0)));
-          const double diff_ab = 0.5 * (b - a) * (a + b);
+          const double mb = prior_detail::asymptotic_mills_factor(b);
+          const double ma = prior_detail::asymptotic_mills_factor(a);
+          const double diff_ab = (b - a) * (0.5 * a + 0.5 * b);
           double log_sub = 0.0;
           if (std::isfinite(diff_ab) && diff_ab > -745.0) {
             const double log_term = diff_ab + std::log((b / a) * (ma / mb));
@@ -1236,6 +1240,7 @@ struct ProductPrior {
     const size_t D = dims.size();
     struct DimLogProbPrecomp {
       bool valid = false;
+      bool use_far_tail = false;
       double c0 = 0.0;        // BoxUniform: -log(high-low); Gamma: a*log(b)-lgamma(a)
       double neg_log_b = 0.0; // Normal/LogNormal/TruncatedNormal: -log(param_b)
       double alpha = 0.0;     // TruncatedNormal: (low - param_a) / param_b
@@ -1275,6 +1280,9 @@ struct ProductPrior {
             pc.beta = (d.high - d.param_a) / d.param_b;
             pc.log_z = prior_detail::log_norm_cdf_diff(pc.alpha, pc.beta);
             pc.neg_log_b = -std::log(d.param_b);
+            const double b_tail = (pc.alpha > 0.0) ? -pc.alpha : pc.beta;
+            pc.use_far_tail = !(pc.alpha < pc.beta) ||
+                              !std::isfinite(pc.log_z) || b_tail < -37.0;
             pc.valid = true;
           }
           break;
@@ -1315,12 +1323,16 @@ struct ProductPrior {
             break;
           }
           case PriorKind::TruncatedNormal: {
-            const double z = (th - d.param_a) / d.param_b;
-            const double log_pdf = prior_detail::log_norm_pdf(z);
-            if (std::isfinite(log_pdf) && std::isfinite(pc.log_z)) {
-              lp += (pc.neg_log_b + log_pdf) - pc.log_z;
-            } else {
+            if (pc.use_far_tail) {
               lp += d.log_prob(th);
+            } else {
+              const double z = (th - d.param_a) / d.param_b;
+              const double log_pdf = prior_detail::log_norm_pdf(z);
+              if (std::isfinite(log_pdf)) {
+                lp += (pc.neg_log_b + log_pdf) - pc.log_z;
+              } else {
+                lp += d.log_prob(th);
+              }
             }
             break;
           }

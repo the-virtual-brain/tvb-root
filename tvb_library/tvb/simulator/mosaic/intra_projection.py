@@ -41,6 +41,8 @@ deferred and completed when ``set_model_for_cvar_resolution()`` is called
 during the subnetwork's ``configure()`` phase.
 """
 
+import copy
+
 import numpy as np
 
 from .base_projection import BaseProjection
@@ -166,6 +168,23 @@ class IntraProjection(BaseProjection):
         # This requires the projection to be associated with a subnetwork *after* init,
         # or the number of modes passed explicitly. We'll create it lazily in apply.
         self._identity_mode_map = None
+
+    def __deepcopy__(self, memodict=None):
+        memo = {} if memodict is None else memodict
+        copied = super().__deepcopy__(memo)
+        for attr in ("_source_model", "_target_model"):
+            if hasattr(self, attr):
+                object.__setattr__(
+                    copied, attr, copy.deepcopy(getattr(self, attr), memo)
+                )
+        for attr in ("_source_cvar_resolved", "_target_cvar_resolved"):
+            if hasattr(self, attr):
+                object.__setattr__(copied, attr, bool(getattr(self, attr)))
+        im = getattr(self, "_identity_mode_map", None)
+        object.__setattr__(
+            copied, "_identity_mode_map", im.copy() if im is not None else None
+        )
+        return copied
 
     def set_model_for_cvar_resolution(self, model):
         """Set model reference for cvar name resolution.

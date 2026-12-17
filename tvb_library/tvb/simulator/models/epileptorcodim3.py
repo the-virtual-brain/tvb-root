@@ -39,6 +39,36 @@ from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
+def _epileptor_codim3_resting_xs(mu1, mu2, N):
+    """Compute the resting-state equilibrium x_s for Cardano branch N in {1, 2, 3}."""
+    sqrt_disc = numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0j)
+    q1 = (mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)
+    q2 = (mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)
+    half_sum = -0.5 * (q1.real + q2.real)
+    sqrt3_half_imag_diff = (0.5 * numpy.sqrt(3.0)) * (q1.imag - q2.imag)
+    n_branch = numpy.asarray(N)
+    return numpy.where(
+        n_branch == 1,
+        (q1 + q2).real,
+        numpy.where(
+            n_branch == 2,
+            half_sum - sqrt3_half_imag_diff,
+            half_sum + sqrt3_half_imag_diff,
+        ),
+    )
+
+
+def _epileptor_codim3_zdot(x, y, z, xs, c, dstar, modification, Ks, coupling_0):
+    """Compute the slow variable derivative dz/dt with elementwise modification."""
+    mod_term = numpy.where(numpy.asarray(modification, dtype=bool), 0.1 * (z - 0.5) ** 7, 0.0)
+    return -c * (
+        numpy.sqrt((x - xs) ** 2 + y**2)
+        - dstar
+        + mod_term
+        + Ks * coupling_0
+    )
+
+
 class EpileptorCodim3(Model):
     r"""
     .. [Saggioetal_2017] Saggio ML, Spiegler A, Bernard C, Jirsa VK.
@@ -273,39 +303,13 @@ class EpileptorCodim3(Model):
         nu = self.R * (self.E[2] * numpy.cos(z) + self.F[2] * numpy.sin(z))
 
         # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
-        if self.N == 1:
-            xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            )
-        elif self.N == 2:
-            xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
-        elif self.N == 3:
-            xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
-        xs = numpy.real(xs)
+        xs = _epileptor_codim3_resting_xs(mu1, mu2, self.N)
 
         xdot = -y
         ydot = x**3 - mu2 * x - mu1 - y * (nu + self.b * x + x**2)
-        if self.modification:
-            zdot = -self.c * (
-                numpy.sqrt((x - xs) ** 2 + y**2)
-                - self.dstar
-                + 0.1 * (z - 0.5) ** 7
-                + self.Ks * coupling[0, :]
-            )
-        else:
-            zdot = -self.c * (
-                numpy.sqrt((x - xs) ** 2 + y**2) - self.dstar + self.Ks * coupling[0, :]
-            )
+        zdot = _epileptor_codim3_zdot(
+            x, y, z, xs, self.c, self.dstar, self.modification, self.Ks, coupling[0, :]
+        )
 
         derivative = numpy.array([xdot, ydot, zdot])
         return derivative
@@ -808,41 +812,15 @@ class EpileptorCodim3SlowMod(Model):
         )
 
         # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
-        if self.N == 1:
-            xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            )
-        elif self.N == 2:
-            xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
-        elif self.N == 3:
-            xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
-        xs = numpy.real(xs)
+        xs = _epileptor_codim3_resting_xs(mu1, mu2, self.N)
 
         # global coupling: To be implemented
 
         xdot = -y
         ydot = x**3 - mu2 * x - mu1 - y * (nu + self.b * x + x**2)
-        if self.modification:
-            zdot = -self.c * (
-                numpy.sqrt((x - xs) ** 2 + y**2)
-                - self.dstar
-                + 0.1 * (z - 0.5) ** 7
-                + self.Ks * coupling[0, :]
-            )
-        else:
-            zdot = -self.c * (
-                numpy.sqrt((x - xs) ** 2 + y**2) - self.dstar + self.Ks * coupling[0, :]
-            )
+        zdot = _epileptor_codim3_zdot(
+            x, y, z, xs, self.c, self.dstar, self.modification, self.Ks, coupling[0, :]
+        )
         uAdot = numpy.full_like(uA, self.cA)
         uBdot = numpy.full_like(uB, self.cB)
 

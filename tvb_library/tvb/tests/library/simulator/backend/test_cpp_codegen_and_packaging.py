@@ -2773,3 +2773,43 @@ def test_wgsl_validate63_dfungen_double_math_and_webgpu_guards():
                 p.write_text(src, encoding="utf-8")
                 r = subprocess.run([naga_bin, "--validate", "63", str(p)], capture_output=True, text=True, check=False)
                 assert r.returncode == 0, f"naga --validate 63 failed on dl {dl_pid}: {r.stderr}"
+
+
+@_SKIP_WASM_RUNTIME_COMPILE
+def test_dfungen_shadowed_constants_and_pi_compile_cleanly(tmp_path):
+    """C++ and AD kernel emitters must skip const pi/dfun_constants shadowed by args/params/intermediates."""
+    from tvb.basic.neotraits.api import NArray, Range
+    from tvb.simulator.models.base import Model
+
+    class ShadowConstModel(Model):
+        pi = NArray(default=np.array([2.0]), domain=Range(lo=-10.0, hi=10.0))
+        parameter_names = ("pi",)
+        state_variables = ("x",)
+        _nvar = 1
+        cvar = np.array([0], dtype=np.int32)
+        coupling_terms = ("c0",)
+        dfun_constants = {"k": 3.0, "tmp": 5.0}
+        dfun_helpers = [("scale", "k", "2.0 * k")]
+        dfun_intermediates = [("tmp", "x + 1.0")]
+        state_variable_dfuns = {"x": "scale(tmp) + k + pi * c0"}
+
+        def dfun(self, sv, c, local_coupling=0.0):
+            return 2.0 * (sv + 1.0) + 3.0 + self.pi * c
+
+    m = ShadowConstModel()
+    m.configure()
+
+    hdr, _ = dfungen.emit_kernels_header(models={"ShadowConstModel": m})
+    ad_section = hdr.split("namespace tvb::gen::ad")[1]
+    helper_block = ad_section.split("dfun_ShadowConstModel_ad")[0]
+    body_block = ad_section.split("dfun_ShadowConstModel_ad")[1]
+    assert "const HScalar k =" not in helper_block
+    assert "const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);" not in body_block
+    assert "const Inner tmp = tvb::ad::tvb_cast_scalar<Inner>" not in body_block
+
+    lib_path, ids, _ = dfungen.generate_lib(
+        tmp_path, extra_models={"ShadowConstModel": m}, only_extra=True
+    )
+    assert Path(lib_path).is_file()
+    assert "ShadowConstModel" in ids
+

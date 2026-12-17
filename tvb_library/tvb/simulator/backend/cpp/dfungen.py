@@ -2409,9 +2409,14 @@ def _emit_model_kernel(name: str, model):
                          ctx, helper_names, allow_mode=is_combined,
                          precision=precision, helper_map=helper_map,
                          const_map=h_const_map, pos_log_ratio=pos_log_ratio)
-        decls = f"  [[maybe_unused]] const {R} pi = {pi_lit};\n" + "".join(
+        h_shadow = set(arg_names) | helper_names
+        decls = (
+            "" if "pi" in h_shadow else f"  [[maybe_unused]] const {R} pi = {pi_lit};\n"
+        ) + "".join(
             f"  [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};\n"
-            for cname, cval in constants.items())
+            for cname, cval in constants.items()
+            if cname not in h_shadow
+        )
         emitted_hname = helper_map[hname]
         sig_args = ", ".join(f"{helper_T} {a}" for a in arg_names)
         ret_expr = wrap(body) if use_complex else body
@@ -2488,10 +2493,12 @@ def _emit_model_kernel(name: str, model):
     else:
         lines.append("  (void)parr;")
 
+    body_shadow = shadow_base | {f"lc_{ch}" for ch in range(n_lc)} | {iname for iname, _ in inter}
     if not use_complex and not is_hopfield:
         lines.append("#pragma omp simd")
     lines.append("  for (int i = 0; i < Wn; ++i) {")
-    lines.append(f"    [[maybe_unused]] const {R} pi = {pi_lit};")
+    if "pi" not in body_shadow:
+        lines.append(f"    [[maybe_unused]] const {R} pi = {pi_lit};")
 
     for ch in range(n_lc):
         load_lc = f"((kW > 0) ? lc{ch}_ptr[i] : (lc{ch}_ptr ? lc{ch}_ptr[i] : 0.0f))"
@@ -2514,7 +2521,8 @@ def _emit_model_kernel(name: str, model):
         lines.append(f"    [[maybe_unused]] const {T} {pname} = {rhs};")
 
     for cname, cval in constants.items():
-        lines.append(f"    [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};")
+        if cname not in body_shadow:
+            lines.append(f"    [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};")
 
     for si, sv in enumerate(svars):
         elem = f"xarr[(size_t){si} * (size_t)n_node * sw + nb + i]"
@@ -2727,13 +2735,16 @@ def _emit_model_ad_kernel(name: str, model):
                          precision=precision, helper_map=helper_map,
                          ad_mode=True, ad_scalar_ty="HScalar",
                          pos_log_ratio=pos_log_ratio)
+        h_shadow = set(arg_names) | helper_names
         decls = (
-            "  [[maybe_unused]] const HScalar pi = static_cast<HScalar>(tvb::ad::kPiD);\n"
-            + "".join(
-                f"  [[maybe_unused]] const HScalar {cname} = "
-                f"tvb::ad::tvb_cast_scalar<HScalar>({_fmt_scalar(cval, 'double')});\n"
-                for cname, cval in constants.items()
-            )
+            ""
+            if "pi" in h_shadow
+            else "  [[maybe_unused]] const HScalar pi = static_cast<HScalar>(tvb::ad::kPiD);\n"
+        ) + "".join(
+            f"  [[maybe_unused]] const HScalar {cname} = "
+            f"tvb::ad::tvb_cast_scalar<HScalar>({_fmt_scalar(cval, 'double')});\n"
+            for cname, cval in constants.items()
+            if cname not in h_shadow
         )
         emitted_hname = helper_map[hname]
         sig_args = ", ".join(f"const HScalar &{a}" for a in arg_names)
@@ -2764,9 +2775,16 @@ def _emit_model_ad_kernel(name: str, model):
     if n_lc == 0:
         lines.append("  (void)lc;")
     lines.append("  (void)n_parm;")
+    body_shadow = (
+        set(params) | set(svars) | set(cvars) | helper_names
+        | set(dm_names) | set(op_names)
+        | {f"lc_{ch}" for ch in range(n_lc)}
+        | {iname for iname, _ in inter}
+    )
     lines.append("  const size_t sw = (size_t)n_modes;")
     lines.append("  const size_t nb = (size_t)node * sw + (size_t)mode;")
-    lines.append("  [[maybe_unused]] const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);")
+    if "pi" not in body_shadow:
+        lines.append("  [[maybe_unused]] const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);")
 
     default_n_modes = int(getattr(model, "number_of_modes", 1))
     if is_combined:
@@ -2814,8 +2832,9 @@ def _emit_model_ad_kernel(name: str, model):
         lines.append(f"  [[maybe_unused]] const {T} {pname} = {rhs};")
 
     for cname, cval in constants.items():
-        lit = _fmt_scalar(cval, "double")
-        lines.append(f"  [[maybe_unused]] const Inner {cname} = tvb::ad::tvb_cast_scalar<Inner>({lit});")
+        if cname not in body_shadow:
+            lit = _fmt_scalar(cval, "double")
+            lines.append(f"  [[maybe_unused]] const Inner {cname} = tvb::ad::tvb_cast_scalar<Inner>({lit});")
 
     for si, sv in enumerate(svars):
         elem = f"xarr[(size_t){si} * (size_t)n_node * sw + nb]"

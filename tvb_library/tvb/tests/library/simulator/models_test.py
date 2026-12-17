@@ -474,3 +474,216 @@ class TestModels(BaseTestCase):
             n2, d2, rtol=1e-10, atol=1e-12,
             err_msg="numpy and numba dfun disagree once Jr(E-V) is present"
         )
+
+
+def test_kionex_python_matches_cpp_on_nonpositive_concentrations():
+    from tvb.simulator.models.k_ion_exchange import KIonEx
+
+    model = KIonEx()
+    model.configure()
+
+    # Valid state inside KIonEx.state_variable_range where K_o <= 0 (node 0)
+    # plus negative K_i / Na_o (nodes 1, 2) and genuine NaN propagation (node 3).
+    x = numpy.array(
+        [
+            [0.5, 0.3, 0.3, 0.3],
+            [-40.0, -58.0, -58.0, numpy.nan],
+            [0.5, 0.3, 0.3, 0.3],
+            [-2.0, -150.0, 25.0, -3.5],
+            [-12.5, 0.0, -30.0, -11.0],
+        ],
+        dtype=numpy.float64,
+    )[:, :, numpy.newaxis]
+    c = numpy.zeros((1, 4, 1), dtype=numpy.float64)
+
+    dx_np = model._numpy_dfun(x[:, :, 0], c[:, :, 0])
+    dx_dfun = model.dfun(x, c)[:, :, 0]
+    assert numpy.all(numpy.isfinite(dx_np[:, :3]))
+    assert numpy.isnan(dx_np[1, 3])
+    numpy.testing.assert_allclose(dx_dfun, dx_np, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    try:
+        from tvb.simulator.backend.cpp import eval_model_dfun
+    except ImportError:
+        eval_model_dfun = None
+    if eval_model_dfun is not None:
+        dx_cpp = eval_model_dfun(model, x, c)[:, :, 0]
+        numpy.testing.assert_allclose(
+            dx_np[:, :3], dx_cpp[:, :3], rtol=1e-4, atol=1e-4
+        )
+        assert numpy.isnan(dx_cpp[1, 3])
+
+
+def test_models_epileptor_codim3_per_node_branch_and_modification():
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, monitors, simulator
+    from tvb.simulator.models.epileptorcodim3 import (
+        EpileptorCodim3,
+        EpileptorCodim3SlowMod,
+    )
+
+    n_nodes = 3
+    w = numpy.array([[0.0, 0.2, 0.1], [0.2, 0.0, 0.3], [0.1, 0.3, 0.0]])
+    d = numpy.array([[0.0, 4.0, 6.0], [4.0, 0.0, 5.0], [6.0, 5.0, 0.0]])
+    N_nodes = numpy.array([1, 2, 3])
+    mod_nodes = numpy.array([True, False, True])
+
+    for cls in (EpileptorCodim3, EpileptorCodim3SlowMod):
+        conn_py = connectivity.Connectivity(
+            weights=w.copy(),
+            tract_lengths=d.copy(),
+            speed=numpy.array([4.0]),
+            region_labels=numpy.array(["r0", "r1", "r2"]),
+            centres=numpy.zeros((n_nodes, 3)),
+        )
+        m_py = cls(N=N_nodes.copy(), modification=mod_nodes.copy())
+        conn_py.configure()
+        conn_py.set_idelays(0.05)
+        ic = numpy.broadcast_to(
+            numpy.linspace(-0.2, 0.3, m_py.nvar)[None, :, None, None],
+            (int(conn_py.horizon), m_py.nvar, n_nodes, 1),
+        ).copy()
+
+        sim_py = simulator.Simulator(
+            model=m_py,
+            connectivity=conn_py,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=0.05),
+            monitors=(monitors.Raw(),),
+            initial_conditions=ic.copy(),
+            simulation_length=0.25,
+            backend="python",
+        ).configure()
+
+        [(t_py, y_py)] = sim_py.run()
+        assert y_py.shape[2] == n_nodes
+
+        # Verify each node's 1-step dfun matches a uniform scalar model with that node's (N, modification).
+        sv = sim_py.current_state.copy()
+        c_in = numpy.full((1, n_nodes, 1), 0.1)
+        deriv_vec = m_py.dfun(sv, c_in)
+        for idx in range(n_nodes):
+            m_scalar = cls(
+                N=numpy.array([int(N_nodes[idx])]),
+                modification=numpy.array([bool(mod_nodes[idx])]),
+            )
+            m_scalar.configure()
+            deriv_i = m_scalar.dfun(sv[:, idx : idx + 1, :], c_in[:, idx : idx + 1, :])
+            numpy.testing.assert_allclose(
+                deriv_vec[:, idx : idx + 1, :],
+                deriv_i,
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+        conn_cpp = connectivity.Connectivity(
+            weights=w.copy(),
+            tract_lengths=d.copy(),
+            speed=numpy.array([4.0]),
+            region_labels=numpy.array(["r0", "r1", "r2"]),
+            centres=numpy.zeros((n_nodes, 3)),
+        )
+        sim_cpp = simulator.Simulator(
+            model=cls(N=N_nodes.copy(), modification=mod_nodes.copy()),
+            connectivity=conn_cpp,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=0.05),
+            monitors=(monitors.Raw(),),
+            initial_conditions=ic.copy(),
+            simulation_length=0.25,
+            backend="cpp",
+        ).configure()
+        [(t_cpp, y_cpp)] = sim_cpp.run()
+        numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-9, atol=1e-9)
+        numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
+
+
+def test_models_reduced_set_per_node_derived_parameters():
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, monitors, simulator
+    from tvb.simulator.models.stefanescu_jirsa import (
+        ReducedSetFitzHughNagumo,
+        ReducedSetHindmarshRose,
+    )
+
+    # 1. Node-mode cross-broadcast when n_nodes == number_of_modes (3)
+    c_3 = numpy.array([[1.0], [2.0], [3.0]])
+    r_3 = numpy.array([[0.002], [0.006], [0.010]])
+    rhr3 = ReducedSetHindmarshRose(c=c_3, r=r_3)
+    rhr3.configure()
+    assert rhr3.c_i.shape == (3, 3)
+    assert rhr3.h_i.shape == (3, 3)
+    assert rhr3.m_i.shape == (3, 3)
+    assert rhr3.n_i.shape == (3, 3)
+
+    a_3 = numpy.array([[0.1], [0.5], [0.9]])
+    rfhn3 = ReducedSetFitzHughNagumo(a=a_3)
+    rfhn3.configure()
+    assert rfhn3.m_i.shape == (3, 3)
+    assert rfhn3.n_i.shape == (3, 3)
+
+    rng = numpy.random.default_rng(11)
+    sv_hr3 = rng.uniform(-0.2, 0.2, (6, 3, 3))
+    c_hr3 = numpy.zeros((1, 3, 3))
+    d_hr3 = rhr3.dfun(sv_hr3, c_hr3)
+    for idx in range(3):
+        m_i = ReducedSetHindmarshRose(
+            c=numpy.array([float(c_3[idx, 0])]),
+            r=numpy.array([float(rhr3.r.ravel()[idx])]),
+        )
+        m_i.configure()
+        numpy.testing.assert_allclose(
+            d_hr3[:, idx : idx + 1, :],
+            m_i.dfun(sv_hr3[:, idx : idx + 1, :], c_hr3[:, idx : idx + 1, :]),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    sv_fhn3 = rng.uniform(-0.2, 0.2, (4, 3, 3))
+    c_fhn3 = numpy.zeros((1, 3, 3))
+    d_fhn3 = rfhn3.dfun(sv_fhn3, c_fhn3)
+    for idx in range(3):
+        m_i = ReducedSetFitzHughNagumo(a=numpy.array([float(a_3[idx, 0])]))
+        m_i.configure()
+        numpy.testing.assert_allclose(
+            d_fhn3[:, idx : idx + 1, :],
+            m_i.dfun(sv_fhn3[:, idx : idx + 1, :], c_fhn3[:, idx : idx + 1, :]),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    # 2. n_nodes != number_of_modes (4 nodes) in Simulator(backend='python') for both 1D and (4, 1) params
+    w = numpy.ones((4, 4)) - numpy.eye(4)
+    for model_inst in (
+        ReducedSetHindmarshRose(
+            a=numpy.array([0.8, 0.9, 1.0, 1.1]),
+            c=numpy.array([[1.0], [2.0], [3.0], [4.0]]),
+            r=numpy.array([0.002, 0.004, 0.006, 0.008]),
+            d=numpy.array([[4.0], [4.5], [5.0], [5.5]]),
+        ),
+        ReducedSetFitzHughNagumo(a=numpy.array([[0.1], [0.3], [0.5], [0.7]])),
+    ):
+        conn = connectivity.Connectivity(
+            weights=w * 0.05,
+            tract_lengths=w * 4.0,
+            speed=numpy.array([4.0]),
+            region_labels=numpy.array(["r0", "r1", "r2", "r3"]),
+            centres=numpy.zeros((4, 3)),
+        )
+        conn.configure()
+        conn.set_idelays(0.05)
+        ic = numpy.zeros((int(conn.horizon), model_inst.nvar, 4, 3), dtype=numpy.float64)
+        sim = simulator.Simulator(
+            model=model_inst,
+            connectivity=conn,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=0.05),
+            monitors=(monitors.Raw(),),
+            initial_conditions=ic,
+            simulation_length=0.2,
+            backend="python",
+        ).configure()
+        [(t, y)] = sim.run()
+        assert y.shape == (4, len(model_inst.variables_of_interest), 4, 3)
+        assert numpy.all(numpy.isfinite(y))
+

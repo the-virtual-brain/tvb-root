@@ -140,12 +140,17 @@ class SweepResult:
         """
         _multi_comp_features = frozenset({
             "moments",
+            "temporal_moments",
             "spectrum_stats",
             "spectrum_moments",
             "order_stats",
             "fc_summary",
             "fcd_summary",
             "kuramoto_sync",
+            "kuramoto",
+            "welch_psd",
+            "spectral_coherence",
+            "coherence",
         })
         out = {}
         remaining = []

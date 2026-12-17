@@ -1425,7 +1425,8 @@ class MdnEstimator {
 
     const int K = n_components_;
     const int D = param_dim_;
-    const int n_off = D * (D - 1) / 2;
+    const int n_off = static_cast<int>(
+        static_cast<int64_t>(D) * static_cast<int64_t>(D - 1) / 2);
 
     W_logits_.resize(serde_detail::checked_mul(
         static_cast<size_t>(in_sz), static_cast<size_t>(K),
@@ -1542,7 +1543,8 @@ class MdnEstimator {
 
     const int K = n_components_;
     const int D = param_dim_;
-    const int n_off = D * (D - 1) / 2;
+    const int n_off = static_cast<int>(
+        static_cast<int64_t>(D) * static_cast<int64_t>(D - 1) / 2);
 
     std::vector<std::vector<T>> hs;
     std::vector<T> log_pi, pi, mu, diag, off;
@@ -1696,7 +1698,8 @@ class MdnEstimator {
       est.W_ld_ = read_w("mdn.W_ld");
       est.b_ld_ = read_w("mdn.b_ld");
       const int D = est.param_dim_;
-      const int n_off = D * (D - 1) / 2;
+      const size_t n_off =
+          static_cast<size_t>(D) * static_cast<size_t>(D - 1) / 2u;
       const size_t k_sz = static_cast<size_t>(K);
       const size_t kd_sz = serde_detail::checked_mul(k_sz, static_cast<size_t>(D), "mdn.KD");
       const size_t in_k_sz = serde_detail::checked_mul(static_cast<size_t>(in_sz), k_sz, "mdn.inK");
@@ -1709,10 +1712,10 @@ class MdnEstimator {
           est.b_ld_.size() != kd_sz) {
         throw std::runtime_error("TVBC::from_bytes: MDN output weight size mismatch");
       }
-      if (n_off > 0) {
+      if (n_off > 0u) {
         est.W_off_ = read_w("mdn.W_off");
         est.b_off_ = read_w("mdn.b_off");
-        const size_t ko_sz = serde_detail::checked_mul(k_sz, static_cast<size_t>(n_off), "mdn.Koff");
+        const size_t ko_sz = serde_detail::checked_mul(k_sz, n_off, "mdn.Koff");
         const size_t in_ko_sz = serde_detail::checked_mul(static_cast<size_t>(in_sz), ko_sz, "mdn.inKoff");
         if (est.W_off_.size() != in_ko_sz ||
             est.b_off_.size() != ko_sz) {
@@ -1819,7 +1822,8 @@ class MdnEstimator {
     const T *h = hs.back().data();
     const int K = n_components_;
     const int D = param_dim_;
-    const int n_off = D * (D - 1) / 2;
+    const int n_off = static_cast<int>(
+        static_cast<int64_t>(D) * static_cast<int64_t>(D - 1) / 2);
 
     std::vector<T> logits(static_cast<size_t>(N) * K);
     linalg::gemm_nn<T>(Ni, K, in_sz, h, W_logits_.data(), logits.data(),
@@ -1867,7 +1871,8 @@ class MdnEstimator {
                                  bool compute_weight_grads) const {
     const int K = n_components_;
     const int D = param_dim_;
-    const int n_off = D * (D - 1) / 2;
+    const int n_off = static_cast<int>(
+        static_cast<int64_t>(D) * static_cast<int64_t>(D - 1) / 2);
     const bool need_bwd = (bar_lp != nullptr) &&
                           (compute_weight_grads || out_grad_theta != nullptr ||
                            out_grad_x != nullptr);

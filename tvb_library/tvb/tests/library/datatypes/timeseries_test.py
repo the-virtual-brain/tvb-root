@@ -134,3 +134,30 @@ class TestTimeseries(BaseTestCase):
             ts.get_subspace_by_index([5])
         with pytest.raises(IndexError):
             ts.get_subspace_by_index([-1])
+
+    def test_analyzers_balloon_abs_diff_time_vector(self):
+        from tvb.analyzers.fmri_balloon import BalloonModel, NeuralInputTransformations
+
+        t_ms = numpy.arange(10.0)
+        data = numpy.linspace(0.0, 1.0, 10)[:, None, None, None]
+        ts = time_series.TimeSeries(
+            data=data,
+            time=t_ms,
+            sample_period=1.0,
+            sample_period_unit="ms",
+        )
+        ts.configure()
+
+        bold_none = BalloonModel(
+            time_series=ts,
+            neural_input_transformation=NeuralInputTransformations.NONE,
+        ).evaluate()
+        bold_diff = BalloonModel(
+            time_series=ts,
+            neural_input_transformation=NeuralInputTransformations.ABS_DIFF,
+        ).evaluate()
+
+        assert bold_diff.data.shape[0] == ts.data.shape[0] - 1
+        assert bold_diff.time.shape == (ts.data.shape[0] - 1,)
+        numpy.testing.assert_allclose(bold_diff.time, bold_none.time[1:], rtol=1e-12, atol=1e-12)
+        assert numpy.all(numpy.diff(bold_diff.time) > 0)

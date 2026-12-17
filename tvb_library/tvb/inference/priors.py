@@ -274,6 +274,22 @@ def _sample_truncnorm_1d_numpy(
     return np.clip(mu + sigma * z, np.nextafter(low, high), np.nextafter(high, low))
 
 
+def _mills_asymp_factor(z: float) -> float:
+    """Six-term asymptotic Mills-ratio factor ``-z * Phi(z) / phi(z)`` for ``z <= -10``."""
+    inv_z = 1.0 / z
+    inv_z2 = inv_z * inv_z
+    return max(
+        1e-300,
+        1.0
+        - inv_z2
+        * (
+            1.0
+            - inv_z2
+            * (3.0 - inv_z2 * (15.0 - inv_z2 * (105.0 - inv_z2 * 945.0)))
+        ),
+    )
+
+
 def _truncnorm_far_tail_logpdf_1d(
     z: np.ndarray,
     sigma: float,
@@ -287,14 +303,11 @@ def _truncnorm_far_tail_logpdf_1d(
     z_f = -z if flip else z
     if not (a < b < -10.0):
         return np.full(z.shape, -np.inf, dtype=np.float64)
-    diff_zb = 0.5 * (b - z_f) * (z_f + b)
-    inv_b = 1.0 / b
-    inv_b2 = inv_b * inv_b
-    mb = max(1e-300, 1.0 - inv_b2 * (1.0 - inv_b2 * (3.0 - inv_b2 * 15.0)))
-    inv_a = 1.0 / a
-    inv_a2 = inv_a * inv_a
-    ma = max(1e-300, 1.0 - inv_a2 * (1.0 - inv_a2 * (3.0 - inv_a2 * 15.0)))
-    diff_ab = 0.5 * (b - a) * (a + b)
+    with np.errstate(over="ignore", invalid="ignore"):
+        diff_zb = np.where(b == z_f, 0.0, (b - z_f) * (0.5 * z_f + 0.5 * b))
+    mb = _mills_asymp_factor(b)
+    ma = _mills_asymp_factor(a)
+    diff_ab = (b - a) * (0.5 * a + 0.5 * b)
     log_sub = 0.0
     if math.isfinite(diff_ab) and diff_ab > -745.0:
         log_term = diff_ab + math.log((b / a) * (ma / mb))
@@ -1205,22 +1218,24 @@ class TruncatedNormal(_PriorBase):
         lp = np.zeros(th2.shape[0], dtype=np.float64)
         for j in range(self.dim):
             z = (th2[:, j] - self.mu[j]) / self.sigma[j]
+            alpha_j = float(self._alpha[j])
+            beta_j = float(self._beta[j])
+            if not (alpha_j < beta_j):
+                lp += -math.log(float(self.high[j] - self.low[j]))
+                continue
             log_z = float(self._log_norm_z[j])
-            with np.errstate(over="ignore", invalid="ignore"):
-                log_pdf = -_HALF_LOG_2PI - 0.5 * z ** 2
-            if math.isfinite(log_z) and np.all(np.isfinite(log_pdf[ok])):
-                lp += -math.log(float(self.sigma[j])) + log_pdf - log_z
-            else:
-                col_lp = _truncnorm_far_tail_logpdf_1d(
+            b_tail = -alpha_j if alpha_j > 0.0 else beta_j
+            if b_tail < -37.0 or not math.isfinite(log_z):
+                lp += _truncnorm_far_tail_logpdf_1d(
                     z,
                     float(self.sigma[j]),
-                    float(self._alpha[j]),
-                    float(self._beta[j]),
+                    alpha_j,
+                    beta_j,
                 )
-                if math.isfinite(log_z):
-                    direct = -math.log(float(self.sigma[j])) + log_pdf - log_z
-                    col_lp = np.where(np.isfinite(direct), direct, col_lp)
-                lp += col_lp
+            else:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    log_pdf = -_HALF_LOG_2PI - 0.5 * z ** 2
+                lp += -math.log(float(self.sigma[j])) + log_pdf - log_z
         return np.where(ok, lp, -np.inf)
 
     def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:

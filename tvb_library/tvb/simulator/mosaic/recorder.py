@@ -115,6 +115,8 @@ class Recorder(t.HasTraits):
                     f"(got {period!r})."
                 )
         self.num_samples = int(math.ceil(simulation_length / float(period)))
+        self.times = None
+        self.samples = None
         self._current_idx = 0
         self._empty_sample_shape = None
 

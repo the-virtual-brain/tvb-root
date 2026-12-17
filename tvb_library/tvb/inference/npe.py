@@ -456,6 +456,9 @@ class NPE(ReprHTMLMixin):
         kw.pop("n_tokens", None)
         kw.pop("attn_bias", None)
         if self.estimator_kind == "AttnMAF":
+            n_blk = kw.pop("n_blocks", None)
+            if n_blk is not None and kw.get("flow_blocks") is None and kw.get("n_flows") is None:
+                kw["flow_blocks"] = int(n_blk)
             return AttnMAFEstimator(
                 pdim,
                 sl,
@@ -464,6 +467,10 @@ class NPE(ReprHTMLMixin):
                 backend="numpy",
                 **kw,
             )
+        if self.estimator_kind in ("MAF", "NSF"):
+            f_blk = kw.pop("flow_blocks", None)
+            if f_blk is not None and kw.get("n_blocks") is None and kw.get("n_flows") is None:
+                kw["n_blocks"] = int(f_blk)
         cls = _ESTIMATOR_CLASSES[self.estimator_kind.upper()]
         return cls(pdim, fdim, backend="numpy", **kw)
 

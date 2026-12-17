@@ -33,6 +33,7 @@ simulation step via the same coupling interface used by projections.
 """
 
 import copy
+import math
 
 import numpy as np
 from .base_projection import _deepcopy_mosaic_hastraits
@@ -181,8 +182,9 @@ class Stim(t.HasTraits):
         # Set dt from target's scheme
         self.dt = self.target.scheme.dt
 
-        # Create time vector
-        self.time = np.arange(0.0, simulation_length + self.dt, self.dt)
+        # Create time vector matching ceil(simulation_length / dt) simulation steps
+        n_steps = int(math.ceil(simulation_length / self.dt))
+        self.time = np.arange(0, n_steps + 1, dtype=np.float64) * self.dt
 
         # Configure temporal pattern
         if hasattr(self.stimulus, "configure_time"):

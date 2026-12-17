@@ -623,7 +623,7 @@ class Kuramoto(Coupling):
         it ensures the coupling strength is correctly distributed.
         """
         N = gx.shape[0]
-        return self.a[:, None] / N * gx
+        return self.a / N * gx
 
 
 class Difference(Coupling):
@@ -734,7 +734,7 @@ class Difference(Coupling):
         ndarray
             Transformed activity: a[:, None] * gx.
         """
-        return self.a[:, None] * gx
+        return self.a * gx
 
 
 class HyperbolicTangent(Coupling):
@@ -855,8 +855,8 @@ class HyperbolicTangent(Coupling):
         ndarray
             Transformed activity: a * (1 + tanh((b*x - midpoint) / sigma)).
         """
-        return self.a[:, None] * (
-            1.0 + np.tanh((self.b[:, None] * x - self.midpoint[:, None]) / self.sigma[:, None])
+        return self.a * (
+            1.0 + np.tanh((self.b * x - self.midpoint) / self.sigma)
         )
 
     def post(self, x, mode=0):
@@ -1090,17 +1090,17 @@ class SigmoidalJansenRit(Coupling):
             # x_j shape: (2, nnz, modes)
             diff = x_j[0] - x_j[1]   # shape: (nnz, modes)
             sig = (
-                self.cmin[:, None]
-                + (self.cmax[:, None] - self.cmin[:, None])
-                / (1.0 + np.exp(self.r[:, None] * (self.midpoint[:, None] - diff)))
+                self.cmin
+                + (self.cmax - self.cmin)
+                / (1.0 + np.exp(self.r * (self.midpoint - diff)))
             )
-            # Return shape: (1, nnz, modes)
-            return sig[np.newaxis, ...]
+            # Return shape: (1, nnz, modes) without adding an extra axis if already broadcast to x_j.ndim
+            return sig[np.newaxis, ...] if sig.ndim < x_j.ndim else sig
         # Legacy mode — single input, a folded into pre()
         return (
-            self.a[:, None]
-            * (2 * self.e0[:, None])
-            / (1.0 + np.exp(self.r[:, None] * (self.v0[:, None] - x_j)))
+            self.a
+            * (2 * self.e0)
+            / (1.0 + np.exp(self.r * (self.v0 - x_j)))
         )
 
     def post(self, x, mode=0):
@@ -1119,7 +1119,7 @@ class SigmoidalJansenRit(Coupling):
             In classic mode: ``a * x``.  In legacy mode: identity.
         """
         if self.use_classic:
-            return self.a[:, None] * x
+            return self.a * x
         return x
 
 
@@ -1331,18 +1331,18 @@ class PreSigmoidal(Coupling):
                 threshold = x_j[1].mean(axis=0, keepdims=True)
             else:
                 threshold = x_j[1]
-            arg = self.P[:, None] * x_j[0] - threshold
-            result = self.H[:, None] * (
-                self.Q[:, None] + np.tanh(self.G[:, None] * arg)
+            arg = self.P * x_j[0] - threshold
+            result = self.H * (
+                self.Q + np.tanh(self.G * arg)
             )
-            # Return shape: (1, nnz, modes)
-            return result[np.newaxis, ...]
+            # Return shape: (1, nnz, modes) without adding an extra axis if already broadcast to x_j.ndim
+            return result[np.newaxis, ...] if result.ndim < x_j.ndim else result
 
         # Static threshold mode
-        return self.H[:, None] * (
-            self.Q[:, None]
+        return self.H * (
+            self.Q
             + np.tanh(
-                self.G[:, None] * (self.P[:, None] * x_j - self.theta[:, None])
+                self.G * (self.P * x_j - self.theta)
             )
         )
 

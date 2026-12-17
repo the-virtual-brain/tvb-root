@@ -2240,3 +2240,66 @@ def test_fit_linearized_local_coupling_sources_match_model_dfun():
     a0_z, ac_z = network_jacobian(m_z, x_z, weights=w, local_coupling=lc)
     np.testing.assert_allclose(a0_z + ac_z, j_z_fd, rtol=1e-4, atol=1e-5)
 
+
+def test_fit_scipy_least_squares_voi_mode_broadcast_4d_weights():
+    from tvb.simulator import models as sim_models
+
+    m = sim_models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    sn = Subnetwork(
+        name="pop",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=3,
+    ).configure()
+    ns = NetworkSet(subnets=[sn]).configure()
+    mon = monitors.Raw(variables_of_interest=np.array([0, 1]))
+    tgt = TrajectoryTarget(
+        np.zeros((6, 3, 1)),
+        voi=0,
+        loss="mse",
+        weights=np.array([1.0, 2.0, 3.0]).reshape(1, 1, 3, 1),
+    )
+    prob = FitProblem(
+        ns,
+        targets=[tgt],
+        params=[FitParameter("pop.a", bounds=(-2.0, 2.0))],
+        monitors=[mon],
+        n_steps=6,
+    )
+    ev0 = prob.evaluate(prob.initial_z(), compute_grad=False)
+    res = ScipyOptimizer("least_squares", maxiter=4).run(prob)
+    assert np.isfinite(res.loss)
+    assert np.isclose(res.history_loss[0], ev0.loss, rtol=1e-6, atol=1e-12)
+
+    m2 = sim_models.ReducedSetFitzHughNagumo()
+    m2.configure()
+    assert m2.number_of_modes == 3
+    sn2 = Subnetwork(
+        name="rs",
+        model=m2,
+        scheme=integrators.HeunDeterministic(dt=0.2),
+        nnodes=2,
+    ).configure()
+    ns2 = NetworkSet(subnets=[sn2]).configure()
+    mon2 = monitors.Raw(variables_of_interest=np.array([0, 1]))
+    tgt2 = TrajectoryTarget(
+        np.zeros((4, 2)),
+        voi=1,
+        mode=0,
+        loss="mse",
+        weights=np.array([[[[1.0]], [[2.0]]], [[[3.0]], [[4.0]]]]).transpose(0, 2, 1, 3).reshape(1, 2, 2, 1),
+    )
+    prob2 = FitProblem(
+        ns2,
+        targets=[tgt2],
+        params=[FitParameter("rs.a", bounds=(-2.0, 2.0))],
+        monitors=[mon2],
+        n_steps=4,
+    )
+    ev2_0 = prob2.evaluate(prob2.initial_z(), compute_grad=False)
+    res2 = ScipyOptimizer("least_squares", maxiter=3).run(prob2)
+    assert np.isfinite(res2.loss)
+    assert np.isclose(res2.history_loss[0], ev2_0.loss, rtol=1e-6, atol=1e-12)
+
+

@@ -88,13 +88,14 @@ def compute_fast_fourier_transform(time_series, segment_length, window_function,
     # Segment time-series, overlapping if necessary
     nseg = int(numpy.ceil(time_series_length / segment_length))
     if nseg > 1:
-        seg_tpts = numpy.ceil(segment_length / time_series.sample_period)
+        seg_tpts = int(numpy.ceil(segment_length / time_series.sample_period))
         overlap = (seg_tpts * nseg - tpts) / (nseg - 1.0)
         starts = [max(seg * (seg_tpts - overlap), 0) for seg in range(nseg)]
-        segments = [time_series.data[int(start):int(start) + int(seg_tpts)]
+        segments = [time_series.data[int(start):int(start) + seg_tpts]
                     for start in starts]
         segments = [segment[:, :, :, :, numpy.newaxis] for segment in segments]
         ts = numpy.concatenate(segments, axis=4)
+        segment_length = seg_tpts * time_series.sample_period
     else:
         segment_length = time_series_length
         ts = time_series.data[:, :, :, :, numpy.newaxis]

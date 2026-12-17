@@ -1582,7 +1582,12 @@ class SweepWorkerState {
           const sweep_detail::SweepRowSeed rs =
               sweep_detail::resolve_sweep_row_seed(
                   cfg_, static_cast<uint64_t>(row));
-          sw.lane_seed[static_cast<size_t>(l)] = rs.base_seed;
+          if (sw.eff_rng_kind == RngKind::Philox4x32 && !has_row_seeds &&
+              !cfg_.has_seed && !cfg_crn_active) {
+            sw.lane_seed[static_cast<size_t>(l)] = sn.noise.seed;
+          } else {
+            sw.lane_seed[static_cast<size_t>(l)] = rs.base_seed;
+          }
           sw.lane_sweep_idx[static_cast<size_t>(l)] = rs.eff_row;
           if (sw.eff_rng_kind == RngKind::NumPyMT19937) {
             if (!has_row_seeds && !cfg_crn_active && !cfg_.has_seed &&

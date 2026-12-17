@@ -110,3 +110,47 @@ class TestsExactPropagation(BaseTestCase):
                            [38., 13., 10., 1.],
                            [48., 17., 11., 1.]])
         assert numpy.allclose(xs, xs_)
+
+
+def test_history_initial_conditions_longer_than_horizon_aligned():
+    from tvb.simulator.coupling import Linear as LinearCoupling
+    from tvb.simulator.models.linear import Linear as LinearModel
+
+    conn = Connectivity(
+        weights=numpy.array([[0.0, 1.0], [1.0, 0.0]]),
+        tract_lengths=numpy.array([[0.0, 3.0], [3.0, 0.0]]),
+        region_labels=numpy.array(["r0", "r1"]),
+        speed=numpy.array([1.0]),
+        centres=numpy.zeros((2, 3)),
+    )
+    conn.configure()
+    conn.set_idelays(1.0)
+    assert conn.horizon == 4
+
+    ic_full = numpy.arange(1.0, 7.0).reshape(6, 1, 1, 1) * numpy.ones((6, 1, 2, 1))
+    ic_tail = ic_full[-conn.horizon :].copy()
+
+    def run_cfg(ic, backend):
+        sim = Simulator(
+            connectivity=conn,
+            conduction_speed=1.0,
+            model=LinearModel(gamma=numpy.array([0.0])),
+            coupling=LinearCoupling(a=numpy.array([1.0]), b=numpy.array([0.0])),
+            integrator=Identity(dt=1.0),
+            initial_conditions=ic,
+            monitors=(Raw(),),
+            simulation_length=5.0,
+            backend=backend,
+        ).configure()
+        init_state = sim.current_state.copy()
+        _, data = sim.run(n_steps=5)[0]
+        return init_state, sim.current_state.copy(), data
+
+    for backend in ("python", "cpp"):
+        init_exact, end_exact, data_exact = run_cfg(ic_tail, backend)
+        init_long, end_long, data_long = run_cfg(ic_full, backend)
+        numpy.testing.assert_allclose(init_long, ic_full[-1], rtol=1e-6, atol=1e-6)
+        numpy.testing.assert_allclose(init_long, init_exact, rtol=1e-6, atol=1e-6)
+        numpy.testing.assert_allclose(data_long, data_exact, rtol=1e-6, atol=1e-6)
+        numpy.testing.assert_allclose(end_long, end_exact, rtol=1e-6, atol=1e-6)
+

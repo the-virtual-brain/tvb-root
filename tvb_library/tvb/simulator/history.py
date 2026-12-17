@@ -126,6 +126,11 @@ class BaseHistory(StaticAttr):
                         history[:ic_shape[0], :, :, :] = initial_conditions
                     history = numpy.roll(history, shift, axis=0)
                 sim.current_step += ic_shape[0] - 1
+                if ic_shape[0] >= sim.connectivity.horizon:
+                    # Align latest history entry (history[-1]) with sim.current_step % horizon.
+                    shift = (sim.current_step + 1) % sim.connectivity.horizon
+                    if shift:
+                        history = numpy.roll(history, shift, axis=0)
 
         # Make sure that history values are bounded
         for it in range(history.shape[0]):

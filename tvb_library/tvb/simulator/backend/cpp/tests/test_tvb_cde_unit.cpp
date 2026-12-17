@@ -2533,6 +2533,28 @@ TEST(evaluate_calibration_core_edge_cases_and_validation) {
   }
 }
 
+TEST(mdn_from_bytes_large_param_dim_no_int_overflow) {
+  // Craft a trained TVBC v1 MDN payload with param_dim = 64512 (<= kMaxCdeDim
+  // and K=1 so K * D * (D - 1) / 2 fits in int, while int(D) * int(D - 1)
+  // overflows 32-bit signed int under UBSan and wraps negative).
+  using namespace tvb::cde::serde_detail;
+  std::vector<uint8_t> buf;
+  append_tvbc_header(buf, CdeKind::MDN, /*param_dim=*/64512,
+                     /*feature_dim=*/0, /*seq_len=*/0, /*token_dim=*/0,
+                     /*scalar_bytes=*/4u, /*is_trained=*/true);
+  append_i32(buf, 1);         // K = 1
+  append_f64(buf, 1e-4);      // diag_floor
+  append_f64(buf, 20.0);      // log_diag_limit
+  append_u32(buf, 0u);        // n_hidden = 0
+  // Six empty float32 vectors for W_logits, b_logits, W_mu, b_mu, W_ld, b_ld
+  // so deserialization reaches the n_off size validation.
+  for (int i = 0; i < 6; ++i) {
+    append_u64(buf, 0u);
+  }
+  CHECK_THROWS(MdnEstimator<float>::from_bytes(buf.data(), buf.size()),
+               std::runtime_error);
+}
+
 }  // namespace
 
 int main() {

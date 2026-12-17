@@ -6074,12 +6074,49 @@ def run_mosaic_slice(
 
     if master_grid_zoh and nstep_int > 0:
         dt0 = min(float(sn.scheme.dt) for sn in network_set.subnets)
-        zoh_kinds = {
+        point_raw_kinds = {
             ir.MonitorKind.Raw,
+            ir.MonitorKind.AfferentCoupling,
+        }
+        periodic_zoh_kinds = {
             ir.MonitorKind.TemporalAverage,
             ir.MonitorKind.SubSample,
-            ir.MonitorKind.AfferentCoupling,
             ir.MonitorKind.AfferentCouplingTemporalAverage,
+        }
+        zoh_kinds = point_raw_kinds | periodic_zoh_kinds
+
+        def _mspec_cat(ms) -> str:
+            if ms.kind in (
+                ir.MonitorKind.AfferentCoupling,
+                ir.MonitorKind.AfferentCouplingTemporalAverage,
+            ):
+                return "ctavg"
+            if ms.kind in (ir.MonitorKind.Raw, ir.MonitorKind.SubSample):
+                return "raw"
+            return "tavg"
+
+        def _mspec_emit_ticks(ms) -> Tuple[int, int]:
+            si_m = int(ms.subnet_idx)
+            use_mc_m = bool(getattr(ms, "use_master_clock", False))
+            sn_dt_m = dt0 if use_mc_m else float(net_spec.subnets[si_m].dt)
+            k_m = 1 if use_mc_m else max(1, int(round(sn_dt_m / dt0)))
+            if ms.kind in point_raw_kinds:
+                istep_m = 1
+            else:
+                p_m = float(getattr(ms, "period", 0.0) or 0.0)
+                istep_m = (
+                    max(1, int(round(p_m / sn_dt_m)))
+                    if (p_m > 0.0 and sn_dt_m > 0.0)
+                    else 1
+                )
+            return k_m, istep_m
+
+        master_rate_cats = {
+            _mspec_cat(ms)
+            for ms in mon_specs
+            if ms.scope == ir.MonitorScope.Local
+            and ms.kind in zoh_kinds
+            and _mspec_emit_ticks(ms) == (1, 1)
         }
         expanded_outs: List[Tuple[np.ndarray, np.ndarray]] = []
         for mspec, (t_arr, d_arr) in zip(mon_specs, outputs):
@@ -6087,9 +6124,20 @@ def run_mosaic_slice(
             d_np = np.asarray(d_arr, dtype=np.float32)
             if mspec.scope == ir.MonitorScope.Local and mspec.kind in zoh_kinds:
                 si = int(mspec.subnet_idx)
-                K_j = max(1, int(round(float(net_spec.subnets[si].dt) / dt0)))
-                if K_j > 1:
-                    is_state_raw = mspec.kind == ir.MonitorKind.Raw
+                K_j, istep_local = _mspec_emit_ticks(mspec)
+                is_pt = mspec.kind in point_raw_kinds
+                # Only expand slow-step (istep_local == 1) traces when they are
+                # point-raw or aligned against a master-rate sibling monitor;
+                # periodic monitors (e.g. period > sn_dt or shared period) already
+                # emit on their target grid and must not be duplicated.
+                if K_j > 1 and istep_local == 1 and (
+                    is_pt or _mspec_cat(mspec) in master_rate_cats
+                ):
+                    is_state_raw = mspec.kind in (
+                        ir.MonitorKind.Raw,
+                        ir.MonitorKind.SubSample,
+                        ir.MonitorKind.TemporalAverage,
+                    )
                     init_obs = (
                         _compute_init_voi_obs(
                             x0_list[si],
@@ -6109,7 +6157,7 @@ def run_mosaic_slice(
                         profile=prof_enum,
                         time_axis=0,
                         init_obs=init_obs,
-                        is_point_raw=(mspec.kind in (ir.MonitorKind.Raw, ir.MonitorKind.AfferentCoupling)),
+                        is_point_raw=True,
                     )
             expanded_outs.append((t_np, d_np))
         return expanded_outs
@@ -8769,10 +8817,11 @@ def run_ir_sweep_result(
                 shared_noise=shared_noise,
                 seed=seed,
                 row_seeds=row_seeds,
-                rng_mode=rng_mode,
+                rng_mode=eff_rng_mode,
                 worker_scratch_budget_bytes=worker_scratch_budget_bytes,
                 profile=prof_enum,
                 coupling_schedule=coupling_schedule,
+                n_sweep=n_sweep,
                 device=_rerun_dev,
             )
             sub_mfeats = list(getattr(sub_res, "monitor_features", ()) or ())

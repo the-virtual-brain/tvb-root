@@ -1252,8 +1252,6 @@ class FeaturePipeline(ReprHTMLMixin):
                 "Custom Python callable features cannot run online in C++ MonteCarloSweepRunner."
             )
 
-        from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
-
         specs = []
         offset = 0
         offset_known = mon_plan is not None
@@ -1263,32 +1261,10 @@ class FeaturePipeline(ReprHTMLMixin):
 
         for ei, ent in enumerate(self._entries):
             mkey = ent["monitor"]
-            canonical_name = None
-            raw_name = None
-            if mkey is None:
-                mi = 0
-                if monitor_registry and len(monitor_registry) > 0:
-                    canonical_name = monitor_registry[0].get("canonical")
-                    raw_name = monitor_registry[0].get("raw_name")
-            elif isinstance(mkey, (int, np.integer)):
-                mi = int(mkey)
-                if monitor_registry and 0 <= mi < len(monitor_registry):
-                    canonical_name = monitor_registry[mi].get("canonical")
-                    raw_name = monitor_registry[mi].get("raw_name")
-            elif monitor_registry is not None:
-                found = _lookup_monitor_entry(monitor_registry, str(mkey))
-                if found is None:
-                    raise ValueError(
-                        f"Unknown monitor {mkey!r} in FeaturePipeline; "
-                        f"available: {[e['canonical'] for e in monitor_registry]}."
-                    )
-                mi = int(found["index"])
-                canonical_name = found.get("canonical")
-                raw_name = found.get("raw_name")
-            else:
-                raise ValueError(
-                    f"Cannot resolve monitor name {mkey!r} without monitor_registry."
-                )
+            resolved = self._resolve_entry_monitor(
+                ei, mkey, monitor_registry, strict=True
+            )
+            mi, canonical_name, raw_name = resolved
 
             aliases: List[Any] = [mi]
             for cand in (canonical_name, raw_name):
@@ -1358,6 +1334,69 @@ class FeaturePipeline(ReprHTMLMixin):
             self.monitor_fs.update(resolved_mon_fs)
         return specs
 
+    @staticmethod
+    def _parse_int_monitor_key(mkey: Any) -> Optional[int]:
+        if isinstance(mkey, (int, np.integer)) and not isinstance(mkey, bool):
+            return int(mkey)
+        if isinstance(mkey, str):
+            s = mkey.strip()
+            if s.isdigit():
+                return int(s)
+        return None
+
+    @classmethod
+    def _resolve_entry_monitor(
+        cls,
+        entry_idx: int,
+        mkey: Any,
+        monitor_registry: Optional[list],
+        *,
+        strict: bool,
+    ) -> Optional[Tuple[int, Optional[str], Optional[str]]]:
+        """Resolve a pipeline entry monitor key to ``(index, canonical_name, raw_name)``."""
+        if mkey is None:
+            mi = 0
+            if monitor_registry:
+                return mi, monitor_registry[0].get("canonical"), monitor_registry[0].get("raw_name")
+            return mi, None, None
+
+        if isinstance(mkey, (int, np.integer)) and not isinstance(mkey, bool):
+            mi = int(mkey)
+            if monitor_registry and 0 <= mi < len(monitor_registry):
+                return mi, monitor_registry[mi].get("canonical"), monitor_registry[mi].get("raw_name")
+            return mi, None, None
+
+        if monitor_registry is not None:
+            from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
+
+            found = _lookup_monitor_entry(monitor_registry, str(mkey))
+            if found is not None:
+                return int(found["index"]), found.get("canonical"), found.get("raw_name")
+            parsed_idx = cls._parse_int_monitor_key(mkey)
+            if parsed_idx is not None:
+                if 0 <= parsed_idx < len(monitor_registry):
+                    return (
+                        parsed_idx,
+                        monitor_registry[parsed_idx].get("canonical"),
+                        monitor_registry[parsed_idx].get("raw_name"),
+                    )
+                return parsed_idx, None, None
+            if strict:
+                raise ValueError(
+                    f"Unknown monitor {mkey!r} in FeaturePipeline; "
+                    f"available: {[e['canonical'] for e in monitor_registry]}."
+                )
+            return None
+
+        parsed_idx = cls._parse_int_monitor_key(mkey)
+        if parsed_idx is not None:
+            return parsed_idx, None, None
+        if strict:
+            raise ValueError(
+                f"Cannot resolve monitor name {mkey!r} without monitor_registry."
+            )
+        return entry_idx, None, None
+
     def _record_monitor_fs(
         self,
         monitor_fs_by_idx: Mapping[int, float],
@@ -1366,29 +1405,12 @@ class FeaturePipeline(ReprHTMLMixin):
         """Persist per-monitor sampling rates resolved during Python execution."""
         for ei, ent in enumerate(self._entries):
             mkey = ent["monitor"]
-            canonical_name = None
-            raw_name = None
-            if mkey is None:
-                mi = 0
-                if monitor_registry and len(monitor_registry) > 0:
-                    canonical_name = monitor_registry[0].get("canonical")
-                    raw_name = monitor_registry[0].get("raw_name")
-            elif isinstance(mkey, (int, np.integer)):
-                mi = int(mkey)
-                if monitor_registry and 0 <= mi < len(monitor_registry):
-                    canonical_name = monitor_registry[mi].get("canonical")
-                    raw_name = monitor_registry[mi].get("raw_name")
-            elif monitor_registry is not None:
-                from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
-
-                found = _lookup_monitor_entry(monitor_registry, str(mkey))
-                if found is None:
-                    continue
-                mi = int(found["index"])
-                canonical_name = found.get("canonical")
-                raw_name = found.get("raw_name")
-            else:
-                mi = ei
+            resolved = self._resolve_entry_monitor(
+                ei, mkey, monitor_registry, strict=False
+            )
+            if resolved is None:
+                continue
+            mi, canonical_name, raw_name = resolved
 
             aliases: List[Any] = [mi]
             for cand in (canonical_name, raw_name):
