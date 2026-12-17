@@ -439,7 +439,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'data-mosaic-applied="true"' in applied_html
         assert 'data-mosaic-changed="false"' in applied_html
         # the editor says which coupling function its parameters belong to, as it is not stored
-        assert '<input type="hidden" name="coupling_parameters_for"\n               value="Linear"/>' in applied_html
+        assert '<input type="hidden" name="coupling_parameters_for" value="Linear"/>' in applied_html
         assert 'data-mosaic-applied="false"' in refused_html
         assert 'data-mosaic-changed="false"' in refused_html
         assert 'The conduction speed has to be positive.' in refused_html

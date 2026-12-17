@@ -908,9 +908,10 @@ class MosaicSimulatorController(BurstBaseController):
         Try what was posted for one Projection on a copy of it, and change nothing.
 
         A coupling function other than the one the posted parameters belong to starts from its own
-        defaults - Linear from the classic Simulator's - since the parameters on screen belonged to the
-        previous one. The editor says which function they belong to, as the function of a Projection not
-        added yet is not stored anywhere else; without it, they belong to the Projection's own.
+        defaults, since the parameters on screen belonged to the previous one. The editor says which
+        function they belong to, as the function of a Projection not added yet, or of an edit only
+        checked, is not stored anywhere else; it says none when it showed no parameters, as after choosing
+        no coupling function. Only a post without that field at all reads them as the Projection's own.
 
         A field not posted keeps the Projection's own value: an editor rendered before the Delays choice
         existed does not post it, and a missing coupling function must not read as choosing none.
@@ -949,9 +950,10 @@ class MosaicSimulatorController(BurstBaseController):
                 candidate.coupling = None
                 coupling_form = None
             else:
-                parameters_for = data.get('coupling_parameters_for') or type(candidate.coupling).__name__
+                parameters_for = (data['coupling_parameters_for'] if 'coupling_parameters_for' in data
+                                  else type(candidate.coupling).__name__)
                 if type(candidate.coupling) is not coupling_class:
-                    candidate.coupling = self._new_coupling(coupling_class)
+                    candidate.coupling = coupling_class()
                 coupling_form = MosaicCouplingForm(coupling_class)
                 if parameters_for == coupling_class.__name__:
                     coupling_form.fill_from_post(data)
@@ -980,10 +982,6 @@ class MosaicSimulatorController(BurstBaseController):
             # shown as applied, so what is on screen is what the Projection holds
             form.fill_from_projection(candidate)
         return candidate, {'form': form, 'coupling_form': coupling_form, 'applied': is_valid, 'error': error}
-
-    def _new_coupling(self, coupling_class):
-        default = self.mosaic_simulator_service.default_coupling()
-        return default if coupling_class is type(default) else coupling_class()
 
     @staticmethod
     def _fill_coupling(coupling_form, coupling):

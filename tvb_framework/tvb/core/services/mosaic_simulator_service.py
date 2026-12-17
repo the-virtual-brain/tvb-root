@@ -60,7 +60,6 @@ from tvb.core.services.exceptions import ServicesBaseException
 from tvb.core.services.operation_service import OperationService
 from tvb.simulator.mosaic import NetworkSet
 from tvb.simulator.mosaic import Subnetwork as LibrarySubnetwork
-from tvb.simulator.coupling import Linear as ClassicLinear
 from tvb.simulator.mosaic import coupling as mosaic_coupling
 from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection, \
     extract_connectivity_subset
@@ -737,12 +736,10 @@ class MosaicSimulatorService(object):
     @staticmethod
     def default_coupling():
         """
-        :return: the coupling function a new Projection gets: Linear, with the classic Simulator's
-                 defaults rather than the mosaic Linear's own, so a Mosaic simulation starts from the same
-                 coupling strength a classic one does
+        :return: the coupling function a new Projection gets: the mosaic Linear, with its own defaults,
+                 as every other mosaic coupling function starts from its own
         """
-        return mosaic_coupling.Linear(a=numpy.array(ClassicLinear.a.default, dtype=float),
-                                      b=numpy.array(ClassicLinear.b.default, dtype=float))
+        return mosaic_coupling.Linear()
 
     @staticmethod
     def default_speed(connectivity):

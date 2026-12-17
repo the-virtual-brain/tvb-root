@@ -1558,7 +1558,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         return self._inter_keys()[0]
 
     PROJECTION_FIELDS = {'source_cvar': 'V', 'target_cvar': 'V', 'scale': '1.0', 'cv': '3.0', 'coupling': 'Linear',
-                         'a': '[0.00390625]', 'b': '[0.0]'}
+                         'a': '[1.0]', 'b': '[0.0]'}
 
     def _post_projection(self, projection_key, **data):
         cherrypy.request.method = "POST"
@@ -1622,7 +1622,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert editor.projection_row['key'] == inter_key
         assert editor.projection_row['kind'] == 'Inter'
         assert editor.projection_form.coupling.value.__name__ == 'Linear'
-        assert list(editor.coupling_form.a.data) == [0.00390625]
+        assert list(editor.coupling_form.a.data) == [1.0]
 
     def test_an_edit_reaches_the_configuration(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1685,8 +1685,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
         assert answer['renderer'].projection_applied
         assert type(kuramoto) is Kuramoto and list(kuramoto.a) == list(Kuramoto.a.default)
-        # and Linear comes back with the classic Simulator's defaults, not the mosaic Linear's
-        assert type(linear) is Linear and list(linear.a) == [0.00390625]
+        # and Linear comes back with its own defaults too
+        assert type(linear) is Linear and list(linear.a) == list(Linear.a.default)
         # the editor answers with the new function's parameters
         assert [field.name for field in answer['renderer'].coupling_form.fields] == ['a']
 
@@ -2071,16 +2071,50 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert without_coupling is None and without_scale == 0.2
         assert re.search(r'<option value="explicit-None-value"\s+selected[^>]*>None \(weighted sum only\)</option>',
                          without_html)
-        assert 'parameters</h5>' not in without_html and 'coupling_parameters_for' not in without_html
+        assert 'parameters</h5>' not in without_html
+        # and says so, so the function chosen next starts from its defaults
+        assert re.search(r'name="coupling_parameters_for" value=""', without_html)
         # the help, shown with the online help, says how the Scale and the coupling function relate
         from tvb.adapters.forms.mosaic_projection_forms import MosaicProjectionForm
         form = MosaicProjectionForm(['V'], ['V'])
         assert 'Scale x a' in form.scale.doc
         assert 'the Scale alone sets the coupling strength' in form.coupling.doc
         assert still == (None, 0.3)
-        # and Linear comes back with the classic Simulator's defaults
-        assert type(back) is Linear and list(back.a) == [0.00390625]
+        # and Linear comes back with its own defaults
+        assert type(back) is Linear and list(back.a) == list(Linear.a.default)
         assert 'Linear parameters</h5>' in back_html
+
+    def test_the_stored_coupling_function_chosen_again_after_none_shows_its_parameters(self):
+        from tvb.simulator.mosaic.coupling import Linear
+
+        def checked(html, **data):
+            """What the editor posts when a field changes: only the fields it shows."""
+            shown = {name: value for name, value in self.PROJECTION_FIELDS.items()
+                     if re.search(r'name="{}"'.format(name), html)}
+            for name in ('coupling_parameters_for',):
+                found = re.search(r'name="{}"\s+value="([^"]*)"'.format(name), html)
+                if found:
+                    shown[name] = found.group(1)
+            cherrypy.request.method = "POST"
+            return self.mosaic_controller.set_projection(projection_key=inter_key, **dict(shown, **data))
+
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            self._add_projection(inter_key)
+            editor_html = self.mosaic_controller.select_projection(projection_key=inter_key)
+            # None is only checked, so the stored Projection keeps its Linear while the editor shows none
+            without_html = checked(editor_html, coupling='explicit-None-value')
+            back = checked(without_html, coupling='Linear')
+            stored = self._projection(inter_key).coupling
+
+        assert type(stored) is Linear
+        assert 'Linear parameters</h5>' in back
+        # the parameters come back filled with Linear's defaults, as for any other coupling function
+        a_field = re.search(r'<input[^>]*name="a"[^>]*>', back, re.S).group(0)
+        assert re.search(r'value="\[?{}\]?"'.format(re.escape(str(Linear.a.default[0]))), a_field), a_field
+        assert 'Field required' not in back
 
     def _projections_editor_html(self):
         cherrypy.request.method = "GET"

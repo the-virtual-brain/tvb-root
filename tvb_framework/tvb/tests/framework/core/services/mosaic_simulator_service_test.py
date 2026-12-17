@@ -705,16 +705,12 @@ class TestMosaicSimulatorService(object):
         Connectivity blocks sliced by hand into sparse matrices, and the projections constructed
         directly rather than through the service.
 
-        Every projection couples through Linear with the classic Simulator's defaults, at the
+        Every projection couples through the mosaic Linear with its own defaults, at the
         Connectivity's conduction speed, which is what a Projection nobody configured gets.
         """
         import scipy.sparse as sp
-        from tvb.simulator.coupling import Linear as ClassicLinear
         from tvb.simulator.mosaic import IntraProjection, InterProjection, NetworkSet, Subnetwork
         from tvb.simulator.mosaic.coupling import Linear
-
-        def classic_linear():
-            return Linear(a=numpy.array(ClassicLinear.a.default), b=numpy.array(ClassicLinear.b.default))
 
         speed = float(numpy.mean(connectivity.speed))
         from tvb.simulator.integrators import HeunDeterministic
@@ -737,7 +733,7 @@ class TestMosaicSimulatorService(object):
             weights, lengths = block(nodes, nodes)
             subnet.projections = [IntraProjection(
                 source_cvar=numpy.array([int(model.cvar[0])]), target_cvar=numpy.array([0]),
-                weights=weights, lengths=lengths, cv=speed, dt=dt, scale=1.0, cfun=classic_linear())]
+                weights=weights, lengths=lengths, cv=speed, dt=dt, scale=1.0, cfun=Linear())]
             subnet.configure()
             subnets.append(subnet)
 
@@ -746,7 +742,7 @@ class TestMosaicSimulatorService(object):
         projection = InterProjection(
             source=subnets[0], target=subnets[1],
             source_cvar=numpy.array([int(subnets[0].model.cvar[0])]), target_cvar=numpy.array([0]),
-            weights=weights, lengths=lengths, cv=speed, dt=dt, scale=1.0, cfun=classic_linear())
+            weights=weights, lengths=lengths, cv=speed, dt=dt, scale=1.0, cfun=Linear())
 
         network_set = NetworkSet(subnets=subnets, projections=[projection])
         network_set.configure()
@@ -807,7 +803,6 @@ class TestMosaicSimulatorService(object):
             assert not self.service.same_projection(other, projection)
 
     def test_every_projection_starts_with_linear_at_the_connectivity_speed(self):
-        from tvb.simulator.coupling import Linear as ClassicLinear
         from tvb.simulator.mosaic.coupling import Linear
 
         connectivity = self._connectivity()
@@ -822,8 +817,9 @@ class TestMosaicSimulatorService(object):
                [(True, False), (True, False), (False, False)]
         for projection in projections:
             assert type(projection.coupling) is Linear
-            assert list(projection.coupling.a) == list(ClassicLinear.a.default)
-            assert list(projection.coupling.b) == list(ClassicLinear.b.default)
+            # the mosaic Linear's own defaults, as for every other mosaic coupling function
+            assert list(projection.coupling.a) == list(Linear.a.default)
+            assert list(projection.coupling.b) == list(Linear.b.default)
             assert projection.cv == 5.0
             assert projection.scale == 1.0
             # the first coupling variable of each Model, by name

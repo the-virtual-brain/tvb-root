@@ -68,14 +68,16 @@
         {% include 'burst/mosaic_form_fields.html' %}
     {% endwith %}
 
+    {#- the function the parameters shown belong to, which is not stored for a Projection not added yet, nor
+        for an edit only checked. Posted empty when none are shown, so the function chosen next starts from
+        its defaults rather than reading parameters that are not there. -#}
+    <input type="hidden" name="coupling_parameters_for" value="{{ editor.coupling_parameters_for }}"/>
+
     {#- the parameters of the chosen coupling function belong to it, so they sit one tab in. Without a
         coupling function there is nothing to set: the weighted sum is passed on unchanged. -#}
     {% if editor.coupling_form %}
     <div class="mosaic-editor-level-1">
         <h5 class="mosaic-editor-group">{{ editor.coupling_form.coupling_name }} parameters</h5>
-        {#- the function these parameters belong to, which is not stored for a Projection not added yet -#}
-        <input type="hidden" name="coupling_parameters_for"
-               value="{{ editor.coupling_parameters_for }}"/>
         {% with renderer = {'form': editor.coupling_form} %}
             {% include 'burst/mosaic_form_fields.html' %}
         {% endwith %}
