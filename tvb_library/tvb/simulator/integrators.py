@@ -116,7 +116,8 @@ class Integrator(HasTraits):
         """
 
     def set_random_state(self, random_state):
-        self.log.warning("random_state supplied for non-stochastic integration")
+        if random_state is not None:
+            self.log.warning("random_state supplied for non-stochastic integration")
 
     def configure(self):
         # Set default configurations:
