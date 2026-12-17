@@ -225,10 +225,7 @@ function _clearMosaicResultsColumn() {
  * the history and the results tree are then pointed at - the simulation itself runs on the server.
  */
 function mosaicLaunchSimulation(currentForm) {
-    const launchButton = currentForm.elements.namedItem("launch_simulation");
-    if (launchButton !== null) {
-        launchButton.disabled = true;
-    }
+    _setMosaicLaunchButtonsVisible(currentForm, false);
 
     displayMessage("Mosaic simulation submitted. Please wait for the preprocessing steps...", "warningMessage");
 
@@ -241,9 +238,7 @@ function mosaicLaunchSimulation(currentForm) {
             const result = $.parseJSON(response);
             if ('error' in result) {
                 displayMessage(result.error, "errorMessage");
-                if (launchButton !== null) {
-                    launchButton.disabled = false;
-                }
+                _setMosaicLaunchButtonsVisible(currentForm, true);
                 return;
             }
             loadMosaicBurstHistory();
@@ -254,9 +249,21 @@ function mosaicLaunchSimulation(currentForm) {
         },
         error: function () {
             displayMessage("The Mosaic simulation could not be launched.", "errorMessage");
-            if (launchButton !== null) {
-                launchButton.disabled = false;
-            }
+            _setMosaicLaunchButtonsVisible(currentForm, true);
+        }
+    });
+}
+
+/**
+ * Hide or bring back the buttons of the launch step - Previous and Launch. Once the simulation is on
+ * its way there is nothing left to launch and no step to go back to, so they go away, the way the
+ * classic Cockpit's hideButtonsAfterLaunch takes its own away; a launch the server refused brings
+ * them back so that the configuration can be corrected.
+ */
+function _setMosaicLaunchButtonsVisible(form, visible) {
+    Array.prototype.forEach.call(form.elements, function (element) {
+        if (element.type === "button") {
+            element.style.visibility = visible ? "visible" : "hidden";
         }
     });
 }
