@@ -34,12 +34,19 @@ from uuid import UUID, uuid4
 
 import cherrypy
 import pytest
+import tvb_data.projectionMatrix
+import tvb_data.regionMapping
+import tvb_data.sensors
+import tvb_data.surfaceData
 from cherrypy.lib.sessions import RamSession
 
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.basic.profile import TvbProfile
-from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
+from tvb.core.entities.file.simulator.view_model import BoldViewModel, EEGViewModel, MosaicSimulatorAdapterModel, \
     MosaicSubnetworkViewModel, SpatialAverageViewModel, TemporalAverageViewModel
+from tvb.core.services.mosaic_simulator_service import MosaicSubnetworkException
+from tvb.datatypes.sensors import SensorTypesEnum
+from tvb.datatypes.surfaces import SurfaceTypesEnum
 from tvb.core.entities.model.model_burst import Dynamic
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.core.entities.model.model_burst import BurstConfiguration
@@ -2439,6 +2446,77 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
         assert monitors[0].period == 1.0
         assert rendering_rules['renderer'].form.period.value == 1.0
+
+    def _eeg_datatypes(self):
+        """
+        What the EEG step asks for: a Region Mapping of the imported Connectivity, EEG Sensors and the
+        Projection Matrix from the cortical surface onto them.
+        """
+        surface_file = os.path.join(os.path.dirname(tvb_data.surfaceData.__file__), 'cortex_16384.zip')
+        surface = TestFactory.import_surface_zip(self.test_user, self.test_project, surface_file,
+                                                 SurfaceTypesEnum.CORTICAL_SURFACE, True)
+        mapping_file = os.path.join(os.path.dirname(tvb_data.regionMapping.__file__), 'regionMapping_16k_76.txt')
+        region_mapping = TestFactory.import_region_mapping(self.test_user, self.test_project, mapping_file,
+                                                           surface.gid, self.connectivity.gid)
+        sensors_file = os.path.join(os.path.dirname(tvb_data.sensors.__file__), 'eeg_unitvector_62.txt')
+        sensors = TestFactory.import_sensors(self.test_user, self.test_project, sensors_file,
+                                             SensorTypesEnum.TYPE_EEG)
+        projection_file = os.path.join(os.path.dirname(tvb_data.projectionMatrix.__file__),
+                                       'projection_eeg_62_surface_16k.mat')
+        projection = TestFactory.import_projection_matrix(self.test_user, self.test_project, projection_file,
+                                                          sensors.gid, surface.gid)
+        return {'region_mapping': region_mapping.gid, 'sensors': sensors.gid, 'projection': projection.gid,
+                'sigma': '1.0'}
+
+    def test_an_eeg_monitor_step_is_accepted(self):
+        # an EEG Monitor reaches its step with its Projection and Sensors not chosen yet - they are
+        # chosen on it - so the step must not need them set before it fills them in
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['EEG'])
+            eeg = self._eeg_datatypes()
+            rendering_rules = self._submit_monitor_params('EEGViewModel', period='2.0', **eeg)
+            monitor = self._configured_monitors()[0]
+
+        assert not rendering_rules['renderer'].is_monitor_step
+        assert monitor.period == 2.0
+        assert monitor.projection.hex == eeg['projection']
+        assert monitor.sensors.hex == eeg['sensors']
+        assert monitor.region_mapping.hex == eeg['region_mapping']
+
+    def test_a_refused_eeg_step_leaves_the_monitor_as_it_was(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['EEG'])
+            rendering_rules = self._submit_monitor_params('EEGViewModel', period='0.001',
+                                                          **self._eeg_datatypes())
+            monitor = self._configured_monitors()[0]
+
+        assert rendering_rules['renderer'].form_action_url == \
+               MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL + '/EEGViewModel'
+        assert monitor.period == EEGViewModel().period
+        # nothing chosen on the refused step reached the stored Monitor
+        assert monitor.__dict__.get('projection') is None
+        assert monitor.__dict__.get('sensors') is None
+
+    def test_a_refused_equation_is_not_kept_on_the_bold_monitor(self):
+        # the Equation form writes into the parameters of the kernel it is given, so the stored kernel
+        # must not be the one it fills while the step can still be refused
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['BOLD'], simulation_length='6000.0')
+            self._submit_monitor_params('BoldViewModel', period='2000.0')
+            kernel = self._configured_monitors()[0].hrf_kernel
+            stored_parameters = dict(kernel.parameters)
+            with patch.object(self.mosaic_controller.mosaic_simulator_service, 'validate_sampling_periods',
+                              side_effect=MosaicSubnetworkException('refused')):
+                cherrypy.request.method = "POST"
+                self.mosaic_controller.set_monitor_equation(
+                    'BoldViewModel', **{name: '7.0' for name in stored_parameters})
+            monitor = self._configured_monitors()[0]
+
+        assert monitor.hrf_kernel is kernel
+        assert monitor.hrf_kernel.parameters == stored_parameters
 
     def test_an_accepted_sampling_period_is_stored(self):
         with patch('cherrypy.session', self.sess_mock, create=True):

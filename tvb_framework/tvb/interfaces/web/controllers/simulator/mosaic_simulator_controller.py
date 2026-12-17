@@ -1095,8 +1095,17 @@ class MosaicSimulatorController(BurstBaseController):
                 return self._monitor_chain_step(mosaic_simulator, index, form)
 
             # filled onto a copy, which only replaces the stored Monitor once accepted: a refused value
-            # must not stay on the configuration the user steps away from
-            candidate = copy.deepcopy(monitor)
+            # must not stay on the configuration the user steps away from.
+            # A shallow copy: a deep one reads every attribute, and refuses a Monitor whose required
+            # ones are not set yet - an EEG, MEG or iEEG one before this very step picks its Projection
+            # and Sensors. The Monitor forms assign each value anew, so nothing filled reaches the
+            # stored Monitor. The Equation form, though, writes into the parameters dict of the kernel
+            # it is given, so the kernel gets a dict of its own (a deep copy would still share it:
+            # HasTraits does not deep copy dict attributes).
+            candidate = copy.copy(monitor)
+            if is_equation:
+                candidate.hrf_kernel = copy.copy(monitor.hrf_kernel)
+                candidate.hrf_kernel.parameters = dict(monitor.hrf_kernel.parameters)
             form.fill_trait(candidate.hrf_kernel if is_equation else candidate)
 
             try:
