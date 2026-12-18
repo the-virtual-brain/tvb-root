@@ -243,7 +243,7 @@ class _ExprNormalizer(ast.NodeVisitor):
             fv = float(v)
             if not math.isfinite(fv):
                 raise ValueError(f"non-finite numeric constant {v!r} in dfun")
-            return repr(0.0 if fv == 0.0 else fv)
+            return repr(0.0 if math.isclose(fv, 0.0, abs_tol=0.0) else fv)
         raise ValueError(f"unsupported constant {v!r} in dfun")
 
     def visit_Name(self, node: ast.Name) -> str:

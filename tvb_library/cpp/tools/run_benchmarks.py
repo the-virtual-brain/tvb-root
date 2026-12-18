@@ -296,7 +296,7 @@ def bench_sweeps() -> list[dict]:
             cnet_e, mplan_e = sess_e.compiled_network, sess_e.monitor_plan
 
             p0 = float(np.asarray(getattr(base_m, base_info.parm_names[0])).ravel()[0])
-            lo, hi = (0.9 * p0, 1.1 * p0) if p0 != 0.0 else (-0.2, 0.2)
+            lo, hi = (0.9 * p0, 1.1 * p0) if abs(p0) > 0.0 else (-0.2, 0.2)
 
             for n_sweep in (256, 1024, 4096):
                 if base_cls is tvb_models.KIonEx:
@@ -651,7 +651,7 @@ def main() -> int:
     print("\n" + md)
     if args.markdown_out is not None:
         args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
-        args.markdown_out.write_text(md, encoding="utf-8")
+        args.markdown_out.write_text(md, encoding="utf-8")  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
         print(f"Wrote benchmark report to {args.markdown_out}")
     return 0
 

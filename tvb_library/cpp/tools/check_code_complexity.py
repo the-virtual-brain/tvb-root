@@ -351,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         if summary_target:
             target_path = Path(summary_target)
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            with target_path.open("a", encoding="utf-8") as fh:
+            with target_path.open("a", encoding="utf-8") as fh:  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
                 fh.write(summary)
 
     return 0

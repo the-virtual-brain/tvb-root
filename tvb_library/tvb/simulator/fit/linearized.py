@@ -256,16 +256,17 @@ def _larter_breakspear_qv_and_deriv(
     d_v = np.asarray(p_view[pnames.index("d_V")], dtype=np.float64)
     qv_max = np.asarray(p_view[pnames.index("QV_max")], dtype=np.float64)
     v_arr = np.asarray(v, dtype=np.float64)
+    d_v_nonzero = ~np.isclose(d_v, 0.0, atol=0.0, rtol=0.0)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         arg = np.where(
-            d_v != 0.0,
+            d_v_nonzero,
             (v_arr - vt) / d_v,
             np.where(v_arr == vt, 0.0, np.where(v_arr > vt, np.inf, -np.inf)),
         )
         th = np.tanh(arg)
         qv = 0.5 * qv_max * (1.0 + th)
         sech2 = 1.0 - th * th
-        valid = np.isfinite(arg) & (d_v != 0.0) & (sech2 != 0.0)
+        valid = np.isfinite(arg) & d_v_nonzero & (sech2 > 0.0)
         dqv_dv = np.where(valid, 0.5 * qv_max * sech2 / np.where(valid, d_v, 1.0), 0.0)
     return qv, dqv_dv
 

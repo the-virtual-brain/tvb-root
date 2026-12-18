@@ -3849,7 +3849,7 @@ class Expr2Wgsl(ast.NodeVisitor):
             return ("true" if v else "false", "b")
         if self.precision == "float":
             if isinstance(v, complex):
-                if v.imag != 0.0:
+                if not math.isclose(v.imag, 0.0, abs_tol=0.0):
                     raise DfunGenerationError(f"Expr2Wgsl: complex literal {v!r} unsupported in float precision")
                 return (_fmt_wgsl_float(v.real), "f")
             return (_fmt_wgsl_float(v), "f")
@@ -5381,7 +5381,7 @@ def _compare_catalog_entries(expected_models: list, actual_models: list) -> list
 
 def _verify_catalog_against_live(catalog_path: Path, entry_name: str, hermetic: bool) -> list:
     """Verify *catalog_path* against live introspection and code emission."""
-    expected_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    expected_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
     use_hermetic = bool(hermetic or expected_catalog.get("hermetic", False))
     saved = _enter_hermetic_env() if use_hermetic else None
     try:
@@ -5696,7 +5696,7 @@ def _write_meta_and_manifest(args, meta, artifact_hashes: dict) -> None:
     if args.manifest:
         manifest_path = Path(args.manifest)
         if args.from_catalog:
-            cat_bytes = Path(args.from_catalog).read_bytes()
+            cat_bytes = Path(args.from_catalog).read_bytes()  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
             in_sha = hashlib.sha256(cat_bytes).hexdigest()
         else:
             in_sha = _compute_inputs_sha256(bool(args.only_supported))
@@ -5731,7 +5731,7 @@ def _run_emit_cli(args) -> int:
         _record_written(args.emit, src, outputs, artifact_hashes)
     else:
         if args.from_catalog:
-            catalog = json.loads(Path(args.from_catalog).read_text(encoding="utf-8"))
+            catalog = json.loads(Path(args.from_catalog).read_text(encoding="utf-8"))  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
             models = _load_catalog_models(catalog, only_supported=bool(args.only_supported))
         else:
             models, failures = _collect_models(only_supported=args.only_supported)

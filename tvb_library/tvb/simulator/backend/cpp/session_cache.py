@@ -84,7 +84,7 @@ def _hash_object(val: Any, seen: set) -> Any:
     """Hash trait objects or generic Python objects without pointer addresses."""
     oid = id(val)
     if oid in seen:
-        return ("cycle", type(val).__qualname__)
+        return ("cycle", type(val).__qualname__, None)
     seen.add(oid)
     try:
         t_names = getattr(type(val), "declarative_attrs", None)
@@ -112,7 +112,7 @@ def _hash_ndarray(val: np.ndarray, seen: Optional[set]) -> Any:
     """Hash contiguous numeric arrays by bytes or object arrays element-wise."""
     if val.dtype == object:
         active = set() if seen is None else seen
-        return ("nd_obj", val.shape, tuple(_hash_value(x, active) for x in val.flat))
+        return ("nd_obj", val.shape, "object", tuple(_hash_value(x, active) for x in val.flat))
     arr = np.ascontiguousarray(val)
     return ("nd", arr.shape, str(arr.dtype), hashlib.sha256(arr.tobytes()).hexdigest())
 
@@ -126,28 +126,30 @@ def _hash_mapping(val: Mapping[Any, Any], seen: Optional[set]) -> Any:
 def _hash_value(val: Any, _seen: Optional[set] = None) -> Any:
     """Return a hashable canonical digest for numeric, sparse, or container values."""
     if val is None or isinstance(val, (bool, int, float, str)):
-        return val
+        return ("scalar", val)
     if isinstance(val, (bytes, bytearray)):
         return ("bytes", hashlib.sha256(bytes(val)).hexdigest())
     if isinstance(val, np.generic):
-        return ("np_scalar", str(type(val)), val.item())
+        return ("np_scalar", (str(type(val)), val.item()))
     if hasattr(val, "indptr") and hasattr(val, "indices") and hasattr(val, "data"):
         return (
             "csr",
-            getattr(val, "shape", None),
-            _hash_value(val.indptr, _seen),
-            _hash_value(val.indices, _seen),
-            _hash_value(val.data, _seen),
+            (
+                getattr(val, "shape", None),
+                _hash_value(val.indptr, _seen),
+                _hash_value(val.indices, _seen),
+                _hash_value(val.data, _seen),
+            ),
         )
     if isinstance(val, np.ndarray):
-        return _hash_ndarray(val, _seen)
+        return ("ndarray", _hash_ndarray(val, _seen))
     if isinstance(val, Mapping):
-        return _hash_mapping(val, _seen)
+        return ("mapping", _hash_mapping(val, _seen))
     if isinstance(val, (set, frozenset)):
         return ("set", tuple(sorted((_hash_value(v, _seen) for v in val), key=repr)))
     if isinstance(val, (tuple, list)):
-        return tuple(_hash_value(v, _seen) for v in val)
-    return _hash_object(val, set() if _seen is None else _seen)
+        return ("seq", tuple(_hash_value(v, _seen) for v in val))
+    return ("obj", _hash_object(val, set() if _seen is None else _seen))
 
 
 def _obj_attrs_digest(obj: Any, attr_names: Sequence[str]) -> Tuple[Any, ...]:
@@ -182,7 +184,7 @@ def _model_struct_and_params(
 ) -> Tuple[Any, ...]:
     """Partition model traits into structural signature and patchable float32 params."""
     if model is None:
-        return ("none",)
+        return ("none", None, None, 0, None, None, ())
     mname = type(model).__name__
     t_names = getattr(type(model), "declarative_attrs", ())
     params_sig = []
@@ -218,7 +220,7 @@ def _cfun_struct_and_params(
 ) -> Tuple[Any, ...]:
     """Partition coupling-function traits into structural signature and live scalars."""
     if cfun is None:
-        return ("none",)
+        return ("none", ())
     t_names = getattr(type(cfun), "declarative_attrs", ())
     attrs_sig = []
     for k in sorted(t_names):

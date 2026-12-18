@@ -108,7 +108,7 @@ def _parse_hex_words(body: str) -> Tuple[int, ...]:
 
 def parse_spv_cpp(cpp_path: Path, domain: int) -> List[ShaderEntry]:
     """Parse SPIR-V word arrays and lookup spans from a generated ``*_vk_spv.cpp`` file."""
-    text = cpp_path.read_text(encoding="utf-8")
+    text = cpp_path.read_text(encoding="utf-8")  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
     arrays: Dict[str, Tuple[int, ...]] = {}
     for m in _SPV_ARRAY_RE.finditer(text):
         arrays[m.group(1)] = _parse_hex_words(m.group(3))
@@ -146,7 +146,7 @@ def _extract_msl_literals(text: str) -> Dict[str, str]:
 
 def parse_msl_cpp(cpp_path: Path, domain: int) -> List[ShaderEntry]:
     """Parse Metal raw string literals and entry names from ``*_metal_msl.cpp``."""
-    text = cpp_path.read_text(encoding="utf-8")
+    text = cpp_path.read_text(encoding="utf-8")  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
     literals = _extract_msl_literals(text)
 
     entries: List[ShaderEntry] = []
@@ -274,7 +274,7 @@ def _write_bytes_atomic(dest: Path, data: bytes) -> None:
         tmp_path = Path(tf.name)
         tf.write(data)
     try:
-        tmp_path.replace(dest)
+        tmp_path.replace(dest)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -408,7 +408,7 @@ def verify_archive(
     archive_path: Path, expected_entries: Optional[Sequence[ShaderEntry]] = None
 ) -> ArchiveStats:
     """Re-read and decompress every entry in ``archive_path``, verifying CRC32 and payload."""
-    raw = archive_path.read_bytes()
+    raw = archive_path.read_bytes()  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
     if len(raw) < HEADER_STRUCT.size:
         raise ValueError(f"Truncated shader archive header: {archive_path}")
     magic, version, _flags, count, strings_bytes = HEADER_STRUCT.unpack_from(raw, 0)
