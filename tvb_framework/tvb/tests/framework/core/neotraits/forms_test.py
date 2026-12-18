@@ -232,6 +232,15 @@ class TestForms(BaseTestCase):
         assert str(array_field.errors[0]) == "Expected a number or a list of numbers, e.g. 1.0 or [1.0, 2.0]"
         assert array_field.value == '[abc]'
 
+    def test_array_field_number_without_brackets(self):
+        float_attr = NArray(label='Dummy Float', default=0)
+        array_field = ArrayField(float_attr, self.name)
+
+        post_data = {'dummy_name': '0.5'}
+        array_field.fill_from_post(post_data)
+        assert array_field.data.shape == (1,), "A number without brackets should be kept as a list with one value!"
+        assert array_field.value == '[0.5]'
+
     def test_select_field_required(self):
         str_attr = Attr(field_type=str, default='2', label='Dummy Bool', choices=('1', '2', '3'))
         select_field = SelectField(str_attr, self.name)
