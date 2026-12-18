@@ -716,3 +716,52 @@ def test_surfaces_gdist_monkeypatch_is_respected(monkeypatch):
     assert np.all(stim.space == 42.0)
     assert ("local_gdist_matrix", 1.5) in calls
     assert ("local_gdist_matrix", 2.5) in calls
+
+
+def test_cython_fallback_rejects_out_of_range_indices(monkeypatch):
+    """Bad indices must raise IndexError on the gdist fallback too, not crash Python."""
+    cython_gdist = _import_legacy_cython_gdist()
+    monkeypatch.setattr(tvb_gdist, "_ensure_backend", lambda: "cython")
+    monkeypatch.setattr(tvb_gdist, "_cython_gdist", cython_gdist)
+
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    tri_ok = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+    tri_bad = np.array([[0, 1, 9]], dtype=np.int32)
+    src = np.array([0], dtype=np.int32)
+    out_of_range = np.array([7], dtype=np.int32)
+
+    with pytest.raises(IndexError):
+        tvb_gdist.compute_gdist(verts, tri_bad)
+    with pytest.raises(IndexError):
+        tvb_gdist.compute_gdist(verts, tri_ok, is_one_indexed=True)
+    with pytest.raises(IndexError):
+        tvb_gdist.compute_gdist(
+            verts, tri_ok, source_indices=np.array([-1], dtype=np.int32)
+        )
+    with pytest.raises(IndexError):
+        tvb_gdist.compute_gdist(verts, tri_ok, source_indices=out_of_range)
+    with pytest.raises(IndexError):
+        tvb_gdist.compute_gdist(
+            verts, tri_ok, source_indices=src, target_indices=out_of_range
+        )
+    with pytest.raises(IndexError):
+        tvb_gdist.compute_gdist_columns(verts, tri_ok, out_of_range)
+    with pytest.raises(IndexError):
+        tvb_gdist.local_gdist_matrix(verts, tri_bad)
+    with pytest.raises(IndexError):
+        tvb_gdist.distance_matrix_of_selected_points(verts, tri_ok, out_of_range)
+    with pytest.raises(ValueError):
+        tvb_gdist.compute_gdist(verts, np.array([[0, 1, 1]], dtype=np.int32))
+    with pytest.raises(ValueError):
+        tvb_gdist.compute_gdist(
+            verts, np.array([[0, 1, 2], [0, 1, 3], [1, 0, 3]], dtype=np.int32)
+        )
+
+    # Valid one-indexed triangles still work on the fallback
+    dist = tvb_gdist.compute_gdist(
+        verts, tri_ok + 1, source_indices=src, is_one_indexed=True
+    )
+    np.testing.assert_allclose(dist, [0.0, 1.0, 1.0, np.sqrt(2.0)])
