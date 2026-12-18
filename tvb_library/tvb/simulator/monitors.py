@@ -599,14 +599,13 @@ class Projection(Monitor):
         if self._gain_configuration_done:
             return
 
-        # Classic configuration can change the source axis and does not always
-        # map file data. It is not an explicit assignment of local-region gain.
-        if not getattr(self, "_preserve_explicit_gain", False):
-            self._gain_is_explicit = False
+        preserve_explicit = bool(getattr(self, "_preserve_explicit_gain", False))
+        was_explicit = bool(self._gain_is_explicit)
         super(Projection, self).config_for_sim(simulator)
         self._sim = simulator
-        if hasattr(self, 'sensors'):
-            self.sensors.configure()
+        sensors_obj = getattr(self, 'sensors', None)
+        if sensors_obj is not None:
+            sensors_obj.configure()
 
         # handle observation noise and configure white/coloured noise
         # pass in access to the: i) dt and ii) sample shape
@@ -618,16 +617,81 @@ class Projection(Monitor):
             else:
                 self.obsnoise.configure_white(dt=self.dt)
 
-        # handle region vs simulation, analytic vs numerical proj, cortical vs subcortical.
-        # setup convenient locals
+        # handle region vs surface simulation, analytic vs numerical proj, cortical vs subcortical.
+        # Compute into local variables first so validation errors leave monitor state clean.
         surf = simulator.surface
         conn = simulator.connectivity
         using_cortical_surface = surf is not None
+        n_regions = conn.number_of_regions
+
+        def _validate_gain_2d_and_sensors(g):
+            if g.ndim != 2 or g.shape[0] == 0 or g.shape[1] == 0:
+                raise ValueError(f"Projection gain must be a non-empty 2D array, got shape {g.shape}.")
+            if sensors_obj is not None:
+                n_sensors = sensors_obj.number_of_sensors
+                if n_sensors and g.shape[0] != n_sensors:
+                    raise ValueError(
+                        f"Projection gain has {g.shape[0]} rows, but monitor has {n_sensors} sensors."
+                    )
+                if sensors_obj.usable is not None and sensors_obj.usable.shape != (g.shape[0],):
+                    raise ValueError(
+                        f"Sensor usable mask shape {sensors_obj.usable.shape} does not match "
+                        f"expected 1D shape ({g.shape[0]},)."
+                    )
+
+        def _validate_rmap_1d(arr, label):
+            arr = numpy.asarray(arr)
+            if arr.ndim != 1:
+                raise ValueError(f"{label} must be 1D, got shape {arr.shape}.")
+            if arr.size > 0:
+                if not numpy.issubdtype(arr.dtype, numpy.integer):
+                    raise ValueError(f"{label} must have integer dtype, got {arr.dtype}.")
+                if arr.min() < 0 or arr.max() >= n_regions:
+                    raise ValueError(
+                        f"{label} contains out-of-range region indices "
+                        f"[{arr.min()}, {arr.max()}] for {n_regions} regions."
+                    )
+            return arr
+
         if using_cortical_surface:
-            cortical_mask = numpy.bincount(surf.region_mapping) == 1
-            non_cortical_indices, = numpy.where(cortical_mask)
-            cortical_indices, = numpy.where(~cortical_mask)
-            self.rmap = surf.region_mapping
+            rmap = _validate_rmap_1d(self._reg_map_data(surf.region_mapping), "Surface region mapping")
+            n_vertices = surf.vertices.shape[0]
+            n_nodes = rmap.size
+            if n_nodes < n_vertices:
+                raise ValueError(
+                    f"Surface region mapping length ({n_nodes}) is smaller than "
+                    f"number of surface vertices ({n_vertices})."
+                )
+            non_cortical_indices = rmap[n_vertices:]
+            have_subcortical = len(non_cortical_indices) > 0
+
+            if was_explicit and self._gain is not None:
+                gain = numpy.array(self._gain, copy=True)
+            elif hasattr(self, 'projection'):
+                gain = numpy.array(self.projection.projection_data, copy=True)
+            elif self._gain is not None:
+                gain = numpy.array(self._gain, copy=True)
+            else:
+                self.log.debug('Precomputed projection not available, using analytic approximation.')
+                gain = self.analytic(loc=surf.vertices, ori=surf.vertex_normals)
+
+            _validate_gain_2d_and_sensors(gain)
+
+            if gain.shape[1] == n_nodes:
+                pass
+            elif have_subcortical and gain.shape[1] == n_vertices and not preserve_explicit:
+                src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
+                sub_gain = self.analytic(*src)
+                gain = numpy.hstack((gain, sub_gain))
+                self.log.debug('Added subcortical analytic gain, for final shape %s', gain.shape)
+            else:
+                expected = [f"{n_nodes} node columns"]
+                if have_subcortical and not preserve_explicit:
+                    expected.append(f"{n_vertices} cortical vertex columns")
+                raise ValueError(
+                    f"Incompatible surface projection gain shape {gain.shape}; "
+                    f"expected {' or '.join(expected)}."
+                )
         else:
             # assume all cortical if no info
             if conn.cortical.size == 0:
@@ -637,74 +701,140 @@ class Projection(Monitor):
             if self.region_mapping is None:
                 raise Exception("Please specify a region mapping on the EEG/MEG/iEEG monitor when "
                                 "performing a region simulation.")
-            else:
-                self.rmap = self.region_mapping
+            rmap = _validate_rmap_1d(self._reg_map_data(self.region_mapping), "Region mapping")
 
             self.log.debug('Projection used in region sim has %d non-cortical regions', non_cortical_indices.size)
+            have_subcortical = len(non_cortical_indices) > 0
 
-        have_subcortical = len(non_cortical_indices) > 0
-
-        # determine source space for cortical sources
-        if using_cortical_surface:
-            sources = {'loc': surf.vertices, 'ori': surf.vertex_normals}
-        else:
-            sources = {'loc': conn.centres[conn.cortical], 'ori': conn.orientations[conn.cortical]}
-
-        # compute analytic if not provided
-        if not hasattr(self, 'projection'):
-            self.log.debug('Precomputed projection not unavailable, using analytic approximation.')
-            self._gain = self.analytic(**sources)
-
-        # reduce to region lead field if region sim
-        # this fails when rmap doesn't have non_cortical, need to ensure "full" first
-        # OR fix non_cortical_rmap_idx to be empty in that case:
-        cortical_rmap = self.rmap.copy()
-        if (self.rmap.max() + 1) == conn.cortical.sum():
-            # there are no non_cortical indices in rmap, so cortical_rmap is already fine
-            pass
-        else:
-            non_cortical_rmap_idx = numpy.hstack([numpy.argwhere(self.rmap == i)[:, 0] for i in non_cortical_indices])
-            cortical_rmap = numpy.delete(cortical_rmap, non_cortical_rmap_idx)
-        if not using_cortical_surface and self.gain.shape[1] == cortical_rmap.size:
-            gain = numpy.zeros((self.gain.shape[0], conn.number_of_regions))
-            numpy_add_at(gain.T, cortical_rmap, self.gain.T)
-            self.log.debug('Region mapping gain shape %s to %s', self.gain.shape, gain.shape)
-            self._gain = gain
-
-        # append analytic sub-cortical to lead field
-        if have_subcortical and not getattr(self, "_preserve_explicit_gain", False):
-            # need matrix of shape (proj.shape[0], len(sc_ind))
-            src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
-            sub_gain = self.analytic(*src)
-            if self.gain.shape[1] == (cortical_indices.size + non_cortical_indices.size):
-                self.gain[:, non_cortical_indices] = sub_gain
+            is_analytic = False
+            if was_explicit and self._gain is not None:
+                gain = numpy.array(self._gain, copy=True)
+            elif hasattr(self, 'projection'):
+                gain = numpy.array(self.projection.projection_data, copy=True)
+            elif self._gain is not None:
+                gain = numpy.array(self._gain, copy=True)
             else:
-                full_gain = numpy.zeros((self.gain.shape[0], self.gain.shape[1] + sub_gain.shape[1]))
-                full_gain[:, self.rmap if using_cortical_surface else cortical_indices] = self.gain
-                full_gain[:, non_cortical_indices] = self.analytic(*src)
-                self._gain = full_gain
-                self.log.debug('Added subcortical analytic gain, for final shape %s', self.gain.shape)
+                self.log.debug('Precomputed projection not available, using analytic approximation.')
+                is_analytic = True
+                if cortical_indices.size > 0:
+                    gain = self.analytic(
+                        loc=conn.centres[cortical_indices],
+                        ori=conn.orientations[cortical_indices],
+                    )
+                else:
+                    gain = self.analytic(
+                        loc=conn.centres[non_cortical_indices],
+                        ori=conn.orientations[non_cortical_indices],
+                    )
 
-        if self.sensors.usable is not None and not self.sensors.usable.all():
-            mask_unusable = ~self.sensors.usable
-            self.gain[mask_unusable] = 0.0
+            _validate_gain_2d_and_sensors(gain)
+
+            if is_analytic:
+                if have_subcortical and cortical_indices.size > 0:
+                    src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
+                    sub_gain = self.analytic(*src)
+                    full_gain = numpy.zeros((gain.shape[0], n_regions))
+                    full_gain[:, cortical_indices] = gain
+                    full_gain[:, non_cortical_indices] = sub_gain
+                    gain = full_gain
+                    self.log.debug('Added subcortical analytic gain, for final shape %s', gain.shape)
+            else:
+                n_cols = gain.shape[1]
+                counts = (
+                    numpy.bincount(rmap, minlength=n_regions)
+                    if rmap.size > 0
+                    else numpy.zeros(n_regions, dtype=int)
+                )
+                is_zero_based_cortical_rmap = (
+                    have_subcortical
+                    and rmap.size > 0
+                    and rmap.max() < cortical_indices.size
+                    and not numpy.all(numpy.isin(rmap, cortical_indices))
+                    and (
+                        numpy.any(counts[non_cortical_indices] > 1)
+                        or rmap.size == cortical_indices.size
+                    )
+                )
+                if is_zero_based_cortical_rmap:
+                    cortical_rmap = cortical_indices[rmap]
+                    has_subcortical_in_rmap = False
+                elif have_subcortical:
+                    cortical_rmap = rmap[~numpy.isin(rmap, non_cortical_indices)]
+                    has_subcortical_in_rmap = cortical_rmap.size < rmap.size
+                else:
+                    cortical_rmap = rmap
+                    has_subcortical_in_rmap = False
+
+                if (preserve_explicit or was_explicit) and n_cols == n_regions:
+                    pass
+                elif not preserve_explicit and cortical_rmap.size > 0 and n_cols == cortical_rmap.size:
+                    reduced_gain = numpy.zeros((gain.shape[0], n_regions))
+                    numpy_add_at(reduced_gain.T, cortical_rmap, gain.T)
+                    self.log.debug('Region mapping gain shape %s to %s', gain.shape, reduced_gain.shape)
+                    gain = reduced_gain
+                    if have_subcortical:
+                        src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
+                        gain[:, non_cortical_indices] = self.analytic(*src)
+                        self.log.debug('Added subcortical analytic gain, for final shape %s', gain.shape)
+                elif not preserve_explicit and has_subcortical_in_rmap and n_cols == rmap.size:
+                    reduced_gain = numpy.zeros((gain.shape[0], n_regions))
+                    numpy_add_at(reduced_gain.T, rmap, gain.T)
+                    self.log.debug('Region mapping full gain shape %s to %s', gain.shape, reduced_gain.shape)
+                    gain = reduced_gain
+                elif n_cols == n_regions:
+                    pass
+                elif have_subcortical and n_cols == cortical_indices.size and not preserve_explicit:
+                    src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
+                    sub_gain = self.analytic(*src)
+                    full_gain = numpy.zeros((gain.shape[0], n_regions))
+                    full_gain[:, cortical_indices] = gain
+                    full_gain[:, non_cortical_indices] = sub_gain
+                    gain = full_gain
+                    self.log.debug('Added subcortical analytic gain, for final shape %s', gain.shape)
+                else:
+                    expected = [f"{n_regions} region columns"]
+                    if not preserve_explicit:
+                        if have_subcortical and cortical_indices.size > 0:
+                            expected.append(f"{cortical_indices.size} cortical columns")
+                        if cortical_rmap.size > 0:
+                            expected.append(f"{cortical_rmap.size} mapped cortical vertex columns")
+                        if has_subcortical_in_rmap:
+                            expected.append(f"{rmap.size} full mapped vertex+subcortical columns")
+                    raise ValueError(
+                        f"Incompatible region projection gain shape {gain.shape}; "
+                        f"expected {', '.join(expected)}."
+                    )
+
+        if sensors_obj is not None and sensors_obj.usable is not None and not sensors_obj.usable.all():
+            mask_unusable = ~sensors_obj.usable
+            gain[mask_unusable] = 0.0
             self.log.debug('Zeroed gain coefficients for %d unusable sensors', mask_unusable.sum())
 
-        # unconditionally zero NaN elements; framework not prepared for NaNs.
-        nan_mask = numpy.isfinite(self.gain)
-        self.gain[~nan_mask] = 0.0
-        self.log.debug('Zeroed %d NaN gain coefficients', nan_mask.sum())
+        # unconditionally zero NaN/Inf elements; framework not prepared for non-finite values.
+        finite_mask = numpy.isfinite(gain)
+        gain[~finite_mask] = 0.0
+        self.log.debug('Zeroed %d non-finite gain coefficients', (~finite_mask).sum())
+
+        # Commit validated state atomically.
+        # Classic configuration can change the source axis and does not always
+        # map file data. It is not an explicit assignment of local-region gain.
+        if not preserve_explicit:
+            self._gain_is_explicit = False
+        self._rmap = rmap
+        self._gain = gain
 
         # attrs used for recording
-        self._state = numpy.zeros((self.gain.shape[0], len(self.voi)))
+        self._state = numpy.zeros((self._gain.shape[0], len(self.voi)))
         self._period_in_steps = int(self.period / self.dt)
         self._gain_configuration_done = True
         self.log.debug('State shape %s, period in steps %s', self._state.shape, self._period_in_steps)
 
-        self.log.info('Projection configured gain shape %s', self.gain.shape)
+        self.log.info('Projection configured gain shape %s', self._gain.shape)
 
     def configure(self, *args, **kwargs):
-        self.sensors.configure()
+        sensors_obj = getattr(self, 'sensors', None)
+        if sensors_obj is not None:
+            sensors_obj.configure()
 
     def sample(self, step, state):
         "Record state, returning sample at sampling frequency / period."
@@ -748,8 +878,7 @@ class Projection(Monitor):
 
     @rmap.setter
     def rmap(self, reg_map):
-        if self._rmap is not None:
-            self._rmap = self._reg_map_data(self.region_mapping)
+        self._rmap = self._reg_map_data(reg_map)
 
 
 class EEG(Projection):
