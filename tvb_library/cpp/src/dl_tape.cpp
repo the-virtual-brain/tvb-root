@@ -26,6 +26,11 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 
+/// @file dl_tape.cpp
+/// @brief Implementation of the 20-op DL tape graph recorder (`DlGraph`),
+///        reverse-mode VJP emission, `DlTape` expansion, and CPU executor
+///        (`run_dl_tape_cpu`) with CBLAS/Accelerate dispatch via `tvb_linalg.hpp`.
+
 #include "tvb/ml/dl_tape.hpp"
 #include "tvb/core/tvb_linalg.hpp"
 
@@ -43,9 +48,16 @@ namespace tvb::ml::dl {
 
 namespace {
 
+/// Double-precision pi constant used by polar grid generation.
 constexpr double kPi = 3.14159265358979323846;
+/// Scalar constant `sqrt(2 / pi)` for the tanh-based GELU approximation.
 constexpr float kGeluC = 0.79788456080286535588f;  // sqrt(2 / pi)
 
+/// @brief Compute total element count for a tensor shape with overflow checking.
+/// @param shape Dimension sizes (empty shape represents a 1-element scalar).
+/// @return Product of all dimensions in @p shape.
+/// @throws std::invalid_argument If any dimension is negative.
+/// @throws std::overflow_error If the product overflows `size_t`.
 inline size_t prod_shape(const std::vector<int64_t> &shape) {
   if (shape.empty()) return 1u;
   size_t p = 1u;
@@ -54,6 +66,7 @@ inline size_t prod_shape(const std::vector<int64_t> &shape) {
       throw std::invalid_argument("DlTensor: negative shape dimension");
     }
     const size_t su = static_cast<size_t>(s);
+    // Pre-multiply overflow check before accumulating dimension product.
     if (su != 0u && p > std::numeric_limits<size_t>::max() / su) {
       throw std::overflow_error("DlTensor: shape size overflow");
     }
@@ -62,6 +75,11 @@ inline size_t prod_shape(const std::vector<int64_t> &shape) {
   return p;
 }
 
+/// @brief Narrow a `uint64_t` count or offset to `uint32_t`, throwing on overflow.
+/// @param n Unsigned 64-bit value to narrow.
+/// @param ctx Context label included in the exception message.
+/// @return Narrowed `uint32_t` value.
+/// @throws std::overflow_error If @p n exceeds `UINT32_MAX`.
 inline uint32_t checked_u32(uint64_t n, const char *ctx) {
   if (n > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
     throw std::overflow_error(std::string("DlGraph: uint32 overflow in ") +
@@ -70,6 +88,12 @@ inline uint32_t checked_u32(uint64_t n, const char *ctx) {
   return static_cast<uint32_t>(n);
 }
 
+/// @brief Validate a strictly positive `int64_t` dimension and narrow to `uint32_t`.
+/// @param dim Signed dimension value (must be `> 0`).
+/// @param ctx Context label included in the exception message.
+/// @return Narrowed `uint32_t` dimension.
+/// @throws std::invalid_argument If `dim <= 0`.
+/// @throws std::overflow_error If `dim > UINT32_MAX`.
 inline uint32_t checked_pos_u32(int64_t dim, const char *ctx) {
   if (dim <= 0) {
     throw std::invalid_argument(
@@ -78,6 +102,12 @@ inline uint32_t checked_pos_u32(int64_t dim, const char *ctx) {
   return checked_u32(static_cast<uint64_t>(dim), ctx);
 }
 
+/// @brief Validate a non-negative `int64_t` dimension and narrow to `uint32_t`.
+/// @param dim Signed dimension value (must be `>= 0`).
+/// @param ctx Context label included in the exception message.
+/// @return Narrowed `uint32_t` dimension.
+/// @throws std::invalid_argument If `dim < 0`.
+/// @throws std::overflow_error If `dim > UINT32_MAX`.
 inline uint32_t checked_nonneg_u32(int64_t dim, const char *ctx) {
   if (dim < 0) {
     throw std::invalid_argument(
@@ -86,22 +116,41 @@ inline uint32_t checked_nonneg_u32(int64_t dim, const char *ctx) {
   return checked_u32(static_cast<uint64_t>(dim), ctx);
 }
 
+/// @brief Compute padded 8x8 tile work-item count for GPU `PID_GEMM` dispatch.
+/// @param batch Number of batched matrix multiplications.
+/// @param M Output row count.
+/// @param N Output column count.
+/// @return Total padded dispatch thread count (`batch * ceil(M/8) * ceil(N/8) * 64`).
+/// @throws std::overflow_error If the padded count exceeds `uint32_t`.
 inline uint32_t gemm_total_words(uint32_t batch, uint32_t M, uint32_t N) {
+  // Align M and N to 8x8 GPU workgroup tiles (64 threads per tile).
   const uint64_t tm = (static_cast<uint64_t>(M) + 7ull) / 8ull;
   const uint64_t tn = (static_cast<uint64_t>(N) + 7ull) / 8ull;
   return checked_u32(static_cast<uint64_t>(batch) * tm * tn * 64ull,
                      "gemm_total_words");
 }
 
+/// @brief Round a float-encoded index to integer and verify it lies in `[0, limit)`.
+/// @param raw Raw float32 index stored in the arena.
+/// @param limit Exclusive upper bound on the valid index range.
+/// @param idx_out Output pointer receiving the validated index on success.
+/// @return `true` if @p raw is finite and rounds into `[0, limit)`, `false` otherwise.
 inline bool try_round_index(float raw, uint64_t limit,
                             size_t *idx_out) noexcept {
   if (!std::isfinite(raw)) return false;
   const double r = std::nearbyint(static_cast<double>(raw));
+  // Negated >= comparison also rejects NaN; upper check enforces [0, limit).
   if (!(r >= 0.0) || r >= static_cast<double>(limit)) return false;
   *idx_out = static_cast<size_t>(r);
   return true;
 }
 
+/// @brief Verify that `[off, off + len)` lies within `[0, cap)` without overflow.
+/// @param off Starting element offset.
+/// @param len Span length in elements.
+/// @param cap Total buffer capacity in elements.
+/// @param ctx Context label included in the exception message.
+/// @throws std::out_of_range If `off > cap` or `len > cap - off`.
 inline void check_range(uint64_t off, uint64_t len, size_t cap,
                         const char *ctx) {
   if (off > cap || len > cap - off) {
@@ -110,11 +159,17 @@ inline void check_range(uint64_t off, uint64_t len, size_t cap,
   }
 }
 
+/// @brief Evaluate tanh-approximated GELU activation in float32.
+/// @param x Input scalar.
+/// @return `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
 inline float gelu_f32(float x) noexcept {
   const float u = kGeluC * (x + 0.044715f * x * x * x);
   return 0.5f * x * (1.0f + std::tanh(u));
 }
 
+/// @brief Evaluate derivative of tanh-approximated GELU in float32.
+/// @param x Forward input scalar.
+/// @return `d/dx gelu_f32(x)`.
 inline float gelu_grad_f32(float x) noexcept {
   const float x2 = x * x;
   const float u = kGeluC * (x + 0.044715f * x * x2);
@@ -123,7 +178,11 @@ inline float gelu_grad_f32(float x) noexcept {
          0.5f * x * (1.0f - t * t) * kGeluC * (1.0f + 3.0f * 0.044715f * x2);
 }
 
+/// @brief Numerically stable logistic sigmoid `1 / (1 + exp(-x))`.
+/// @param x Input scalar.
+/// @return Sigmoid value in `[0, 1]`.
 inline float sigmoid_f32(float x) noexcept {
+  // Split on sign so exp() always receives a non-positive argument and never overflows.
   if (x >= 0.0f) {
     const float z = std::exp(-x);
     return 1.0f / (1.0f + z);
@@ -132,20 +191,35 @@ inline float sigmoid_f32(float x) noexcept {
   return z / (1.0f + z);
 }
 
+/// @brief Numerically stable softplus `log(1 + exp(x))` preserving `NaN`.
+/// @param x Input scalar.
+/// @return Softplus value.
 inline float softplus_f32(float x) noexcept {
   if (std::isnan(x)) return x;
+  // Factor out max(x, 0) so exp(-|x|) <= 1 avoids overflow for large positive x.
   const float m = (x > 0.0f) ? x : 0.0f;
   return m + std::log1p(std::exp(-std::fabs(x)));
 }
 
+/// @brief Smooth positive floor used by `PID_BOLD_STEP` to keep flow/volume > 0.
+/// @param u Raw hemodynamic state value.
+/// @return `0.5 * (u + sqrt(u^2 + 1e-6)) + 1e-3`.
 inline float pos_floor_f32(float u) noexcept {
   return 0.5f * (u + std::sqrt(u * u + 1.0e-6f)) + 1.0e-3f;
 }
 
+/// @brief Derivative of @ref pos_floor_f32 with respect to @p u.
+/// @param u Raw hemodynamic state value.
+/// @return `0.5 * (1 + u / sqrt(u^2 + 1e-6))`.
 inline float pos_floor_grad_f32(float u) noexcept {
   return 0.5f * (1.0f + u / std::sqrt(u * u + 1.0e-6f));
 }
 
+/// @brief Write or accumulate @p val into `dst[idx]` based on @p acc.
+/// @param dst Destination float32 buffer base pointer.
+/// @param idx Element index inside @p dst.
+/// @param val Scalar value to store or add.
+/// @param acc If `true`, add `+= val`; otherwise overwrite `= val`.
 inline void write_or_acc(float *dst, size_t idx, float val, bool acc) noexcept {
   if (acc) {
     dst[idx] += val;
@@ -154,6 +228,10 @@ inline void write_or_acc(float *dst, size_t idx, float val, bool acc) noexcept {
   }
 }
 
+/// @brief Map a unary operation name to its `U_*` sub-op code.
+/// @param name Operation name (`"affine"`, `"tanh"`, `"relu"`, `"gelu"`, `"sigmoid"`, `"silu"`, `"exp"`, `"log"`, `"square"`, `"sqrt"`, `"softplus"`).
+/// @return Corresponding `U_*` constant.
+/// @throws std::invalid_argument If @p name is not a recognized unary op.
 uint32_t parse_u_op(const std::string &name) {
   if (name == "affine") return U_AFFINE;
   if (name == "tanh") return U_TANH;
@@ -169,6 +247,10 @@ uint32_t parse_u_op(const std::string &name) {
   throw std::invalid_argument("Unknown unary op: " + name);
 }
 
+/// @brief Map a binary operation name to its `B_*` sub-op code.
+/// @param name Operation name (`"add"`, `"sub"`, `"mul"`, `"div"`).
+/// @return Corresponding `B_*` constant.
+/// @throws std::invalid_argument If @p name is not a recognized binary op.
 uint32_t parse_b_op(const std::string &name) {
   if (name == "add") return B_ADD;
   if (name == "sub") return B_SUB;
@@ -177,6 +259,11 @@ uint32_t parse_b_op(const std::string &name) {
   throw std::invalid_argument("Unknown binary op: " + name);
 }
 
+/// @brief Compute NumPy-style right-aligned broadcast shape of @p a and @p b.
+/// @param a First tensor shape.
+/// @param b Second tensor shape.
+/// @return Broadcasted output shape.
+/// @throws std::invalid_argument If any aligned dimension pair differs with neither equal to `1`.
 std::vector<int64_t> broadcast_shapes_np(const std::vector<int64_t> &a,
                                          const std::vector<int64_t> &b) {
   const size_t nd = std::max(a.size(), b.size());
@@ -192,6 +279,11 @@ std::vector<int64_t> broadcast_shapes_np(const std::vector<int64_t> &a,
   return out;
 }
 
+/// @brief Execute `PID_UN`: elementwise unary or affine fill/accumulate kernel.
+/// @param a Push-constant words `[oa, oc, n, op|ACC, bits(alpha), bits(beta)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If source or destination slices exceed @p arena.
+/// @throws std::invalid_argument If `(a[3] & 0xFF)` is not a valid `U_*` sub-op.
 void exec_pid_un(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t oa = a[0];
   const uint32_t oc = a[1];
@@ -204,6 +296,7 @@ void exec_pid_un(const uint32_t *a, std::vector<float> &arena) {
   if (n == 0u) return;
 
   check_range(oc, n, arena.size(), "PID_UN dst");
+  // Fast constant fill/add path when alpha == 0: source slice oa is not read.
   if (op == U_AFFINE && alpha == 0.0f) {
     float *dst = arena.data() + oc;
     if (acc) {
@@ -284,6 +377,11 @@ void exec_pid_un(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_BIN`: elementwise binary op or activation VJP with trailing-suffix broadcast.
+/// @param a Push-constant words `[oa, ob, oc, n, op|ACC, nb, bits(alpha), na]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If any operand or output slice exceeds @p arena.
+/// @throws std::invalid_argument If `(a[4] & 0xFF)` is not a valid `B_*` sub-op.
 void exec_pid_bin(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t oa = a[0];
   const uint32_t ob = a[1];
@@ -308,6 +406,7 @@ void exec_pid_bin(const uint32_t *a, std::vector<float> &arena) {
   const uint64_t oa_end = static_cast<uint64_t>(oa) + na;
   const uint64_t ob_end = static_cast<uint64_t>(ob) + nb;
   const uint64_t oc_end = static_cast<uint64_t>(oc) + n;
+  // Snapshot aliased inputs when writing to oc could clobber unread broadcast elements.
   if (oa_end > oc && oc_end > oa && (oa != oc || na != n)) {
     tmp_a.assign(pa, pa + na);
     pa = tmp_a.data();
@@ -319,6 +418,7 @@ void exec_pid_bin(const uint32_t *a, std::vector<float> &arena) {
   float *pc = arena.data() + oc;
 
   for (uint32_t i = 0u; i < n; ++i) {
+    // Modulo indexing implements trailing-suffix broadcast when na < n or nb < n.
     const float x = pa[(na == n) ? i : (i % na)];
     const float y = pb[(nb == n) ? i : (i % nb)];
     float r = 0.0f;
@@ -362,6 +462,10 @@ void exec_pid_bin(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_LN`: forward LayerNorm over `[rows, cols]`, saving `(mu, rstd)` stats.
+/// @param a Push-constant words `[ox, ogamma, obeta, oy, ostats, rows, cols, bits(eps)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If input, output, stats, or affine parameter slices exceed @p arena.
 void exec_pid_ln(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t ox = a[0];
   const uint32_t og = a[1];
@@ -399,6 +503,7 @@ void exec_pid_ln(const uint32_t *a, std::vector<float> &arena) {
       vsum += d * d;
     }
     const float rs = 1.0f / std::sqrt(vsum * inv_c + eps);
+    // Persist per-row (mean, inv_std) pair for PID_LN_BWD reuse.
     arena[ostats + static_cast<size_t>(r) * 2u + 0u] = mu;
     arena[ostats + static_cast<size_t>(r) * 2u + 1u] = rs;
     for (uint32_t c = 0u; c < cols; ++c) {
@@ -409,6 +514,11 @@ void exec_pid_ln(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_LN_BWD`: LayerNorm VJP (`mode == 0` for `dx`, `mode == 1` for `dgamma`/`dbeta`).
+/// @param a Push-constant words `[ox, ogamma, ody, odx_or_odg, ostats, rows, cols, mode, acc, odb]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If any active slice exceeds @p arena.
+/// @throws std::invalid_argument If `mode` is not `0` or `1`.
 void exec_pid_ln_bwd(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t ox = a[0];
   const uint32_t og = a[1];
@@ -458,6 +568,7 @@ void exec_pid_ln_bwd(const uint32_t *a, std::vector<float> &arena) {
       }
     }
   } else if (mode == 1u) {
+    // Accumulate dgamma and dbeta into temporary column vectors across rows before writing/accumulating to arena.
     if (odx_or_odg != NO_BIAS) {
       check_range(odx_or_odg, cols, arena.size(), "PID_LN_BWD dgamma");
       std::vector<float> dg(cols, 0.0f);
@@ -488,6 +599,10 @@ void exec_pid_ln_bwd(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_SMAX`: scaled (optionally causal) rowwise softmax forward and VJP.
+/// @param a Push-constant words `[mode_flags, ox_or_oy, oy_or_ody, odx, rows, cols, bits(scale), seq_q, acc]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If input or output slices exceed @p arena.
 void exec_pid_smax(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_flags = a[0];
   const uint32_t ox_or_oy = a[1];
@@ -510,6 +625,7 @@ void exec_pid_smax(const uint32_t *a, std::vector<float> &arena) {
 
   std::vector<float> buf(cols);
   for (uint32_t r = 0u; r < rows; ++r) {
+    // Causal mask limits active keys to [0, (r % sq) + 1) per query row.
     const uint32_t c_end = causal ? std::min<uint32_t>(cols, (r % sq) + 1u) : cols;
     if (mode == 0u) {
       const float *xr = arena.data() + ox_or_oy + static_cast<size_t>(r) * cols;
@@ -530,6 +646,7 @@ void exec_pid_smax(const uint32_t *a, std::vector<float> &arena) {
         }
         if (v > mx) mx = v;
       }
+      // Handle NaN, all -inf, +inf ties, and underflow/non-finite sums consistently with GPU shaders.
       if (has_nan || std::isnan(mx)) {
         for (uint32_t c = 0u; c < c_end; ++c) yr[c] = mx;
         for (uint32_t c = c_end; c < cols; ++c) yr[c] = 0.0f;
@@ -579,6 +696,10 @@ void exec_pid_smax(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_GEMM`: batched row-major `C = alpha * op(A) @ op(B) (+ C)` via `tvb_linalg.hpp`.
+/// @param a Push-constant words `[oa, ob, oc, M, N, K, batch, flags, bits(alpha)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If matrix slices exceed @p arena.
 void exec_pid_gemm(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t oa = a[0];
   const uint32_t ob = a[1];
@@ -620,6 +741,8 @@ void exec_pid_gemm(const uint32_t *a, std::vector<float> &arena) {
         arena.data() + ob + (bcast_b ? 0ull : static_cast<size_t>(b) * K * N);
     float *Cp = arena.data() + oc + static_cast<size_t>(b) * M * N;
 
+    // gemm_nn/nt/tn dispatch to CBLAS/Accelerate when K > 0 && (M*N >= 4096 || M*N*K >= 4096) && alpha != 0,
+    // otherwise using cache-blocked scalar loops.
     if (!tA && !tB) {
       tvb::cde::linalg::gemm_nn<float>(Mi, Ni, Ki, Ap, Ki, Bp, Ni, Cp, Ni,
                                        alpha, beta, nullptr);
@@ -630,6 +753,7 @@ void exec_pid_gemm(const uint32_t *a, std::vector<float> &arena) {
       tvb::cde::linalg::gemm_tn<float>(Mi, Ni, Ki, Ap, Mi, Bp, Ni, Cp, Ni,
                                        alpha, beta, nullptr);
     } else {
+      // tvb_linalg provides no gemm_tt kernel, so materialize B^T [K, N] and call gemm_tn.
       for (uint32_t n = 0u; n < N; ++n) {
         for (uint32_t k = 0u; k < K; ++k) {
           bt_buf[static_cast<size_t>(k) * N + n] =
@@ -642,6 +766,10 @@ void exec_pid_gemm(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_ROPE`: forward or inverse-rotation VJP rotary embedding on `(B, T, H, D)`.
+/// @param a Push-constant words `[ox, oy, B, T, H, D, bits(base_freq), mode|ACC, t_offset]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If input or output slices exceed @p arena.
 void exec_pid_rope(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t ox = a[0];
   const uint32_t oy = a[1];
@@ -675,10 +803,12 @@ void exec_pid_rope(const uint32_t *a, std::vector<float> &arena) {
         const float cs = std::cos(theta);
         const float sn = std::sin(theta);
         for (uint32_t h = 0u; h < H; ++h) {
+          // Interleaved adjacent pairs (2*k, 2*k+1) within head dimension D.
           const size_t base =
               (((static_cast<size_t>(b) * T + t) * H + h) * D) + 2u * k;
           const float x0 = arena[ox + base + 0u];
           const float x1 = arena[ox + base + 1u];
+          // mode == 0 rotates by +theta (forward); mode == 1 applies transpose rotation by -theta (VJP).
           const float y0 = (mode == 0u) ? (x0 * cs - x1 * sn) : (x0 * cs + x1 * sn);
           const float y1 = (mode == 0u) ? (x0 * sn + x1 * cs) : (-x0 * sn + x1 * cs);
           write_or_acc(arena.data(), oy + base + 0u, y0, acc);
@@ -689,6 +819,14 @@ void exec_pid_rope(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_XFER_EMB`: buffer transfers (`static->sim`, `sim->out`, `sim->sim`) and embedding gather/scatter-add.
+/// @param a Push-constant words `[mode, src_a, src_idx_or_dst, out_off, n_elems, table_V, dim_D, acc]`.
+/// @param static_data Host static input buffer for `X_STATIC_TO_SIM`.
+/// @param static_len Length of @p static_data in float32 elements.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @param out Exported host output buffer for `X_SIM_TO_OUT`.
+/// @throws std::out_of_range If any source or destination range exceeds its backing buffer.
+/// @throws std::invalid_argument If `a[0]` is not a valid `X_*` mode.
 void exec_pid_xfer_emb(const uint32_t *a, const float *static_data,
                        size_t static_len, std::vector<float> &arena,
                        std::vector<float> &out) {
@@ -774,6 +912,10 @@ void exec_pid_xfer_emb(const uint32_t *a, const float *static_data,
   }
 }
 
+/// @brief Execute `PID_XENT`: fused rowwise log-softmax cross-entropy loss and scaled logit gradients.
+/// @param a Push-constant words `[ologits, olabels, odlogits, oloss, rows, cols, bits(scale)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If logits, labels, dlogits, or loss slices exceed @p arena.
 void exec_pid_xent(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t ol = a[0];
   const uint32_t olab = a[1];
@@ -797,6 +939,7 @@ void exec_pid_xent(const uint32_t *a, std::vector<float> &arena) {
     const bool valid = try_round_index(lab_raw, cols, &lab);
 
     float *dlr = arena.data() + odl + static_cast<size_t>(r) * cols;
+    // Invalid/out-of-range labels produce zero loss and zero gradient for that row.
     if (!valid) {
       arena[oloss + r] = 0.0f;
       std::fill(dlr, dlr + cols, 0.0f);
@@ -865,6 +1008,10 @@ void exec_pid_xent(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_RED_AXIS`: sum reduction over the middle axis of `(outer, axis_len, inner)` scaled by `alpha`.
+/// @param a Push-constant words `[oi, oo, outer, axis_len, inner, acc, bits(alpha)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If input or output slices exceed @p arena.
 void exec_pid_red_axis(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t oi = a[0];
   const uint32_t oo = a[1];
@@ -898,6 +1045,10 @@ void exec_pid_red_axis(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_TRANSPOSE`: swap axes 1 and 2 of `(D0, D1, D2, D3)` with optional accumulation.
+/// @param a Push-constant words `[ox, oy, D0, D1, D2, D3, acc]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If input or output slices exceed @p arena.
 void exec_pid_transpose(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t ox = a[0];
   const uint32_t oy = a[1];
@@ -914,6 +1065,7 @@ void exec_pid_transpose(const uint32_t *a, std::vector<float> &arena) {
 
   std::vector<float> src_copy;
   const float *src = arena.data() + ox;
+  // Copy source first when source and destination arena ranges overlap.
   if (oy < ox + n && ox < oy + n) {
     src_copy.assign(src, src + n);
     src = src_copy.data();
@@ -934,6 +1086,11 @@ void exec_pid_transpose(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_ADAMW`: in-place decoupled-weight-decay AdamW parameter and moment update.
+/// @param a Push-constant words `[ow, og, om, ov, n, bits(lr), bits(b1), bits(b2), bits(eps), bits(wd), bits(bc1), bits(bc2)]`.
+/// @param arena Shared float32 `sim` arena buffer containing weights and gradients.
+/// @param mf Adam first- and second-moment buffer of length `>= 2 * n`.
+/// @throws std::out_of_range If parameter, gradient, or moment slices exceed their buffers.
 void exec_pid_adamw(const uint32_t *a, std::vector<float> &arena,
                     std::vector<float> &mf) {
   const uint32_t ow = a[0];
@@ -974,6 +1131,11 @@ void exec_pid_adamw(const uint32_t *a, std::vector<float> &arena,
   }
 }
 
+/// @brief Execute `PID_CONV2D_3X3`: 2D 3x3 convolution (`pad=1`, `stride >= 1`) forward (`mode=0`), `dx` (`mode=1`), and `dW`/`db` (`mode=2`).
+/// @param a Push-constant words `[mode|ACC, ox, oW, ob, oy, B, C_in, H_in, W_in, C_out, stride]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If tensor or bias slices exceed @p arena.
+/// @throws std::invalid_argument If `(a[0] & 0xFF)` is not `0`, `1`, or `2`.
 void exec_pid_conv2d_3x3(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t ox = a[1];
@@ -1012,6 +1174,7 @@ void exec_pid_conv2d_3x3(const uint32_t *a, std::vector<float> &arena) {
           for (uint32_t ow = 0u; ow < W_out; ++ow) {
             float sum = bval;
             for (uint32_t kh = 0u; kh < 3u; ++kh) {
+              // Symmetric 1-pixel zero-padding: input coords shift by -1.
               const int64_t ih =
                   static_cast<int64_t>(oh) * stride + static_cast<int64_t>(kh) - 1;
               if (ih < 0 || ih >= static_cast<int64_t>(H_in)) continue;
@@ -1051,6 +1214,7 @@ void exec_pid_conv2d_3x3(const uint32_t *a, std::vector<float> &arena) {
                 ow;
             const float dy = arena[oy + y_idx];
             for (uint32_t kh = 0u; kh < 3u; ++kh) {
+              // Symmetric 1-pixel zero-padding: input coords shift by -1.
               const int64_t ih =
                   static_cast<int64_t>(oh) * stride + static_cast<int64_t>(kh) - 1;
               if (ih < 0 || ih >= static_cast<int64_t>(H_in)) continue;
@@ -1092,6 +1256,7 @@ void exec_pid_conv2d_3x3(const uint32_t *a, std::vector<float> &arena) {
             const float dy = arena[oy + y_idx];
             if (has_bias) arena[ob + oc] += dy;
             for (uint32_t kh = 0u; kh < 3u; ++kh) {
+              // Symmetric 1-pixel zero-padding: input coords shift by -1.
               const int64_t ih =
                   static_cast<int64_t>(oh) * stride + static_cast<int64_t>(kh) - 1;
               if (ih < 0 || ih >= static_cast<int64_t>(H_in)) continue;
@@ -1121,6 +1286,11 @@ void exec_pid_conv2d_3x3(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_MAXPOOL2D_2X2`: 2x2 non-overlapping max pooling forward (`mode=0`) and argmax scatter VJP (`mode=1`).
+/// @param a Push-constant words `[mode|ACC, ox, oy, oidx, B_C, H_in, W_in]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If input, output, or argmax index slices exceed @p arena.
+/// @throws std::invalid_argument If `(a[0] & 0xFF)` is not `0` or `1`.
 void exec_pid_maxpool2d_2x2(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t ox = a[1];
@@ -1139,6 +1309,7 @@ void exec_pid_maxpool2d_2x2(const uint32_t *a, std::vector<float> &arena) {
   const uint64_t y_sz = static_cast<uint64_t>(B_C) * H_out * W_out;
   check_range(ox, x_sz, arena.size(), "PID_MAXPOOL x");
   if (H_out == 0u || W_out == 0u) {
+    // Degenerate 1-pixel spatial dim yields empty pooled output; still zero dx when non-accumulating.
     if (mode == 1u && !acc && x_sz > 0u) {
       std::fill(arena.data() + ox, arena.data() + ox + x_sz, 0.0f);
     }
@@ -1160,6 +1331,7 @@ void exec_pid_maxpool2d_2x2(const uint32_t *a, std::vector<float> &arena) {
                   ((static_cast<size_t>(bc) * H_in + 2u * oh + dh) * W_in) +
                   2u * ow + dw;
               const float v = arena[ox + x_i];
+              // Propagate NaN deterministically over finite values inside the 2x2 window.
               if (first || std::isnan(v) ||
                   (!std::isnan(best_val) && v > best_val)) {
                 best_val = v;
@@ -1199,6 +1371,11 @@ void exec_pid_maxpool2d_2x2(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_FOVEA_POLAR`: log-polar bilinear sampler forward (`mode=0`), `dgaze` (`mode=1`), and `dimg` (`mode=2`).
+/// @param a Push-constant words `[mode|ACC, oimg, ogaze, oout, odest, B, C, H_img, W_img, n_rings|(n_rays<<16), bits(r_max), bits(alpha_r)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If image, gaze, output, or gradient slices exceed @p arena.
+/// @throws std::invalid_argument If `(a[0] & 0xFF)` is not `0`, `1`, or `2`.
 void exec_pid_fovea_polar(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t oimg = a[1];
@@ -1246,6 +1423,7 @@ void exec_pid_fovea_polar(const uint32_t *a, std::vector<float> &arena) {
   const bool use_exp = std::fabs(alpha_r) > 1e-4f;
   const float denom = use_exp ? std::expm1(alpha_r) : 1.0f;
 
+  // Precompute normalized log-polar offsets; fall back to linear spacing when |alpha_r| <= 1e-4.
   for (uint32_t r = 0u; r < n_rings; ++r) {
     const float u = (static_cast<float>(r) + 0.5f) * inv_rings;
     const float rad =
@@ -1257,6 +1435,7 @@ void exec_pid_fovea_polar(const uint32_t *a, std::vector<float> &arena) {
     }
   }
 
+  // Map normalized [-1, 1] gaze coordinates into [0, W_img-1] x [0, H_img-1] pixel space.
   const float scale_x = (W_img > 1u) ? 0.5f * static_cast<float>(W_img - 1u) : 0.0f;
   const float scale_y = (H_img > 1u) ? 0.5f * static_cast<float>(H_img - 1u) : 0.0f;
 
@@ -1354,6 +1533,10 @@ void exec_pid_fovea_polar(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_CONN_KL`: elementwise diagonal Gaussian KL forward (`mode=0`) and `dmu`/`dlv` VJP (`mode=1`).
+/// @param a Push-constant words `[mode|ACC, omu, olv, omu0, olv0, oout_or_odout, odmu, odlv, n, bits(scale)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If any active buffer slice exceeds @p arena.
 void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t omu = a[1];
@@ -1411,6 +1594,10 @@ void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_HAZARD_NLL`: discrete-time survival hazard NLL forward (`mode=0`) and logit VJP (`mode=1`).
+/// @param a Push-constant words `[mode|ACC, oz, oobs, oout_or_odout, odz, B, T, bits(scale)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If hazard logits, observations, or outputs exceed @p arena.
 void exec_pid_hazard_nll(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t oz = a[1];
@@ -1440,6 +1627,7 @@ void exec_pid_hazard_nll(const uint32_t *a, std::vector<float> &arena) {
   for (uint32_t b = 0u; b < B; ++b) {
     const float t_obs_raw = arena[oobs + static_cast<size_t>(b) * 2u + 0u];
     const bool censored = arena[oobs + static_cast<size_t>(b) * 2u + 1u] > 0.5f;
+    // Clamp non-negative rounded event time to [0, T-1]; negative/non-finite rows contribute zero loss/grad.
     const double t_obs_d =
         std::isfinite(t_obs_raw) ? std::nearbyint(static_cast<double>(t_obs_raw))
                                  : -1.0;
@@ -1482,6 +1670,10 @@ void exec_pid_hazard_nll(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_EXPECTED_RT`: expected reaction time from hazard logits forward (`mode=0`) and VJP (`mode=1`).
+/// @param a Push-constant words `[mode|ACC, oz, oout_or_odout, odz, B, T, bits(t0), bits(dt_rt)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If logits or output slices exceed @p arena.
 void exec_pid_expected_rt(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t oz = a[1];
@@ -1523,6 +1715,7 @@ void exec_pid_expected_rt(const uint32_t *a, std::vector<float> &arena) {
       const float dout =
           (oout_or_odout != NO_BIAS) ? arena[oout_or_odout + b] : 1.0f;
       const size_t dz_off = static_cast<size_t>(odz) + static_cast<size_t>(b) * T;
+      // Reverse suffix sum of survival S[t+1..T] yields d(E[RT])/dz[t] = -dt_rt * h[t] * sum_{k>=t} S[k+1].
       float suf = 0.0f;
       for (uint32_t idx = T; idx > 0u; --idx) {
         const uint32_t t = idx - 1u;
@@ -1533,6 +1726,10 @@ void exec_pid_expected_rt(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_RL_LIK`: policy-gradient + entropy-regularized action NLL forward (`mode=0`) and logit VJP (`mode=1`).
+/// @param a Push-constant words `[mode|ACC, ologits, oact_adv, oout_or_odout, odlogits, B, A, bits(ent_coef), bits(scale)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If logits, action/advantage pairs, or output slices exceed @p arena.
 void exec_pid_rl_lik(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t ologits = a[1];
@@ -1660,6 +1857,10 @@ void exec_pid_rl_lik(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
+/// @brief Execute `PID_BOLD_STEP`: Balloon-Windkessel hemodynamic Euler step forward (`mode=0`) and adjoint VJP (`mode=1`).
+/// @param a Push-constant words `[mode|ACC, os_in, os_out, od_in, N, bits(dt), bits(kappa), bits(gamma_bw), bits(tau), bits(alpha_bw), bits(E0), bits(V0)]`.
+/// @param arena Shared float32 `sim` arena buffer.
+/// @throws std::out_of_range If `(5, N)` state or gradient buffers exceed @p arena.
 void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t os_in = a[1];
@@ -1691,6 +1892,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
   const float k3 = 2.0f * E0 - 0.2f;
 
   for (uint32_t i = 0u; i < N; ++i) {
+    // SoA (5, N) input layout: neural drive x, vasodilatory signal s, inflow f_v, volume v, deoxy-Hb q.
     const float x = arena[os_in + 0u * N + i];
     const float s = arena[os_in + 1u * N + i];
     const float f_v = arena[os_in + 2u * N + i];
@@ -1699,6 +1901,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
 
     const float fp = pos_floor_f32(f_v);
     const float vp = pos_floor_f32(v);
+    // Clamp exp exponents to [-60, 60] to prevent float32 overflow/underflow in O2 extraction and outflow.
     const float rho_arg = log_1mE0 / fp;
     const float rho_clipped = std::min(60.0f, std::max(-60.0f, rho_arg));
     const float exp_rho = std::exp(rho_clipped);
@@ -1726,6 +1929,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
       write_or_acc(arena.data(), os_out + 3u * N + i, q_n, acc);
       write_or_acc(arena.data(), os_out + 4u * N + i, y_bold, acc);
     } else {
+      // Adjoint propagation from outputs [s_n, f_n, v_n, q_n, y_bold] back to [x, s, f_v, v, q].
       const float g_sn = arena[os_out + 0u * N + i];
       const float g_fn = arena[os_out + 1u * N + i];
       float g_vn = arena[os_out + 2u * N + i];
@@ -1747,6 +1951,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
       float g_v = g_vn;
       const float g_q = g_qn - a_q * (v_out / vp);
 
+      // Zero subgradients when exp arguments hit the [-60, 60] clamp boundaries.
       const float g_rho = a_q * fp * inv_E0;
       const float rho_active =
           (rho_arg > -60.0f && rho_arg < 60.0f) ? 1.0f : 0.0f;
@@ -1778,6 +1983,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
 // DlTensor
 // ---------------------------------------------------------------------------
 
+/// @brief Construct a tensor descriptor pointing to a contiguous slice in the `sim` arena.
 DlTensor::DlTensor(uint32_t off, std::vector<int64_t> shape, bool rg,
                    std::string name) {
   auto st = std::make_shared<State>();
@@ -1789,16 +1995,19 @@ DlTensor::DlTensor(uint32_t off, std::vector<int64_t> shape, bool rg,
   state_ = std::move(st);
 }
 
+/// @brief Return the tensor shape vector (or an empty vector if invalid).
 const std::vector<int64_t> &DlTensor::shape() const {
   static const std::vector<int64_t> kEmpty;
   return state_ ? state_->shape : kEmpty;
 }
 
+/// @brief Return the tensor name (or an empty string if invalid).
 const std::string &DlTensor::name() const {
   static const std::string kEmpty;
   return state_ ? state_->name : kEmpty;
 }
 
+/// @brief Update the tensor shape after verifying the total element count matches `size()`.
 void DlTensor::set_shape(std::vector<int64_t> shape) {
   if (!state_) return;
   const size_t sz = prod_shape(shape);
@@ -1812,6 +2021,7 @@ void DlTensor::set_shape(std::vector<int64_t> shape) {
 // DlTape
 // ---------------------------------------------------------------------------
 
+/// @brief Expand `pre + n_iter * iter_cmds + post` while invoking per-iteration patch hooks.
 std::vector<Cmd> DlTape::expand() const {
   std::vector<Cmd> out;
   out.reserve(n_cmds());
@@ -1831,6 +2041,7 @@ std::vector<Cmd> DlTape::expand() const {
   return out;
 }
 
+/// @brief Compute total command count across `pre`, `n_iter * iter_cmds`, and `post`.
 size_t DlTape::n_cmds() const noexcept {
   return pre.size() + static_cast<size_t>(n_iter) * iter_cmds.size() +
          post.size();
@@ -1840,6 +2051,7 @@ size_t DlTape::n_cmds() const noexcept {
 // run_dl_tape_cpu
 // ---------------------------------------------------------------------------
 
+/// @brief Execute a packed 20-op command tape on the CPU using C++17 kernels and CBLAS/Accelerate dispatch.
 DlCpuResult run_dl_tape_cpu(const float *static_data, size_t static_len,
                             const float *sim_init, size_t sim_init_len,
                             const uint32_t *meta, size_t n_cmds,
@@ -1865,6 +2077,7 @@ DlCpuResult run_dl_tape_cpu(const float *static_data, size_t static_len,
 
   DlCpuResult res;
   res.device_used = "cpu";
+  // Report cpp-blas when tvb_linalg is compiled with CBLAS/Accelerate dispatch for large GEMMs.
   res.device_name =
       tvb::cde::linalg::has_cblas_dispatch() ? "cpp-blas" : "cpp-cpu";
   res.arena.assign(eff_sim, 0.0f);
@@ -1946,6 +2159,7 @@ DlCpuResult run_dl_tape_cpu(const float *static_data, size_t static_len,
   return res;
 }
 
+/// @brief Pack and execute a compiled `DlTape` on the CPU.
 DlCpuResult run_dl_tape_cpu(const DlTape &tape) {
   const std::vector<Cmd> cmds = tape.expand();
   const PackedCmds packed = pack_cmds(cmds);
@@ -1966,8 +2180,13 @@ DlCpuResult run_dl_tape_cpu(const DlTape &tape) {
 // DlGraph
 // ---------------------------------------------------------------------------
 
+/// @brief Bump-allocate `n` float32 words in the `sim` arena, aligned up to 4-word boundaries.
+/// @param n Number of float32 elements requested.
+/// @return Starting word offset in `sim`.
+/// @throws std::overflow_error If alignment or total arena size overflows `uint32_t`.
 uint32_t DlGraph::alloc_(size_t n) {
   const uint32_t off = cur_;
+  // Guard n + 3 and cur_ + aligned against uint32_t wraparound.
   if (n > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 3u) {
     throw std::overflow_error("DlGraph: arena offset overflow");
   }
@@ -1980,6 +2199,9 @@ uint32_t DlGraph::alloc_(size_t n) {
   return off;
 }
 
+/// @brief Record a copy-on-write boxed offset for a tensor needed during backward VJP emission.
+/// @param t Tensor whose forward contents must remain intact until its VJP runs.
+/// @return Shared offset box updated by @ref prepare_inplace_write_ if @p t is overwritten.
 std::shared_ptr<uint32_t> DlGraph::save_for_bwd_(const DlTensor &t) {
   auto box = std::make_shared<uint32_t>(t.off());
   if (t.size() > 0u) {
@@ -1993,6 +2215,9 @@ std::shared_ptr<uint32_t> DlGraph::save_for_bwd_(const DlTensor &t) {
   return box;
 }
 
+/// @brief Snapshot any saved backward references overlapping @p t before an in-place write.
+/// @param t Destination tensor about to be overwritten in place.
+/// @throws std::overflow_error If tensor bounds or snapshot allocation overflow `uint32_t`.
 void DlGraph::prepare_inplace_write_(const DlTensor &t) {
   if (t.size() == 0u) return;
   const uint32_t sz = checked_u32(t.size(), "prepare_inplace_write");
@@ -2003,6 +2228,7 @@ void DlGraph::prepare_inplace_write_(const DlTensor &t) {
   for (BwdRef &entry : bwd_refs_) {
     const uint32_t lo = entry.orig_lo;
     const uint32_t hi = entry.orig_hi;
+    // Skip entries already snapshotted or disjoint from [w_lo, w_hi).
     if (*entry.box != lo || w_hi <= lo || hi <= w_lo) continue;
     const std::pair<uint32_t, uint32_t> key(lo, hi);
     auto it = snaps.find(key);
@@ -2015,34 +2241,40 @@ void DlGraph::prepare_inplace_write_(const DlTensor &t) {
     } else {
       snap_off = it->second;
     }
+    // Redirect all closures holding this box to the preserved snapshot slice.
     *entry.box = snap_off;
     entry.orig_lo = snap_off;
     entry.orig_hi = snap_off + (hi - lo);
   }
 }
 
+/// @brief Append a command to the recorded tape from an initializer-list argument tuple.
 void DlGraph::emit_(uint32_t pid, std::initializer_list<uint32_t> args,
                     uint32_t total, Cmd::PatchFn patch) {
   cmds_.emplace_back(pid, args, total, std::move(patch));
 }
 
+/// @brief Append a command to the recorded tape from a vector argument tuple.
 void DlGraph::emit_(uint32_t pid, const std::vector<uint32_t> &args,
                     uint32_t total, Cmd::PatchFn patch) {
   cmds_.emplace_back(pid, args, total, std::move(patch));
 }
 
+/// @brief Emit a zero-fill command over `sim[off : off + n]`.
 void DlGraph::zero(uint32_t off, uint32_t n) {
   if (n > 0u) {
     emit_(PID_UN, {off, off, n, U_AFFINE, fbits(0.0f), fbits(0.0f)}, n);
   }
 }
 
+/// @brief Emit a constant fill command over `sim[off : off + n]`.
 void DlGraph::fill(uint32_t off, uint32_t n, float val) {
   if (n > 0u) {
     emit_(PID_UN, {off, off, n, U_AFFINE, fbits(0.0f), fbits(val)}, n);
   }
 }
 
+/// @brief Emit a `PID_GEMM` command with padded 8x8 tile work-item count.
 void DlGraph::gemm_(uint32_t oa, uint32_t ob, uint32_t oc, uint32_t M,
                     uint32_t N, uint32_t K, uint32_t batch, uint32_t fl,
                     float alpha) {
@@ -2050,6 +2282,7 @@ void DlGraph::gemm_(uint32_t oa, uint32_t ob, uint32_t oc, uint32_t M,
         gemm_total_words(batch, M, N));
 }
 
+/// @brief Emit an accumulating scaled copy `dst += alpha * src` via `PID_UN`.
 void DlGraph::acc_copy_(uint32_t src_off, uint32_t dst_off, size_t n,
                         float alpha) {
   if (n > 0u) {
@@ -2060,6 +2293,7 @@ void DlGraph::acc_copy_(uint32_t src_off, uint32_t dst_off, size_t n,
   }
 }
 
+/// @brief Return or lazily allocate the gradient tensor handle for @p t.
 DlTensor DlGraph::g_(const DlTensor &t) {
   if (!t.has_grad()) {
     DlTensor gt(alloc_(t.size()), t.shape(), false, t.name() + ".g");
@@ -2068,11 +2302,13 @@ DlTensor DlGraph::g_(const DlTensor &t) {
   return t.grad();
 }
 
+/// @brief Accumulate a gradient tensor @p src into @p dst, reducing leading broadcast axes when `dst.size() < n`.
 void DlGraph::emit_bcast_acc_(const DlTensor &src, const DlTensor &dst,
                               size_t n, float alpha) {
   if (dst.size() == n) {
     acc_copy_(src.off(), dst.off(), n, alpha);
   } else if (dst.size() > 0u && n % dst.size() == 0u) {
+    // Collapse the leading (n / dst.size()) broadcast prefix into dst via accumulating PID_RED_AXIS.
     const uint32_t axis_len = checked_u32(n / dst.size(), "emit_bcast_acc axis");
     const uint32_t dsz = checked_u32(dst.size(), "emit_bcast_acc dst");
     emit_(PID_RED_AXIS,
@@ -2082,6 +2318,7 @@ void DlGraph::emit_bcast_acc_(const DlTensor &src, const DlTensor &dst,
   }
 }
 
+/// @brief Register a differentiable parameter tensor before `seal()`.
 DlTensor DlGraph::param(const std::string &name,
                         const std::vector<int64_t> &shape,
                         const std::vector<float> &init) {
@@ -2098,8 +2335,10 @@ DlTensor DlGraph::param(const std::string &name,
   return t;
 }
 
+/// @brief Freeze parameter declarations and allocate the contiguous gradient segment `[P, 2*P)`.
 void DlGraph::seal() {
   if (P_.has_value()) return;
+  // Ensure [0, P) and [P, 2*P) together fit in uint32_t arena offsets.
   if (static_cast<uint64_t>(cur_) * 2ull >
       static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
     throw std::overflow_error("DlGraph::seal: arena offset overflow");
@@ -2112,6 +2351,7 @@ void DlGraph::seal() {
   }
 }
 
+/// @brief Allocate an activation or scratch tensor in the `sim` arena after `seal()`.
 DlTensor DlGraph::tensor(const std::vector<int64_t> &shape,
                          const std::string &name, bool rg) {
   if (!P_.has_value()) {
@@ -2120,6 +2360,7 @@ DlTensor DlGraph::tensor(const std::vector<int64_t> &shape,
   return DlTensor(alloc_(prod_shape(shape)), shape, rg, name);
 }
 
+/// @brief Register a per-iteration static input tensor loaded via `X_STATIC_TO_SIM`.
 DlTensor DlGraph::data(const std::string &name,
                        const std::vector<int64_t> &shape) {
   DlTensor t = tensor(shape, name, false);
@@ -2132,6 +2373,7 @@ DlTensor DlGraph::data(const std::string &name,
   return t;
 }
 
+/// @brief Lock per-iteration static block stride and attach iteration-offset patch hooks to `data()` transfers.
 void DlGraph::finalize_data() {
   blk_stride_ = data_block_;
   const uint32_t stride = blk_stride_;
@@ -2150,6 +2392,7 @@ void DlGraph::finalize_data() {
   }
 }
 
+/// @brief Create a zero-copy differentiable slice view into `t` at `elem_off`.
 DlTensor DlGraph::view(const DlTensor &t, size_t elem_off,
                        const std::vector<int64_t> &shape) {
   const size_t v_sz = prod_shape(shape);
@@ -2169,6 +2412,7 @@ DlTensor DlGraph::view(const DlTensor &t, size_t elem_off,
   return v;
 }
 
+/// @brief Concatenate flattened tensors contiguously into a single `sim` tensor.
 DlTensor DlGraph::concat(const std::vector<DlTensor> &tensors,
                          std::optional<std::vector<int64_t>> shape,
                          const std::string &name) {
@@ -2214,6 +2458,7 @@ DlTensor DlGraph::concat(const std::vector<DlTensor> &tensors,
   return out;
 }
 
+/// @brief Emit a `PID_UN` unary operation and register its reverse-mode VJP closure.
 DlTensor DlGraph::unary(const DlTensor &x, uint32_t uop, float alpha,
                         float beta, const std::string &name) {
   DlTensor y = tensor(x.shape(), name, x.rg());
@@ -2232,6 +2477,7 @@ DlTensor DlGraph::unary(const DlTensor &x, uint32_t uop, float alpha,
       case U_AFFINE:
         if (alpha != 0.0f) g.acc_copy_(dy.off(), dx.off(), n, alpha);
         break;
+      // U_TANH, U_SIGMOID, U_EXP, U_SQRT differentiate from saved output y; remaining ops differentiate from saved input x.
       case U_TANH:
         g.emit_(PID_BIN, {dy.off(), yo, dx.off(), n, B_TANH_BWD | ACC, n, fbits(1.0f), n}, n);
         break;
@@ -2269,11 +2515,13 @@ DlTensor DlGraph::unary(const DlTensor &x, uint32_t uop, float alpha,
   return y;
 }
 
+/// @brief Apply a named unary sub-op (`"tanh"`, `"relu"`, `"gelu"`, etc.).
 DlTensor DlGraph::unary(const DlTensor &x, const std::string &op, float alpha,
                         float beta, const std::string &name) {
   return unary(x, parse_u_op(op), alpha, beta, name);
 }
 
+/// @brief Apply a named activation (`"tanh"`, `"relu"`, `"gelu"`, `"sigmoid"`, `"silu"`, `"softplus"`).
 DlTensor DlGraph::act(const DlTensor &x, const std::string &kind,
                       const std::string &name) {
   if (kind == "tanh" || kind == "relu" || kind == "gelu" ||
@@ -2283,27 +2531,33 @@ DlTensor DlGraph::act(const DlTensor &x, const std::string &kind,
   throw std::invalid_argument("Unknown activation: " + kind);
 }
 
+/// @brief Scale tensor `a` by scalar `alpha`.
 DlTensor DlGraph::scale(const DlTensor &a, float alpha,
                         const std::string &name) {
   return unary(a, U_AFFINE, alpha, 0.0f, name);
 }
 
+/// @brief Compute elementwise `exp(x)`.
 DlTensor DlGraph::exp(const DlTensor &x, const std::string &name) {
   return unary(x, U_EXP, 1.0f, 0.0f, name);
 }
 
+/// @brief Compute elementwise `log(x)`.
 DlTensor DlGraph::log(const DlTensor &x, const std::string &name) {
   return unary(x, U_LOG, 1.0f, 0.0f, name);
 }
 
+/// @brief Compute elementwise `x * x`.
 DlTensor DlGraph::square(const DlTensor &x, const std::string &name) {
   return unary(x, U_SQUARE, 1.0f, 0.0f, name);
 }
 
+/// @brief Compute elementwise `sqrt(x)`.
 DlTensor DlGraph::sqrt(const DlTensor &x, const std::string &name) {
   return unary(x, U_SQRT, 1.0f, 0.0f, name);
 }
 
+/// @brief Emit a `PID_BIN` elementwise binary op with trailing-suffix broadcast and reverse-mode VJP.
 DlTensor DlGraph::binary(const DlTensor &a, const DlTensor &b, uint32_t bop,
                          float alpha, const std::string &name) {
   const std::vector<int64_t> out_shape = broadcast_shapes_np(a.shape(), b.shape());
@@ -2317,6 +2571,8 @@ DlTensor DlGraph::binary(const DlTensor &a, const DlTensor &b, uint32_t bop,
     ++trim_start;
   }
   const size_t trimmed_len = small_shape.size() - trim_start;
+  // PID_BIN uses modulo indexing (i % na / i % nb), which requires the smaller shape (after stripping leading 1s)
+  // to match a contiguous trailing suffix of the larger shape.
   bool suffix_ok = (n == std::max(a.size(), b.size())) &&
                    (a.size() > 0u && n % a.size() == 0u) &&
                    (b.size() > 0u && n % b.size() == 0u);
@@ -2411,32 +2667,38 @@ DlTensor DlGraph::binary(const DlTensor &a, const DlTensor &b, uint32_t bop,
   return c;
 }
 
+/// @brief Apply a named binary sub-op (`"add"`, `"sub"`, `"mul"`, `"div"`).
 DlTensor DlGraph::binary(const DlTensor &a, const DlTensor &b,
                          const std::string &op, float alpha,
                          const std::string &name) {
   return binary(a, b, parse_b_op(op), alpha, name);
 }
 
+/// @brief Compute elementwise `a + alpha * b`.
 DlTensor DlGraph::add(const DlTensor &a, const DlTensor &b, float alpha,
                       const std::string &name) {
   return binary(a, b, B_ADD, alpha, name);
 }
 
+/// @brief Compute elementwise `a - alpha * b`.
 DlTensor DlGraph::sub(const DlTensor &a, const DlTensor &b, float alpha,
                       const std::string &name) {
   return binary(a, b, B_SUB, alpha, name);
 }
 
+/// @brief Compute elementwise `alpha * a * b`.
 DlTensor DlGraph::mul(const DlTensor &a, const DlTensor &b, float alpha,
                       const std::string &name) {
   return binary(a, b, B_MUL, alpha, name);
 }
 
+/// @brief Compute elementwise `alpha * a / b`.
 DlTensor DlGraph::div(const DlTensor &a, const DlTensor &b, float alpha,
                       const std::string &name) {
   return binary(a, b, B_DIV, alpha, name);
 }
 
+/// @brief Emit batched matrix multiplication `alpha * op(A) @ op(B)` (or accumulate into `out`) with VJP.
 DlTensor DlGraph::matmul(const DlTensor &A, const DlTensor &B, uint32_t M,
                          uint32_t N, uint32_t K, uint32_t batch, bool tA,
                          bool tB, float alpha, bool bcast_a, bool bcast_b,
@@ -2491,6 +2753,7 @@ DlTensor DlGraph::matmul(const DlTensor &A, const DlTensor &B, uint32_t M,
       throw std::invalid_argument(
           "matmul out tensor cannot overlap input A or B");
     }
+    // Snapshot any saved backward refs to C before accumulating into C in place.
     prepare_inplace_write_(C);
     C.set_rg(C.rg() || A.rg() || B.rg());
   }
@@ -2513,6 +2776,7 @@ DlTensor DlGraph::matmul(const DlTensor &A, const DlTensor &B, uint32_t M,
           uint32_t acc_fl = G_ACC;
           uint32_t dst_off = dA.off();
           if (bcast_a && batch > 1u) {
+            // Compute per-batch dA into temporary buffer, then reduce over batch into dA.
             dA_tmp = g.tensor({static_cast<int64_t>(batch),
                                static_cast<int64_t>(M), static_cast<int64_t>(K)},
                               name + ".dA_b");
@@ -2540,6 +2804,7 @@ DlTensor DlGraph::matmul(const DlTensor &A, const DlTensor &B, uint32_t M,
           uint32_t acc_fl = G_ACC;
           uint32_t dst_off = dB.off();
           if (bcast_b && batch > 1u) {
+            // Compute per-batch dB into temporary buffer, then reduce over batch into dB.
             dB_tmp = g.tensor({static_cast<int64_t>(batch),
                                static_cast<int64_t>(K), static_cast<int64_t>(N)},
                               name + ".dB_b");
@@ -2565,6 +2830,7 @@ DlTensor DlGraph::matmul(const DlTensor &A, const DlTensor &B, uint32_t M,
   return C;
 }
 
+/// @brief Emit in-place `C += alpha * op(A) @ op(B)` preserving `C` identity for CoW autodiff.
 DlTensor DlGraph::matmul_acc(const DlTensor &C, const DlTensor &A,
                              const DlTensor &B, uint32_t M, uint32_t N,
                              uint32_t K, uint32_t batch, bool tA, bool tB,
@@ -2572,6 +2838,7 @@ DlTensor DlGraph::matmul_acc(const DlTensor &C, const DlTensor &A,
   return matmul(A, B, M, N, K, batch, tA, tB, alpha, bcast_a, bcast_b, "", C);
 }
 
+/// @brief Emit a linear layer `x @ W (+ b)`, flattening leading dimensions of `x` into `rows`.
 DlTensor DlGraph::linear(const DlTensor &x, const DlTensor &W,
                          std::optional<DlTensor> b, const std::string &name) {
   if (x.shape().empty() || W.shape().size() != 2u || x.shape().back() <= 0 ||
@@ -2600,6 +2867,7 @@ DlTensor DlGraph::linear(const DlTensor &x, const DlTensor &W,
     emit_(PID_BIN, {y.off(), b->off(), y.off(), ysz, B_ADD, N, fbits(1.0f), ysz},
           ysz);
     DlTensor bv = *b;
+    // Register bias reduction closure after matmul's node so dy is already populated when bias VJP runs.
     nodes_.emplace_back(y, [y, bv, rows, N](DlGraph &g) {
       if (bv.rg()) {
         g.emit_(PID_RED_AXIS,
@@ -2612,6 +2880,7 @@ DlTensor DlGraph::linear(const DlTensor &x, const DlTensor &W,
   return y;
 }
 
+/// @brief Transpose a 2D tensor or swap axes 1 and 2 of a 4D tensor.
 DlTensor DlGraph::transpose(const DlTensor &x, const std::string &name) {
   const auto &sh = x.shape();
   if (sh.size() == 2u) {
@@ -2638,6 +2907,7 @@ DlTensor DlGraph::transpose(const DlTensor &x, const std::string &name) {
       "transpose without explicit dims expects 2D or 4D tensor");
 }
 
+/// @brief Swap axes 1 and 2 using an explicit 4D decomposition `(D0, D1, D2, D3)`.
 DlTensor DlGraph::transpose(const DlTensor &x, uint32_t D0, uint32_t D1,
                             uint32_t D2, uint32_t D3,
                             const std::string &name) {
@@ -2659,6 +2929,7 @@ DlTensor DlGraph::transpose(const DlTensor &x, uint32_t D0, uint32_t D1,
   return y;
 }
 
+/// @brief Emit a scaled sum reduction over `axis` (or all elements when `axis` is `std::nullopt`).
 DlTensor DlGraph::reduce_sum(const DlTensor &x, std::optional<int64_t> axis,
                              float scale, bool keepdims,
                              const std::string &name) {
@@ -2717,6 +2988,7 @@ DlTensor DlGraph::reduce_sum(const DlTensor &x, std::optional<int64_t> axis,
                    xsz},
                   xsz);
         } else {
+          // For outer > 1, broadcast dy to (axis_len, outer * inner) then transpose axes 1<->2 into (outer, axis_len, inner).
           DlTensor dy_s = dy;
           if (scale != 1.0f) {
             dy_s = g.tensor(y.shape(), name + ".dys");
@@ -2742,6 +3014,7 @@ DlTensor DlGraph::reduce_sum(const DlTensor &x, std::optional<int64_t> axis,
   return y;
 }
 
+/// @brief Emit forward LayerNorm over the last axis and register `dx` / `dgamma` / `dbeta` VJPs.
 DlTensor DlGraph::layernorm(const DlTensor &x, const DlTensor &gamma,
                             const DlTensor &beta, float eps,
                             const std::string &name) {
@@ -2790,6 +3063,7 @@ DlTensor DlGraph::layernorm(const DlTensor &x, const DlTensor &gamma,
   return y;
 }
 
+/// @brief Emit scaled (optionally causal) softmax over the last axis and register its VJP.
 DlTensor DlGraph::softmax(const DlTensor &x, float scale, bool causal,
                           uint32_t seq_q, const std::string &name) {
   if (x.shape().empty() || x.shape().back() <= 0) {
@@ -2825,6 +3099,7 @@ DlTensor DlGraph::softmax(const DlTensor &x, float scale, bool causal,
   return y;
 }
 
+/// @brief Emit rotary position embedding over `(B, T, H, D)` with even `D` and register its VJP.
 DlTensor DlGraph::rope(const DlTensor &x, float base_freq, uint32_t t_offset,
                        const std::string &name) {
   if (x.shape().size() != 4u) {
@@ -2855,6 +3130,7 @@ DlTensor DlGraph::rope(const DlTensor &x, float base_freq, uint32_t t_offset,
   return y;
 }
 
+/// @brief Emit embedding table gather for `(V, D)` weights and scatter-add VJP.
 DlTensor DlGraph::embedding(const DlTensor &table, const DlTensor &idx,
                             const std::string &name) {
   if (table.shape().size() != 2u) {
@@ -2887,6 +3163,7 @@ DlTensor DlGraph::embedding(const DlTensor &table, const DlTensor &idx,
   return y;
 }
 
+/// @brief Emit weighted mean cross-entropy loss and register logit VJP.
 DlTensor DlGraph::xent(const DlTensor &logits, const DlTensor &labels,
                        const std::string &name, float weight) {
   if (!logits.valid() || !labels.valid()) {
@@ -2932,6 +3209,7 @@ DlTensor DlGraph::xent(const DlTensor &logits, const DlTensor &labels,
   return loss;
 }
 
+/// @brief Emit 2D 3x3 convolution (`pad=1`) over NCHW input and register `dx` / `dW` / `db` VJPs.
 DlTensor DlGraph::conv2d_3x3(const DlTensor &x, const DlTensor &W,
                              std::optional<DlTensor> b, uint32_t stride,
                              const std::string &name) {
@@ -2987,6 +3265,7 @@ DlTensor DlGraph::conv2d_3x3(const DlTensor &x, const DlTensor &W,
         }
         const bool b_rg_l = b.has_value() && b->rg();
         if (W.rg() || b_rg_l) {
+          // Allocate scratch dW when only bias requires gradients to satisfy the PID_CONV2D_3X3 ABI.
           const uint32_t odW = W.rg() ? g.g_(W).off() : g.alloc_(W.size());
           const uint32_t odb = b_rg_l ? g.g_(*b).off() : NO_BIAS;
           const uint32_t tot = checked_u32(
@@ -3002,6 +3281,7 @@ DlTensor DlGraph::conv2d_3x3(const DlTensor &x, const DlTensor &W,
   return y;
 }
 
+/// @brief Emit 2x2 non-overlapping max pooling over `(B*C, H, W)` or `(B, C, H, W)` and argmax VJP.
 DlTensor DlGraph::maxpool2d_2x2(const DlTensor &x, const std::string &name) {
   uint32_t B_C = 0u, H_in = 0u, W_in = 0u;
   std::vector<int64_t> out_shape;
@@ -3036,6 +3316,7 @@ DlTensor DlGraph::maxpool2d_2x2(const DlTensor &x, const std::string &name) {
   return y;
 }
 
+/// @brief Emit differentiable foveated log-polar bilinear sampler around `gaze (B, 2)`.
 DlTensor DlGraph::fovea_polar(const DlTensor &img, const DlTensor &gaze,
                               uint32_t n_rings, uint32_t n_rays, float r_max,
                               float alpha_r, const std::string &name) {
@@ -3089,6 +3370,7 @@ DlTensor DlGraph::fovea_polar(const DlTensor &img, const DlTensor &gaze,
   return y;
 }
 
+/// @brief Emit scaled elementwise diagonal Gaussian KL divergence and register `dmu` / `dlv` VJPs.
 DlTensor DlGraph::conn_kl(const DlTensor &mu, const DlTensor &lv,
                           const DlTensor &mu0, const DlTensor &lv0, float scale,
                           const std::string &name) {
@@ -3122,6 +3404,7 @@ DlTensor DlGraph::conn_kl(const DlTensor &mu, const DlTensor &lv,
   return y;
 }
 
+/// @brief Emit discrete-time survival hazard NLL and register logit VJP.
 DlTensor DlGraph::hazard_nll(const DlTensor &z, const DlTensor &obs,
                              float scale, const std::string &name) {
   if (z.shape().size() != 2u || obs.shape().size() != 2u ||
@@ -3148,6 +3431,7 @@ DlTensor DlGraph::hazard_nll(const DlTensor &z, const DlTensor &obs,
   return y;
 }
 
+/// @brief Emit expected reaction time from discrete-time hazard logits `z` and register VJP.
 DlTensor DlGraph::expected_rt(const DlTensor &z, float t0, float dt_rt,
                               const std::string &name) {
   if (z.shape().size() != 2u) {
@@ -3170,6 +3454,7 @@ DlTensor DlGraph::expected_rt(const DlTensor &z, float t0, float dt_rt,
   return y;
 }
 
+/// @brief Emit policy-gradient + entropy-regularized RL action NLL and register logit VJP.
 DlTensor DlGraph::rl_lik(const DlTensor &logits, const DlTensor &act_adv,
                          float ent_coef, float scale, const std::string &name) {
   if (logits.shape().size() != 2u || act_adv.shape().size() != 2u ||
@@ -3199,6 +3484,7 @@ DlTensor DlGraph::rl_lik(const DlTensor &logits, const DlTensor &act_adv,
   return y;
 }
 
+/// @brief Emit a differentiable Balloon-Windkessel BOLD hemodynamic Euler step over `(5, N)` or `(4, N) + u`.
 DlTensor DlGraph::bold_step(const DlTensor &state_in, float dt, float kappa,
                             float gamma_bw, float tau, float alpha_bw, float E0,
                             float V0, std::optional<DlTensor> u,
@@ -3244,14 +3530,17 @@ DlTensor DlGraph::bold_step(const DlTensor &state_in, float dt, float kappa,
   return y;
 }
 
+/// @brief Emit reverse-mode VJP commands in reverse topological order starting from `loss` (or last scalar node).
 void DlGraph::backward(std::optional<DlTensor> loss) {
   const uint32_t gb = cur_;
+  // Reserve slot to zero-initialize all backward buffers [gb, cur_) allocated during VJP emission.
   const size_t zero_idx = cmds_.size();
   emit_(PID_UN, {0u, 0u, 1u, U_AFFINE, 0u, 0u}, 1u);
   if (P_.has_value() && *P_ > 0u) {
     zero(*P_, *P_);
   }
   if (loss.has_value()) {
+    // Zero any pre-existing activation gradients in [2*P, gb) before seeding dloss = 1.
     const uint32_t param_grad_hi = P_.has_value() ? (2u * (*P_)) : 0u;
     for (const auto &node : nodes_) {
       const DlTensor &t = node.first;
@@ -3263,6 +3552,7 @@ void DlGraph::backward(std::optional<DlTensor> loss) {
     const DlTensor g_loss = g_(*loss);
     fill(g_loss.off(), static_cast<uint32_t>(loss->size()), 1.0f);
   } else {
+    // When loss is omitted and no node already has a gradient seed, seed the latest scalar node.
     bool has_seed = false;
     for (const auto &node : nodes_) {
       if (node.first.has_grad()) {
@@ -3297,6 +3587,7 @@ void DlGraph::backward(std::optional<DlTensor> loss) {
       it->second(*this);
     }
   }
+  // Patch the leading zero-fill placeholder to span [gb, cur_), or drop it if no grads were allocated.
   const uint32_t n = cur_ - gb;
   if (n > 0u) {
     cmds_[zero_idx] =
@@ -3306,6 +3597,7 @@ void DlGraph::backward(std::optional<DlTensor> loss) {
   }
 }
 
+/// @brief Emit an AdamW optimizer step over `[0, P)` with a per-iteration LR schedule and bias corrections.
 void DlGraph::adam(std::function<float(uint32_t)> lr_fn, float beta1,
                    float beta2, float eps, float wd) {
   if (!P_.has_value() || *P_ == 0u) return;
@@ -3325,15 +3617,18 @@ void DlGraph::adam(std::function<float(uint32_t)> lr_fn, float beta1,
         });
 }
 
+/// @brief Emit an AdamW optimizer step over `[0, P)` with a constant learning rate.
 void DlGraph::adam(float lr, float beta1, float beta2, float eps, float wd) {
   adam([lr](uint32_t) { return lr; }, beta1, beta2, eps, wd);
 }
 
+/// @brief Emit a per-iteration scalar loss export to `out[k]`.
 void DlGraph::log_loss(const DlTensor &loss) {
   emit_(PID_XFER_EMB, {X_SIM_TO_OUT, loss.off(), 0u, 0u, 1u}, 1u,
         [](uint32_t k, std::array<uint32_t, MAX_ARGS> &a) { a[3] = k; });
 }
 
+/// @brief Package the recorded graph, initial parameters, and per-iteration static data into a `DlTape`.
 DlTape DlGraph::build(
     const std::vector<std::map<std::string, std::vector<float>>> &static_blocks,
     uint32_t n_iter, std::optional<DlTensor> final_out, bool store_params) {

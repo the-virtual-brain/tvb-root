@@ -20,6 +20,15 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file gpu_sweep_plan.cpp
+/// @brief Implementation of the backend-agnostic GPU sweep planner: packs
+///        immutable descriptor tables and arena buffers, computes nearest-even
+///        delay rounding, builds monitor auxiliary layouts (including
+///        `BoldRegionROI` and projection observation noise), auto-sizes batches
+///        within device SSBO/VRAM budgets, populates initial arenas and the
+///        128-byte `DirectoryUBO`, records chunked command tapes, and scatters
+///        GPU and hybrid host outputs back into `SweepResult`.
+
 #include "tvb/sim/tvb_sweep_types.hpp"
 #include "tvb/sim/tvb_gpu_sweep_plan.hpp"
 
@@ -40,10 +49,16 @@ namespace tvb::ir::gpu_sweep {
 
 namespace {
 
+/// @brief Round a non-negative delay in steps to the nearest integer using
+///        round-half-to-even (banker's rounding), clamping non-finite or
+///        non-positive inputs to `0u`.
+/// @param raw_d Raw delay expressed in simulation steps.
+/// @return Rounded integer delay step count.
 inline uint32_t round_delay_steps_nearest(double raw_d) {
   if (!std::isfinite(raw_d) || raw_d <= 0.0) return 0u;
   const double fl = std::floor(raw_d);
   const double frac = raw_d - fl;
+  // Tie-break exact .5 halves toward the nearest even integer.
   const double rounded =
       (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0)) ? (fl + 1.0)
                                                                  : fl;
@@ -56,6 +71,9 @@ inline uint32_t round_delay_steps_nearest(double raw_d) {
 // DL Tape & Feature Code / Equation Block Helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Pack arenas and chunked compute tapes for a 20-op DL forward/backward tape.
+/// @throws std::invalid_argument If `n_cmds > 0` with null metadata/push-constant
+///         pointers, or if a command's pipeline ID exceeds `kNumDlPipelines`.
 uint32_t build_dl_tape_batch_plan(
     const std::vector<uint32_t> &static_words,
     const std::vector<uint32_t> &sim_init_words,
@@ -77,6 +95,7 @@ uint32_t build_dl_tape_batch_plan(
   bp_out.sim_init_words = sim_init_words;
   bp_out.mf_init_words = mf_init_words;
   bp_out.ubo_words.fill(0u);
+  // Ensure every arena reports at least 1 word (or init buffer size) to satisfy non-zero SSBO bindings.
   bp_out.sim_total_words = std::max<size_t>(
       std::max<size_t>(1u, sim_total_words), sim_init_words.size());
   bp_out.mf_total_words = std::max<size_t>(
@@ -111,6 +130,7 @@ uint32_t build_dl_tape_batch_plan(
       ch.cmd_meta[static_cast<size_t>(j) * 4u + 1u] =
           (raw_wg_x > max_wg_x) ? max_wg_x : raw_wg_x;
       ch.cmd_meta[static_cast<size_t>(j) * 4u + 2u] = j;
+      // Chain compute barriers after the first global command when requested.
       ch.cmd_meta[static_cast<size_t>(j) * 4u + 3u] =
           raw_flags | ((insert_barriers && g > 0u) ? kCmdBarrierBefore : 0u);
     }
@@ -120,6 +140,7 @@ uint32_t build_dl_tape_batch_plan(
   return used_dl_mask;
 }
 
+/// @brief Look up the GPU shader integer feature code for a canonical feature name.
 uint32_t feature_code_from_name(const std::string &fn) {
   static const std::unordered_map<std::string, uint32_t> kCodeTable = {
       {"mean", 0u},
@@ -157,7 +178,9 @@ uint32_t feature_code_from_name(const std::string &fn) {
   return (it != kCodeTable.end()) ? it->second : 0xFFFFFFFFu;
 }
 
+/// @brief Append an `EquationSpec` block (kind, pad word, and 8 fp64 `u32x2` parameters) to `sw`.
 void write_static_eq_block(std::vector<uint32_t> &sw, const EquationSpec &eq) {
+  // 2-word header (`kind`, reserved 0) followed by 8 fp64 parameter pairs.
   sw.push_back(static_cast<uint32_t>(eq.kind));
   sw.push_back(0u);
   for (size_t i = 0; i < 8u; ++i) {
@@ -172,6 +195,12 @@ namespace {
 // Internal Packing Helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Append an array of integer values cast to `uint32_t` to `sw`.
+/// @tparam Vec Sequence container with elements convertible to `uint32_t`.
+/// @param sw Destination static arena word buffer.
+/// @param vec Source element sequence.
+/// @return Starting 32-bit word offset in `sw`.
+/// @throws std::overflow_error If `sw.size()` exceeds `checked_u32` bounds.
 template <typename Vec>
 uint32_t append_u32_words(std::vector<uint32_t> &sw, const Vec &vec) {
   const uint32_t off = checked_u32(sw.size(), "StaticArena");
@@ -181,6 +210,11 @@ uint32_t append_u32_words(std::vector<uint32_t> &sw, const Vec &vec) {
   return off;
 }
 
+/// @brief Append raw IEEE-754 float32 bit patterns to `sw`.
+/// @param sw Destination static arena word buffer.
+/// @param vec Source float32 values.
+/// @return Starting 32-bit word offset in `sw`.
+/// @throws std::overflow_error If `sw.size()` exceeds `checked_u32` bounds.
 uint32_t append_f32_words(std::vector<uint32_t> &sw,
                           const std::vector<float> &vec) {
   const uint32_t off = checked_u32(sw.size(), "StaticArena");
@@ -190,6 +224,12 @@ uint32_t append_f32_words(std::vector<uint32_t> &sw,
   return off;
 }
 
+/// @brief Build a CSR index mapping each ROI to its member node indices.
+/// @param mapping Per-node ROI assignment of length `n_nodes`.
+/// @param n_rois Total number of ROIs.
+/// @param n_nodes Total number of source nodes.
+/// @param rptr Output CSR row pointer array of length `n_rois + 1`.
+/// @param rvert Output CSR column/node array of length `n_nodes`.
 void build_roi_csr(const std::vector<int32_t> &mapping, int n_rois, int n_nodes,
                    std::vector<uint32_t> &rptr, std::vector<uint32_t> &rvert) {
   rptr.assign(static_cast<size_t>(n_rois) + 1u, 0u);
@@ -208,9 +248,17 @@ void build_roi_csr(const std::vector<int32_t> &mapping, int n_rois, int n_nodes,
   }
 }
 
+/// @brief Reserve a 2-word-aligned, `B_stride`-SOA region in a GPU arena.
+/// @param cur Running word cursor updated in place on success.
+/// @param elems_per_lane Element count per sweep row (`0` returns `0xFFFFFFFFu`).
+/// @param B_stride 16-aligned row stride in words.
+/// @param ctx Context label for overflow diagnostics.
+/// @return Starting word offset, or `0xFFFFFFFFu` when `elems_per_lane == 0`.
+/// @throws std::overflow_error On `size_t` or `uint32_t` word-offset overflow.
 uint32_t alloc_aligned_lane(size_t &cur, size_t elems_per_lane,
                             uint32_t B_stride, const char *ctx) {
   if (elems_per_lane == 0u) return 0xFFFFFFFFu;
+  // Align cursor to an even word boundary so u32x2 (fp64) fields remain 8-byte aligned.
   cur = checked_add_sz(cur, 1u, ctx) & ~size_t{1u};
   const uint32_t off = checked_u32(cur, ctx);
   const size_t span = checked_mul_sz(elems_per_lane, B_stride, ctx);
@@ -218,17 +266,31 @@ uint32_t alloc_aligned_lane(size_t &cur, size_t elems_per_lane,
   return off;
 }
 
+/// @brief Reserve a 2-word-aligned flat (non-strided) region in a GPU arena.
+/// @param cur Running word cursor updated in place on success.
+/// @param total_words Total words to reserve (`0` returns `0xFFFFFFFFu`).
+/// @param ctx Context label for overflow diagnostics.
+/// @return Starting word offset, or `0xFFFFFFFFu` when `total_words == 0`.
+/// @throws std::overflow_error On `size_t` or `uint32_t` word-offset overflow.
 uint32_t alloc_aligned_flat(size_t &cur, size_t total_words, const char *ctx) {
   if (total_words == 0u) return 0xFFFFFFFFu;
+  // Align cursor to an even word boundary for 8-byte (u32x2 / fp64) safety.
   cur = checked_add_sz(cur, 1u, ctx) & ~size_t{1u};
   const uint32_t off = checked_u32(cur, ctx);
   cur = checked_add_sz(cur, total_words, ctx);
   return off;
 }
 
+/// @brief Write a `NumPyMT19937State` into row-innermost SOA arena storage.
+/// @param dst_base Base pointer to host arena staging buffer.
+/// @param base_off Starting word offset of the 628-element MT19937 block.
+/// @param B_stride Row stride in words.
+/// @param b Batch row index in `[0, B_batch)`.
+/// @param mst Source Mersenne Twister state to serialize.
 void write_mt_state_strided(uint32_t *dst_base, uint32_t base_off,
                             uint32_t B_stride, uint32_t b,
                             const tvb::NumPyMT19937State &mst) {
+  // 628 words per lane: key[0..623], pos (624), has_gauss (625), cached_gauss lo/hi (626..627).
   for (size_t k = 0; k < 624u; ++k) {
     dst_base[base_off + static_cast<uint32_t>(k) * B_stride + b] = mst.key[k];
   }
@@ -247,8 +309,15 @@ void write_mt_state_strided(uint32_t *dst_base, uint32_t base_off,
 // build_static Per-Descriptor Helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Reserve zero-initialized static descriptor tables at the start of `StaticArena`.
+/// @param ap Arena plan whose `static_words` and table offsets are initialized.
+/// @param n_sn Number of compiled subnets.
+/// @param n_proj Number of compiled projections.
+/// @param n_mon Number of compiled monitors.
+/// @param n_fslots Number of feature monitor slots.
 void reserve_static_descriptor_tables(ArenaPlan &ap, size_t n_sn, size_t n_proj,
                                       size_t n_mon, size_t n_fslots) {
+  // Fixed WGSL descriptor strides (tvb_arena.wgsl): subnet=64, proj=32, stim=32, mon=48, fslot=24.
   auto &sw = ap.static_words;
   sw.clear();
   ap.subnet_desc_off = 0u;
@@ -263,6 +332,12 @@ void reserve_static_descriptor_tables(ArenaPlan &ap, size_t n_sn, size_t n_proj,
   sw.resize(sw.size() + n_fslots * 24u, 0u);
 }
 
+/// @brief Compute subnet noise coefficients and pack static `mul_equation` and `nsig` tables.
+/// @param sn Compiled subnet specification.
+/// @param pre Precomputed sweep metadata.
+/// @param s Subnet index.
+/// @param sl Subnet layout populated with noise flags, constants, and static offsets.
+/// @param sw Destination static arena word buffer.
 void pack_subnet_noise_static(const CompiledSubnet &sn,
                               const sweep_detail::SweepPrecomputed &pre,
                               size_t s, SubnetLayout &sl,
@@ -275,6 +350,7 @@ void pack_subnet_noise_static(const CompiledSubnet &sn,
   sl.coloured = sl.noise_active && (sn.noise.ntau > 0.0);
   if (!sl.noise_active) return;
 
+  // Precompute Ornstein-Uhlenbeck decay factors for coloured noise or sqrt(dt) for white noise.
   if (sl.coloured) {
     sl.E = std::exp(-sn.dt / sn.noise.ntau);
     sl.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - sl.E * sl.E));
@@ -299,6 +375,10 @@ void pack_subnet_noise_static(const CompiledSubnet &sn,
   }
 }
 
+/// @brief Pack subnet history cvars, state masks, bounds/clamps, and surface ROI CSR tables.
+/// @param sn Compiled subnet specification.
+/// @param sl Subnet layout updated with static offsets.
+/// @param sw Destination static arena word buffer.
 void pack_subnet_masks_and_surface(const CompiledSubnet &sn, SubnetLayout &sl,
                                    std::vector<uint32_t> &sw) {
   if (!sn.hist_cvars.empty()) {
@@ -333,11 +413,16 @@ void pack_subnet_masks_and_surface(const CompiledSubnet &sn, SubnetLayout &sl,
   }
 }
 
+/// @brief Pack local-coupling CSR topology and source-term descriptors into `sw`.
+/// @param sn Compiled subnet specification.
+/// @param sl Subnet layout updated with `st_lc_off`.
+/// @param sw Destination static arena word buffer.
 void pack_subnet_lc_static(const CompiledSubnet &sn, SubnetLayout &sl,
                            std::vector<uint32_t> &sw) {
   if (!sn.has_local_coupling) return;
   const uint32_t n_src = static_cast<uint32_t>(sn.lc_sources.size());
   const uint32_t n_rows = static_cast<uint32_t>(sn.n_nodes);
+  // Reserve 7-word local-coupling header: [n_src, n_lc_channels, n_rows, indptr_o, indices_o, weights_o, src_terms_o].
   sl.st_lc_off = checked_u32(sw.size(), "st_lc");
   sw.resize(sl.st_lc_off + 7u, 0u);
   const uint32_t indptr_o = append_u32_words(sw, sn.lc_indptr);
@@ -358,6 +443,13 @@ void pack_subnet_lc_static(const CompiledSubnet &sn, SubnetLayout &sl,
   sw[sl.st_lc_off + 6u] = src_terms_o;
 }
 
+/// @brief Pack stimulus tables and 32-word stimulus descriptors for one subnet.
+/// @param sn Compiled subnet specification.
+/// @param s Subnet index.
+/// @param stim_desc_off Base word offset of the stimulus descriptor table in `sw`.
+/// @param stim_cursor Global stimulus index cursor incremented per stimulus.
+/// @param sl Subnet layout updated with `has_sd_stim`.
+/// @param sw Destination static arena word buffer.
 void pack_subnet_stims_static(const CompiledSubnet &sn, size_t s,
                               uint32_t stim_desc_off, uint32_t &stim_cursor,
                               SubnetLayout &sl, std::vector<uint32_t> &sw) {
@@ -378,6 +470,7 @@ void pack_subnet_stims_static(const CompiledSubnet &sn, size_t s,
                                     : append_f32_words(sw, st.discrete_temporal);
     uint32_t eq_p_o = 0xFFFFFFFFu;
     if (st.use_analytic_temporal) {
+      // Align to an even word offset before pushing 8 fp64 (u32x2) equation parameters.
       sw.resize(align2(checked_u32(sw.size(), "st_eq")), 0u);
       eq_p_o = checked_u32(sw.size(), "st_eq");
       for (size_t k = 0; k < 8u; ++k) {
@@ -408,9 +501,14 @@ void pack_subnet_stims_static(const CompiledSubnet &sn, size_t s,
   }
 }
 
+/// @brief Pack 8-word projection channel descriptors into `sw`.
+/// @param p Compiled projection specification.
+/// @param pl Projection layout updated with `ch_desc_off`.
+/// @param sw Destination static arena word buffer.
 void pack_proj_channels_static(const CompiledProjection &p, ProjLayout &pl,
                                std::vector<uint32_t> &sw) {
   pl.ch_desc_off = checked_u32(sw.size(), "ch_desc");
+  // 8 words per channel: [slot0, slot1, tgt_cvar, tgt_state_cvar, target_scale, raw_sv0, raw_sv1, pad].
   for (const CompiledChannel &ch : p.channels) {
     const uint32_t slot0 = ch.hist_cvar_slots.empty()
                                ? 0u
@@ -436,6 +534,11 @@ void pack_proj_channels_static(const CompiledProjection &p, ProjLayout &pl,
   }
 }
 
+/// @brief Build and pack CSC transpose and diagonal/column-0 lookup tables for
+///        `PreSigmoidalClassicDynamic` projections.
+/// @param p Compiled projection specification.
+/// @param pl Projection layout updated with `csc_off`.
+/// @param sw Destination static arena word buffer.
 void pack_proj_csc_static(const CompiledProjection &p, ProjLayout &pl,
                           std::vector<uint32_t> &sw) {
   if (p.coupling_kind != CouplingKind::PreSigmoidalClassicDynamic) return;
@@ -475,6 +578,7 @@ void pack_proj_csc_static(const CompiledProjection &p, ProjLayout &pl,
       }
     }
   }
+  // 6-word CSC header: [csc_indptr, csc_rows, csc_weights, csc_orig_nz, diag_nz, col0_nz].
   pl.csc_off = checked_u32(sw.size(), "csc_hdr");
   sw.resize(pl.csc_off + 6u, 0u);
   sw[pl.csc_off + 0u] = append_u32_words(sw, csc_indptr);
@@ -485,6 +589,11 @@ void pack_proj_csc_static(const CompiledProjection &p, ProjLayout &pl,
   sw[pl.csc_off + 5u] = append_u32_words(sw, col0_nz);
 }
 
+/// @brief Pack static CSR/CSC/delay/channel data and populate the 32-word projection descriptor.
+/// @param net Compiled network IR.
+/// @param pre Precomputed sweep metadata.
+/// @param pi Projection index.
+/// @param ap Arena plan updated with projection layout and static descriptor words.
 void pack_projection_static(const CompiledNetwork &net,
                             const sweep_detail::SweepPrecomputed &pre,
                             size_t pi, ArenaPlan &ap) {
@@ -510,6 +619,8 @@ void pack_projection_static(const CompiledNetwork &net,
   pack_proj_channels_static(p, pl, sw);
   pack_proj_csc_static(p, pl, sw);
 
+  // Fill static fields of the 32-word projection descriptor (words [23..27] are patched in layout_sim_proj).
+  // Patch dynamic SimArena lane offsets [23..27] into the 32-word projection descriptor.
   const uint32_t po = ap.proj_desc_off + static_cast<uint32_t>(pi) * 32u;
   sw[po + 0u] = static_cast<uint32_t>(p.src_subnet);
   sw[po + 1u] = static_cast<uint32_t>(p.tgt_subnet);
@@ -538,6 +649,11 @@ void pack_projection_static(const CompiledNetwork &net,
   sw[po + 28u] = static_cast<uint32_t>(src.hist_n_nodes);
 }
 
+/// @brief Determine fast-path eligibility (`can_skip_zero_c`, `can_2step_csr`,
+///        `all_subnets_fused_heun`) and per-channel first-touch write flags.
+/// @param net Compiled network IR.
+/// @param pre Precomputed sweep metadata.
+/// @param ap Arena plan updated with fast-path and first-touch flags.
 void compute_fastpath_and_first_touch(
     const CompiledNetwork &net, const sweep_detail::SweepPrecomputed &pre,
     ArenaPlan &ap) {
@@ -572,6 +688,7 @@ void compute_fastpath_and_first_touch(
     if (!p2_ok) all_proj_2step_ok = false;
   }
 
+  // 2-step CSR fast path requires Nearest delays without cv overrides, non-ROI CSR rows, and OncePerStep coupling.
   ap.can_skip_zero_c =
       !pre.disable_fastpath &&
       (net.coupling_schedule == CouplingStageMode::OncePerStep) &&
@@ -585,6 +702,7 @@ void compute_fastpath_and_first_touch(
   for (size_t s = 0; s < n_sn; ++s) {
     const CompiledSubnet &sn = net.subnets[s];
     const SubnetLayout &sl = ap.subnets[s];
+    // Fused Heun kernels only support built-in Philox4x32 additive noise without nsig/scale overrides.
     const bool vk_noise_ok =
         !sl.noise_active ||
         (sn.noise.kind == NoiseKind::Additive &&
@@ -599,6 +717,7 @@ void compute_fastpath_and_first_touch(
     if (!fused_ok) ap.all_subnets_fused_heun = false;
   }
 
+  // Mark the first projection channel targeting each (tgt_subnet, tgt_cvar) so it overwrites instead of accumulating.
   ap.proj_ch_first_touch.resize(n_proj);
   std::vector<std::vector<uint8_t>> cvar_seen(n_sn);
   for (size_t s = 0; s < n_sn; ++s) {
@@ -621,10 +740,18 @@ void compute_fastpath_and_first_touch(
   }
 }
 
+/// @brief Pack projection-monitor auxiliary tables (EEG reference vector/mask and
+///        observation-noise sigma/equation descriptors) into `roi_aux_off`.
+/// @param cm Compiled monitor specification.
+/// @param pre Precomputed sweep metadata.
+/// @param mi Monitor index.
+/// @param ml Monitor layout updated with `roi_aux_off` and observation-noise flags.
+/// @param sw Destination static arena word buffer.
 void pack_monitor_proj_aux(const CompiledMonitor &cm,
                            const sweep_detail::SweepPrecomputed &pre,
                            size_t mi, MonLayout &ml,
                            std::vector<uint32_t> &sw) {
+  // 5-word header: [ref_vec_off, finite_row_mask_off, nsig_off, nsig_mode, mul_eq_off].
   ml.roi_aux_off = checked_u32(sw.size(), "proj_aux");
   sw.resize(ml.roi_aux_off + 5u, 0xFFFFFFFFu);
   if (cm.kind == MonitorKind::EEG && cm.has_ref_vec && !cm.ref_vec.empty()) {
@@ -672,6 +799,14 @@ void pack_monitor_proj_aux(const CompiledMonitor &cm,
   sw[ml.roi_aux_off + 4u] = mul_off;
 }
 
+/// @brief Pack VOI specs, gather maps, spatial/HRF/gain matrices, ROI/BW/proj
+///        auxiliary tables, and static fields of the 48-word monitor descriptor.
+/// @param net Compiled network IR.
+/// @param plan Compiled monitor plan.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param mi Monitor index.
+/// @param ap Arena plan updated with monitor layout and static descriptor words.
 void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
                          const SweepConfig &cfg,
                          const sweep_detail::SweepPrecomputed &pre, size_t mi,
@@ -732,6 +867,7 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
   if (cm.kind == MonitorKind::SpatialAverage && !cm.spatial_mean.empty()) {
     ml.mon_mat_off = append_f32_words(sw, cm.spatial_mean);
   } else if (ml.is_bold && !cm.hrf_kernel.empty()) {
+    // Align HRF kernel table to 2 words before writing fp64 (u32x2) entries.
     sw.resize(align2(checked_u32(sw.size(), "hrf")), 0u);
     ml.mon_mat_off = checked_u32(sw.size(), "hrf");
     for (double kv : cm.hrf_kernel) {
@@ -744,6 +880,9 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
   if (cm.kind == MonitorKind::BoldRegionROI && cm.n_rois > 0 &&
       !cm.roi_mapping.empty()) {
     ml.roi_aux_off = append_u32_words(sw, cm.roi_mapping);
+    // WGSL contract (mon_hrf_bold.wgsl): inv_roi_counts sits deliberately at
+    // roi_aux_off + src_n_nodes with NO align2 padding, followed immediately by
+    // roi_ptr (n_rois + 1 words) and roi_vert (src_n_nodes words).
     sw.resize(ml.roi_aux_off + static_cast<size_t>(cm.src_n_nodes));
     for (int r = 0; r < cm.n_rois; ++r) {
       push_f64_words(sw, cm.inv_roi_counts[static_cast<size_t>(r)]);
@@ -754,6 +893,7 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
     (void)append_u32_words(sw, rptr);
     (void)append_u32_words(sw, rvert);
   } else if (ml.is_bw) {
+    // Align Balloon-Windkessel parameter block to 2 words before pushing 10 fp64 values.
     sw.resize(align2(checked_u32(sw.size(), "bwp")), 0u);
     ml.bwp_off = checked_u32(sw.size(), "bwp");
     push_f64_words(sw, cm.bw_params.signal_decay_s);
@@ -770,6 +910,7 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
     pack_monitor_proj_aux(cm, pre, mi, ml, sw);
   }
 
+  // Populate static fields of the 48-word monitor descriptor (arena offsets are patched in layout_batch_arenas).
   const uint32_t mo = ap.mon_desc_off + static_cast<uint32_t>(mi) * 48u;
   sw[mo + 0u] = static_cast<uint32_t>(cm.kind);
   sw[mo + 1u] = static_cast<uint32_t>(cm.sample_mode);
@@ -801,6 +942,7 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
   write_f64_words(&sw[mo + 26u], cm.bw_drive_scale);
   write_f64_words(&sw[mo + 28u], cm.hrf_k1_v0);
   sw[mo + 30u] = ml.bwp_off;
+  // Words [31..38] hold obs-noise OU fp64 constants here, or word [31] is overwritten by bw_pois_off for BW monitors.
   if (obs_on) {
     const bool obs_col = (cm.obsnoise.ntau > 0.0);
     const double E = obs_col ? std::exp(-cm.clock_dt / cm.obsnoise.ntau) : 0.0;
@@ -821,6 +963,12 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
   sw[mo + 47u] = cfg.retain_traces ? 1u : 0u;
 }
 
+/// @brief Verify that burn-in trimming yields a contiguous GPU sample window `[w_start, w_end)` for slot `fmi`.
+/// @param cfg Sweep configuration supplying `feature_params.burn_in_ms` and `fs`.
+/// @param pre Precomputed sweep metadata with `mon_times` and `has_windows`.
+/// @param fmi Monitor index associated with the feature slot.
+/// @param fsl Feature slot layout whose `w_start` and `w_len` are trimmed in place.
+/// @return `true` if GPU feature extraction can use a contiguous `[w_start, w_end)` slice.
 bool compute_feature_slot_window(const SweepConfig &cfg,
                                  const sweep_detail::SweepPrecomputed &pre,
                                  int fmi, FeatSlotLayout &fsl) {
@@ -845,6 +993,7 @@ bool compute_feature_slot_window(const SweepConfig &cfg,
          time_at(eff_start) < cfg.feature_params.burn_in_ms) {
     ++eff_start;
   }
+  // Require monotonic timestamps >= burn_in_ms across the remaining tail so GPU kernels can index contiguously.
   for (int ti = eff_start; ti < fsl.w_end; ++ti) {
     if (!(time_at(ti) >= cfg.feature_params.burn_in_ms)) {
       return false;
@@ -855,6 +1004,15 @@ bool compute_feature_slot_window(const SweepConfig &cfg,
   return true;
 }
 
+/// @brief Classify each requested feature as GPU-resident or hybrid host-computed
+///        and populate `fsl.entries` metadata.
+/// @param fm Source compiled monitor for this feature slot.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param gpu_common_params_ok Whether general GPU feature preconditions hold.
+/// @param gpu_welch_params_ok Whether GPU Welch PSD preconditions hold.
+/// @param fsl Feature slot layout populated with `entries` and tier bitmasks.
+/// @param has_hybrid_host_feats Flag set to `true` if any feature falls back to host.
 void build_feature_slot_entries(const CompiledMonitor &fm,
                                 const SweepConfig &cfg,
                                 const sweep_detail::SweepPrecomputed &pre,
@@ -867,6 +1025,7 @@ void build_feature_slot_entries(const CompiledMonitor &fm,
     meta.fi = static_cast<uint32_t>(fi);
     meta.fc = feature_code_from_name(fn);
     const bool is_welch_code = (meta.fc >= 21u && meta.fc <= 24u);
+    // fc_summary GPU kernel limits spatial dimension to 128 nodes.
     const bool is_fc_summary_ok = (meta.fc != 27u) || (fm.n_space <= 128);
     meta.on_gpu = gpu_common_params_ok &&
                   (!is_welch_code || gpu_welch_params_ok) && is_fc_summary_ok &&
@@ -928,6 +1087,10 @@ void build_feature_slot_entries(const CompiledMonitor &fm,
   }
 }
 
+/// @brief Pack Welch PSD window, one-sided scaling, FFT twiddle, Bluestein chirp, and frequency tables.
+/// @param fsl Feature slot layout updated with `st_welch_off`.
+/// @param fs Sampling frequency in Hz.
+/// @param sw Destination static arena word buffer.
 void pack_welch_static(FeatSlotLayout &fsl, double fs,
                        std::vector<uint32_t> &sw) {
   if (!fsl.has_welch || fsl.w_len == 0u) return;
@@ -969,6 +1132,10 @@ void pack_welch_static(FeatSlotLayout &fsl, double fs,
   for (double fr : wp.freqs) push_f64_words(sw, fr);
 }
 
+/// @brief Pack FC/FCD static descriptor, structural-connectivity triangle, and scratch stride sizes.
+/// @param cfg Sweep configuration supplying FC shrinkage, SC vector, and FCD window params.
+/// @param fsl Feature slot layout updated with FC/FCD offsets and scratch strides.
+/// @param sw Destination static arena word buffer.
 void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
                         std::vector<uint32_t> &sw) {
   if (!fsl.has_fc && !fsl.has_fcd) return;
@@ -977,6 +1144,7 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
   const bool need_fc_tril_scratch = has_fc_summary || has_fc_sc_corr;
   if (has_fc_sc_corr && fsl.n_pairs > 0u &&
       cfg.feature_params.sc_tril.size() == static_cast<size_t>(fsl.n_pairs)) {
+    // Align SC lower-triangle buffer to 2 words before pushing fp64 (u32x2) entries.
     sw.resize(align2(checked_u32(sw.size(), "st_sc_tril")), 0u);
     fsl.st_sc_tril_off = checked_u32(sw.size(), "st_sc_tril");
     for (double sv : cfg.feature_params.sc_tril) {
@@ -996,6 +1164,7 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
   }
   if (fsl.has_fc && fsl.n_space >= 2u && fsl.w_len >= 2u &&
       fsl.n_groups > 0u) {
+    // FC per-group scratch: 4*N+2 node/valid fp64 words + optional tril (2*n_pairs) + optional full R (2*N^2).
     size_t fc_str = 4u * static_cast<size_t>(fsl.n_space) + 2u;
     if (need_fc_tril_scratch) {
       fc_str = checked_add_sz(
@@ -1019,6 +1188,7 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
   }
   if (fsl.has_fcd && fsl.n_space >= 3u && fsl.n_pairs >= 2u &&
       fsl.n_fcd_win >= 2u && fsl.n_groups > 0u) {
+    // FCD per-group scratch: windowed FC vectors (2*W*n_pairs), align2(W) flags, upper-tri FCD (2*n_fcd_pairs), and node stats (4*W*N).
     const size_t n_fcd_pairs = (static_cast<size_t>(fsl.n_fcd_win) *
                                 static_cast<size_t>(fsl.n_fcd_win - 1u)) /
                                2u;
@@ -1042,6 +1212,7 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
     fsl.fcd_scratch_stride = 0u;
   }
 
+  // Align FC descriptor block to 2 words because fc_shrinkage at offset +4 is fp64 (u32x2).
   sw.resize(align2(checked_u32(sw.size(), "st_fc_desc")), 0u);
   fsl.st_fc_desc_off = checked_u32(sw.size(), "st_fc_desc");
   sw.push_back(fsl.n_voi);
@@ -1061,6 +1232,12 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
   sw.push_back(0u);
 }
 
+/// @brief Pack static metadata, feature entry descriptors, and 24-word slot descriptor for one feature slot.
+/// @param plan Compiled monitor plan.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param slot Feature slot index.
+/// @param ap Arena plan updated with `fslots[slot]` and static descriptor words.
 void pack_feature_slot_static(const MonitorPlan &plan, const SweepConfig &cfg,
                               const sweep_detail::SweepPrecomputed &pre,
                               size_t slot, ArenaPlan &ap) {
@@ -1107,6 +1284,7 @@ void pack_feature_slot_static(const MonitorPlan &plan, const SweepConfig &cfg,
   pack_welch_static(fsl, cfg.feature_params.fs, sw);
   pack_fc_fcd_static(cfg, fsl, sw);
 
+  // 4-word entry descriptor per feature: [fc, out_off (patched in layout_out_and_flags_arenas), param0, on_gpu].
   fsl.feat_entry_base = checked_u32(sw.size(), "feat_entries");
   sw.resize(fsl.feat_entry_base + fsl.entries.size() * 4u, 0u);
   for (size_t ei = 0; ei < fsl.entries.size(); ++ei) {
@@ -1137,6 +1315,10 @@ void pack_feature_slot_static(const MonitorPlan &plan, const SweepConfig &cfg,
   sw[fo + 23u] = fsl.fc_fcd_flags_mask;
 }
 
+/// @brief Accumulate per-lane `SimArena` element word estimates across all subnets and projections.
+/// @param net Compiled network IR.
+/// @param pre Precomputed sweep metadata.
+/// @param ap Arena plan whose `sim_words_per_lane` is populated.
 void estimate_sim_lane_words(const CompiledNetwork &net,
                              const sweep_detail::SweepPrecomputed &pre,
                              ArenaPlan &ap) {
@@ -1221,6 +1403,11 @@ void estimate_sim_lane_words(const CompiledNetwork &net,
   }
 }
 
+/// @brief Accumulate per-lane and per-row word estimates for `MonFeatArena`, `OutArena`, and `FlagsArena`.
+/// @param plan Compiled monitor plan.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param ap Arena plan whose `mf_words_per_lane`, `mf_words_per_row`, `out_words_per_row`, and `flags_words_per_lane` are populated.
 void estimate_mf_and_out_words(const MonitorPlan &plan, const SweepConfig &cfg,
                                const sweep_detail::SweepPrecomputed &pre,
                                ArenaPlan &ap) {
@@ -1297,6 +1484,13 @@ void estimate_mf_and_out_words(const MonitorPlan &plan, const SweepConfig &cfg,
 // layout_batch_arenas Helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Lay out `B_stride`-strided `SimArena` buffers for one subnet and patch words `[45..63]` of its descriptor.
+/// @param net Compiled network IR.
+/// @param pre Precomputed sweep metadata.
+/// @param s Subnet index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param ap Arena plan updated with subnet arena offsets and descriptor words.
+/// @param sim_cur Running `SimArena` word cursor incremented in place.
 void layout_sim_subnet(const CompiledNetwork &net,
                        const sweep_detail::SweepPrecomputed &pre, size_t s,
                        uint32_t B_stride, ArenaPlan &ap, size_t &sim_cur) {
@@ -1384,6 +1578,7 @@ void layout_sim_subnet(const CompiledNetwork &net,
           ? alloc_lane(628u)
           : 0xFFFFFFFFu;
 
+  // Patch dynamic SimArena lane offsets [45..63] into the 64-word subnet descriptor.
   const uint32_t so = ap.subnet_desc_off + static_cast<uint32_t>(s) * 64u;
   sw[so + 0u] = static_cast<uint32_t>(sn.n_svar);
   sw[so + 1u] = static_cast<uint32_t>(sn.n_cvar);
@@ -1447,6 +1642,12 @@ void layout_sim_subnet(const CompiledNetwork &net,
   sw[so + 63u] = sl.mt_state_off;
 }
 
+/// @brief Lay out `B_stride`-strided `SimArena` buffers for one projection and patch words `[23..27]` of its descriptor.
+/// @param net Compiled network IR.
+/// @param pi Projection index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param ap Arena plan updated with projection arena offsets and descriptor words.
+/// @param sim_cur Running `SimArena` word cursor incremented in place.
 void layout_sim_proj(const CompiledNetwork &net, size_t pi, uint32_t B_stride,
                      ArenaPlan &ap, size_t &sim_cur) {
   const CompiledProjection &p = net.projections[pi];
@@ -1483,6 +1684,7 @@ void layout_sim_proj(const CompiledNetwork &net, size_t pi, uint32_t B_stride,
                            static_cast<size_t>(tgt.n_modes), "SimArena roi_c"))
                      : 0xFFFFFFFFu;
 
+  // Patch dynamic SimArena lane offsets [23..27] into the 32-word projection descriptor.
   const uint32_t po = ap.proj_desc_off + static_cast<uint32_t>(pi) * 32u;
   ap.static_words[po + 23u] = pl.cfp_off;
   ap.static_words[po + 24u] = pl.scale_off;
@@ -1491,6 +1693,13 @@ void layout_sim_proj(const CompiledNetwork &net, size_t pi, uint32_t B_stride,
   ap.static_words[po + 27u] = pl.tmp_ps_c0_off;
 }
 
+/// @brief Lay out `MonFeatArena` state and staging buffers for one monitor and patch its descriptor.
+/// @param cm Compiled monitor specification.
+/// @param pre Precomputed sweep metadata.
+/// @param mi Monitor index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param ap Arena plan updated with monitor offsets and descriptor words `[42, 45]`.
+/// @param mf_cur Running `MonFeatArena` word cursor incremented in place.
 void layout_mf_monitor(const CompiledMonitor &cm,
                        const sweep_detail::SweepPrecomputed &pre, size_t mi,
                        uint32_t B_stride, ArenaPlan &ap, size_t &mf_cur) {
@@ -1516,6 +1725,7 @@ void layout_mf_monitor(const CompiledMonitor &cm,
           static_cast<size_t>(ml.n_elem), 2u, "MonFeatArena win_avg"));
     }
   } else if (ml.is_bold) {
+    // BoldRegionROI reserves 1 extra frame (vtmp) after interim_istep + hrf_kernel for ROI reduction.
     const size_t bold_frames = checked_add_sz(
         static_cast<size_t>(std::max(1, cm.interim_istep)),
         checked_add_sz(cm.hrf_kernel.size(),
@@ -1532,6 +1742,7 @@ void layout_mf_monitor(const CompiledMonitor &cm,
     ml.mf_state_off = alloc_lane(checked_mul_sz(
         12u, static_cast<size_t>(std::max(0, cm.n_space)), "MonFeatArena bw"));
   } else if (ml.is_proj) {
+    // Projection monitor packs acc(2*vs), eta(2*vs), philox_key(2), and mt_state(628) inside mf_state_off.
     const size_t vs = checked_mul_sz(
         static_cast<size_t>(std::max(0, cm.n_voi)),
         static_cast<size_t>(std::max(0, cm.n_sensors)), "MonFeatArena proj vs");
@@ -1556,11 +1767,19 @@ void layout_mf_monitor(const CompiledMonitor &cm,
     ml.mf_state_off = 0xFFFFFFFFu;
   }
 
+  // Patch MonFeatArena offsets into the 48-word monitor descriptor.
   const uint32_t mo = ap.mon_desc_off + static_cast<uint32_t>(mi) * 48u;
   ap.static_words[mo + 42u] = ml.mf_state_off;
   ap.static_words[mo + 45u] = ml.staging_off;
 }
 
+/// @brief Lay out `MonFeatArena` online stats, time-series cache, and FC/FCD/order/Welch scratch buffers for one feature slot.
+/// @param cfg Sweep configuration.
+/// @param B_batch Active rows in the batch.
+/// @param B_stride 16-aligned batch row stride.
+/// @param slot Feature slot index.
+/// @param ap Arena plan updated with feature-slot offsets and descriptor words.
+/// @param mf_cur Running `MonFeatArena` word cursor incremented in place.
 void layout_mf_feature_slot(const SweepConfig &cfg, uint32_t B_batch,
                             uint32_t B_stride, size_t slot, ArenaPlan &ap,
                             size_t &mf_cur) {
@@ -1572,6 +1791,7 @@ void layout_mf_feature_slot(const SweepConfig &cfg, uint32_t B_batch,
     return alloc_aligned_flat(mf_cur, w, "MonFeatArena");
   };
 
+  // Online Tier-1 stats use B_stride SOA; post-run time-series/scratch buffers are packed flat over B_batch.
   fsl.mf_online_off =
       fsl.has_tier1
           ? alloc_lane(checked_mul_sz(size_t{25u},
@@ -1632,6 +1852,15 @@ void layout_mf_feature_slot(const SweepConfig &cfg, uint32_t B_batch,
   ap.static_words[fo + 22u] = fsl.mf_order_scratch_off;
 }
 
+/// @brief Lay out `OutArena` (monitor traces and fp64 feature outputs) and `FlagsArena` (non-finite + BW poison flags).
+/// @param plan Compiled monitor plan.
+/// @param cfg Sweep configuration.
+/// @param B_batch Active rows in the batch.
+/// @param B_stride 16-aligned batch row stride.
+/// @param ap Arena plan updated with output and flag offsets.
+/// @param out_total_words Output total word count for `OutArena` (minimum 16 words).
+/// @param flags_total_words Output total word count for `FlagsArena` (minimum 16 words).
+/// @throws std::overflow_error If arena word counts exceed `uint32_t` bounds.
 void layout_out_and_flags_arenas(const MonitorPlan &plan,
                                  const SweepConfig &cfg, uint32_t B_batch,
                                  uint32_t B_stride, ArenaPlan &ap,
@@ -1673,9 +1902,11 @@ void layout_out_and_flags_arenas(const MonitorPlan &plan,
       ap.static_words[fsl.feat_entry_base + ei * 4u + 1u] = em.out_off;
     }
   }
+  // Enforce 32-bit word offset bound and a 16-word (64 B) minimum buffer floor for empty outputs.
   (void)checked_u32(out_cur, "OutArena end");
   out_total_words = std::max<size_t>(out_cur, 16u);
 
+  // FlagsArena reserves [0..B_stride) for per-row had_non_finite, followed by B_stride words per BW monitor.
   size_t flags_cur = static_cast<size_t>(B_stride);
   for (size_t mi = 0; mi < plan.monitors.size(); ++mi) {
     MonLayout &ml = ap.mons[mi];
@@ -1697,6 +1928,15 @@ void layout_out_and_flags_arenas(const MonitorPlan &plan,
 // SimArena & MonFeatArena Population Helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Pack per-row subnet parameters and derived-data arrays (with sweep overrides) into `SimArena`.
+/// @param sn Compiled subnet specification.
+/// @param sl Subnet layout with `p_off` and `derived_off`.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param s Subnet index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param batch_rows Global sweep row indices in this batch.
+/// @param sim_dst Host staging buffer for `SimArena`.
 void populate_subnet_params_and_derived(
     const CompiledSubnet &sn, const SubnetLayout &sl, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, size_t s, uint32_t B_stride,
@@ -1755,6 +1995,15 @@ void populate_subnet_params_and_derived(
   }
 }
 
+/// @brief Pack per-row stimulus scaling overrides and initial state vectors into `SimArena`.
+/// @param sn Compiled subnet specification.
+/// @param sl Subnet layout with `stim_scale_off` and `x_off`.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param s Subnet index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param batch_rows Global sweep row indices in this batch.
+/// @param sim_dst Host staging buffer for `SimArena`.
 void populate_subnet_stims_and_ic(const CompiledSubnet &sn,
                                   const SubnetLayout &sl,
                                   const SweepConfig &cfg,
@@ -1807,6 +2056,15 @@ void populate_subnet_stims_and_ic(const CompiledSubnet &sn,
   }
 }
 
+/// @brief Initialize per-row RNG state (Philox keys or MT19937), coloured OU state, and `nsig`/scale overrides in `SimArena`.
+/// @param sn Compiled subnet specification.
+/// @param sl Subnet layout with noise offsets and constants.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param s Subnet index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param batch_rows Global sweep row indices in this batch.
+/// @param sim_dst Host staging buffer for `SimArena`.
 void populate_subnet_noise(const CompiledSubnet &sn, const SubnetLayout &sl,
                            const SweepConfig &cfg,
                            const sweep_detail::SweepPrecomputed &pre, size_t s,
@@ -1908,6 +2166,16 @@ void populate_subnet_noise(const CompiledSubnet &sn, const SubnetLayout &sl,
   }
 }
 
+/// @brief Pack projection coupling parameters, scaling, conduction-velocity overrides, and recomputed integer delays into `SimArena`.
+/// @param net Compiled network IR.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param ap Compiled arena layout plan.
+/// @param pi Projection index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param batch_rows Global sweep row indices in this batch.
+/// @param sim_dst Host staging buffer for `SimArena`.
+/// @throws std::invalid_argument If a `cv`-overridden delay is non-finite, negative, `>= kMaxHorizon`, or exceeds `max_delay`.
 void populate_projection_sim_arena(const CompiledNetwork &net,
                                    const SweepConfig &cfg,
                                    const sweep_detail::SweepPrecomputed &pre,
@@ -1968,6 +2236,7 @@ void populate_projection_sim_arena(const CompiledNetwork &net,
     for (size_t nz = 0; nz < nnz; ++nz) {
       uint32_t d = static_cast<uint32_t>(p.idelays[nz]);
       if (!p.lengths.empty() && cv_val > 0.0f && src.dt > 0.0) {
+        // Recompute integer delay steps from tract length and per-row conduction velocity, rounding half-to-even.
         const double dm = static_cast<double>(p.lengths[nz]) /
                           (static_cast<double>(cv_val) * src.dt);
         if (!std::isfinite(dm) || dm < 0.0 ||
@@ -1986,6 +2255,16 @@ void populate_projection_sim_arena(const CompiledNetwork &net,
   }
 }
 
+/// @brief Initialize initial coloured observation-noise OU `eta` values for one projection monitor row.
+/// @param cm Compiled monitor specification.
+/// @param ml Monitor layout with `proj_eta_off` and `proj_mt_off`.
+/// @param B_stride 16-aligned batch row stride.
+/// @param b Batch row index in `[0, B_batch)`.
+/// @param reseed_proj Whether the row uses a per-row/reseeded RNG state.
+/// @param ignore_init_eta Whether explicit `obsnoise.init_eta` must be ignored due to reseeding/CRN.
+/// @param pkey Resolved 64-bit Philox key for row `b`.
+/// @param mt Mersenne Twister instance updated when `eff_obs_rng == NumPyMT19937`.
+/// @param mf_dst Host staging buffer for `MonFeatArena`.
 void init_proj_monitor_eta(const CompiledMonitor &cm, const MonLayout &ml,
                            uint32_t B_stride, uint32_t b, bool reseed_proj,
                            bool ignore_init_eta, uint64_t pkey,
@@ -2037,6 +2316,15 @@ void init_proj_monitor_eta(const CompiledMonitor &cm, const MonLayout &ml,
   }
 }
 
+/// @brief Initialize observation-noise scale overrides, RNG state, and OU `eta` for a projection monitor.
+/// @param cm Compiled monitor specification.
+/// @param ml Monitor layout.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param mi Monitor index.
+/// @param B_stride 16-aligned batch row stride.
+/// @param batch_rows Global sweep row indices in this batch.
+/// @param mf_dst Host staging buffer for `MonFeatArena`.
 void populate_proj_monitor_obsnoise(const CompiledMonitor &cm,
                                     const MonLayout &ml,
                                     const SweepConfig &cfg,
@@ -2109,6 +2397,12 @@ void populate_proj_monitor_obsnoise(const CompiledMonitor &cm,
 // Scatter Helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Copy retained float32 monitor traces from `OutArena` into `SweepResult::monitor_outputs`.
+/// @param plan Compiled monitor plan.
+/// @param ap Arena layout plan.
+/// @param batch_rows Global sweep row indices executed in this batch.
+/// @param out_src Readback `OutArena` buffer.
+/// @param result Destination `SweepResult`.
 void scatter_monitor_traces(const MonitorPlan &plan, const ArenaPlan &ap,
                             const std::vector<size_t> &batch_rows,
                             const uint32_t *out_src, SweepResult &result) {
@@ -2131,6 +2425,13 @@ void scatter_monitor_traces(const MonitorPlan &plan, const ArenaPlan &ap,
   }
 }
 
+/// @brief Decode fp64 (`u32x2`) GPU feature outputs from `OutArena` into `slot_feats` and mirror slot 0 into `result.features`.
+/// @param slot Feature slot index.
+/// @param fsl Feature slot layout.
+/// @param batch_rows Global sweep row indices executed in this batch.
+/// @param out_src Readback `OutArena` buffer.
+/// @param slot_feats Destination feature output vector for `slot`.
+/// @param result Destination `SweepResult` (updated for `slot == 0`).
 void scatter_gpu_slot_features(size_t slot, const FeatSlotLayout &fsl,
                                const std::vector<size_t> &batch_rows,
                                const uint32_t *out_src,
@@ -2148,6 +2449,7 @@ void scatter_gpu_slot_features(size_t slot, const FeatSlotLayout &fsl,
       const size_t g_row = batch_rows[b];
       double *dst = fo.data.data() + g_row * row_elems;
       for (size_t e = 0; e < row_elems; ++e) {
+        // Reassemble little-endian u32x2 fp64 words written by GPU feature reduction shaders.
         dst[e] = read_f64_words(
             src_w + (static_cast<size_t>(b) * row_elems + e) * 2u);
       }
@@ -2159,6 +2461,16 @@ void scatter_gpu_slot_features(size_t slot, const FeatSlotLayout &fsl,
   }
 }
 
+/// @brief Compute host-fallback features from GPU-cached monitor time series in `MonFeatArena`.
+/// @param slot Feature slot index.
+/// @param fsl Feature slot layout.
+/// @param plan Compiled monitor plan.
+/// @param cfg Sweep configuration.
+/// @param pre Precomputed sweep metadata.
+/// @param batch_rows Global sweep row indices executed in this batch.
+/// @param mf_src Readback `MonFeatArena` buffer (`nullptr` if unavailable).
+/// @param slot_feats Destination feature output vector for `slot`.
+/// @param result Destination `SweepResult` (updated for `slot == 0`).
 void scatter_hybrid_slot_features(size_t slot, const FeatSlotLayout &fsl,
                                   const MonitorPlan &plan,
                                   const SweepConfig &cfg,
@@ -2223,6 +2535,7 @@ void scatter_hybrid_slot_features(size_t slot, const FeatSlotLayout &fsl,
 // ArenaPlan Methods
 // ---------------------------------------------------------------------------
 
+/// @brief Pack immutable static descriptor tables and estimate per-row arena sizes.
 void ArenaPlan::build_static(const CompiledNetwork &net,
                              const MonitorPlan &plan, const SweepConfig &cfg,
                              const sweep_detail::SweepPrecomputed &pre) {
@@ -2276,6 +2589,7 @@ void ArenaPlan::build_static(const CompiledNetwork &net,
   estimate_mf_and_out_words(plan, cfg, pre, *this);
 }
 
+/// @brief Compute batch-sized `SimArena`, `MonFeatArena`, `OutArena`, and `FlagsArena` layouts.
 void ArenaPlan::layout_batch_arenas(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, uint32_t B_batch,
@@ -2297,6 +2611,7 @@ void ArenaPlan::layout_batch_arenas(
     layout_mf_monitor(plan.monitors[mi], pre, mi, B_stride, *this, mf_cur);
   }
   if (mf_init_words_out != nullptr) {
+    // Capture monitor-state prefix length so host only uploads initialized monitor state, leaving feature scratch zeroed on GPU.
     *mf_init_words_out = mf_cur;
   }
   for (size_t slot = 0; slot < fslots.size(); ++slot) {
@@ -2313,11 +2628,13 @@ void ArenaPlan::layout_batch_arenas(
 // Auto-Batch Sizing
 // ---------------------------------------------------------------------------
 
+/// @brief Halve candidate batch size until all arenas satisfy device SSBO/allocation limits and 70% VRAM budget.
 void compute_auto_batch_cap(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, const ArenaPlan &ap,
     uint32_t max_rows, uint64_t max_ssbo_range, uint64_t max_alloc_size,
     uint64_t dev_local_bytes, uint32_t &b_batch_out, uint32_t &b_stride_out) {
+  // Clamp probe start to 4096 rows and enforce at least a 64 MiB VRAM budget floor.
   uint32_t cap = std::max<uint32_t>(1u, std::min<uint32_t>(max_rows, 4096u));
   const uint64_t eff_ssbo = max_ssbo_range > 0u ? max_ssbo_range : UINT64_MAX;
   const uint64_t eff_alloc = max_alloc_size > 0u ? max_alloc_size : UINT64_MAX;
@@ -2332,6 +2649,7 @@ void compute_auto_batch_cap(
   ArenaPlan probe_ap = ap;
   auto fits_limits = [&](uint32_t b) -> bool {
     try {
+      // Round stride up to a 16-row warp/SIMD alignment boundary and reject word-offset overflows.
       const uint32_t str = (b + 15u) & ~15u;
       size_t sw = 0u, mw = 0u, ow = 0u, fw = 0u, miw = 0u;
       probe_ap = ap;
@@ -2367,6 +2685,7 @@ void compute_auto_batch_cap(
 // SimArena & MonFeatArena Host Packing
 // ---------------------------------------------------------------------------
 
+/// @brief Pack initial subnet states, parameters, stimuli, noise RNGs, and projection delays into `SimArena`.
 void populate_sim_arena(
     const CompiledNetwork &net, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, const ArenaPlan &ap,
@@ -2387,6 +2706,7 @@ void populate_sim_arena(
   }
 }
 
+/// @brief Initialize Balloon-Windkessel resting states and projection monitor observation noise in `MonFeatArena`.
 void populate_mon_feat_arena(
     const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, const ArenaPlan &ap,
@@ -2398,6 +2718,7 @@ void populate_mon_feat_arena(
     const MonLayout &ml = ap.mons[mi];
     if (ml.is_bw && ml.mf_state_off != 0xFFFFFFFFu) {
       const uint32_t ns = static_cast<uint32_t>(cm.n_space);
+      // Initialize Balloon-Windkessel state variables (f_in, v, q) at slots 1, 2, 3 to 1.0 (s remains 0.0 at slot 0).
       for (uint32_t r = 0u; r < ns; ++r) {
         for (uint32_t b = 0u; b < B_batch; ++b) {
           write_f64_words(
@@ -2426,6 +2747,7 @@ void populate_mon_feat_arena(
 
 namespace detail {
 
+/// @brief Stateful helper that records chunked GPU command tapes for a single sweep batch.
 struct SweepTapeRecorder {
   const CompiledNetwork &net;
   const MonitorPlan &plan;
@@ -2439,6 +2761,8 @@ struct SweepTapeRecorder {
   bool barrier_pending = false;
   std::vector<uint32_t> subnet_pids;
 
+  /// @brief Resolve static or dynamic `ExprVm` pipeline IDs for every subnet in `net`.
+  /// @throws std::runtime_error If a subnet's `model_id` has neither a static pipeline nor an `ExprProgram`.
   void init_subnet_pids() {
     out.dynamic_expr_models.clear();
     subnet_pids.resize(net.subnets.size(), 0u);
@@ -2457,6 +2781,7 @@ struct SweepTapeRecorder {
         if (expr_prog != nullptr) {
           const uint64_t phash = expr_prog->structural_hash();
           uint32_t found_pid = UINT32_MAX;
+          // Deduplicate identical custom ExprPrograms within this batch by signature and structural hash.
           for (const auto &dm : out.dynamic_expr_models) {
             if (dm.model_id == sn.model_id && dm.n_svar == sn.n_svar &&
                 dm.n_cvar == sn.n_cvar && dm.n_parm == sn.n_parm &&
@@ -2467,6 +2792,7 @@ struct SweepTapeRecorder {
             }
           }
           if (found_pid == UINT32_MAX) {
+            // Assign dynamic pipeline IDs consecutively above static kNumSweepPipelines.
             found_pid = kNumSweepPipelines +
                         static_cast<uint32_t>(out.dynamic_expr_models.size());
             out.dynamic_expr_models.push_back(DynamicExprModelInfo{
@@ -2482,6 +2808,7 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Finalize the active `GpuChunkTape` (if non-empty) and reset barrier state.
   void flush_chunk() {
     if (cur_chunk.n_cmds > 0u) {
       out.chunks.push_back(std::move(cur_chunk));
@@ -2490,12 +2817,18 @@ struct SweepTapeRecorder {
     barrier_pending = false;
   }
 
+  /// @brief Mark a memory barrier to attach to the next emitted compute dispatch in the current chunk.
   void compute_barrier() {
     if (cur_chunk.n_cmds > 0u) {
       barrier_pending = true;
     }
   }
 
+  /// @brief Append one compute dispatch with packed 64-byte push constants to the command tape.
+  /// @param pid Pipeline ID (static `[0, kNumSweepPipelines)` or dynamic `>= kNumSweepPipelines`).
+  /// @param pc Push-constant payload for the dispatch.
+  /// @param wg_x Requested X workgroup count (`0` is a no-op; clamped to `min(max_wg_x, 65535)`).
+  /// @throws std::runtime_error If `pid` exceeds registered static + dynamic pipelines.
   void emit_pid(uint32_t pid, const PushConstants &pc, uint32_t wg_x) {
     if (wg_x == 0u) return;
     const uint32_t max_valid_pid =
@@ -2508,6 +2841,7 @@ struct SweepTapeRecorder {
     if (cur_chunk.n_cmds >= kMaxCmdsPerChunk) {
       flush_chunk();
     }
+    // Clamp workgroups to hardware X-dimension limit (capped at 65535 for Vulkan/WebGPU portability).
     const uint32_t eff_max_wg =
         std::min<uint32_t>(max_wg_x > 0u ? max_wg_x : 65535u, 65535u);
     const uint32_t clamped_wg = std::min<uint32_t>(wg_x, eff_max_wg);
@@ -2545,6 +2879,10 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Dispatch a core sweep shader using 64-thread workgroups (`ceil(total_threads / 64)`).
+  /// @param core_id Core shader pipeline ID.
+  /// @param pc Push-constant payload.
+  /// @param total_threads Total logical thread count across `(elements * B_batch)`.
   void dispatch_core(uint32_t core_id, const PushConstants &pc,
                      uint32_t total_threads) {
     if (total_threads == 0u) return;
@@ -2553,13 +2891,23 @@ struct SweepTapeRecorder {
     emit_pid(core_id, pc, wg_x);
   }
 
+  /// @brief Dispatch a core sweep shader with an explicit workgroup count.
+  /// @param core_id Core shader pipeline ID.
+  /// @param pc Push-constant payload.
+  /// @param num_wg Explicit workgroup count along X.
   void dispatch_core_workgroups(uint32_t core_id, const PushConstants &pc,
                                 uint32_t num_wg) {
     emit_pid(core_id, pc, num_wg);
   }
 
+  /// @brief Return the resolved pipeline ID for subnet `s`.
+  /// @param s Subnet index.
+  /// @return Pipeline ID in `subnet_pids`.
   uint32_t subnet_pid(size_t s) const { return subnet_pids[s]; }
 
+  /// @brief Dispatch a standard `dfun` model evaluation kernel for subnet `s` and integration stage `stage`.
+  /// @param s Subnet index.
+  /// @param stage Integration stage index (passed in `pc.idx1`).
   void dispatch_model(size_t s, uint32_t stage) {
     const CompiledSubnet &sn = net.subnets[s];
     const uint32_t nm =
@@ -2575,6 +2923,15 @@ struct SweepTapeRecorder {
     emit_pid(subnet_pid(s), pc, wg_x);
   }
 
+  /// @brief Dispatch a fused 1-step (`stage == 10`) or 2-step (`stage == 11`) Heun model kernel for subnet `s`.
+  /// @param s Subnet index.
+  /// @param stage Fused stage code (`10` for 1-step, `11` for 2-step).
+  /// @param ring_slot0 Base delay-ring slot index for step 0.
+  /// @param step0 1-based step counter for Philox RNG keying.
+  /// @param c0_base `SimArena` coupling offset for step 0.
+  /// @param c1_base `SimArena` coupling offset for step 1 (when `stage == 11`).
+  /// @param write_mid_xi Whether to write the midpoint `xi` state (used by Mode B window-average monitors).
+  /// @param noise_active Whether additive Philox noise is enabled for this subnet.
   void dispatch_model_fused(size_t s, uint32_t stage, uint32_t ring_slot0,
                             uint64_t step0, uint32_t c0_base, uint32_t c1_base,
                             bool write_mid_xi, bool noise_active) {
@@ -2598,6 +2955,9 @@ struct SweepTapeRecorder {
     emit_pid(subnet_pid(s), pc, wg_x);
   }
 
+  /// @brief Record a dispatch clearing a subnet's coupling buffer (`c` or `post_c`).
+  /// @param s Target subnet index.
+  /// @param post_c If `true`, zero `post_c_off` instead of `c_off`.
   void record_zero_coupling(size_t s, bool post_c) {
     const CompiledSubnet &sn = net.subnets[s];
     const uint32_t c_nm = checked_mul3_u32(
@@ -2612,6 +2972,9 @@ struct SweepTapeRecorder {
     dispatch_core(2u, pc, tot);
   }
 
+  /// @brief Record a dispatch copying a subnet's `c` buffer to `pre_c` or `post_c` for afferent monitors.
+  /// @param s Subnet index.
+  /// @param to_post_c If `true`, copy to `post_c_off`; otherwise copy to `pre_c_off`.
   void record_copy_coupling(size_t s, bool to_post_c) {
     const CompiledSubnet &sn = net.subnets[s];
     const uint32_t c_nm = checked_mul3_u32(
@@ -2626,6 +2989,11 @@ struct SweepTapeRecorder {
     dispatch_core(2u, pc, tot);
   }
 
+  /// @brief Record general projection evaluation (ROI pooling, pre-sigmoidal or CSR coupling, and ROI expansion).
+  /// @param pi Projection index.
+  /// @param t_abs_cur Current global base step index.
+  /// @param stage2 `true` during second-stage `PerStage` coupling evaluation.
+  /// @param write_post_c `true` when writing post-step coupling for afferent monitors.
   void record_apply_projection(size_t pi, uint64_t t_abs_cur, bool stage2,
                                bool write_post_c) {
     const CompiledProjection &p = net.projections[pi];
@@ -2645,6 +3013,7 @@ struct SweepTapeRecorder {
 
     uint32_t base_slot = 0u;
     float mr_alpha = 0.0f;
+    // Compute ring base slot and linear interpolation weight for multirate inter-subnet projections.
     if (stage2) {
       base_slot = static_cast<uint32_t>(t_abs_cur & Hm1);
     } else if (mr_interp) {
@@ -2652,6 +3021,7 @@ struct SweepTapeRecorder {
       mr_alpha =
           static_cast<float>((t1 - 1u) % Ksrc) / static_cast<float>(Ksrc);
     } else {
+      // MosaicLegacy with Ksrc > 1 steps intra-subnet history slot by (t1 / Ksrc - 2).
       const uint64_t intra_base =
           (net.profile == ScientificProfile::MosaicLegacy && Ksrc > 1u &&
            p.is_intra)
@@ -2800,6 +3170,10 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record coupling-slot stimulus dispatches for subnet `s` at step `t_abs_cur`.
+  /// @param s Subnet index.
+  /// @param t_abs_cur Current global step index.
+  /// @param stim_step_cur Current discrete stimulus step index.
   void record_coupling_stimuli(size_t s, uint64_t t_abs_cur,
                                uint64_t stim_step_cur) {
     const CompiledSubnet &sn = net.subnets[s];
@@ -2824,6 +3198,9 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record coalesced fast-path CSR projections (1-step or fused 2-step) with first-touch overwrite and minimal barriers.
+  /// @param t_abs_cur Current global base step index.
+  /// @param two_step If `true`, invoke 2-step CSR kernel (`u0 = 4u`) computing `c` and `c2` together.
   void record_apply_projections_fast(uint64_t t_abs_cur, bool two_step) {
     if (net.projections.empty()) return;
     std::vector<std::vector<uint8_t>> wrote_since_barrier(net.subnets.size());
@@ -2867,6 +3244,7 @@ struct SweepTapeRecorder {
           (!two_step && p.has_pre && p.tgt_state_space == SpaceKind::RoiPooled);
       for (size_t ch = 0; ch < p.channels.size(); ++ch) {
         const size_t tcv = static_cast<size_t>(p.channels[ch].tgt_cvar);
+        // Only insert a compute barrier when another projection already wrote (tgt_i, tcv) since the last barrier.
         if (tgt_state_is_roi || wrote_since_barrier[tgt_i][tcv] != 0u) {
           if (pending) {
             compute_barrier();
@@ -2919,6 +3297,9 @@ struct SweepTapeRecorder {
     if (pending) compute_barrier();
   }
 
+  /// @brief Record clearing of the state-derivative stimulus accumulator `stim_dx` for subnet `s`.
+  /// @param s Subnet index.
+  /// @param emit_barrier Whether to emit a compute barrier after the dispatch.
   void record_zero_sd_stim(size_t s, bool emit_barrier = true) {
     const CompiledSubnet &sn = net.subnets[s];
     const SubnetLayout &sl = ap.subnets[s];
@@ -2935,6 +3316,12 @@ struct SweepTapeRecorder {
     if (emit_barrier) compute_barrier();
   }
 
+  /// @brief Record state-derivative stimulus evaluations into `stim_dx` for subnet `s`.
+  /// @param s Subnet index.
+  /// @param sub_step Current subnet sub-step counter (for continuous-time stimuli).
+  /// @param stim_step_cur Current discrete stimulus step counter.
+  /// @param emit_final_barrier Whether to emit a trailing barrier if any stimulus ran.
+  /// @return `true` if at least one active state-derivative stimulus was dispatched.
   bool record_apply_sd_stimuli(size_t s, uint64_t sub_step,
                                uint64_t stim_step_cur,
                                bool emit_final_barrier = true) {
@@ -2969,6 +3356,11 @@ struct SweepTapeRecorder {
     return any_sd;
   }
 
+  /// @brief Zero `stim_dx` and apply all state-derivative stimuli for subnet `s`.
+  /// @param s Subnet index.
+  /// @param sub_step Current subnet sub-step counter.
+  /// @param stim_step_cur Current discrete stimulus step counter.
+  /// @return `true` if at least one state-derivative stimulus was active.
   bool record_state_deriv_stimuli(size_t s, uint64_t sub_step,
                                   uint64_t stim_step_cur) {
     if (!ap.subnets[s].has_sd_stim) return false;
@@ -2977,6 +3369,10 @@ struct SweepTapeRecorder {
                                    /*emit_final_barrier=*/true);
   }
 
+  /// @brief Record local-coupling CSR evaluation for subnet `s` from `x` (`read_xi=false`) or `xi` (`read_xi=true`).
+  /// @param s Subnet index.
+  /// @param read_xi Whether to read the predictor state `xi` instead of `x`.
+  /// @param emit_barrier Whether to emit a trailing compute barrier.
   void record_local_coupling(size_t s, bool read_xi,
                              bool emit_barrier = true) {
     const CompiledSubnet &sn = net.subnets[s];
@@ -2996,6 +3392,11 @@ struct SweepTapeRecorder {
     if (emit_barrier) compute_barrier();
   }
 
+  /// @brief Record stochastic noise generation or MT19937 state advance for subnet `s`.
+  /// @param s Subnet index.
+  /// @param step_ctr 64-bit step counter passed to Philox4x32.
+  /// @param op `NoiseGen` operation code (`0` = generate step noise, `1` = init OU eta, `2` = advance MT).
+  /// @param emit_barrier Whether to emit a trailing compute barrier.
   void record_noise(size_t s, uint64_t step_ctr, uint32_t op,
                     bool emit_barrier = true) {
     const CompiledSubnet &sn = net.subnets[s];
@@ -3021,6 +3422,12 @@ struct SweepTapeRecorder {
     if (emit_barrier) compute_barrier();
   }
 
+  /// @brief Record one integration-stage update (`IntegrateStage`, pid 7) for subnet `s`.
+  /// @param s Subnet index.
+  /// @param op Integrator stage opcode.
+  /// @param use_noise Whether to fold noise into the update.
+  /// @param use_sd Whether to add state-derivative stimuli `stim_dx`.
+  /// @param emit_barrier Whether to emit a trailing compute barrier.
   void record_integrate_op(size_t s, uint32_t op, bool use_noise, bool use_sd,
                            bool emit_barrier = true) {
     const CompiledSubnet &sn = net.subnets[s];
@@ -3038,6 +3445,9 @@ struct SweepTapeRecorder {
     if (emit_barrier) compute_barrier();
   }
 
+  /// @brief Record pushing subnet `s`'s current history coupling variables (ROI-pooled if needed) into ring slot `slot`.
+  /// @param s Subnet index.
+  /// @param slot Circular ring buffer slot index (`< H_cap`).
   void record_push_ring(size_t s, uint32_t slot) {
     const CompiledSubnet &sn = net.subnets[s];
     const SubnetLayout &sl = ap.subnets[s];
@@ -3066,6 +3476,10 @@ struct SweepTapeRecorder {
     compute_barrier();
   }
 
+  /// @brief Record one full simulation step under `CouplingStageMode::OncePerStep` (supporting multirate `sn.K`).
+  /// @param t_abs_cur Current global step index.
+  /// @param stim_step_cur Current discrete stimulus step index.
+  /// @param subnet_steps Per-subnet completed step counters updated in place.
   void record_step_once_per_step(uint64_t t_abs_cur, uint64_t stim_step_cur,
                                  std::vector<uint64_t> &subnet_steps) {
     const size_t n_sn = net.subnets.size();
@@ -3156,6 +3570,10 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record one full simulation step under `CouplingStageMode::PerStage` (re-evaluating coupling before Heun corrector).
+  /// @param t_abs_cur Current global step index.
+  /// @param stim_step_cur Current discrete stimulus step index.
+  /// @param subnet_steps Per-subnet completed step counters updated in place.
   void record_step_per_stage(uint64_t t_abs_cur, uint64_t stim_step_cur,
                              std::vector<uint64_t> &subnet_steps) {
     const size_t n_sn = net.subnets.size();
@@ -3310,6 +3728,9 @@ struct SweepTapeRecorder {
     if (need_ring_push_bar) compute_barrier();
   }
 
+  /// @brief Update online feature accumulators / time-series cache when emit index `e_idx` lies within `[w_start, w_end)`.
+  /// @param mi Monitor index.
+  /// @param e_idx Emitted sample index for monitor `mi`.
   void record_feat_online_if_in_window(size_t mi, int e_idx) {
     if (pre.unique_feature_names.empty()) return;
     for (size_t slot : pre.mon_to_feat_slots[mi]) {
@@ -3325,8 +3746,17 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Monitor execution strategy across a fused 2-step simulation block
+  ///        (`ModeA_SkipMid` skips midpoint `xi`, `ModeB_WinAvg2Step` writes midpoint
+  ///        `xi` for 2-step window-average accumulation, `ModeC_Split` runs two
+  ///        1-step fused dispatches with monitor ticks between them).
   enum class TwoStepMonMode { ModeA_SkipMid, ModeB_WinAvg2Step, ModeC_Split };
 
+  /// @brief Classify how monitors can be evaluated around a fused 2-step simulation block starting at `t_abs_cur`.
+  /// @param t_abs_cur Starting global step index of the 2-step block.
+  /// @param m_steps Current monitor sample step counts.
+  /// @param accum_cnt Current window-average accumulation counts.
+  /// @return Selected `TwoStepMonMode` for the pair of steps `[t_abs_cur, t_abs_cur + 1]`.
   TwoStepMonMode classify_2step_monitors(
       uint64_t t_abs_cur, const std::vector<uint64_t> &m_steps,
       const std::vector<int> &accum_cnt) const {
@@ -3359,6 +3789,9 @@ struct SweepTapeRecorder {
                             : TwoStepMonMode::ModeA_SkipMid;
   }
 
+  /// @brief Advance `m_steps` for point monitors on the skipped midpoint step in `ModeA_SkipMid`.
+  /// @param t1 1-based step index of the skipped midpoint step (`t_abs_cur + 1`).
+  /// @param m_steps Monitor step counters updated in place.
   void advance_skipped_point_mons(uint64_t t1,
                                   std::vector<uint64_t> &m_steps) const {
     for (size_t mi = 0; mi < plan.monitors.size(); ++mi) {
@@ -3372,6 +3805,14 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record one monitor sampling/accumulation/emission tick for monitor `mi`.
+  /// @param mi Monitor index.
+  /// @param m_steps Per-monitor step counters updated in place.
+  /// @param accum_cnt Per-monitor window/HRF accumulation counters updated in place.
+  /// @param bw_drive_cnt Per-monitor Balloon-Windkessel drive sub-step counters.
+  /// @param bw_endpoints Per-monitor Balloon-Windkessel integration endpoint counters.
+  /// @param proj_philox_step Per-monitor projection observation-noise Philox step counters.
+  /// @param emit_cursor Per-monitor output emission index cursors.
   void record_single_monitor_tick(size_t mi, std::vector<uint64_t> &m_steps,
                                   std::vector<int> &accum_cnt,
                                   std::vector<int> &bw_drive_cnt,
@@ -3577,6 +4018,14 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record 2-step fused window-average updates (`ModeB_WinAvg2Step`) plus cadence ticks at `t_abs_cur + 2`.
+  /// @param t_abs_cur Starting global step index of the 2-step block.
+  /// @param m_steps Per-monitor step counters updated in place.
+  /// @param accum_cnt Per-monitor accumulation counters updated in place.
+  /// @param bw_drive_cnt Per-monitor Balloon-Windkessel drive counters.
+  /// @param bw_endpoints Per-monitor Balloon-Windkessel endpoint counters.
+  /// @param proj_philox_step Per-monitor projection Philox counters.
+  /// @param emit_cursor Per-monitor output emission cursors.
   void record_step_monitors_mode_b(uint64_t t_abs_cur,
                                    std::vector<uint64_t> &m_steps,
                                    std::vector<int> &accum_cnt,
@@ -3617,6 +4066,14 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record post-step afferent projections (if needed) and tick all monitors active at `t_abs_cur + 1`.
+  /// @param t_abs_cur Current global step index.
+  /// @param m_steps Per-monitor step counters updated in place.
+  /// @param accum_cnt Per-monitor accumulation counters updated in place.
+  /// @param bw_drive_cnt Per-monitor Balloon-Windkessel drive counters.
+  /// @param bw_endpoints Per-monitor Balloon-Windkessel endpoint counters.
+  /// @param proj_philox_step Per-monitor projection Philox counters.
+  /// @param emit_cursor Per-monitor output emission cursors.
   void record_step_monitors(uint64_t t_abs_cur, std::vector<uint64_t> &m_steps,
                             std::vector<int> &accum_cnt,
                             std::vector<int> &bw_drive_cnt,
@@ -3646,6 +4103,9 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Flush partial trailing samples for `WindowAverage` monitors configured with `flush_partial_tail`.
+  /// @param accum_cnt Remaining accumulated sample counts per monitor.
+  /// @param emit_cursor Per-monitor output emission cursors incremented on flush.
   void record_finalize_monitors(const std::vector<int> &accum_cnt,
                                 std::vector<int> &emit_cursor) {
     for (size_t mi = 0; mi < plan.monitors.size(); ++mi) {
@@ -3670,6 +4130,7 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record end-of-simulation feature finalization kernels (Tier-1, order stats, Welch PSD, FC, and FCD).
   void record_feature_finalize() {
     if (pre.unique_feature_names.empty()) return;
     for (size_t slot = 0; slot < ap.fslots.size(); ++slot) {
@@ -3751,6 +4212,7 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record initial coloured-noise OU `eta` draws and history ring-buffer prefill dispatches.
   void record_init_noise_and_ring() {
     for (size_t s = 0; s < net.subnets.size(); ++s) {
       const CompiledSubnet &sn = net.subnets[s];
@@ -3811,6 +4273,15 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record a fused 2-step simulation and monitor block starting at `t_abs`.
+  /// @param t_abs Starting global step index.
+  /// @param subnet_steps Per-subnet step counters updated in place.
+  /// @param mon_m_step Per-monitor step counters.
+  /// @param mon_accum_cnt Per-monitor accumulation counters.
+  /// @param mon_bw_drive_cnt Per-monitor Balloon-Windkessel drive counters.
+  /// @param mon_bw_endpoints Per-monitor Balloon-Windkessel endpoint counters.
+  /// @param mon_proj_philox_step Per-monitor projection Philox counters.
+  /// @param mon_emit_cursor Per-monitor output emission cursors.
   void record_2step_block(uint64_t t_abs, std::vector<uint64_t> &subnet_steps,
                           std::vector<uint64_t> &mon_m_step,
                           std::vector<int> &mon_accum_cnt,
@@ -3864,6 +4335,16 @@ struct SweepTapeRecorder {
     }
   }
 
+  /// @brief Record a single simulation step (fused 1-step Heun, `OncePerStep`, or `PerStage`) followed by monitors.
+  /// @param t_abs Current global step index.
+  /// @param stim_step Current discrete stimulus step index.
+  /// @param subnet_steps Per-subnet step counters updated in place.
+  /// @param mon_m_step Per-monitor step counters.
+  /// @param mon_accum_cnt Per-monitor accumulation counters.
+  /// @param mon_bw_drive_cnt Per-monitor Balloon-Windkessel drive counters.
+  /// @param mon_bw_endpoints Per-monitor Balloon-Windkessel endpoint counters.
+  /// @param mon_proj_philox_step Per-monitor projection Philox counters.
+  /// @param mon_emit_cursor Per-monitor output emission cursors.
   void record_1step_block(uint64_t t_abs, uint64_t stim_step,
                           std::vector<uint64_t> &subnet_steps,
                           std::vector<uint64_t> &mon_m_step,
@@ -3894,6 +4375,7 @@ struct SweepTapeRecorder {
                          mon_emit_cursor);
   }
 
+  /// @brief Record initialization, the chunked time-integration loop, monitor tail flush, and feature finalization.
   void record_all() {
     record_init_noise_and_ring();
 
@@ -3928,6 +4410,7 @@ struct SweepTapeRecorder {
         steps_since_flush += 1;
       }
 
+      // Flush chunk every kChunkSteps simulation steps or when reaching kMaxCmdsPerChunk dispatches.
       if (steps_since_flush >= static_cast<int>(kChunkSteps) ||
           cur_chunk.n_cmds >= kMaxCmdsPerChunk) {
         flush_chunk();
@@ -3943,6 +4426,7 @@ struct SweepTapeRecorder {
 
 }  // namespace detail
 
+/// @brief Record chunked GPU command tapes for simulation, monitors, and features.
 void record_sweep_batch_tape(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, const ArenaPlan &ap,
@@ -3958,12 +4442,14 @@ void record_sweep_batch_tape(
   rec.record_all();
 }
 
+/// @brief Build a self-contained `GpuPreparedBatchPlan` with laid-out arenas, packed UBO, initial data, and command tape.
 GpuPreparedBatchPlan prepare_gpu_batch_plan(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, ArenaPlan &ap,
     const std::vector<size_t> &batch_rows, uint32_t b_stride,
     uint32_t max_wg_x) {
   const uint32_t B_batch = static_cast<uint32_t>(batch_rows.size());
+  // Enforce 16-row alignment on eff_stride when caller omits b_stride or provides an unaligned/too-small value.
   const uint32_t eff_stride =
       (b_stride >= B_batch && (b_stride & 15u) == 0u && b_stride > 0u)
           ? b_stride
@@ -3984,6 +4470,7 @@ GpuPreparedBatchPlan prepare_gpu_batch_plan(
   bp.need_hybrid_host_mf_readback = ap.has_hybrid_host_feats;
   bp.static_words = ap.static_words;
 
+  // Pack 128-byte DirectoryUbo; scratch_off[0] must remain 0u (WGSL runtime_zero_u32()).
   DirectoryUbo ubo{};
   ubo.dims[0] = B_batch;
   ubo.dims[1] = eff_stride;
@@ -3996,6 +4483,7 @@ GpuPreparedBatchPlan prepare_gpu_batch_plan(
   ubo.flags[0] = static_cast<uint32_t>(net.coupling_schedule);
   ubo.flags[1] = static_cast<uint32_t>(net.profile);
   ubo.flags[2] = 0u;
+  // Signal whether any dynamic ExprVm custom model requires compensated (DS64) float32 arithmetic.
   uint32_t dyn_ds64_flag = 0u;
   for (const CompiledSubnet &sn : net.subnets) {
     if (sn.model_id >= kFirstDynamicCustomModelId &&
@@ -4041,6 +4529,7 @@ GpuPreparedBatchPlan prepare_gpu_batch_plan(
 // Output Scatter (GPU Arenas -> SweepResult)
 // ---------------------------------------------------------------------------
 
+/// @brief Scatter GPU readback flags, retained traces, GPU features, and hybrid host features into `SweepResult`.
 void scatter_results(
     const CompiledNetwork &net, const MonitorPlan &plan,
     const SweepConfig &cfg, const sweep_detail::SweepPrecomputed &pre,
