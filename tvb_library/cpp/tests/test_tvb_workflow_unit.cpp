@@ -523,6 +523,7 @@ TEST(workflow_6stage_freestanding_scientific_pipeline) {
 }
 
 TEST(workflow_shader_archive_integrity_and_gpu_context) {
+#if !defined(__EMSCRIPTEN__)
   auto &arch = tvb::gpu::ShaderArchive::default_archive();
   CHECK(arch.is_loaded());
   CHECK(arch.entry_count() == 144u);
@@ -552,6 +553,9 @@ TEST(workflow_shader_archive_integrity_and_gpu_context) {
   tvb::gpu::GpuContext custom_gpu_ctx(
       tvb::gpu::ShaderArchive::default_archive_shared());
   CHECK(custom_gpu_ctx.shader_archive().entry_count() == 144u);
+#else
+  CHECK(tvb::gpu::ShaderArchive::try_default_archive() == nullptr);
+#endif
 
   // Verify corrupted / truncated shader archive payloads are safely rejected
   {
@@ -614,7 +618,7 @@ TEST(phase5b_thread_pool_nested_cancel_span_and_umbrellas) {
   sess.set_initial_state(0, tvb::Span<const float>(init_x0));
   bool empty_x0_threw = false;
   try {
-    sess.set_initial_state(0, {});
+    sess.set_initial_state(0, tvb::Span<const float>{});
   } catch (const std::invalid_argument &) {
     empty_x0_threw = true;
   }

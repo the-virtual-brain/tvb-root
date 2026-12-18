@@ -447,15 +447,15 @@ endif()
 set(_tvb_shader_archive_bin
   "${CMAKE_CURRENT_SOURCE_DIR}/../tvb/simulator/backend/cpp/shaders_wgsl/tvb_gpu_shaders.bin"
 )
-add_library(tvb_gpu STATIC src/tvb_gpu.cpp)
+add_library(tvb_gpu STATIC
+  src/tvb_gpu.cpp
+  src/shader_archive.cpp
+)
 add_library(tvb::gpu ALIAS tvb_gpu)
 set_target_properties(tvb_gpu PROPERTIES EXPORT_NAME gpu)
 _tvb_cpp_configure_cxx_target(tvb_gpu)
 target_link_libraries(tvb_gpu PUBLIC tvb_core)
 if(NOT _tvb_cpp_is_emscripten)
-  target_sources(tvb_gpu PRIVATE
-    src/shader_archive.cpp
-  )
   if(TVB_INSTALL_CPP_SDK)
     target_compile_definitions(tvb_gpu PRIVATE
       "TVB_GPU_SHADER_ARCHIVE_INSTALL_PATH=\"${CMAKE_INSTALL_FULL_DATADIR}/tvb/tvb_gpu_shaders.bin\""
@@ -621,7 +621,7 @@ if(TVB_CPP_BUILD_TESTS)
       )
       if(_tvb_cpp_is_emscripten)
         target_compile_options(${exe_name} PRIVATE -msimd128 -fexceptions)
-        target_link_options(${exe_name} PRIVATE -fexceptions)
+        target_link_options(${exe_name} PRIVATE -fexceptions -sALLOW_MEMORY_GROWTH=1)
       elseif(TVB_CPP_SANITIZERS)
         target_compile_options(${exe_name} PRIVATE
           -fsanitize=address,undefined -fno-omit-frame-pointer
