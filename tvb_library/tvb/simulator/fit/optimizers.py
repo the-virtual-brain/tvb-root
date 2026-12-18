@@ -31,6 +31,153 @@ def _resolve_init_z(
     return np.ascontiguousarray(z0, dtype=np.float64).copy()
 
 
+def _try_cpp_z_posterior(problem: Any, init_z: np.ndarray) -> Optional[Tuple[Any, np.ndarray, np.ndarray]]:
+    """Build or reuse a Z-space CppPosterior when all slots use scalar bijectors."""
+    from .params import Simplex
+    from .problem import FitProblem
+    from .samplers import _try_build_cpp_posterior, _try_build_cpp_shooting_posterior
+    from .shooting import ShootingProblem
+
+    if not isinstance(problem, (FitProblem, ShootingProblem)):
+        return None
+    layout = getattr(problem, "layout", None)
+    if layout is None or getattr(layout, "_custom_bijector_slots", None):
+        return None
+    if any(isinstance(sl.bijector, Simplex) for sl in layout.slots):
+        return None
+    frozen = set(getattr(problem, "frozen_indices", ()))
+    active = np.array([i for i in range(init_z.size) if i not in frozen], dtype=np.intp)
+    if active.size == 0:
+        return None
+    if isinstance(problem, FitProblem):
+        cpp_post = _try_build_cpp_posterior(
+            problem, init_z, loss_scale=1.0, include_bijector_log_jac=False
+        )
+    else:
+        cpp_post = _try_build_cpp_shooting_posterior(
+            problem, init_z, loss_scale=1.0, include_bijector_log_jac=False
+        )
+    if cpp_post is None or int(cpp_post.dim) != int(active.size):
+        return None
+    return cpp_post, np.ascontiguousarray(init_z[active], dtype=np.float64), active
+
+
+def _run_cpp_adamw(
+    opt: AdamWOptimizer,
+    problem: Any,
+    init_z: np.ndarray,
+    total_sched: int,
+    n_steps: int,
+    t0: float,
+) -> Optional[FitResult]:
+    cpp_bundle = _try_cpp_z_posterior(problem, init_z)
+    if cpp_bundle is None:
+        return None
+    cpp_post, u0, active = cpp_bundle
+    rcfg = _cpp_fit.CppAdamWRunConfig()
+    rcfg.lr = opt.lr
+    rcfg.beta1 = opt.beta1
+    rcfg.beta2 = opt.beta2
+    rcfg.eps = opt.eps
+    rcfg.weight_decay = opt.weight_decay
+    rcfg.max_grad_norm = opt.max_grad_norm
+    rcfg.warmup_steps = int(opt.warmup_steps)
+    rcfg.total_steps = total_sched
+    rcfg.n_steps = int(n_steps)
+    rcfg.restore_best = bool(opt.restore_best)
+    rcfg.tol = opt.tol
+    try:
+        rres = _cpp_fit.run_adamw_cpp(cpp_post, rcfg, u0)
+    except RuntimeError as exc:
+        ev0 = problem.evaluate(init_z, compute_grad=False)
+        return FitResult(
+            params=problem.params_dict(init_z),
+            theta=ev0.theta,
+            z=init_z.copy(),
+            loss=ev0.loss,
+            data_loss=ev0.data_loss,
+            prior_loss=ev0.prior_loss,
+            success=False,
+            n_iter=0,
+            message=f"CppAdamW aborted: {exc}",
+            history_loss=[float(ev0.loss)] if np.isfinite(ev0.loss) else [],
+            history_grad_norm=[],
+            outputs=ev0.outputs,
+            elapsed_seconds=time.perf_counter() - t0,
+        )
+    z_final = init_z.copy()
+    z_final[active] = np.asarray(rres.z_opt, dtype=np.float64)
+    final_ev = problem.evaluate(z_final, compute_grad=False)
+    return FitResult(
+        params=problem.params_dict(z_final),
+        theta=final_ev.theta,
+        z=z_final,
+        loss=final_ev.loss,
+        data_loss=final_ev.data_loss,
+        prior_loss=final_ev.prior_loss,
+        success=bool(rres.success and np.isfinite(final_ev.loss)),
+        n_iter=int(rres.n_iter),
+        message="CppAdamW completed",
+        history_loss=[float(v) for v in rres.history_loss],
+        history_grad_norm=[float(v) for v in rres.history_grad_norm],
+        outputs=final_ev.outputs,
+        elapsed_seconds=time.perf_counter() - t0,
+    )
+
+
+def _run_cpp_lbfgs(
+    opt: ScipyOptimizer,
+    problem: Any,
+    init_z: np.ndarray,
+    maxit: int,
+    t0: float,
+) -> Optional[FitResult]:
+    cpp_bundle = _try_cpp_z_posterior(problem, init_z)
+    if cpp_bundle is None:
+        return None
+    cpp_post, u0, active_cpp = cpp_bundle
+    lcfg = _cpp_fit.LbfgsConfig()
+    lcfg.max_iters = maxit
+    lcfg.tol_obj = 0.0
+    lcfg.tol_rel_obj = max(0.0, float(opt.ftol)) / float(np.finfo(np.float64).eps)
+    lcfg.tol_grad = max(0.0, float(opt.gtol))
+    lcfg.tol_rel_grad = 0.0
+    lcfg.tol_param = 0.0
+    lcfg.save_trajectory = True
+    try:
+        lres = _cpp_fit.run_lbfgs_cpp(cpp_post, lcfg, u0)
+    except RuntimeError:
+        return None
+    if not lres.success and int(lres.term_code) < 0:
+        return None
+    z_opt = init_z.copy()
+    z_opt[active_cpp] = np.asarray(lres.u_opt, dtype=np.float64)
+    ev = problem.evaluate(z_opt, compute_grad=False)
+    traj_lp = np.asarray(lres.trajectory_lp, dtype=np.float64)
+    traj_g = np.asarray(lres.trajectory_grad, dtype=np.float64)
+    hist_l = [float(-v) for v in traj_lp.tolist()]
+    hist_g = (
+        [float(np.linalg.norm(row)) for row in traj_g]
+        if traj_g.ndim == 2
+        else [float(lres.grad_norm)]
+    )
+    return FitResult(
+        params=problem.params_dict(z_opt),
+        theta=ev.theta,
+        z=z_opt,
+        loss=ev.loss,
+        data_loss=ev.data_loss,
+        prior_loss=ev.prior_loss,
+        success=bool(lres.success and np.isfinite(ev.loss)),
+        n_iter=int(lres.n_iters),
+        message=f"CppLBFGS completed (term_code={lres.term_code})",
+        history_loss=hist_l,
+        history_grad_norm=hist_g,
+        outputs=ev.outputs,
+        elapsed_seconds=time.perf_counter() - t0,
+    )
+
+
 class AdamWOptimizer(ReprHTMLMixin):
     """First-class non-JAX optimizer wrapping GIL-free C++ ``CppAdamW``."""
 
@@ -77,6 +224,10 @@ class AdamWOptimizer(ReprHTMLMixin):
         init_z = _resolve_init_z(problem, z0)
         total_sched = int(self.total_steps) if self.total_steps is not None else int(n_steps)
         use_groups = bool(self.lr_multipliers)
+        if callback is None and not use_groups:
+            res = _run_cpp_adamw(self, problem, init_z, total_sched, int(n_steps), t0)
+            if res is not None:
+                return res
         if use_groups:
             layout = getattr(problem, "layout", None)
             if layout is None or not hasattr(layout, "slot_by_path"):
@@ -450,8 +601,22 @@ class ScipyOptimizer(ReprHTMLMixin):
                         tgt_arr = _align_target_shape(tgt.target_data, sim_y, "TrajectoryTarget")
                         if w_eff is not None:
                             w_arr = np.asarray(w_eff, dtype=np.float64)
-                            if w_arr.ndim == 4 and w_arr.shape[1] == full_y.shape[1] and w_arr.shape[3] == full_y.shape[3]:
-                                w_eff = w_arr[:, v_sl, :, m_sl]
+                            if (
+                                w_arr.ndim == 4
+                                and w_arr.shape[1] in (full_y.shape[1], 1)
+                                and w_arr.shape[3] in (full_y.shape[3], 1)
+                            ):
+                                wv_sl = (
+                                    (0 if w_arr.shape[1] == 1 else int(tgt.voi))
+                                    if tgt.voi is not None
+                                    else slice(None)
+                                )
+                                wm_sl = (
+                                    (0 if w_arr.shape[3] == 1 else int(tgt.mode))
+                                    if tgt.mode is not None
+                                    else slice(None)
+                                )
+                                w_eff = w_arr[:, wv_sl, :, wm_sl]
                     else:
                         sim_y = full_y
                         tgt_arr = _align_target_shape(tgt.target_data, sim_y, "TrajectoryTarget")
@@ -514,6 +679,11 @@ class ScipyOptimizer(ReprHTMLMixin):
                 outputs=ev0.outputs,
                 elapsed_seconds=time.perf_counter() - t0,
             )
+
+        if self.method == "L-BFGS-B" and callback is None and residual_fn is None:
+            res = _run_cpp_lbfgs(self, problem, init_z, maxit, t0)
+            if res is not None:
+                return res
 
         def _expand_min(z_sub: np.ndarray) -> np.ndarray:
             if active.size == init_z.size:

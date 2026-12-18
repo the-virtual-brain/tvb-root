@@ -213,3 +213,117 @@ def test_truncnorm_far_tail_in_support_shapes_and_apply_transform_batch():
     out_batch = prod.apply_transform_batch(th_2d)
     assert out_batch.shape == (2, 3)
     np.testing.assert_allclose(out_batch, prod.apply_transform(th_2d))
+
+
+def test_priors_truncnorm_far_tail_log_prob_no_cancellation():
+    import math
+
+    cases = [
+        (0.0, 1.0, 38.0, 39.0),
+        (0.0, 1.0, 1e5, 1e5 + 1e-3),
+        (0.0, 1.0, 1e8, 1e8 + 1e-3),
+        (0.0, 1.0, 1e9, 1e9 + 1e-3),
+        (0.0, 1.0, 1e10, 1e10 + 1e-4),
+        (0.0, 1.0, -1e10 - 1e-4, -1e10),
+    ]
+    for mu, sigma, lo, hi in cases:
+        tn = TruncatedNormal(mu, sigma, lo, hi)
+        w = hi - lo
+        x_edge = lo if lo > mu else hi
+        x_in = lo + 0.1 * w if lo > mu else hi - 0.1 * w
+        xs = np.array([[x_edge], [x_in]], dtype=np.float64)
+
+        b_abs = abs(x_edge - mu) / sigma
+        inv_b2 = 1.0 / (b_abs * b_abs)
+        mb = 1.0 - inv_b2 * (1.0 - inv_b2 * (3.0 - inv_b2 * (15.0 - inv_b2 * (105.0 - inv_b2 * 945.0))))
+        a_abs = abs((hi if lo > mu else lo) - mu) / sigma
+        inv_a2 = 1.0 / (a_abs * a_abs)
+        ma = 1.0 - inv_a2 * (1.0 - inv_a2 * (3.0 - inv_a2 * (15.0 - inv_a2 * (105.0 - inv_a2 * 945.0))))
+        diff_ab = -0.5 * (a_abs - b_abs) * (a_abs + b_abs)
+        log_sub = 0.0 if diff_ab <= -745.0 else math.log1p(-math.exp(diff_ab + math.log((b_abs / a_abs) * (ma / mb))))
+        z = (xs[:, 0] - mu) / sigma
+        diff_zb = -0.5 * (abs(z) - b_abs) * (abs(z) + b_abs)
+        expected = -math.log(sigma) + diff_zb + math.log(b_abs) - math.log(mb) - log_sub
+
+        lp_np = tn._log_prob_2d_numpy(xs)
+        np.testing.assert_allclose(lp_np, expected, rtol=1e-11, atol=1e-11)
+
+        if _has_cpp_infer():
+            lp_cpp = tn.log_prob(xs)
+            np.testing.assert_allclose(lp_cpp, expected, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(lp_cpp, lp_np, rtol=1e-12, atol=1e-12)
+
+            prod = ProductPrior([tn, Normal(0.0, 1.0, name="n")])
+            xs_prod = np.column_stack([xs[:, 0], np.zeros(2, dtype=np.float64)])
+            lp_prod_cpp = prod.log_prob(xs_prod)
+            lp_prod_np = prod._log_prob_2d_numpy(xs_prod)
+            np.testing.assert_allclose(lp_prod_cpp, lp_prod_np, rtol=1e-12, atol=1e-12)
+
+
+def test_priors_truncnorm_moments_no_tail_cancellation():
+    import warnings
+
+    cases = [
+        # (mu, sigma, lo, hi, approx_std)
+        (0.0, 1.0, 500.0, 501.0, 1.0 / 500.0),
+        (0.0, 1.0, 1000.0, 1001.0, 1.0 / 1000.0),
+        (0.0, 1.0, 1e5, 1e5 + 1e-3, 1e-5),
+        (0.0, 1.0, 1e8, 1e8 + 1e-3, 1e-8),
+        (0.0, 1.0, 1e10, 1e10 + 1e-4, 1e-10),
+        (0.0, 1.0, -1e10 - 1e-4, -1e10, 1e-10),
+        (0.0, 1.0, -1e-12, 1e-12, 2e-12 / np.sqrt(12.0)),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for mu, sigma, lo, hi, exp_std in cases:
+            tn = TruncatedNormal(mu, sigma, lo, hi)
+            m = float(tn.mean[0])
+            sd = float(tn.std[0])
+            assert np.isfinite(m) and np.isfinite(sd)
+            assert lo <= m <= hi
+            assert 0.0 < sd <= 0.5 * (hi - lo)
+            assert np.isclose(sd, exp_std, rtol=1e-4, atol=0.0)
+
+        tn_sample = TruncatedNormal(0.0, 1.0, 500.0, 501.0)
+        draws = tn_sample.sample(20000, seed=42)[:, 0]
+        assert abs(float(tn_sample.mean[0]) - float(draws.mean())) < 5e-5
+        assert np.isclose(float(tn_sample.std[0]), float(draws.std()), rtol=0.03)
+
+        prod = ProductPrior([TruncatedNormal(0.0, 1.0, 1e5, 1e5 + 1e-3, name="t"), Normal(0.0, 1.0, name="n")])
+        assert np.all(np.isfinite(prod.mean))
+        assert np.all(np.isfinite(prod.std))
+        assert 1e5 <= float(prod.mean[0]) <= 1e5 + 1e-3
+        assert np.isclose(float(prod.std[0]), 1e-5, rtol=1e-4)
+
+
+def test_priors_gamma_numpy_sampler_stays_in_open_support_and_handles_extreme_rate():
+    g_small = Gamma(shape=0.001, rate=1.0)
+    for rng in (np.random.default_rng(0), np.random.RandomState(0)):
+        s = g_small.sample(50, rng=rng)
+        assert s.shape == (50, 1)
+        assert np.all(np.isfinite(s)) and np.all(s > 0.0)
+        assert np.all(g_small.in_support(s, strict=True))
+        assert np.all(np.isfinite(g_small.log_prob(s)))
+        u = g_small.to_unconstrained(s)
+        assert np.all(np.isfinite(u))
+        rt = g_small.from_unconstrained(u)
+        assert np.all(g_small.in_support(rt, strict=True))
+        in_bij = s >= np.exp(-700.0)
+        if np.any(in_bij):
+            np.testing.assert_allclose(rt[in_bij], s[in_bij], rtol=1e-12, atol=0.0)
+
+    g_mixed = Gamma(shape=[0.001, 2.5], rate=[1.0, 1e-310])
+    s_mix = g_mixed.sample(30, rng=np.random.default_rng(1))
+    assert np.all(np.isfinite(s_mix)) and np.all(s_mix > 0.0)
+    assert np.all(g_mixed.in_support(s_mix, strict=True))
+
+    prod = ProductPrior([Gamma(0.001, 1.0, name="g"), Normal(0.0, 1.0, name="n")])
+    s_prod = prod.sample(40, rng=np.random.default_rng(0))
+    assert np.all(prod.in_support(s_prod, strict=True))
+    assert np.all(np.isfinite(prod.to_unconstrained(s_prod)))
+
+    g_stat = Gamma(shape=0.3, rate=2.0)
+    draws = g_stat.sample(20000, rng=np.random.default_rng(7))[:, 0]
+    assert abs(float(draws.mean()) - float(g_stat.mean[0])) < 0.01
+    assert np.isclose(float(draws.std()), float(g_stat.std[0]), rtol=0.05)
+

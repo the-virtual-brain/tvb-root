@@ -1,0 +1,50 @@
+# MrDocs configuration for the freestanding TVB C++17 SDK
+# Run from `tvb_library/cpp/`: `mrdocs mrdocs.yml`
+
+source-root: .
+
+input:
+  - include/tvb
+
+file-patterns:
+  - "*.hpp"
+
+exclude-patterns:
+  - "**/tvb_vk_api.hpp"
+  - "**/tvb_*_msl.hpp"
+  - "**/tvb_*_spv.hpp"
+  - "**/tvb_isa_dispatch.hpp"
+
+# Exclude internal implementation namespaces from the public SDK reference
+exclude-symbols:
+  - "detail"
+  - "detail::**"
+  - "**::detail"
+  - "**::detail::**"
+  - "**::*_detail"
+  - "**::*_detail::**"
+  - "**::ser_detail"
+  - "**::ser_detail::**"
+  - "tvb::sweep_vk"
+  - "tvb::sweep_vk::**"
+  - "tvb::dl_vk"
+  - "tvb::dl_vk::**"
+  - "tvb::dl_metal"
+  - "tvb::dl_metal::**"
+  - "tvb::sweep_metal"
+  - "tvb::sweep_metal::**"
+  - "tvb::geodesic_internal"
+  - "tvb::geodesic_internal::**"
+
+# Keep public API reference focused on accessible members and bases
+inaccessible-members: elide
+inaccessible-bases: elide
+extract-private: false
+extract-private-virtual: false
+
+# Output layout
+generate: html
+multipage: true
+output: build/mrdocs-html
+sort-members: true
+show-namespaces: true

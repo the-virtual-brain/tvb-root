@@ -1003,3 +1003,50 @@ def test_review_adjoint_revolve_perstage_history_and_fit_guards():
     assert np.all(np.isfinite(th_log))
     assert th_log[0] <= np.finfo(np.float32).max
     np.testing.assert_array_equal(jac_log, np.zeros(2))
+
+
+def test_adjoint_result_properties_no_dangling_capture():
+    """Accessing all AdjointResult properties bound via f64_vec_list_to_py must
+    succeed safely after bind_adjoint() returns."""
+    net, x0, _, _ = _build_two_node_net(integrator=ir.IntegratorKind.Heun, n_nodes=3)
+    plan = ir.plan_monitors(net, [])
+    cotan_x = np.ones_like(x0, dtype=np.float32)
+    cfg = ir.AdjointConfig(
+        n_steps=6,
+        segment_length=3,
+        max_checkpoints=0,
+        initial_states=[x0],
+        want_grad_initial_states=True,
+        want_grad_subnet_params=True,
+        want_grad_coupling_params=True,
+        want_grad_coupling_scale=True,
+        want_grad_proj_weights=True,
+        want_grad_proj_cv=True,
+        want_grad_proj_lengths=True,
+        want_grad_monitor_params=True,
+        want_grad_stim_scales=True,
+    )
+    res = ir.run_adjoint(net, plan, cfg, [cotan_x], [])
+
+    assert isinstance(res.outputs, list)
+    assert isinstance(res.final_states, list) and len(res.final_states) == 1
+    assert isinstance(res.grad_initial_states, list) and len(res.grad_initial_states) == 1
+    assert isinstance(res.grad_subnet_params, list) and len(res.grad_subnet_params) == 1
+    for attr in (
+        "grad_subnet_derived",
+        "grad_neural_ode_weights",
+        "grad_coupling_params",
+        "grad_proj_weights",
+        "grad_proj_lengths",
+        "grad_stim_scales",
+        "grad_monitor_gain",
+        "grad_monitor_hrf",
+        "grad_monitor_bw_params",
+    ):
+        val = getattr(res, attr)
+        assert isinstance(val, list), f"{attr} should be a list"
+        for arr in val:
+            assert isinstance(arr, np.ndarray)
+            assert np.all(np.isfinite(arr))
+    assert isinstance(res.grad_coupling_scale, np.ndarray)
+    assert isinstance(res.grad_proj_cv, np.ndarray)

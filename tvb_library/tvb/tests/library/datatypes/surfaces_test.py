@@ -227,3 +227,25 @@ class TestSurfaces(BaseTestCase):
         sim.configure(
             surface_sim=True,
             initial_conditions=np.random.rand(1,2,ctx.vertices.shape[0],1))
+
+    def test_triangle_angles_sum_to_pi_and_cyclic_normal_invariance(self):
+        vertices = numpy.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        )
+        s1 = surfaces.Surface(
+            vertices=vertices,
+            triangles=numpy.array([[0, 1, 2], [0, 2, 3], [0, 3, 1]]),
+        )
+        s1.configure()
+        s2 = surfaces.Surface(
+            vertices=vertices,
+            triangles=numpy.array([[1, 2, 0], [0, 2, 3], [0, 3, 1]]),
+        )
+        s2.configure()
+
+        numpy.testing.assert_allclose(
+            s1.triangle_angles[0],
+            [numpy.pi / 2.0, numpy.pi / 4.0, numpy.pi / 4.0],
+        )
+        numpy.testing.assert_allclose(s1.triangle_angles.sum(axis=1), numpy.pi)
+        numpy.testing.assert_allclose(s2.vertex_normals, s1.vertex_normals)

@@ -164,7 +164,9 @@ class TimeSeries(HasTraits):
         self._check_space_indices(list_of_index)
         subspace_data = self.data[:, :, list_of_index, :]
         subspace_labels_dimensions = deepcopy(self.labels_dimensions)
-        subspace_labels_dimensions[self.labels_ordering[2]] = self.space_labels[list_of_index].tolist()
+        space_key = self.labels_ordering[2]
+        if space_key in self.labels_dimensions and self.space_labels.size > 0:
+            subspace_labels_dimensions[space_key] = self.space_labels[list_of_index].tolist()
         if subspace_data.ndim == 3:
             subspace_data = numpy.expand_dims(subspace_data, 2)
         return self.duplicate(data=subspace_data, labels_dimensions=subspace_labels_dimensions, **kwargs)

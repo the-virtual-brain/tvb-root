@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -252,17 +253,18 @@ def _looks_half_open_orbit(
     """Return True if *t_arr* stops just shy of *target_period* without closing."""
     if not (0.5 * target_period < t_span < target_period):
         return False
+    step_disp = float(np.median(np.linalg.norm(np.diff(u_arr, axis=0), axis=1)))
+    close_disp = float(np.linalg.norm(u_arr[-1] - u_arr[0]))
+    if close_disp <= 0.25 * step_disp:
+        return False
     diffs_t = np.diff(t_arr)
     dt_med = float(np.median(diffs_t))
     dt_max = float(np.max(diffs_t))
     gap = target_period - t_span
-    if abs(gap - dt_med) <= 0.5 * dt_med:
-        return True
-    if gap <= max(2.5 * dt_max, 0.03 * target_period):
-        step_disp = float(np.median(np.linalg.norm(np.diff(u_arr, axis=0), axis=1)))
-        close_disp = float(np.linalg.norm(u_arr[-1] - u_arr[0]))
-        return close_disp > 0.25 * step_disp
-    return False
+    return (
+        abs(gap - dt_med) <= 0.5 * dt_med
+        or gap <= max(2.5 * dt_max, 0.03 * target_period)
+    )
 
 
 def _normalize_orbit_time(
@@ -411,6 +413,18 @@ def _eval_orbit_field_and_jac(
     jac_grid = np.empty((n_grid, ndim, ndim), dtype=np.float64)
 
     if spec.use_cpp and use_analytic_jac:
+        if hasattr(bif_ext, "eval_node_jac_batch"):
+            fg, jg = bif_ext.eval_node_jac_batch(
+                spec.model_name,
+                u_grid,
+                params_vec,
+                spec.coupling_cpp,
+                spec.local_coupling_cpp,
+                spec.nu,
+                spec.nv,
+                spec.neural_ode_spec,
+            )
+            return np.asarray(fg, dtype=np.float64), np.asarray(jg, dtype=np.float64)
         for k_idx in range(n_grid):
             fk, jk, _ = bif_ext.eval_node_jac(
                 spec.model_name,
@@ -501,6 +515,47 @@ def _solve_adjoint_prc(
     return z_time
 
 
+def _try_cpp_adjoint_prc(
+    spec: Any,
+    u_grid: np.ndarray,
+    f_grid: np.ndarray,
+    period: float,
+    params_vec: np.ndarray | None,
+) -> np.ndarray | None:
+    """Compute Malkin adjoint ``z_time`` in C++ when converged; else return None."""
+    if not (spec.use_cpp and hasattr(bif_ext, "compute_adjoint_prc")):
+        return None
+    n_grid = int(u_grid.shape[0])
+    try:
+        cfg = bif_ext.PrcConfig()
+        cfg.n_phase = n_grid
+        res = bif_ext.compute_adjoint_prc(
+            spec.model_name,
+            u_grid,
+            n_grid,
+            float(period),
+            cfg,
+            params_vec,
+            spec.coupling_cpp,
+            spec.local_coupling_cpp,
+            spec.nu,
+            spec.nv,
+            spec.neural_ode_spec,
+        )
+    except (RuntimeError, ValueError) as exc:
+        warnings.warn(
+            f"C++ adjoint PRC unavailable ({exc}); falling back to Python.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    if float(res.max_cycle_drift) > 1e-5 or not np.all(np.isfinite(res.Z)):
+        return None
+    z_time = np.asarray(res.Z, dtype=np.float64) / float(res.omega)
+    inv_err = float(np.max(np.abs(np.sum(z_time * f_grid, axis=1) - 1.0)))
+    return z_time if inv_err <= 1e-4 else None
+
+
 def compute_prc(
     model: Any,
     orbit: SpecialPoint | tuple[np.ndarray, np.ndarray, float],
@@ -553,7 +608,13 @@ def compute_prc(
         if align_max is not None
         else 0
     )
-    z_time = _solve_adjoint_prc(u_grid, f_grid, jac_grid, period)
+    z_time = (
+        _try_cpp_adjoint_prc(spec, u_grid, f_grid, period, params_vec)
+        if use_analytic_jac
+        else None
+    )
+    if z_time is None:
+        z_time = _solve_adjoint_prc(u_grid, f_grid, jac_grid, period)
 
     if shift > 0:
         u_grid = np.roll(u_grid, -shift, axis=0)

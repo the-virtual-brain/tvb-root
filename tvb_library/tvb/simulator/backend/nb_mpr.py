@@ -204,8 +204,7 @@ class NbMPRBackend(MakoUtilMix):
             svar_chunks = [self._time_average(svar[:, horizon:], tavg_steps) for svar in svar_bufs]
             if tavg_chunk+tavg_chunksize > svar_outs[0].shape[1]:
                 cutoff = tavg_chunk+tavg_chunksize - svar_outs[0].shape[1]
-                for svar_chunk in svar_chunks:
-                    svar_chunk = svar_chunk[:,:-cutoff]
+                svar_chunks = [svar_chunk[:, :-cutoff] for svar_chunk in svar_chunks]
                     
             for svar_out, svar_chunk in zip (svar_outs, svar_chunks):
                 svar_out[:,tavg_chunk:tavg_chunk+tavg_chunksize] = svar_chunk

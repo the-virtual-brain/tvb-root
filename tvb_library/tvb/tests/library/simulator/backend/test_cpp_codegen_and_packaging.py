@@ -72,10 +72,6 @@ NNODES = 3
 GENERIC_FIRST = dfungen._FIRST_MODEL_ID
 PROBE_NAME = "AaaProbe"
 RUNTIME_MODEL_NAMES = (PROBE_NAME, "CoombesByrne", "DumontGutkin")
-_SKIP_WASM_RUNTIME_COMPILE = pytest.mark.skipif(
-    sys.platform == "emscripten",
-    reason="Runtime C++ compilation via dfungen.generate_lib is unavailable in Emscripten/WASM",
-)
 _PROBE_SOURCE = '''
 """A user-defined model, for tests of the runtime dfun fallback."""
 
@@ -240,37 +236,38 @@ def probe_class(tmp_path_factory):
 
 @pytest.fixture
 def isolated_backend(monkeypatch):
-    """Per-test backend state: fresh runtime-library state and cache dir.
-
-    The runtime library cache and the built-in table are process-global.
-    Backend-created subnets own their dispatch entries; loading a library no
-    longer changes the C++ low-level default pointer.
-    """
+    """Per-test backend state: fresh ExprVm custom registry, tables, and cache dir."""
     import tempfile
     from pathlib import Path
 
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
-    from tvb.simulator.backend.cpp import ir_adapters as _ir_adapters
+    from tvb.simulator.backend.cpp import (
+        _backend_models,
+        expr_compiler,
+        ir_adapters as _ir_adapters,
+    )
 
     cache_dir = Path(tempfile.mkdtemp(prefix="tvb_buildgen_cache_"))
-    saved = (cppb._GEN_LIB, dict(cppb._GEN_IDS), dict(cppb._GEN_META),
-             cppb._BUILTIN_TABLE, CppBackend._CACHE_DIR,
-             os.environ.get("TVB_CPP_CACHE_DIR"),
-             dict(_ir_adapters._CUSTOM_DFUN_CACHE))
+    saved = (
+        cppb._BUILTIN_TABLE,
+        _backend_models._BUILTIN_TABLE,
+        CppBackend._CACHE_DIR,
+        dict(_ir_adapters._CUSTOM_DFUN_CACHE),
+    )
     monkeypatch.setenv("TVB_CPP_CACHE_DIR", str(cache_dir))
     CppBackend._CACHE_DIR = None
-    cppb._GEN_LIB, cppb._GEN_IDS, cppb._GEN_META = {}, {}, {}
     _ir_adapters._CUSTOM_DFUN_CACHE.clear()
+    expr_compiler.clear_custom_expr_cache()
     try:
         yield cache_dir
     finally:
-        cppb._GEN_LIB, cppb._GEN_IDS, cppb._GEN_META = (saved[0], saved[1],
-                                                         saved[2])
-        cppb._BUILTIN_TABLE = saved[3]
-        CppBackend._CACHE_DIR = saved[4]
+        cppb._BUILTIN_TABLE = saved[0]
+        _backend_models._BUILTIN_TABLE = saved[1]
+        CppBackend._CACHE_DIR = saved[2]
         _ir_adapters._CUSTOM_DFUN_CACHE.clear()
-        _ir_adapters._CUSTOM_DFUN_CACHE.update(saved[6])
+        _ir_adapters._CUSTOM_DFUN_CACHE.update(saved[3])
+        expr_compiler.clear_custom_expr_cache()
 
 
 @pytest.fixture
@@ -404,25 +401,26 @@ def _make_g2d_ic(horizon: int, n_nodes: int = 3) -> np.ndarray:
 @pytest.mark.parametrize("model_name", ["CoombesByrne", "DumontGutkin", "GastSollaKennedy"])
 def test_stock_generic_model_needs_no_compiler(model_name, isolated_backend,
                                                monkeypatch):
-    """A generic-route model runs with ``generate_lib`` unable to run.
+    """A generic-route model runs cleanly with subprocess & ExprVm compiler untouched."""
+    import subprocess
+    from tvb.simulator.backend.cpp import expr_compiler
 
-    The proof is twofold: the runtime generator is never reached (it would
-    raise), and the redirected cache dir ends up with no ``models_gen.*``
-    file — nothing was emitted or compiled for this run.  PATH is left alone
-    because the editable install rebuilds the extension on import and needs
-    cmake/ninja; the built-in kernels are proven by the generator being
-    unreachable, not by the compiler being absent.
-    """
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
     calls = []
 
-    def no_runtime_generation(*args, **kwargs):
+    def no_custom_compile(*args, **kwargs):
         calls.append((args, kwargs))
         raise AssertionError(
-            "dfungen.generate_lib must not run for a built-in generic model")
+            "expr_compiler must not run for a built-in generic model")
 
-    monkeypatch.setattr(dfungen, "generate_lib", no_runtime_generation)
+    def no_subprocess(*args, **kwargs):
+        raise AssertionError(
+            "subprocess compiler must never be invoked for a built-in model")
+
+    monkeypatch.setattr(expr_compiler, "ensure_custom_expr_model", no_custom_compile)
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
 
     builtin = cppb._builtin_model_table()
     assert model_name not in cppb._MODEL_IDS, "not a generic-route model"
@@ -431,18 +429,16 @@ def test_stock_generic_model_needs_no_compiler(model_name, isolated_backend,
     out = CppBackend().run_network(_network([_stock_model(model_name)]),
                                          NSTEP)
     data = np.asarray(out[0][1])
-    # the monitor output spans the model's variables_of_interest, not every
-    # state variable (CoombesByrne has 4 state variables, 2 of interest)
     n_voi = len(_stock_model(model_name).variables_of_interest)
     assert data.shape == (NSTEP, n_voi, NNODES, 1)
     assert int(builtin[model_name]["n_svar"]) >= n_voi
     assert np.all(np.isfinite(data))
     assert np.any(data != 0.0), "model did not simulate"
 
-    assert calls == [], f"runtime generation was requested: {calls}"
-    assert not cppb._GEN_LIB, "runtime dfun library was loaded"
+    assert calls == [], f"runtime custom compilation was requested: {calls}"
+    assert not expr_compiler.has_custom_expr_model(model_name)
     generated = sorted(p.name for p in isolated_backend.rglob("models_gen.*"))
-    assert generated == [], f"runtime dfun artifacts in cache dir: {generated}"
+    assert generated == [], f"unexpected legacy runtime artifacts in cache dir: {generated}"
 
 
 def test_builtin_table_matches_emitted_metadata(emitted_stock):
@@ -487,13 +483,13 @@ def test_builtin_table_matches_emitted_metadata(emitted_stock):
 
 
 def test_emitted_entry_symbol_matches_the_core_declaration():
-    """The name the build emits under is the name ``_core.cpp`` declares.
+    """The name the build emits under is the name ``tvb_abi.hpp`` / ``nb_ir.cpp`` declares.
 
-    CMake runs ``dfungen --entry-name tvb_builtin_dfun`` and ``_core.cpp``
-    redeclares that symbol under ``TVB_HAVE_BUILTIN_GEN``.  The two are kept
-    in step only by convention, so a rename on either side would link an
-    extension whose generated kernels are never dispatched — a silent return
-    to the runtime-compiler path.  This checks both sides of the seam.
+    CMake runs ``dfungen --entry-name tvb_builtin_dfun``, and ``tvb_abi.hpp``
+    (included by ``nb_ir.cpp``) redeclares that symbol under ``TVB_HAVE_BUILTIN_GEN``.
+    The two are kept in step by convention, so a rename on either side would
+    link an extension whose generated kernels are never dispatched — a silent
+    fallback to runtime ``ExprVm`` compilation.  This checks both sides of the seam.
     """
     build_src, _ = dfungen.emit_sources(models={},
                                         entry_name="tvb_builtin_dfun")
@@ -578,44 +574,34 @@ def test_hand_written_kernels_take_precedence_over_the_builtin_table():
         assert model_id == int(table[name]["mid"]) >= GENERIC_FIRST
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
 def test_user_model_ids_are_disjoint_from_builtin_range(probe_class,
-                                                        isolated_backend,
-                                                        small_runtime_model_set):
-    """``AaaProbe`` sorts first yet cannot take a built-in id.
+                                                        isolated_backend):
+    """``AaaProbe`` registers dynamically at `id >= FIRST_DYNAMIC_CUSTOM_MODEL_ID`."""
+    from tvb.simulator.backend.cpp import expr_compiler
 
-    Ids are positional over sorted class names, so a user model sorting
-    before the stock ones is exactly the case that would shift every stock id
-    down and dispatch the wrong kernel.  The fallback library is emitted at
-    ``max(built-in) + 1`` and *excludes* the built-in table's names, so:
-      * the probe lands strictly above every built-in id,
-      * no stock model is re-emitted into the runtime library at all,
-      * stock models keep resolving to their built-in id, and their
-        trajectory is bitwise unchanged by the user model being present.
-    """
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
+    ir = _require_cpp().ir
     builtin = cppb._builtin_model_table()
     max_builtin = max(int(m["mid"]) for m in builtin.values())
     assert max_builtin == GENERIC_FIRST + len(builtin) - 1
 
-    # stock trajectory with no runtime library in the process at all
+    # stock trajectory with no custom ExprVm models registered
     before = _run_cpp(_stock_model("CoombesByrne"))
-    assert not cppb._GEN_LIB
+    assert not expr_compiler.has_custom_expr_model(PROBE_NAME)
 
-    # running the user model is what triggers the runtime library; it is the
-    # only model the library carries (stock names are excluded)
+    # running the user model registers it via in-process ExprVm at >= 10000
     probe_out = np.asarray(
         CppBackend().run_network(_network([probe_class()]), NSTEP)[0][1])
     assert probe_out.shape == (NSTEP, 2, NNODES, 1)
     assert np.all(np.isfinite(probe_out))
 
-    runtime_ids = dict(cppb._GEN_IDS)
-    assert set(runtime_ids) == {PROBE_NAME}, runtime_ids
-    assert runtime_ids[PROBE_NAME] > max_builtin
-    assert min(runtime_ids.values()) > max_builtin, runtime_ids
+    assert expr_compiler.has_custom_expr_model(PROBE_NAME)
+    mi = ir.find_model_by_name(PROBE_NAME)
+    assert mi is not None
+    assert mi.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID > max_builtin
 
-    # stock models still resolve to the built-in table, not the fallback
+    # stock models still resolve to the built-in table
     model_id, n_parm, _cvar, _svar, parm = CppBackend()._model_key(
         _stock_model("CoombesByrne"))
     assert model_id == int(builtin["CoombesByrne"]["mid"])
@@ -693,46 +679,35 @@ def test_emit_sources_gap_pads_the_dispatch_table(start_id,
     assert "int tvb_generic_dfun(int model_id," in src
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
-def test_runtime_range_starts_at_100_without_builtin_kernels(isolated_backend,
-                                                            small_runtime_model_set,
-                                                            monkeypatch):
-    """An extension without built-in generic kernels keeps the old behaviour.
+def test_custom_expr_falls_back_cleanly_without_builtin_or_subprocess(
+        isolated_backend, probe_class, monkeypatch):
+    """Emptied built-in metadata routes custom models to ExprVm without subprocesses."""
+    import subprocess
+    from tvb.simulator.backend.cpp import _backend_models, expr_compiler
 
-    ``TVB_CPP_GENERATE_MODELS=OFF`` (or an extension predating the table)
-    leaves ``generic_model_table()`` empty; the fallback must then take ids
-    from 100, exactly as it did before the feature.  Only the id range is
-    asserted here: with kernels *actually* compiled into the extension the
-    built-in table would serve ids 100.. first, so running a model allocated
-    into that range by an emptied Python-side table would dispatch the stock
-    kernel — the two views have to agree, and they do whenever the table is
-    genuinely absent.
-    """
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
+    ir = _require_cpp().ir
+
+    def no_subprocess(*args, **kwargs):
+        raise AssertionError("No subprocess compiler may be spawned")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
     monkeypatch.setattr(cppb, "_BUILTIN_TABLE", {})
+    monkeypatch.setattr(_backend_models, "_BUILTIN_TABLE", {})
     assert cppb._builtin_model_table() == {}
 
-    CppBackend()._ensure_generic_dfuns()
-
-    runtime_ids = dict(cppb._GEN_IDS)
-    assert runtime_ids, "no runtime model ids were allocated"
-    assert min(runtime_ids.values()) == GENERIC_FIRST
-    assert sorted(runtime_ids.values()) == list(
-        GENERIC_FIRST + np.arange(len(runtime_ids)))
-    assert runtime_ids[PROBE_NAME] == GENERIC_FIRST
-
-    # the library really was emitted + compiled into this run's cache dir,
-    # with no gap padding because the range starts at the base id
-    src = next(isolated_backend.rglob("models_gen.cpp")).read_text()
-    so = next(isolated_backend.rglob("models_gen.so"))
-    assert so.exists()
-    n_models = int(re.search(r"#define N_GEN_MODELS (\d+)", src).group(1))
-    n_slots = int(re.search(r"#define N_GEN_DFUNS (\d+)", src).group(1))
-    assert n_slots == n_models == len(runtime_ids)
-    block = re.search(r"static dfun_fn_t _dfuns\[\] = \{\n(.*?)\n\};", src,
-                      re.S).group(1)
-    assert "nullptr" not in block
+    model = probe_class()
+    model.configure()
+    out = CppBackend().run_network(_network([model]), NSTEP)
+    data = np.asarray(out[0][1])
+    assert data.shape == (NSTEP, 2, NNODES, 1)
+    assert np.all(np.isfinite(data))
+    assert expr_compiler.has_custom_expr_model(PROBE_NAME)
+    mi = ir.find_model_by_name(PROBE_NAME)
+    assert mi is not None and mi.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+    assert not list(isolated_backend.rglob("models_gen.*"))
 
 
 @pytest.mark.parametrize("mutate, reason", [
@@ -778,16 +753,18 @@ def test_matching_parameters_are_accepted():
     assert n_parm == len(parm)
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
 def test_runtime_fallback_model_matches_python(probe_class, isolated_backend,
-                                               small_runtime_model_set):
-    """A fallback-compiled model matches pure-Python NetworkSet at float32 tolerance.
+                                               monkeypatch):
+    """An ExprVm custom model matches pure-Python NetworkSet without subprocesses."""
+    import subprocess
+    from tvb.simulator.backend.cpp import expr_compiler
 
-    The fallback library is compiled without ``-ffp-contract=off`` (the
-    runtime g++ command does not pass it), so this is a tolerance comparison,
-    not a bitwise one.
-    """
-    cppb = _require_backend_pkg()
+    def no_subprocess(*args, **kwargs):
+        raise AssertionError("No subprocess compiler may be spawned for ExprVm")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+
     model = probe_class()
     model.configure()
     cpp_data = _run_cpp(model)
@@ -796,10 +773,9 @@ def test_runtime_fallback_model_matches_python(probe_class, isolated_backend,
     )
 
     assert cpp_data.shape == py_data.shape
-    assert cppb._GEN_LIB, "the runtime library was not compiled"
-    assert PROBE_NAME in cppb._GEN_IDS
+    assert expr_compiler.has_custom_expr_model(PROBE_NAME)
     np.testing.assert_allclose(cpp_data, py_data, rtol=1e-3, atol=1e-4,
-                               err_msg="runtime-compiled dfun diverged from "
+                               err_msg="ExprVm custom dfun diverged from "
                                        "the pure-Python reference")
 
 
@@ -1025,98 +1001,20 @@ def test_model_dfun_signature_sensitive_to_constants_mode_and_derived_matrices()
     assert dfungen.kernel_def_fingerprint(cb_renamed) != dfungen.kernel_def_fingerprint(cb_base)
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
-def test_runtime_library_has_no_builtin_kernels(probe_class, isolated_backend,
-                                                small_runtime_model_set):
-    """A user model triggers the runtime library; stock models stay out.
-
-    Before the exclusion filter, the first user model re-emitted every stock
-    generic model into the runtime library too (dead kernels above the
-    built-in ids, ~1 s of extra g++ per compile).  Now
-    ``_ensure_generic_dfuns`` passes the built-in table's names as
-    ``exclude``, so the emitted source carries exactly the user model's
-    kernel and gap-pads the built-in range with ``nullptr`` — the built-in
-    ids fall through to the prebuilt extension's table.
-    """
-    cppb = _require_backend_pkg()
-    CppBackend = cppb.CppBackend
-    expected_n = len(dfungen._SUPPORTED_MODEL_CLASSES - set(cppb._MODEL_IDS))
-    builtin = cppb._builtin_model_table()
-    assert len(builtin) == expected_n >= 27
-    builtin_ids = sorted(int(m["mid"]) for m in builtin.values())
-    assert builtin_ids == list(range(GENERIC_FIRST, GENERIC_FIRST +
-                                     len(builtin_ids)))
-
-    CppBackend()._ensure_generic_dfuns()
-
-    runtime_ids = dict(cppb._GEN_IDS)
-    assert set(runtime_ids) == {PROBE_NAME}, runtime_ids
-
-    src = next(isolated_backend.rglob("models_gen.cpp")).read_text()
-    so = next(isolated_backend.rglob("models_gen.so"))
-    assert so.exists(), "runtime library was not compiled"
-
-    # no dead stock kernels: no dfun_gen_<built-in mid> function at all
-    for mid in builtin_ids:
-        assert f"dfun_gen_{mid}" not in src, \
-            f"built-in kernel {mid} re-emitted into the runtime library"
-    # the only kernel in the library is the user model's, at max(builtin)+1
-    probe_id = runtime_ids[PROBE_NAME]
-    assert probe_id == max(builtin_ids) + 1
-    assert f"dfun_gen_{probe_id}" in src
-    assert src.count("static void dfun_gen_") == 1
-
-    # N_GEN_MODELS counts kernels, N_GEN_DFUNS counts slots (built-in gap
-    # padding included); the two must not drift apart
-    n_models = int(re.search(r"#define N_GEN_MODELS (\d+)", src).group(1))
-    n_slots = int(re.search(r"#define N_GEN_DFUNS (\d+)", src).group(1))
-    gap = probe_id - GENERIC_FIRST
-    assert n_models == 1
-    assert n_slots == gap + n_models
-    block = re.search(r"static dfun_fn_t _dfuns\[\] = \{\n(.*?)\n\};", src,
-                      re.S).group(1)
-    rows = [ln.strip().rstrip(",") for ln in block.splitlines() if ln.strip()]
-    assert len(rows) == n_slots
-    assert rows[:gap] == ["nullptr"] * gap
-    assert rows[gap:] == [f"dfun_gen_{probe_id}"]
-
-    # stock models still dispatch through the built-in table
-    model_id, n_parm, _cvar, _svar, parm = CppBackend()._model_key(
-        _stock_model("CoombesByrne"))
-    assert model_id == int(builtin["CoombesByrne"]["mid"])
-    assert list(parm) == [str(p) for p in
-                          builtin["CoombesByrne"]["parm_names"]]
-
-
-@_SKIP_WASM_RUNTIME_COMPILE
-def test_generate_lib_exclude_filters_discovered_models(isolated_backend,
-                                                        small_runtime_model_set):
-    """``generate_lib(exclude=...)`` drops the named models before emission.
-
-    Discovery still returns the full small set (probe + two stock models);
-    the exclusion filter removes the named ones, leaving only the probe.
-    Ids are contiguous from ``start_id`` over the survivors, the dispatch
-    table gap-pads the front range with ``nullptr``, and neither the kernel
-    nor the metadata of an excluded model appears anywhere in the emitted
-    source — N_GEN_MODELS (kernels) vs N_GEN_DFUNS (slots) stay correct
-    across the gap.
-    """
+def test_build_emit_sources_exclude_filters_discovered_models(
+        small_runtime_model_set):
+    """``dfungen.emit_sources(filtered_models)`` omits dropped models cleanly."""
     models = small_runtime_model_set()
     assert set(models) == set(RUNTIME_MODEL_NAMES)
 
     start_id = GENERIC_FIRST + 10
-    so_path, ids, meta = dfungen.generate_lib(
-        isolated_backend, start_id=start_id,
-        exclude=set(RUNTIME_MODEL_NAMES[1:]))
+    excluded = set(RUNTIME_MODEL_NAMES[1:])
+    filtered = {k: v for k, v in models.items() if k not in excluded}
+    src, meta = dfungen.emit_sources(filtered, start_id=start_id)
 
-    assert set(ids) == {PROBE_NAME}, ids
-    assert so_path.exists() and so_path.name == "models_gen.so"
-    assert ids[PROBE_NAME] == start_id
+    assert set(meta) == {PROBE_NAME}, meta
     assert meta[PROBE_NAME]["mid"] == start_id
-
-    src = next(isolated_backend.rglob("models_gen.cpp")).read_text()
     for name in RUNTIME_MODEL_NAMES[1:]:
-        assert name not in ids
         assert f'"{name}"' not in src, f"excluded model {name} still emitted"
         assert dfungen.kernel_def_fingerprint(models[name]) not in src
     assert f"dfun_gen_{start_id}" in src
@@ -1227,18 +1125,21 @@ def test_supported_only_strict_mode_stays_loud_but_scoped(monkeypatch):
     assert poison in str(excinfo.value)
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
 def test_unsupported_stock_model_still_runs_via_runtime_fallback(
-        isolated_backend, tmp_path):
-    """A dfun model outside the built-in table still simulates via runtime fallback.
+        isolated_backend, tmp_path, monkeypatch):
+    """A custom dfun model outside the built-in table simulates via in-process ExprVm."""
+    import subprocess
+    from tvb.simulator.backend.cpp import expr_compiler
 
-    With all 29 supported classes (including ``DecoBalancedExcInh``) built into
-    the extension, an out-of-table custom ``Model`` subclass with
-    ``state_variable_dfuns`` discovered on ``tvb.simulator.models.__path__``
-    still compiles and runs through the runtime g++/ctypes fallback library.
-    """
+    def no_subprocess(*args, **kwargs):
+        raise AssertionError("No subprocess compiler may be spawned for ExprVm")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
+    ir = _require_cpp().ir
     import tvb.simulator.models as _models_pkg
     custom_src = _PROBE_SOURCE.replace(
         "class AaaProbe(Model):", "class OutOfTableFallbackModel(Model):"
@@ -1262,9 +1163,10 @@ def test_unsupported_stock_model_still_runs_via_runtime_fallback(
         assert data.shape == (NSTEP, n_voi, NNODES, 1)
         assert np.all(np.isfinite(data))
         assert np.any(data != 0.0), "model did not simulate"
-        assert "OutOfTableFallbackModel" in cppb._GEN_IDS
-        assert list(isolated_backend.rglob("models_gen.so")), \
-            "runtime library was not compiled"
+        assert expr_compiler.has_custom_expr_model("OutOfTableFallbackModel")
+        mi = ir.find_model_by_name("OutOfTableFallbackModel")
+        assert mi is not None and mi.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+        assert not list(isolated_backend.rglob("*.so"))
     finally:
         _models_pkg.__path__.remove(str(tmp_path))
         sys.modules.pop("tvb.simulator.models.out_of_table_fallback", None)
@@ -1309,11 +1211,16 @@ def test_generated_kernels_read_node_offset_parameters(emitted_stock):
     assert "(void)pk;" not in src
 
 
-def test_generate_lib_raises_in_emscripten(monkeypatch, tmp_path):
-    """Runtime g++/ctypes compilation is unavailable under Emscripten/WASM."""
-    monkeypatch.setattr(sys, "platform", "emscripten")
-    with pytest.raises(NotImplementedError, match="Emscripten"):
-        dfungen.generate_lib(tmp_path)
+def test_expr_compiler_available_without_generate_lib(isolated_backend, probe_class):
+    """Runtime C++ shared-library emission is removed; ExprVm registers in-process."""
+    from tvb.simulator.backend.cpp import expr_compiler
+
+    assert not hasattr(dfungen, "generate_lib")
+    m = probe_class()
+    m.configure()
+    mi = expr_compiler.ensure_custom_expr_model(m)
+    assert mi.name == PROBE_NAME
+    assert expr_compiler.has_custom_expr_model(PROBE_NAME)
 
 
 @pytest.mark.parametrize("absolute", [False, True], ids=["relative", "out_of_tree"])
@@ -1373,18 +1280,25 @@ def test_dfungen_cli_output_error(tmp_path, monkeypatch, capsys, failed_output):
     assert failed_path.is_dir()
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
 @pytest.mark.parametrize("width", [1, 4, 8, 16])
 def test_runtime_library_cache_a_b_a_interleaved(isolated_backend, monkeypatch,
                                                 probe_class, width):
-    """Overlapping ids and names must not change already-compiled simulations."""
-    cppb = _require_backend_pkg()
-    CppBackend = cppb.CppBackend
-    _cpp = _require_cpp()
+    """Clearing ExprVm cache and re-registering A/B leaves compiled simulations intact."""
+    import subprocess
     from tvb.basic.neotraits.api import Final, List
+    from tvb.simulator.backend.cpp import expr_compiler
     from tvb.simulator.integrators import EulerDeterministic
 
-    ir = _cpp.ir
+    cppb = _require_backend_pkg()
+    CppBackend = cppb.CppBackend
+    ir = _require_cpp().ir
+
+    def no_subprocess(*args, **kwargs):
+        raise AssertionError("No subprocess compiler may be spawned")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+
     a_class = type(PROBE_NAME, (probe_class,), {
         "state_variable_dfuns": Final(default={"x": "a / tau", "y": "0.0"}),
     })
@@ -1395,116 +1309,52 @@ def test_runtime_library_cache_a_b_a_interleaved(isolated_backend, monkeypatch,
     models = [a_class(), b_class()]
     for model in models:
         model.configure()
-    selected = [models[0]]
-    monkeypatch.setattr(dfungen, "collect_models", lambda: {PROBE_NAME: selected[0]})
-    compilations = []
-    real_run = dfungen.subprocess.run
-
-    def count_compile(cmd, **kwargs):
-        if "-shared" in cmd:
-            compilations.append(cmd)
-        return real_run(cmd, **kwargs)
-
-    monkeypatch.setattr(dfungen.subprocess, "run", count_compile)
     backend = CppBackend()
 
     def compile_model(index):
-        selected[0] = models[index]
         network = _network([models[index]])
-        # Exercise both integration dispatch sites across SIMD widths.
         if width in (4, 16):
             network.subnets[0].scheme = EulerDeterministic(dt=DT)
         return backend.compile(network, width=width)
 
     a = compile_model(0)
-    a_csn = a._compiled_net.subnets[0]
-    a_kernel = a_csn.custom_kernel
-    assert a_kernel is not None
-    a_lib_path = next(iter(cppb._GEN_LIB.keys()))
-    a_entry = cppb._GEN_LIB[a_lib_path]
+    a_sn = a._net_spec.subnets[0]
+    mi_a = ir.find_model_by_name(PROBE_NAME)
+    assert mi_a is not None and mi_a.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
 
-    # Direct low-level CustomDfunHandle.load + IrRunner / SweepRunner on A
-    low_handle_a = ir.CustomDfunHandle.load(
-        a_lib_path,
-        "tvb_generic_dfun",
-        PROBE_NAME,
-        a_kernel.model_id,
-        a_kernel.n_svar,
-        a_kernel.n_cvar,
-        a_kernel.n_parm,
-        a_kernel.signature,
-    )
+    # Direct low-level CompiledNetwork / IrRunner on A
     low_sn_a = ir.SubnetSpec(
         name="low_a",
         model_name=PROBE_NAME,
-        model_id=a_kernel.model_id,
+        model_id=mi_a.id,
         n_nodes=NNODES,
         n_modes=1,
         dt=DT,
         integrator=ir.IntegratorKind.Euler,
-        params=a._net_spec.subnets[0].params,
+        params=a_sn.params,
         voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0), ir.VoiTerm(ir.VoiOp.Select, 1, 0)],
-        custom_kernel=low_handle_a,
     )
     low_cnet_a = ir.compile_network(ir.NetworkSpec(subnets=[low_sn_a]))
     low_runner_a = ir.IrRunner(low_cnet_a, ir.plan_monitors(low_cnet_a, []))
 
+    # Equation conflict under same name is rejected loudly before cache clear.
+    with pytest.raises(ValueError, match="different equations"):
+        compile_model(1)
+
+    backend.clear_cache()
     b = compile_model(1)
-    b_csn = b._compiled_net.subnets[0]
-    b_kernel = b_csn.custom_kernel
-    assert b_kernel is not None
-    b_lib_path = next(k for k in cppb._GEN_LIB.keys() if k != a_lib_path)
-    b_entry = cppb._GEN_LIB[b_lib_path]
+    mi_b = ir.find_model_by_name(PROBE_NAME)
+    assert mi_b is not None and mi_b.parm_names != mi_a.parm_names
 
+    backend.clear_cache()
     again = compile_model(0)
-    again_kernel = again._compiled_net.subnets[0].custom_kernel
-    assert again_kernel is not None
-    assert again_kernel.fingerprint == a_kernel.fingerprint
-    assert a_kernel.fingerprint != b_kernel.fingerprint
-    assert a_kernel.model_id == b_kernel.model_id  # intentionally overlapping dispatch ids
-    assert a_entry.ids == b_entry.ids
-    assert a_entry.metadata[PROBE_NAME]["parm_names"] != b_entry.metadata[PROBE_NAME]["parm_names"]
-    assert len(compilations) == 2
-    assert len(cppb._GEN_LIB) == 2
-    assert len(list(isolated_backend.rglob("models_gen.so"))) == 2
+    assert again._net_spec.subnets[0].model_id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
 
-    # Loading B and then A again did not change the low-level A runner.
+    # Live A runner still runs accurately despite cache clears & B re-registrations.
     low_runner_a.run(1)
     np.testing.assert_allclose(np.asarray(low_runner_a.state(0))[0],
                                2.0 * DT, rtol=1e-6)
-    # Direct low-level CustomDfunHandle.load on B runs B's kernel independently.
-    low_handle_b = ir.CustomDfunHandle.load(
-        b_lib_path,
-        "tvb_generic_dfun",
-        PROBE_NAME,
-        b_kernel.model_id,
-        b_kernel.n_svar,
-        b_kernel.n_cvar,
-        b_kernel.n_parm,
-        b_kernel.signature,
-    )
-    low_sn_b = ir.SubnetSpec(
-        name="low_b",
-        model_name=PROBE_NAME,
-        model_id=b_kernel.model_id,
-        n_nodes=NNODES,
-        n_modes=1,
-        dt=DT,
-        integrator=ir.IntegratorKind.Euler,
-        params=b._net_spec.subnets[0].params,
-        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0), ir.VoiTerm(ir.VoiOp.Select, 1, 0)],
-        custom_kernel=low_handle_b,
-    )
-    low_cnet_b = ir.compile_network(ir.NetworkSpec(subnets=[low_sn_b]))
-    low_runner_b = ir.IrRunner(low_cnet_b, ir.plan_monitors(low_cnet_b, []))
-    low_runner_b.run(1)
-    np.testing.assert_allclose(np.asarray(low_runner_b.state(0))[0],
-                               -3.0 * DT, rtol=1e-6)
 
-    if width == 1:
-        backend.clear_cache()  # deleting artifacts must not unload live handles
-
-    # Existing A and B remain live while later runs alternate.
     for compiled, slope in ((a, 2.0), (b, -3.0), (again, 2.0),
                             (b, -3.0), (a, 2.0)):
         output = np.asarray(compiled.run(NSTEP)[0][1])
@@ -1516,73 +1366,38 @@ def test_runtime_library_cache_a_b_a_interleaved(isolated_backend, monkeypatch,
         np.testing.assert_array_equal(output[:, 1], 0.0)
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
-def test_generate_lib_content_identity_and_failed_publication(isolated_backend,
-                                                              monkeypatch,
-                                                              probe_class):
-    """Failed compiles never publish a .so; source/id changes get unique paths."""
-    import subprocess
-    model = probe_class()
-    model.configure()
-    monkeypatch.setattr(dfungen, "collect_models", lambda: {PROBE_NAME: model})
-    real_run = dfungen.subprocess.run
+def test_expr_compiler_redefine_after_clear_and_cache_identity(isolated_backend,
+                                                               probe_class):
+    """ExprVm cache deduplicates identical specs and survives clear_cache cleanly."""
+    from tvb.simulator.backend.cpp import expr_compiler
 
-    def fail_compile(cmd, **kwargs):
-        if "-shared" in cmd:
-            # Even a compiler that wrote output before failing cannot publish it.
-            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"incomplete library")
-            raise subprocess.CalledProcessError(1, cmd)
-        return real_run(cmd, **kwargs)
-
-    monkeypatch.setattr(dfungen.subprocess, "run", fail_compile)
-    with pytest.raises(subprocess.CalledProcessError):
-        dfungen.generate_lib(isolated_backend, start_id=200)
-    assert not list(isolated_backend.rglob("*.so"))
-    monkeypatch.setattr(dfungen.subprocess, "run", real_run)
-    first = dfungen.generate_lib(isolated_backend, start_id=200)
-    second = dfungen.generate_lib(isolated_backend, start_id=201)
-    again = dfungen.generate_lib(isolated_backend, start_id=200)
-    assert first == again
-    assert first[0] != second[0]
-    assert first[1][PROBE_NAME] == 200
-    assert second[1][PROBE_NAME] == 201
-    assert not list(isolated_backend.rglob("*.partial.so"))
-
-
-@_SKIP_WASM_RUNTIME_COMPILE
-def test_runtime_library_clear_cache_regenerates_live_bindings(
-        isolated_backend, monkeypatch, probe_class):
-    """Removing artifacts and rebuilding must not invalidate an existing sim."""
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
+    ir = _require_cpp().ir
     model = probe_class()
     model.configure()
-    monkeypatch.setattr(dfungen, "collect_models", lambda: {PROBE_NAME: model})
+
+    mi1 = expr_compiler.ensure_custom_expr_model(model)
+    mi2 = expr_compiler.ensure_custom_expr_model(model)
+    assert mi1.id == mi2.id
+
     backend = CppBackend()
     before = backend.compile(_network([model]))
-    before_kernel = before._compiled_net.subnets[0].custom_kernel
-    assert before_kernel is not None
-    artifacts = list(isolated_backend.rglob("models_gen.so"))
-    assert len(artifacts) == 1
-    before_entry = cppb._GEN_LIB[str(artifacts[0])]
     backend.clear_cache()
-    assert not artifacts[0].exists()
+    assert not expr_compiler.has_custom_expr_model(PROBE_NAME)
+    assert ir.find_model_by_name(PROBE_NAME) is None
+
     after = backend.compile(_network([model]))
-    regenerated = list(isolated_backend.rglob("models_gen.so"))
-    assert len(regenerated) == 1 and regenerated[0] != artifacts[0]
-    after_entry = cppb._GEN_LIB[str(regenerated[0])]
-    after_kernel = after._compiled_net.subnets[0].custom_kernel
-    assert after_kernel is not None
-    assert after_entry is not before_entry and after_entry.ids == before_entry.ids
-    assert after_kernel.model_id == before_kernel.model_id
+    assert expr_compiler.has_custom_expr_model(PROBE_NAME)
+    mi3 = ir.find_model_by_name(PROBE_NAME)
+    assert mi3 is not None and mi3.id > mi1.id
     np.testing.assert_array_equal(before.run(NSTEP)[0][1], after.run(NSTEP)[0][1])
 
 
-@_SKIP_WASM_RUNTIME_COMPILE
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux thread CPU accounting")
 def test_runtime_library_overlapping_ids_execute_in_native_threads(
-        isolated_backend, monkeypatch, probe_class):
-    """Independent bound simulations advance concurrently inside native run."""
+        isolated_backend, probe_class):
+    """Independent compiled custom ExprVm simulations advance concurrently inside native run."""
     cppb = _require_backend_pkg()
     CppBackend = cppb.CppBackend
     _cpp = _require_cpp()
@@ -1602,24 +1417,21 @@ def test_runtime_library_overlapping_ids_execute_in_native_threads(
     models = [a_class(), b_class()]
     for model in models:
         model.configure()
-    selected = [models[0]]
-    monkeypatch.setattr(dfungen, "collect_models", lambda: {PROBE_NAME: selected[0]})
     backend = CppBackend()
 
     def compile_model(index):
-        selected[0] = models[index]
+        backend.clear_cache()
         return backend.compile(_network([models[index]]))
 
-    a, b = compile_model(0), compile_model(1)
-    ka, kb = (s._compiled_net.subnets[0].custom_kernel for s in (a, b))
-    assert ka is not None and kb is not None
-    assert ka.model_id == kb.model_id
-    assert ka.fingerprint != kb.fingerprint
-    # Sequential references check each full native simulation, not just entry IDs.
+    a = compile_model(0)
+    b = compile_model(1)
+    assert a._net_spec.subnets[0].model_id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+    assert b._net_spec.subnets[0].model_id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+
     steps = 2000000
     refs = [
         ir.IrRunner(c._compiled_net, ir.plan_monitors(c._compiled_net, []))
-        for c in (compile_model(0), compile_model(1))
+        for c in (a, b)
     ]
     for runner in refs:
         runner.run(steps)
@@ -1644,7 +1456,6 @@ def test_runtime_library_overlapping_ids_execute_in_native_threads(
         return np.array(runner.state(0), copy=True)
 
     def ticks(tid):
-        # Fields 14 and 15 are user and system CPU ticks for this thread.
         stat = Path(f"/proc/self/task/{tid}/stat").read_text().rsplit(")", 1)[1].split()
         return int(stat[11]) + int(stat[12])
 
@@ -2732,7 +2543,10 @@ def test_wgsl_validate63_dfungen_double_math_and_webgpu_guards():
         pytest.skip("Not running inside a tvb_library source checkout")
 
     cpp_dir = tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp"
-    compiler_py = (cpp_dir / "src" / "shaders_sweep" / "compile_sweep_shaders.py").read_text(encoding="utf-8")
+    compile_py_path = tvb_lib_dir / "cpp" / "src" / "shaders_sweep" / "compile_sweep_shaders.py"
+    if not compile_py_path.is_file():
+        compile_py_path = cpp_dir / "src" / "shaders_sweep" / "compile_sweep_shaders.py"
+    compiler_py = compile_py_path.read_text(encoding="utf-8")
     assert '"--validate", "63"' in compiler_py
 
     # Double-precision dfungen rewrites + split fp64 literals + int() cast separation
@@ -2773,3 +2587,349 @@ def test_wgsl_validate63_dfungen_double_math_and_webgpu_guards():
                 p.write_text(src, encoding="utf-8")
                 r = subprocess.run([naga_bin, "--validate", "63", str(p)], capture_output=True, text=True, check=False)
                 assert r.returncode == 0, f"naga --validate 63 failed on dl {dl_pid}: {r.stderr}"
+
+
+def test_dfungen_shadowed_constants_and_pi_compile_cleanly(tmp_path):
+    """C++ and AD kernel emitters must skip const pi/dfun_constants shadowed by args/params/intermediates."""
+    from tvb.basic.neotraits.api import NArray, Range
+    from tvb.simulator.models.base import Model
+
+    class ShadowConstModel(Model):
+        pi = NArray(default=np.array([2.0]), domain=Range(lo=-10.0, hi=10.0))
+        parameter_names = ("pi",)
+        state_variables = ("x",)
+        _nvar = 1
+        cvar = np.array([0], dtype=np.int32)
+        coupling_terms = ("c0",)
+        dfun_constants = {"k": 3.0, "tmp": 5.0}
+        dfun_helpers = [("scale", "k", "2.0 * k")]
+        dfun_intermediates = [("tmp", "x + 1.0")]
+        state_variable_dfuns = {"x": "scale(tmp) + k + pi * c0"}
+
+        def dfun(self, sv, c, local_coupling=0.0):
+            return 2.0 * (sv + 1.0) + 3.0 + self.pi * c
+
+    m = ShadowConstModel()
+    m.configure()
+
+    hdr, _ = dfungen.emit_kernels_header(models={"ShadowConstModel": m})
+    ad_section = hdr.split("namespace tvb::gen::ad")[1]
+    helper_block = ad_section.split("dfun_ShadowConstModel_ad")[0]
+    body_block = ad_section.split("dfun_ShadowConstModel_ad")[1]
+    assert "const HScalar k =" not in helper_block
+    assert "const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);" not in body_block
+    assert "const Inner tmp = tvb::ad::tvb_cast_scalar<Inner>" not in body_block
+
+    from tvb.simulator.backend.cpp import expr_compiler
+
+    expr_compiler.clear_custom_expr_cache()
+    try:
+        mi = expr_compiler.ensure_custom_expr_model(m)
+        assert mi.name == "ShadowConstModel"
+        assert expr_compiler.has_custom_expr_model("ShadowConstModel")
+    finally:
+        expr_compiler.clear_custom_expr_cache()
+
+
+def _header_layer_violations(
+    hp: Path, inc_root: Path, allowed_deps: dict, inc_re: re.Pattern
+) -> list:
+    rel = hp.relative_to(inc_root)
+    src_layer = rel.parts[0]
+    if src_layer not in allowed_deps:
+        return []
+    violations = []
+    text = hp.read_text(encoding="utf-8", errors="ignore")
+    for match in inc_re.finditer(text):
+        target = (hp.parent / match.group(1)).resolve()
+        if not str(target).startswith(str(inc_root)):
+            continue
+        trel = target.relative_to(inc_root)
+        dst_layer = trel.parts[0]
+        if dst_layer in allowed_deps and dst_layer != src_layer:
+            if dst_layer not in allowed_deps[src_layer]:
+                violations.append(f"{rel} -> {trel} ({src_layer} -> {dst_layer})")
+    return violations
+
+
+def _find_include_cycles(graph: dict) -> list:
+    state = {}
+    stack = []
+    cycles = []
+
+    def dfs(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in graph.get(node, ()):
+            st = state.get(nxt, 0)
+            if st == 1:
+                idx = stack.index(nxt)
+                cycles.append(" -> ".join(stack[idx:] + [nxt]))
+            elif st == 0:
+                dfs(nxt)
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(graph):
+        if state.get(node, 0) == 0:
+            dfs(node)
+    return cycles
+
+
+def test_cpp_sdk_headers_strict_acyclic_layer_dag():
+    """Verify public C++ SDK headers form a strict acyclic layer and file DAG."""
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is None:
+        pytest.skip("Not running inside a tvb_library source checkout")
+
+    inc_root = (tvb_lib_dir / "cpp" / "include" / "tvb").resolve()
+    allowed_deps = {
+        "core": set(),
+        "gdist": {"core"},
+        "models": {"core"},
+        "bifurcation": {"core", "models"},
+        "gpu": {"core", "models"},
+        "ml": {"core", "gpu"},
+        "sim": {"core", "gdist", "models", "bifurcation", "gpu"},
+        "fit": {"core", "gdist", "models", "bifurcation", "gpu", "sim"},
+        "sbi": {"core", "gdist", "models", "bifurcation", "gpu", "ml", "sim", "fit"},
+    }
+    inc_re = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+    violations = []
+    graph = {}
+    all_headers = sorted(inc_root.rglob("*.hpp")) + sorted(inc_root.rglob("*.inc"))
+    for hp in all_headers:
+        violations.extend(_header_layer_violations(hp, inc_root, allowed_deps, inc_re))
+        rel_str = hp.relative_to(inc_root).as_posix()
+        text = hp.read_text(encoding="utf-8", errors="ignore")
+        deps = []
+        for match in inc_re.finditer(text):
+            target = (hp.parent / match.group(1)).resolve()
+            if str(target).startswith(str(inc_root)) and target.is_file():
+                deps.append(target.relative_to(inc_root).as_posix())
+        graph[rel_str] = deps
+
+    assert violations == [], f"Upward or forbidden cross-layer includes found: {violations}"
+    cycles = _find_include_cycles(graph)
+    assert cycles == [], f"Circular header includes found: {cycles}"
+
+
+def test_cpp_engine_headers_stay_lean_declarations():
+    """Verify out-of-line C++ engine headers stay compact declaration files."""
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is None:
+        pytest.skip("Not running inside a tvb_library source checkout")
+
+    inc_root = tvb_lib_dir / "cpp" / "include" / "tvb"
+    lean_headers = (
+        "sim/tvb_runner.hpp",
+        "sim/tvb_sweep.hpp",
+        "fit/tvb_adjoint.hpp",
+        "fit/tvb_stan_nuts.hpp",
+        "fit/tvb_fit_posterior.hpp",
+        "fit/tvb_shooting_posterior.hpp",
+    )
+    for rel in lean_headers:
+        path = inc_root / rel
+        assert path.is_file(), f"Missing SDK header: {path}"
+        n_lines = len(path.read_text(encoding="utf-8").splitlines())
+        assert n_lines < 600, f"{rel} grew to {n_lines} lines (expected < 600 declaration-only)"
+
+
+def test_cpp_single_thread_pool_spawner_and_umbrella_headers():
+    """Verify std::thread is centralized in ThreadPool and umbrella headers exist."""
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is None:
+        pytest.skip("Not running inside a tvb_library source checkout")
+
+    inc_root = tvb_lib_dir / "cpp" / "include" / "tvb"
+    for name in (
+        "core.hpp",
+        "models.hpp",
+        "ml.hpp",
+        "sim.hpp",
+        "fit.hpp",
+        "bifurcation.hpp",
+        "sbi.hpp",
+        "tvb.hpp",
+    ):
+        assert (inc_root / name).is_file(), f"Missing umbrella header: {name}"
+
+    core_umbrella = (inc_root / "core.hpp").read_text(encoding="utf-8")
+    for ch in sorted((inc_root / "core").glob("*.hpp")):
+        assert f'"core/{ch.name}"' in core_umbrella, f"core.hpp missing {ch.name}"
+
+    ml_umbrella = (inc_root / "ml.hpp").read_text(encoding="utf-8")
+    assert '"ml/tvb_cde.hpp"' in ml_umbrella
+    sim_umbrella = (inc_root / "sim.hpp").read_text(encoding="utf-8")
+    assert '"sim/tvb_cde.hpp"' not in sim_umbrella
+    assert '"ml.hpp"' in (inc_root / "tvb.hpp").read_text(encoding="utf-8")
+    assert sim_umbrella.index('"sim/tvb_sweep_types.hpp"') < sim_umbrella.index('"sim/tvb_gpu_device.hpp"')
+
+    spawn_re = re.compile(
+        r"\bstd::(?:vector<\s*std::thread\s*>|make_(?:unique|shared)<\s*std::thread\s*>|thread(?:\s+\w+\s*[(\{]|\s*\{))"
+    )
+    bad_spawners = []
+    for base_dir in (tvb_lib_dir / "cpp" / "include", tvb_lib_dir / "cpp" / "src"):
+        for src_p in sorted(base_dir.rglob("*.hpp")) + sorted(base_dir.rglob("*.cpp")):
+            rel_s = src_p.relative_to(tvb_lib_dir / "cpp").as_posix()
+            if rel_s in ("include/tvb/core/thread_pool.hpp", "src/thread_pool.cpp"):
+                continue
+            txt = src_p.read_text(encoding="utf-8", errors="ignore")
+            if spawn_re.search(txt):
+                bad_spawners.append(rel_s)
+
+    assert bad_spawners == [], f"Unexpected std::thread spawners outside ThreadPool: {bad_spawners}"
+
+
+def test_cpp_exception_hierarchy_mro_and_translation():
+    """Verify typed C++ errors bind cleanly into Python's TvbError hierarchy."""
+    from tvb.simulator.backend.cpp import _cpp
+
+    assert issubclass(_cpp.TvbError, RuntimeError)
+    assert issubclass(_cpp.CancelledError, _cpp.TvbError)
+    assert issubclass(_cpp.InvalidGraphError, _cpp.TvbError)
+    assert issubclass(_cpp.DivergenceError, _cpp.TvbError)
+
+
+def test_cpp_nanobind_bindings_split_below_2000_loc():
+    """Verify all nanobind C++ binding TUs and helpers stay strictly < 2,000 LOC."""
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is None:
+        pytest.skip("Not running inside a tvb_library source checkout")
+
+    nb_dir = tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp" / "src"
+    for deleted in ("nb_models_sim.cpp", "nb_sweep_features.cpp", "nb_fit.cpp"):
+        assert not (nb_dir / deleted).exists(), f"Removed monolith still exists: {deleted}"
+
+    nb_files = sorted(nb_dir.glob("nb_*.cpp")) + sorted(nb_dir.glob("nb_*.hpp"))
+    assert nb_files, "No nanobind nb_* files found"
+    oversized = [
+        (p.name, len(p.read_text(encoding="utf-8").splitlines()))
+        for p in nb_files
+        if len(p.read_text(encoding="utf-8").splitlines()) >= 2000
+    ]
+    assert oversized == [], f"Nanobind files >= 2000 LOC: {oversized}"
+
+
+def test_cpp_mrdocs_config_and_public_header_docstrings():
+    """Verify MrDocs config, CMake doc toggle, and `///` doc comments across public SDK headers."""
+    tvb_lib_dir = _find_tvb_library_checkout()
+    if tvb_lib_dir is None:
+        pytest.skip("Not running inside a tvb_library source checkout")
+
+    mrdocs_yml = tvb_lib_dir / "cpp" / "mrdocs.yml"
+    assert mrdocs_yml.is_file(), f"Missing MrDocs config: {mrdocs_yml}"
+    cfg_txt = mrdocs_yml.read_text(encoding="utf-8")
+    assert "source-root:" in cfg_txt
+    assert "input:" in cfg_txt
+    assert "include/tvb" in cfg_txt
+
+    doxyfile = tvb_lib_dir / "cpp" / "Doxyfile"
+    assert doxyfile.is_file(), f"Missing Doxygen config: {doxyfile}"
+    doxy_txt = doxyfile.read_text(encoding="utf-8")
+    assert "include/tvb" in doxy_txt
+    assert "README.md" in doxy_txt
+    assert (tvb_lib_dir / "cpp" / "README.md").is_file()
+
+    cmake_txt = (tvb_lib_dir / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "TVB_CPP_BUILD_DOCS" in cmake_txt
+
+    inc_root = tvb_lib_dir / "cpp" / "include" / "tvb"
+    missing_docs = [
+        hp.relative_to(inc_root).as_posix()
+        for hp in sorted(inc_root.rglob("*.hpp"))
+        if "///" not in hp.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert missing_docs == [], f"Public headers missing /// MrDocs docstrings: {missing_docs}"
+
+
+def test_expr_compiler_depth_dag_caps_and_lookup_enforcement():
+    """Verify AST depth/DAG caps in expr_compiler and allow_custom=False gating."""
+    from tvb.simulator.backend.cpp import _cpp
+    from tvb.simulator.backend.cpp import _ir_lowering_network as ir_low
+    ir = _cpp.ir
+    from tvb.simulator.backend.cpp import expr_compiler
+    from tvb.simulator.models.base import Model
+    from tvb.basic.neotraits.api import Final, List, NArray, Range
+    import numpy as np
+
+    class CustomGuardOsc(Model):
+        alpha = NArray(default=np.array([0.5]), domain=Range(lo=0.0, hi=2.0, step=0.01))
+        coupling_terms = Final(default=["cx"])
+        parameter_names = List(of=str, default=["alpha"])
+        state_variables = ("x",)
+        _nvar = 1
+        cvar = np.array([0], dtype=np.int32)
+        state_variable_range = Final(default={"x": np.array([-1.0, 1.0])})
+        variables_of_interest = List(of=str, choices=("x",), default=("x",))
+        state_variable_dfuns = Final(default={"x": "-alpha * x + cx"})
+
+        def dfun(self, sv, coupling, local_coupling=0.0):
+            return -self.alpha * sv + coupling[0]
+
+    m = CustomGuardOsc()
+    m.configure()
+    expr_compiler.clear_custom_expr_cache()
+    try:
+        info = ir_low._lookup_model_info(m, allow_custom=True)
+        assert info.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+        with pytest.raises(NotImplementedError):
+            ir_low._lookup_model_info(m, allow_custom=False)
+
+        # Deep AST recursion guard (> MAX_AST_DEPTH = 128)
+        deep_expr = "x"
+        for _ in range(expr_compiler.MAX_AST_DEPTH + 10):
+            deep_expr = f"({deep_expr} + 0.0)"
+        norm = expr_compiler._ExprNormalizer({"x", "alpha", "cx"}, {}, [], [0])
+        with pytest.raises(ValueError, match="maximum AST nesting depth"):
+            norm.normalize(deep_expr)
+
+        # Exponential helper DAG expansion guard (> MAX_HELPER_CALLS)
+        class BlowupHelperOsc(CustomGuardOsc):
+            dfun_helpers = Final(
+                default=tuple(
+                    (f"h{i}", "u", f"h{i + 1}(u) + h{i + 1}(u)")
+                    for i in range(12)
+                ) + (("h12", "u", "u * 1.0"),)
+            )
+            state_variable_dfuns = Final(default={"x": "h0(x)"})
+
+        mb = BlowupHelperOsc()
+        mb.configure()
+        with pytest.raises(ValueError, match="maximum helper call expansion"):
+            expr_compiler._normalize_model_expressions(mb, ["x"], ["alpha"], ["cx"])
+    finally:
+        expr_compiler.clear_custom_expr_cache()
+
+
+def test_expr_compiler_subclasses_mpr_and_kionex_match_builtin():
+    """Verify custom subclasses of both MontbrioPazoRoxin and KIonEx compile via ExprVm."""
+    from tvb.simulator import models as tvb_models
+    from tvb.simulator.backend.cpp import _cpp
+    from tvb.simulator.backend.cpp import expr_compiler
+    from tvb.simulator.backend.cpp import _ir_lowering_network as ir_low
+
+    expr_compiler.clear_custom_expr_cache()
+    try:
+        for base_cls in (tvb_models.MontbrioPazoRoxin, tvb_models.KIonEx):
+            sub_cls = type(f"{base_cls.__name__}ExprSubRegression", (base_cls,), {})
+            base_m = base_cls()
+            sub_m = sub_cls()
+            base_m.configure()
+            sub_m.configure()
+
+            info_sub = expr_compiler.ensure_custom_expr_model(sub_m)
+            assert info_sub.id >= _cpp.ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+
+            info_base = ir_low._lookup_model_info(base_m, allow_custom=False)
+            assert info_base.id < _cpp.ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+            assert tuple(info_sub.svar_names) == tuple(info_base.svar_names)
+            assert tuple(info_sub.parm_names) == tuple(info_base.parm_names)
+            assert tuple(info_sub.cvar_indices) == tuple(info_base.cvar_indices)
+            assert tuple(info_sub.stvar_indices) == tuple(info_base.stvar_indices)
+    finally:
+        expr_compiler.clear_custom_expr_cache()
+
+
+

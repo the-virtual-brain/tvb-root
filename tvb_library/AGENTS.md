@@ -50,6 +50,7 @@ python -m build
 * Prefer clear scientific naming over unnecessary abstraction.
 * Keep public APIs backward compatible unless a breaking change is intentional.
 * Add docstrings for public classes, methods, and scientific parameters.
+* For public C++ SDK headers in `cpp/include/tvb/`, follow the Doxygen/MrDocs `///` standard (`@file`, `@brief`, `@param`, `@return`, `@throws`) on all public types, fields, enums, and functions; documentation is built with `cpp/Doxyfile` (`-DTVB_CPP_BUILD_DOCS=ON --target tvb_cpp_docs`) or `cpp/mrdocs.yml`.
 * Do not perform unrelated refactoring while implementing a focused change.
 
 ## Development guidelines
@@ -60,6 +61,7 @@ python -m build
 * Consider both standard and mosaic simulation paths when changing shared simulator functionality.
 * Avoid introducing unnecessary dependencies.
 * Verify complexity is not excessive with `uvx complexipy --max-complexity-allowed 15 --failed <paths>` or a similar tool.
+* Pay attention to `rust-code-analysis-cli` (`rust-code-analysis-cli -m`) cognitive complexity feedback on both C++ (`cpp/`) and Python (`tvb/simulator/backend/cpp/`) changes alongside `complexipy --max-complexity-allowed 15`, keeping functions concise and cognitive complexity low.
 
 ## Configuration and secrets
 
@@ -84,7 +86,7 @@ python -m build
 
 ## Build and release
 
-`tvb-library` is built with Hatchling and distributed as a Python package.
+`tvb-library` is built with scikit-build-core and distributed as a Python package.
 
 Before release-related changes:
 

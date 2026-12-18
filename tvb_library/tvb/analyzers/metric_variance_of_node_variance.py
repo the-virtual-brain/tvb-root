@@ -83,13 +83,12 @@ def compute_variance_of_node_variance_metric(params):
     else:
         start_tpt = 0
 
-    if start_tpt > tpts:
+    start_tpt = int(start_tpt)
+    if start_tpt >= tpts:
         log.warning("The time-series is shorter than the starting point")
         log.debug("Will divide the time-series into %d segments." % segment)
         # Lazy strategy
         start_tpt = int((segment - 1) * (tpts // segment))
-
-    start_tpt = int(start_tpt)
     zero_mean_data = (time_series.data[start_tpt:, :] - time_series.data[start_tpt:, :].mean(axis=0))
     # reshape by concatenating the time-series of each var and modes for each node.
     zero_mean_data = zero_mean_data.transpose((0, 1, 3, 2))

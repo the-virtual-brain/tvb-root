@@ -86,7 +86,8 @@ class BaseHistory(StaticAttr):
         """
 
         backend = ReferenceBackend
-        initial_conditions = initial_conditions or sim.initial_conditions
+        if initial_conditions is None:
+            initial_conditions = sim.initial_conditions
         if initial_conditions is None:
             n_time, n_svar, n_node, n_mode = sim.good_history_shape
             sim.log.info('Preparing initial history of shape %r using model.initial()', sim.good_history_shape)
@@ -102,30 +103,34 @@ class BaseHistory(StaticAttr):
             nr = sim.connectivity.number_of_regions
             if sim.surface is not None and n_node == nr:
                 initial_conditions = initial_conditions[:, :, sim.surface.region_mapping]
-                return sim._configure_history(initial_conditions)
-            elif sim.surface is None and ic_shape[1:] != sim.good_history_shape[1:]:
+                n_time, n_svar, n_node, n_mode = ic_shape = initial_conditions.shape
+            if sim.surface is None and ic_shape[1:] != sim.good_history_shape[1:]:
                 raise ValueError("Incorrect history sample shape %s, expected %s"
                                  % (ic_shape[1:], sim.good_history_shape[1:]))
+            if ic_shape[0] >= sim.connectivity.horizon:
+                sim.log.debug("Using last %d time-steps for history.", sim.connectivity.horizon)
+                history = initial_conditions[-sim.connectivity.horizon:, :, :, :].copy()
             else:
-                if ic_shape[0] >= sim.connectivity.horizon:
-                    sim.log.debug("Using last %d time-steps for history.", sim.connectivity.horizon)
-                    history = initial_conditions[-sim.connectivity.horizon:, :, :, :].copy()
+                sim.log.debug('Padding initial conditions with model.initial')
+                history = sim.model.initial_for_simulator(sim.integrator, sim.good_history_shape)
+                shift = sim.current_step % sim.connectivity.horizon
+                history = numpy.roll(history, -shift, axis=0)
+                if sim.surface is not None:
+                    history[:ic_shape[0], :, :, :] = cls._pool_surface_to_regions(
+                        backend,
+                        sim.surface.region_mapping,
+                        sim.connectivity.number_of_regions,
+                        initial_conditions,
+                    )
                 else:
-                    sim.log.debug('Padding initial conditions with model.initial')
-                    history = sim.model.initial_for_simulator(sim.integrator, sim.good_history_shape)
-                    shift = sim.current_step % sim.connectivity.horizon
-                    history = numpy.roll(history, -shift, axis=0)
-                    if sim.surface is not None:
-                        n_reg = sim.connectivity.number_of_regions
-                        (nt, ns, _, nm), ax = history.shape, (2, 0, 1, 3)
-                        region_initial_conditions = numpy.zeros((nt, ns, n_reg, nm))
-                        backend.add_at(region_initial_conditions.transpose(ax), sim.surface.region_mapping, initial_conditions.transpose(ax))
-                        region_initial_conditions /= numpy.bincount(sim.surface.region_mapping).reshape((-1, 1))
-                        history[:region_initial_conditions.shape[0], :, :, :] = region_initial_conditions
-                    else:
-                        history[:ic_shape[0], :, :, :] = initial_conditions
+                    history[:ic_shape[0], :, :, :] = initial_conditions
+                history = numpy.roll(history, shift, axis=0)
+            sim.current_step += ic_shape[0] - 1
+            if ic_shape[0] >= sim.connectivity.horizon:
+                # Align latest history entry (history[-1]) with sim.current_step % horizon.
+                shift = (sim.current_step + 1) % sim.connectivity.horizon
+                if shift:
                     history = numpy.roll(history, shift, axis=0)
-                sim.current_step += ic_shape[0] - 1
 
         # Make sure that history values are bounded
         for it in range(history.shape[0]):
@@ -144,18 +149,28 @@ class BaseHistory(StaticAttr):
 
         # create history buffer
         if sim.surface is not None and history.shape[2] > sim.connectivity.number_of_regions:
-            n_reg = sim.connectivity.number_of_regions
-            (nt, ns, _, nm), ax = history.shape, (2, 0, 1, 3)
-            region_history = numpy.zeros((nt, ns, n_reg, nm))
-            backend.add_at(region_history.transpose(ax), sim.surface.region_mapping, history.transpose(ax))
-            region_history /= numpy.bincount(sim.surface.region_mapping).reshape((-1, 1))
-            history = region_history
+            history = cls._pool_surface_to_regions(
+                backend,
+                sim.surface.region_mapping,
+                sim.connectivity.number_of_regions,
+                history,
+            )
 
         # init history instance
         inst = cls(sim.connectivity.weights, sim.connectivity.idelays,
                    sim.model.cvar, sim.model.number_of_modes)
         inst.initialize(history)
         return inst
+
+    @staticmethod
+    def _pool_surface_to_regions(backend, region_mapping, n_reg, arr):
+        """Pool node-level ``(nt, ns, n_node, nm)`` array to ``(nt, ns, n_reg, nm)`` by region mean."""
+        nt, ns, _, nm = arr.shape
+        ax = (2, 0, 1, 3)
+        pooled = numpy.zeros((nt, ns, n_reg, nm))
+        backend.add_at(pooled.transpose(ax), region_mapping, arr.transpose(ax))
+        pooled /= numpy.bincount(region_mapping).reshape((-1, 1))
+        return pooled
 
 
 class DenseHistory(BaseHistory):

@@ -299,3 +299,54 @@ def test_named_parameter_resolution_noise_and_obsnoise_scale():
     assert "det.Projection.obsnoise_scale" in avail["noise"]
     assert "Projection#1.obsnoise_scale" not in avail["noise"]
 
+
+def test_apply_monitors_global_and_spatial_average_aggregate_subperiod_chunks():
+    """GlobalAverage and SpatialAverage must aggregate chunks when chunk_size < istep."""
+    from tvb.simulator.monitors import Projection, SpatialAverage
+
+    dt = 0.1
+    times = np.arange(1, 11) * dt
+    d0 = np.arange(10, dtype=np.float32).reshape(10, 1, 1, 1)
+    d1 = (np.arange(10, dtype=np.float32) + 10).reshape(10, 1, 1, 1)
+
+    sm_merged = np.array([[0.5, 0.5]])
+    sa_merged = SpatialAverage(period=0.5)
+    sa_merged.spatial_mean = sm_merged
+    ga = GlobalAverage(period=0.5)
+    proj = Projection(period=0.5, obsnoise=None)
+    proj._gain = sm_merged
+
+    infos_merged = [_info([0]), _info([1])]
+    out_merged = common._apply_monitors(
+        [(times, d0, d0), (times, d1, d1)],
+        [Raw(), ga, sa_merged, proj],
+        dt=dt,
+        chunk_size=1,
+        subnet_infos=infos_merged,
+    )
+    t_proj, d_proj = out_merged[3][0]
+    np.testing.assert_allclose(t_proj, [0.3, 0.8])
+    np.testing.assert_allclose(d_proj.ravel(), [7.0, 12.0])
+    for idx in (1, 2):
+        t_m, d_m = out_merged[idx][0]
+        np.testing.assert_allclose(t_m, t_proj)
+        np.testing.assert_allclose(d_m.ravel(), d_proj.ravel())
+
+    # Also check non-merged path (single subnet without node_indices)
+    sa_single = SpatialAverage(period=0.5)
+    sa_single.spatial_mean = np.array([[1.0]])
+    out_single = common._apply_monitors(
+        [(times, d0, d0)],
+        [Raw(), GlobalAverage(period=0.5), sa_single],
+        dt=dt,
+        chunk_size=1,
+        subnet_infos=None,
+    )
+    t_ga1, d_ga1 = out_single[1][0]
+    t_sa1, d_sa1 = out_single[2][0]
+    np.testing.assert_allclose(t_ga1, [0.3, 0.8])
+    np.testing.assert_allclose(d_ga1.ravel(), [2.0, 7.0])
+    np.testing.assert_allclose(t_sa1, [0.3, 0.8])
+    np.testing.assert_allclose(d_sa1.ravel(), [2.0, 7.0])
+
+

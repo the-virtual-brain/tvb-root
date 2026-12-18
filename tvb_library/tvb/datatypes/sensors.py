@@ -167,11 +167,14 @@ class Sensors(HasTraits):
 
                 tuv[i] = numpy.linalg.solve(see_mat.T, surface_to_map.vertices[surface_to_map.triangles[tri, 0].T])
 
-            # Find  which line-plane intersection falls within its triangle
-            # by imposing the condition that u, v, & u+v are contained in [0 1]
-            local_triangle_index = ((0 <= tuv[:, 1]) * (tuv[:, 1] < 1) *
-                                    (0 <= tuv[:, 2]) * (tuv[:, 2] < 1) *
-                                    (0 <= (tuv[:, 1] + tuv[:, 2])) * ((tuv[:, 1] + tuv[:, 2]) < 2)).nonzero()[0]
+            # Find which line-plane intersection falls within its triangle
+            # by imposing the condition that u, v, & u+v are contained in [0, 1]
+            eps = 1e-12
+            local_triangle_index = (
+                (-eps <= tuv[:, 1])
+                & (-eps <= tuv[:, 2])
+                & ((tuv[:, 1] + tuv[:, 2]) <= 1.0 + eps)
+            ).nonzero()[0]
 
             if len(local_triangle_index) == 1:
                 # Scale sensor unit vector by t so that it lies on the surface.

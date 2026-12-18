@@ -1093,3 +1093,80 @@ class TestProjectionMutationSparsityAndDeferredCvars:
         p_kw.configure()
         np.testing.assert_array_equal(p_kw.source_cvar, np.array([0]))
         np.testing.assert_array_equal(p_kw.target_cvar, np.array([1]))
+
+
+def test_from_connectivity_default_cvars_respects_model_coupling_slots():
+    conn = Connectivity(
+        weights=np.array([[0.0, 0.25], [0.15, 0.0]]),
+        tract_lengths=np.array([[0.0, 4.0], [4.0, 0.0]]),
+        speed=np.array([4.0]),
+        region_labels=np.array(["R0", "R1"], dtype="U128"),
+        centres=np.zeros((2, 3)),
+    )
+    conn.configure()
+    conn.set_idelays(0.5)
+
+    for model_cls, exp_sc, exp_tc in (
+        (models.WilsonCowan, [0], [0]),
+        (models.GastSchmidtKnosche_SD, [0, 1], [0, 1]),
+    ):
+        cfun = classic_coupling.Linear(a=np.array([0.5]), b=np.array([0.0]))
+        net = NetworkSet.from_connectivity(
+            conn,
+            [
+                {
+                    "name": "sn",
+                    "node_indices": [0, 1],
+                    "model": model_cls(
+                        variables_of_interest=tuple(model_cls.state_variables)
+                    ),
+                    "scheme": integrators.HeunDeterministic(dt=0.5),
+                }
+            ],
+            intra_coupling=cfun,
+        )
+        proj = net.subnets[0].projections[0]
+        np.testing.assert_array_equal(proj.source_cvar, np.array(exp_sc))
+        np.testing.assert_array_equal(proj.target_cvar, np.array(exp_tc))
+
+        init_3d = np.ones((net.subnets[0].model.nvar, 2, 1), dtype=np.float64) * 0.1
+        init_3d[1] = 0.3
+        init_4d = np.broadcast_to(init_3d, (conn.horizon, net.subnets[0].model.nvar, 2, 1)).copy()
+        sim_classic = ClassicSimulator(
+            connectivity=conn,
+            model=model_cls(variables_of_interest=tuple(model_cls.state_variables)),
+            coupling=cfun,
+            integrator=integrators.HeunDeterministic(dt=0.5),
+            initial_conditions=init_4d,
+            monitors=(monitors.Raw(),),
+            simulation_length=2.0,
+            backend="python",
+        ).configure()
+        ((_, y_classic),) = sim_classic.run()
+
+        for backend in ("python", "cpp"):
+            sim_mosaic = Simulator(
+                nets=net,
+                simulation_length=2.0,
+                monitors=[monitors.Raw()],
+                backend=backend,
+            ).configure()
+            ((_, y_mosaic),) = sim_mosaic.run(initial_conditions=[init_3d.copy()])
+            np.testing.assert_allclose(y_mosaic, y_classic, rtol=1e-5, atol=1e-6)
+
+    # Collapsing 2-input coupling on JansenRit must still pass both source cvars into slot 0
+    net_jr = NetworkSet.from_connectivity(
+        conn,
+        [
+            {
+                "name": "jr",
+                "node_indices": [0, 1],
+                "model": models.JansenRit(),
+                "scheme": integrators.HeunDeterministic(dt=0.5),
+            }
+        ],
+        intra_coupling=classic_coupling.SigmoidalJansenRit(),
+    )
+    np.testing.assert_array_equal(net_jr.subnets[0].projections[0].source_cvar, np.array([1, 2]))
+    np.testing.assert_array_equal(net_jr.subnets[0].projections[0].target_cvar, np.array([0]))
+

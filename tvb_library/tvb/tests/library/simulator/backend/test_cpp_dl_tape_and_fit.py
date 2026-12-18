@@ -642,3 +642,21 @@ def test_dl_adversarial_shader_tape_and_fit_regressions():
             rtol=1e-4,
             atol=1e-4,
         )
+
+
+def test_dl_graph_build_and_mc_config_validation():
+    """Verify DlGraph.build rejects non-dict static_blocks and MonteCarloConfig rejects non-sequence initial_states."""
+    if hasattr(_CPP, "ml") and hasattr(_CPP.ml, "DlGraph"):
+        g = _CPP.ml.DlGraph()
+        x = g.param("x", (2,), np.array([1.0, 2.0], dtype=np.float32))
+        g.seal()
+        loss = g.reduce_sum(x, axis=None)
+        g.log_loss(loss)
+        for bad_blocks in (["not_a_dict"], [123]):
+            with pytest.raises((TypeError, ValueError)):
+                g.build(bad_blocks, 1)
+
+    if hasattr(_CPP, "infer") and hasattr(_CPP.infer, "MonteCarloConfig"):
+        for bad_init in ("bad_str", b"bad_bytes", 123):
+            with pytest.raises((TypeError, ValueError)):
+                _CPP.infer.MonteCarloConfig(initial_states=bad_init)

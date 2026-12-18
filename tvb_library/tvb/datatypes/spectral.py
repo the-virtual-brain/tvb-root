@@ -126,9 +126,8 @@ class FourierSpectrum(HasTraits):
     def frequency(self):
         """ Frequencies represented the complex Fourier spectrum."""
         if self._frequency is None:
-            self._frequency = numpy.arange(self.freq_step,
-                                           self.max_freq + self.freq_step,
-                                           self.freq_step)
+            nfreq = int(numpy.floor(self.max_freq / self.freq_step + 1e-12))
+            self._frequency = numpy.arange(1, nfreq + 1, dtype=float) * self.freq_step
         return self._frequency
 
     def compute_amplitude(self):
@@ -212,9 +211,16 @@ class WaveletCoefficients(HasTraits):
     def frequency(self):
         """ Frequencies represented by the wavelet spectrogram."""
         if self._frequency is None:
-            self._frequency = numpy.arange(self.frequencies.lo,
-                                           self.frequencies.hi,
-                                           self.frequencies.step)
+            if hasattr(self.frequencies, "to_array"):
+                self._frequency = self.frequencies.to_array()
+            elif hasattr(self.frequencies, "lo"):
+                self._frequency = numpy.arange(
+                    self.frequencies.lo,
+                    self.frequencies.hi,
+                    self.frequencies.step,
+                )
+            elif self.frequencies is not None:
+                self._frequency = numpy.asarray(self.frequencies)
         return self._frequency
 
     def compute_amplitude(self):

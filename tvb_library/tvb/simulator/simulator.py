@@ -385,7 +385,17 @@ class Simulator(HasTraits):
             # TODO stim_step != current step
             base_step = getattr(self, "_loop_start_step", None)
             stim_step = step - (base_step if base_step is not None else (self.current_step + 1))
-            stimulus[self.model.stvar, :, :] = self.stimulus(stim_step).reshape((1, -1, 1))
+            stim_vals = self.stimulus(stim_step).reshape((1, -1, 1))
+            if (
+                self.surface is not None
+                and isinstance(self.stimulus, patterns.StimuliSurface)
+                and stim_vals.shape[1] == self.surface.number_of_vertices
+                and stim_vals.shape[1] < self.number_of_nodes
+            ):
+                stimulus[self.model.stvar, : stim_vals.shape[1], :] = stim_vals
+                stimulus[self.model.stvar, stim_vals.shape[1] :, :] = 0.0
+            else:
+                stimulus[self.model.stvar, :, :] = stim_vals
 
     def _loop_update_history(self, step, state):
         """Update history."""
@@ -856,13 +866,20 @@ class Simulator(HasTraits):
             3) (number_of_state_variables or number_of_integrated_state_variables, number_of_nodes).
 
         """
-        # Noise has to have a shape corresponding to only the integrated state variables!
-        good_history_shape = list(self.good_history_shape[1:])
-        good_history_shape[0] = self.model.nintvar
+        # Noise has to have a shape corresponding to only the integrated state variables
+        # and the actual simulated nodes (regions for region sims, vertices+subcorticals for surface sims).
+        n_nodes = self.number_of_nodes
+        if n_nodes is None:
+            n_nodes = (
+                len(self.surface.region_mapping)
+                if self.surface is not None
+                else self.connectivity.number_of_regions
+            )
+        good_nsig_shape = (int(self.model.nintvar), int(n_nodes), int(self.model.number_of_modes))
         if self.integrator.noise.ntau > 0.0:
-            self.integrator.noise.configure_coloured(self.integrator.dt, tuple(good_history_shape))
+            self.integrator.noise.configure_coloured(self.integrator.dt, good_nsig_shape)
         else:
-            self.integrator.noise.configure_white(self.integrator.dt, tuple(good_history_shape))
+            self.integrator.noise.configure_white(self.integrator.dt, good_nsig_shape)
 
         if self.surface is not None:
             if self.integrator.noise.nsig.size == self.connectivity.number_of_regions:
@@ -873,7 +890,6 @@ class Simulator(HasTraits):
             elif self.integrator.noise.nsig.size == self.model.nintvar * self.connectivity.number_of_regions:
                 self.integrator.noise.nsig = self.integrator.noise.nsig[:, self.surface.region_mapping]
 
-        good_nsig_shape = (self.model.nintvar, self.number_of_nodes, self.model.number_of_modes)
         nsig = self.integrator.noise.nsig
         self.log.debug("Given noise shape is %s", nsig.shape)
         if nsig.shape in (good_nsig_shape, (1,)):

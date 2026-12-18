@@ -4627,3 +4627,512 @@ def test_sweep_multi_dt_windowed_spectrum_stats_and_moments_parity():
             atol=1e-5,
         )
 
+
+def test_sweep_unseeded_philox_uses_subnet_noise_seed():
+    """Unseeded SweepRunner with Philox4x32 must seed from sn.noise.seed and match IrRunner."""
+    be = CppBackend()
+
+    def _make_ns(noise_seed):
+        m = MontbrioPazoRoxin()
+        m.configure()
+        sn = Subnetwork(
+            name="st",
+            model=m,
+            scheme=HeunStochastic(
+                dt=0.1,
+                noise=Additive(nsig=np.array([1e-2]), noise_seed=noise_seed),
+            ),
+            nnodes=2,
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure()
+
+    ir_123 = np.asarray(
+        be.run_ir(_make_ns(123), 10, monitors=[monitors.Raw()], rng_mode="philox")[0][1]
+    )
+    sw_123 = np.asarray(
+        be.sweep_ir(
+            _make_ns(123),
+            10,
+            {"st.tau": np.array([1.0], dtype=np.float32)},
+            monitors=[monitors.Raw()],
+            rng_mode="philox",
+            device="cpu",
+        ).monitor_outputs[0][1]
+    )[0]
+    sw_999 = np.asarray(
+        be.sweep_ir(
+            _make_ns(999),
+            10,
+            {"st.tau": np.array([1.0], dtype=np.float32)},
+            monitors=[monitors.Raw()],
+            rng_mode="philox",
+            device="cpu",
+        ).monitor_outputs[0][1]
+    )[0]
+
+    np.testing.assert_allclose(sw_123, ir_123, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(sw_123, sw_999)
+
+
+def test_sweep_result_features_online_multi_component_parity():
+    from tvb.simulator.backend.cpp import CppBackend
+
+    w = np.array([[0.0, 0.2], [0.2, 0.0]])
+    l = np.array([[0.0, 5.0], [5.0, 0.0]])
+    dt = 0.1
+    m = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    intra = IntraProjection(
+        weights=sp.csr_matrix(w),
+        lengths=sp.csr_matrix(l),
+        cv=1.0,
+        dt=dt,
+        scale=1.0,
+        source_cvar=np.array([0], dtype=int),
+        target_cvar=np.array([0], dtype=int),
+        cfun=mosaic_coupling.Linear(a=np.array([0.05]), b=np.array([0.0])),
+    )
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=dt),
+        nnodes=2,
+        projections=[intra],
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+    feats = ["temporal_moments", "welch_psd", "spectral_coherence"]
+    fs = 1000.0 / dt
+    res_onl = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=200,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        features=feats,
+        feature_params={"fs": fs, "welch_nperseg": 64},
+        device="cpu",
+    )
+    res_off = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=200,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        device="cpu",
+    )
+
+    for svar in (0, 1):
+        onl = res_onl.features(feats, svar=svar, fs=fs, welch_nperseg=64)
+        off = res_off.features(feats, svar=svar, fs=fs, welch_nperseg=64)
+        for k in feats:
+            assert onl[k].shape == off[k].shape
+            np.testing.assert_allclose(onl[k], off[k], rtol=1e-6, atol=1e-6)
+
+
+def test_classic_stream_generator_mid_and_final_state_mutations():
+    """Closed-loop sim.current_state mutations mid-stream must push to C++ and
+    final-step mutations (remaining == 0) must be preserved on generator exit."""
+    conn = connectivity.Connectivity()
+    conn.weights = np.array([[0.0, 0.2], [0.2, 0.0]], dtype=np.float64)
+    conn.tract_lengths = np.full((2, 2), 1.0, dtype=np.float64)
+    np.fill_diagonal(conn.tract_lengths, 0.0)
+    conn.speed = np.array([1.0], dtype=np.float64)
+    conn.region_labels = np.array(["R0", "R1"])
+    conn.centres = np.zeros((2, 3), dtype=np.float64)
+    conn.configure()
+
+    ic0 = np.array([[[0.1], [0.2]], [[-0.1], [-0.2]]], dtype=np.float64)
+    conn.set_idelays(0.1)
+    ic_hist = np.broadcast_to(ic0[None, ...], (conn.horizon, 2, 2, 1)).copy()
+
+    def _make_sim(backend_name: str):
+        sim = ClassicSimulator(
+            model=models.Generic2dOscillator(),
+            connectivity=conn,
+            coupling=coupling.Linear(a=np.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=0.1),
+            monitors=[monitors.Raw()],
+            initial_conditions=ic_hist.copy(),
+            simulation_length=0.4,
+            backend=backend_name,
+        )
+        sim.configure()
+        return sim
+
+    sim_py = _make_sim("python")
+    sim_cpp = _make_sim("auto")
+    ys_py, ys_cpp = [], []
+    for k, (raw_item,) in enumerate(sim_py(simulation_length=0.4)):
+        ys_py.append(raw_item[1].copy())
+        if k == 1:
+            sim_py.current_state[0, 0, 0] += 0.75
+    for k, (raw_item,) in enumerate(sim_cpp(simulation_length=0.4)):
+        ys_cpp.append(raw_item[1].copy())
+        if k == 1:
+            sim_cpp.current_state[0, 0, 0] += 0.75
+    assert sim_cpp.last_run_diagnostics["executor"] == "cpp"
+    np.testing.assert_allclose(np.stack(ys_cpp), np.stack(ys_py), rtol=1e-4, atol=1e-4)
+
+    sim_fin = _make_sim("auto")
+    for k, _ in enumerate(sim_fin(simulation_length=0.3)):
+        if k == 2:
+            sim_fin.current_state[...] = 2.75
+    assert sim_fin.last_run_diagnostics["executor"] == "cpp"
+    np.testing.assert_allclose(sim_fin.current_state, 2.75, rtol=1e-6, atol=1e-6)
+
+
+def test_cpp_backend_static_helpers_are_functions():
+    """Ensure CppBackend static helpers do not have duplicate @staticmethod wrapping."""
+    import inspect
+
+    for name in (
+        "_make_v2_subnet_monitor_list",
+        "_resolve_callable_feature_trace_source",
+        "_is_positive_int",
+        "_resolve_cfun_desc_target",
+    ):
+        assert inspect.isfunction(getattr(CppBackend, name)), f"{name} is not a plain function"
+        assert not isinstance(CppBackend.__dict__[name].__func__, staticmethod)
+
+
+def test_raw_voi_zoh_sweep():
+    """RawVoi in a multirate master_grid_zoh=True sweep must select variables_of_interest (not all svars)."""
+    m_fast = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m_fast.configure()
+    m_slow = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m_slow.configure()
+    sn_fast = Subnetwork(
+        name="fast",
+        model=m_fast,
+        scheme=HeunDeterministic(dt=0.1),
+        nnodes=2,
+    ).configure()
+    sn_slow = Subnetwork(
+        name="slow",
+        model=m_slow,
+        scheme=HeunDeterministic(dt=0.2),
+        nnodes=2,
+    ).configure()
+    ns = NetworkSet(subnets=[sn_fast, sn_slow], projections=[]).configure()
+
+    ic_fast = np.zeros((2, 2, 1), dtype=np.float32)
+    ic_slow = np.empty((2, 2, 1), dtype=np.float32)
+    ic_slow[0, :, :] = 1.25
+    ic_slow[1, :, :] = -0.75
+
+    res = ir_adapters.run_ir_sweep_result(
+        ns,
+        6,
+        {"fast.a": np.array([-2.0], dtype=np.float32)},
+        subnet_monitors={
+            "fast": [monitors.RawVoi(variables_of_interest=np.array([1], dtype=int))],
+            "slow": [monitors.RawVoi(variables_of_interest=np.array([1], dtype=int))],
+        },
+        initial_states=[ic_fast, ic_slow],
+        width=1,
+        master_clock_local=True,
+        master_grid_zoh=True,
+        device="cpu",
+    )
+    assert res.raw["slow"].shape == (1, 6, 1, 2, 1)
+    np.testing.assert_allclose(res.raw["slow"][0, 0, 0, :, 0], -0.75, rtol=1e-5, atol=1e-5)
+
+
+def test_sweep_result_features_online_windowed_parity():
+    from tvb.simulator.backend.cpp import CppBackend
+
+    w = np.array([[0.0, 0.2], [0.2, 0.0]])
+    l = np.array([[0.0, 5.0], [5.0, 0.0]])
+    dt = 0.1
+    m = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    intra = IntraProjection(
+        weights=sp.csr_matrix(w),
+        lengths=sp.csr_matrix(l),
+        cv=1.0,
+        dt=dt,
+        scale=1.0,
+        source_cvar=np.array([0], dtype=int),
+        target_cvar=np.array([0], dtype=int),
+        cfun=mosaic_coupling.Linear(a=np.array([0.05]), b=np.array([0.0])),
+    )
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=dt),
+        nnodes=2,
+        projections=[intra],
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+    fs = 1000.0 / dt
+    wins = [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]
+    feats = ["mean", "moments", "temporal_moments", "welch_psd", "psd_raw", "stft_tokens"]
+    fparams = {
+        "fs": fs,
+        "windows_ms": wins,
+        "welch_nperseg": 64,
+        "stft_win_samples": 32,
+        "stft_hop_samples": 16,
+        "stft_f_max_hz": 1000.0,
+    }
+    res_onl = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=300,
+        width=1,
+        n_workers=1,
+        monitor="features",
+        features=feats,
+        feature_params=fparams,
+        device="cpu",
+    )
+    res_off = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=300,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        device="cpu",
+    )
+
+    for svar in (0, 1):
+        onl = res_onl.features(feats, svar=svar)
+        off = res_off.features(
+            feats,
+            svar=svar,
+            fs=fs,
+            windows_ms=wins,
+            times_ms=res_off.times,
+            welch_nperseg=64,
+            stft_win_samples=32,
+            stft_hop_samples=16,
+            stft_f_max_hz=1000.0,
+        )
+        for k in ("mean", "moments", "temporal_moments", "welch_psd", "psd_raw"):
+            assert onl[k].shape == off[k].shape, f"{k} shape mismatch for svar={svar}"
+            np.testing.assert_allclose(onl[k], off[k], rtol=1e-6, atol=1e-6)
+        assert onl["stft_tokens"].shape[:3] == off["stft_tokens"].shape[:3]
+
+    # Single-window sweep with svar=1 must not crash with IndexError
+    res_1win = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=300,
+        width=1,
+        n_workers=1,
+        monitor="features",
+        features=["mean", "temporal_moments", "psd_raw"],
+        feature_params={"fs": fs, "windows_ms": [(0.0, 15.0)], "welch_nperseg": 64},
+        device="cpu",
+    )
+    f_1win = res_1win.features(["mean", "temporal_moments", "psd_raw"], svar=1)
+    assert f_1win["mean"].shape == (1, 2, 2)
+    assert f_1win["temporal_moments"].shape == (1, 5, 2, 2)
+    assert f_1win["psd_raw"].shape[:3] == (1, 2, 2)
+
+
+def test_sweep_result_features_offline_psd_raw_strips_freq_header():
+    """Unwindowed SweepResult.features(['psd_raw']) offline fallback must strip the leading freq header row."""
+    from tvb.simulator.backend.cpp import CppBackend
+
+    dt = 0.1
+    m = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=dt),
+        nnodes=2,
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+    fs = 1000.0 / dt
+    res_onl = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=100,
+        width=1,
+        n_workers=1,
+        monitor="features",
+        features=["psd_raw"],
+        feature_params={"fs": fs},
+        retain_traces=False,
+        device="cpu",
+    )
+    res_off = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=100,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        device="cpu",
+    )
+
+    for svar in (0, 1):
+        onl = res_onl.features(["psd_raw"], svar=svar)["psd_raw"]
+        off = res_off.features(["psd_raw"], svar=svar, fs=fs)["psd_raw"]
+        off_py = res_off.features(["psd_raw"], svar=svar, fs=fs, use_cpp=False)["psd_raw"]
+        off_empty_w = res_off.features(["psd_raw"], svar=svar, fs=fs, windows_ms=[])["psd_raw"]
+        assert onl.shape == (2, 2, 51)
+        assert off.shape == onl.shape
+        assert off_py.shape == onl.shape
+        assert off_empty_w.shape == onl.shape
+        np.testing.assert_allclose(off, onl, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(off_py, onl, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(off_empty_w, onl, rtol=1e-6, atol=1e-6)
+
+    # Windowed offline psd_raw has no leading freq header and must keep all windows
+    off_win = res_off.features(
+        ["psd_raw"],
+        svar=0,
+        fs=fs,
+        windows_ms=[(0.0, 5.0), (5.0, 10.0)],
+        times_ms=res_off.times,
+    )["psd_raw"]
+    assert off_win.shape == (2, 2, 2, 26)
+
+
+def test_compiled_cpp_sim_reused_projection_obsnoise_advances_state():
+    """Repeated CompiledCppSim.run() with live Projection(obsnoise) must consume updated MT/OU state."""
+    from tvb.simulator.backend.cpp import CppBackend
+
+    dt = 0.05
+    gain = np.array([[1.0, -0.5, 0.25], [0.0, 0.5, 1.0]], dtype=np.float32)
+
+    def _build_ns():
+        m = models.Generic2dOscillator(variables_of_interest=("V",))
+        m.configure()
+        sn = Subnetwork(
+            name="p",
+            model=m,
+            scheme=integrators.HeunDeterministic(dt=dt),
+            nnodes=3,
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+
+    # 1. rng_mode="numpy", coloured OU obsnoise (ntau > 0), seed=None
+    obs_ou_1 = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=55)
+    proj_ou_1 = monitors.Projection(period=0.5, obsnoise=obs_ou_1)
+    proj_ou_1.gain = gain.copy()
+    cc_ou = be.compile(_build_ns())
+
+    obs_ou_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=55)
+    proj_ou_ref = monitors.Projection(period=0.5, obsnoise=obs_ou_ref)
+    proj_ou_ref.gain = gain.copy()
+
+    [[(_, y1_reused)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy")
+    [[(_, y1_fresh)]] = be.compile(_build_ns()).run(
+        10, monitors=[proj_ou_ref], rng_mode="numpy"
+    )
+    np.testing.assert_allclose(y1_reused, y1_fresh, rtol=1e-7, atol=1e-7)
+
+    [[(_, y2_reused)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy")
+    [[(_, y2_fresh)]] = be.compile(_build_ns()).run(
+        10, monitors=[proj_ou_ref], rng_mode="numpy"
+    )
+    np.testing.assert_allclose(y2_reused, y2_fresh, rtol=1e-7, atol=1e-7)
+    assert not np.allclose(y2_reused, y1_reused)
+    np.testing.assert_allclose(obs_ou_1._eta, obs_ou_ref._eta, rtol=1e-12, atol=1e-12)
+    assert np.array_equal(
+        obs_ou_1.random_stream.get_state()[1], obs_ou_ref.random_stream.get_state()[1]
+    )
+
+    # 2. rng_mode="numpy", white obsnoise (ntau == 0), seed=None
+    obs_w = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=66)
+    proj_w = monitors.Projection(period=0.5, obsnoise=obs_w)
+    proj_w.gain = gain.copy()
+    cc_w = be.compile(_build_ns())
+
+    obs_w_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=66)
+    proj_w_ref = monitors.Projection(period=0.5, obsnoise=obs_w_ref)
+    proj_w_ref.gain = gain.copy()
+
+    [[(_, yw1)]] = cc_w.run(10, monitors=[proj_w], rng_mode="numpy")
+    [[(_, yw2)]] = cc_w.run(10, monitors=[proj_w], rng_mode="numpy")
+    [[(_, yw1_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_w_ref], rng_mode="numpy")
+    [[(_, yw2_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_w_ref], rng_mode="numpy")
+    np.testing.assert_allclose(yw1, yw1_ref, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(yw2, yw2_ref, rtol=1e-7, atol=1e-7)
+    assert not np.allclose(yw2, yw1)
+
+    # 3. rng_mode="philox", coloured OU obsnoise (ntau > 0), seed=None
+    obs_ph = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=77)
+    proj_ph = monitors.Projection(period=0.5, obsnoise=obs_ph)
+    proj_ph.gain = gain.copy()
+    cc_ph = be.compile(_build_ns())
+
+    obs_ph_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=77)
+    proj_ph_ref = monitors.Projection(period=0.5, obsnoise=obs_ph_ref)
+    proj_ph_ref.gain = gain.copy()
+
+    [[(_, yp1)]] = cc_ph.run(10, monitors=[proj_ph], rng_mode="philox")
+    [[(_, yp2)]] = cc_ph.run(10, monitors=[proj_ph], rng_mode="philox")
+    [[(_, yp1_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_ph_ref], rng_mode="philox")
+    [[(_, yp2_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_ph_ref], rng_mode="philox")
+    np.testing.assert_allclose(yp1, yp1_ref, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(yp2, yp2_ref, rtol=1e-7, atol=1e-7)
+    assert not np.allclose(yp2, yp1)
+
+    # 4. Seeded calls must remain deterministic and not mutate obsnoise live state
+    rs_snap = copy.deepcopy(obs_ou_1.random_stream.get_state())
+    eta_snap = obs_ou_1._eta.copy()
+    [[(_, ys1)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy", seed=123)
+    [[(_, ys2)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy", seed=123)
+    np.testing.assert_allclose(ys1, ys2, rtol=1e-7, atol=1e-7)
+    assert np.array_equal(obs_ou_1.random_stream.get_state()[1], rs_snap[1])
+    np.testing.assert_allclose(obs_ou_1._eta, eta_snap)
+
+    # 5. Bold + Projection(obsnoise) combined preserves Bold HRF stock (M-09)
+    def _build_ns_bold():
+        m_b = models.Generic2dOscillator(variables_of_interest=("V",))
+        m_b.configure()
+        sn_b = Subnetwork(
+            name="p",
+            model=m_b,
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=3,
+        ).configure()
+        return NetworkSet(subnets=[sn_b], projections=[]).configure()
+
+    bold_m = monitors.Bold(
+        period=10.0,
+        hrf_length=40.0,
+        hrf_kernel=equations.Gamma(parameters={"tau": 5.0, "n": 2, "a": 1.0}),
+    )
+    bold_ref = monitors.Bold(
+        period=10.0,
+        hrf_length=40.0,
+        hrf_kernel=equations.Gamma(parameters={"tau": 5.0, "n": 2, "a": 1.0}),
+    )
+    proj_cb = monitors.Projection(
+        period=5.0,
+        obsnoise=noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=88),
+    )
+    proj_cb.gain = gain.copy()
+    cc_cb = be.compile(_build_ns_bold())
+    cc_b_ref = be.compile(_build_ns_bold())
+    [[(_, yb1)], [(_, yc1)]] = cc_cb.run(20, monitors=[bold_m, proj_cb], rng_mode="numpy")
+    [[(_, yb2)], [(_, yc2)]] = cc_cb.run(20, monitors=[bold_m, proj_cb], rng_mode="numpy")
+    [[(_, ybr1)]] = cc_b_ref.run(20, monitors=[bold_ref], rng_mode="numpy")
+    [[(_, ybr2)]] = cc_b_ref.run(20, monitors=[bold_ref], rng_mode="numpy")
+    assert yb1.shape[0] == 1 and yb2.shape[0] == 1
+    assert not np.allclose(yc2, yc1)
+    assert not np.allclose(yb2, yb1)
+    np.testing.assert_allclose(yb1, ybr1, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(yb2, ybr2, rtol=1e-7, atol=1e-7)
+

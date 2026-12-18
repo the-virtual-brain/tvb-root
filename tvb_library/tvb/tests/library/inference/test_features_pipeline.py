@@ -676,3 +676,240 @@ def test_features_pipeline_compile_mc_preserves_subnet_only_monitors():
     assert scfg["monitor_names"] == ["cortex.Raw", "thalamus.SubSample"]
     assert len(specs) == 2
 
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_feature_pipeline_integer_monitor_keys_roundtrip_compile_mc_and_record_fs():
+    import json
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.simulator import coupling, integrators, models, monitors
+    from tvb.simulator.simulator import Simulator
+
+    w = np.ones((4, 4)) - np.eye(4)
+    conn = Connectivity(
+        number_of_regions=4,
+        weights=w,
+        tract_lengths=w * 10.0,
+        region_labels=np.array(["R0", "R1", "R2", "R3"]),
+        centres=np.zeros((4, 3)),
+    )
+    conn.configure()
+    sim = Simulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunStochastic(dt=0.5),
+        monitors=(monitors.Raw(), monitors.TemporalAverage(period=2.0)),
+        simulation_length=10.0,
+    ).configure()
+
+    fp = FeaturePipeline({0: ["mean"], 1: ["std"]})
+    _, _, specs_orig, _ = compile_simulator_for_mc(sim, ["model.tau"], fp)
+
+    fp_rt = FeaturePipeline.from_dict(json.loads(json.dumps(fp.to_dict())))
+    _, _, specs_rt, scfg_rt = compile_simulator_for_mc(sim, ["model.tau"], fp_rt)
+    assert [(s.monitor_idx, s.feature_names) for s in specs_rt] == [
+        (s.monitor_idx, s.feature_names) for s in specs_orig
+    ]
+    assert fp_rt.monitor_fs[0] == pytest.approx(2000.0)
+    assert fp_rt.monitor_fs[1] == pytest.approx(500.0)
+
+    # _record_monitor_fs must also resolve stringified integer monitor keys
+    from tvb.simulator.backend.mosaic_common import _build_monitor_registry
+
+    mon_reg = _build_monitor_registry(monitors=list(sim.monitors))
+    fp_rec = FeaturePipeline.from_dict(json.loads(json.dumps(fp.to_dict())))
+    fp_rec._record_monitor_fs({0: 2000.0, 1: 500.0}, monitor_registry=mon_reg)
+    assert fp_rec.monitor_fs[0] == pytest.approx(2000.0)
+    assert fp_rec.monitor_fs[1] == pytest.approx(500.0)
+
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_compile_mosaic_simulator_for_mc_empty_monitors_falls_back_to_raw():
+    """monitors=[] on mosaic.Simulator without subnet monitors must match NetworkSet Raw fallback."""
+    from tvb.inference.npe import sample_prior_predictive
+
+    sn = mosaic.Subnetwork(
+        name="r",
+        model=models.Generic2dOscillator(),
+        nnodes=4,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+    )
+    net = mosaic.NetworkSet(subnets=[sn]).configure()
+    sim = mosaic.Simulator(
+        nets=net,
+        simulation_length=10.0,
+        monitors=[monitors.TemporalAverage(period=2.0)],
+    ).configure()
+    fp = FeaturePipeline(["mean"])
+
+    _, _, specs_net, scfg_net = compile_simulator_for_mc(
+        net, ["r.a"], fp, simulation_length=10.0, monitors=[]
+    )
+    _, _, specs_sim, scfg_sim = compile_simulator_for_mc(
+        sim, ["r.a"], fp, simulation_length=10.0, monitors=[]
+    )
+    assert scfg_sim["monitor_names"] == scfg_net["monitor_names"]
+    assert scfg_sim["monitor_periods"] == scfg_net["monitor_periods"]
+    assert len(specs_sim) == len(specs_net) == 1
+
+    prior = BoxUniform([-0.1], [0.1], names=["r.a"])
+    res_cpp_net = sample_prior_predictive(
+        net, prior, feature_pipeline=fp, n_sims=2, seed=7, simulation_length=10.0, monitors=[], backend="cpp"
+    )
+    res_cpp_sim = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp, n_sims=2, seed=7, simulation_length=10.0, monitors=[], backend="cpp"
+    )
+    res_np = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp, n_sims=2, seed=7, simulation_length=10.0, monitors=[], backend="numpy"
+    )
+    assert res_cpp_sim.features.shape == res_cpp_net.features.shape == res_np.features.shape == (2, 4)
+    assert np.all(np.isfinite(res_np.features))
+    np.testing.assert_allclose(res_cpp_sim.features, res_cpp_net.features, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_features_pipeline_high_order_moments_mc_not_implemented_and_auto_fallback():
+    """moments(order > 4) must raise NotImplementedError in MC lowering and fall back cleanly under backend='auto'."""
+    from tvb.inference.npe import sample_prior_predictive
+
+    sn = mosaic.Subnetwork(
+        name="ctx",
+        model=models.Generic2dOscillator(),
+        nnodes=2,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+    )
+    net = mosaic.NetworkSet(subnets=[sn]).configure()
+    sim = mosaic.Simulator(
+        nets=net,
+        monitors=[monitors.Raw()],
+        simulation_length=20.0,
+    ).configure()
+    fp_m5 = FeaturePipeline(["moments"], feature_params={"order": 5})
+
+    with pytest.raises(NotImplementedError):
+        fp_m5.compile_mc_specs()
+    with pytest.raises(NotImplementedError):
+        compile_simulator_for_mc(sim, ["ctx.a"], fp_m5, simulation_length=20.0)
+
+    prior = BoxUniform([-0.5], [0.5], names=["ctx.a"])
+    res_np = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp_m5, n_sims=2, seed=11, simulation_length=20.0, backend="numpy"
+    )
+    res_auto = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp_m5, n_sims=2, seed=11, simulation_length=20.0, backend="auto"
+    )
+    assert res_auto.features.shape == res_np.features.shape == (2, 12)
+    np.testing.assert_allclose(res_auto.features, res_np.features, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_classic_simulator_monitors_override_in_compile_mc_and_prior_predictive():
+    """compile_simulator_for_mc and sample_prior_predictive must honor monitors override on classic Simulator."""
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.inference.npe import sample_prior_predictive
+    from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+    w = np.ones((4, 4), dtype=np.float64) - np.eye(4, dtype=np.float64)
+    conn = Connectivity(
+        number_of_regions=4,
+        weights=w,
+        tract_lengths=np.zeros((4, 4), dtype=np.float64),
+        region_labels=np.array(["R0", "R1", "R2", "R3"]),
+        centres=np.zeros((4, 3), dtype=np.float64),
+    )
+    conn.configure()
+    ic = np.full((1, 2, 4, 1), 0.25, dtype=np.float64)
+    orig_mon = monitors.TemporalAverage(period=1.0)
+    sim = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(orig_mon,),
+        initial_conditions=ic,
+        simulation_length=10.0,
+    ).configure()
+
+    override_mons = [monitors.SubSample(period=2.0), monitors.Raw()]
+    fp_named = FeaturePipeline({"SubSample": ["mean"], "Raw": ["std"]})
+
+    _, _, mc_specs, scfg = compile_simulator_for_mc(
+        sim, ["a"], fp_named, simulation_length=10.0, monitors=override_mons
+    )
+    assert scfg["monitor_names"] == ["SubSample", "Raw"]
+    np.testing.assert_allclose(scfg["monitor_periods"], [2.0, 0.5], rtol=1e-6, atol=1e-6)
+    assert len(mc_specs) == 2
+    assert len(sim.monitors) == 1 and type(sim.monitors[0]) is monitors.TemporalAverage
+
+    prior = BoxUniform([-0.5], [0.5], names=["model.a"])
+    res_cpp = sample_prior_predictive(
+        sim,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        monitors=override_mons,
+        backend="cpp",
+    )
+    res_np = sample_prior_predictive(
+        sim,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        monitors=override_mons,
+        backend="numpy",
+    )
+    sim_direct = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=[monitors.SubSample(period=2.0), monitors.Raw()],
+        initial_conditions=ic.copy(),
+        simulation_length=10.0,
+    ).configure()
+    res_cpp_direct = sample_prior_predictive(
+        sim_direct,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        backend="cpp",
+    )
+    res_np_direct = sample_prior_predictive(
+        sim_direct,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        backend="numpy",
+    )
+    assert res_np.feature_config["monitor_names_resolved"] == ["SubSample", "Raw"]
+    assert res_cpp.features.shape == res_np.features.shape == (2, 8)
+    np.testing.assert_allclose(res_cpp.features, res_cpp_direct.features, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(res_np.features, res_np_direct.features, rtol=0.0, atol=1e-7)
+    assert not np.allclose(res_cpp.features[0], res_cpp.features[1])
+
+    # Verify C++ row 0 features match classic Python execution at the exact C++ parameter draw.
+    sim_ref = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(a=np.array([float(res_cpp.theta[0, 0])])),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=[monitors.SubSample(period=2.0), monitors.Raw()],
+        initial_conditions=ic.copy(),
+        simulation_length=10.0,
+    ).configure()
+    (t_sub, d_sub), (t_raw, d_raw) = sim_ref.run()
+    ref_feat = fp_named.transform(
+        {"SubSample": d_sub[None, ...], "Raw": d_raw[None, ...]},
+        fs={"SubSample": 1000.0 / 2.0, "Raw": 1000.0 / 0.5},
+        times_ms={"SubSample": t_sub, "Raw": t_raw},
+    )[0]
+    np.testing.assert_allclose(res_cpp.features[0], ref_feat, rtol=1e-4, atol=1e-5)
+

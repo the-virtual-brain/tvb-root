@@ -133,8 +133,12 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
     tpts = time_series.data.shape[0]
     time_series_length = tpts * time_series.sample_period
 
-    if len(time_series.data.shape) > 2:
-        time_series_data = numpy.squeeze((time_series.data.mean(axis=-1)).mean(axis=1))
+    if time_series.data.ndim == 4:
+        time_series_data = (time_series.data.mean(axis=-1)).mean(axis=1)
+    elif time_series.data.ndim == 3:
+        time_series_data = time_series.data.mean(axis=1)
+    else:
+        time_series_data = time_series.data
 
     # Divide time-series into epochs, no overlapping
     if epoch_length > 0.0:
@@ -145,6 +149,7 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
     else:
         epoch_length = time_series_length
         nepochs = int(numpy.ceil(time_series_length / epoch_length))
+        epoch_tpts = tpts
 
     # Segment time-series, overlapping if necessary
     nseg = int(numpy.floor(time_series_length / segment_length))
@@ -154,7 +159,8 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
         nseg = int(numpy.floor((tpts - seg_tpts) / seg_shift_tpts) + 1)
     else:
         segment_length = time_series_length
-        seg_tpts = time_series_data.shape[0]
+        seg_tpts = tpts
+        seg_shift_tpts = seg_tpts
 
     # Frequency
     nfreq = int(numpy.min([max_freq, numpy.floor((seg_tpts + zeropad) / 2.0) + 1]))
@@ -176,6 +182,8 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
         window_func = eval("".join(("numpy.", window_function)))
         win = window_func(seg_tpts)
         window_mask = (numpy.kron(numpy.ones((time_series_data.shape[1], 1)), win)).T
+    else:
+        window_mask = 1.0
 
     nave = 0
 

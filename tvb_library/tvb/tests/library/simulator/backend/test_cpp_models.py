@@ -1295,8 +1295,11 @@ def test_model_split_fingerprints_and_single_class_extra_models(tmp_path, monkey
     assert dfungen.kernel_def_fingerprint(Hopfield) == dfungen.kernel_def_fingerprint(hop_0)
     assert dfungen.configured_instance_fingerprint(hop_0) != dfungen.configured_instance_fingerprint(hop_1)
 
-    # 2. generate_lib(..., extra_models={"MyCustomOsc": ...}, only_extra=True)
-    #    compiles ONLY 1 model without calling collect_models()!
+    # 2. expr_compiler.ensure_custom_expr_model compiles ONLY 1 custom model
+    #    in-process without calling collect_models() or spawning any subprocess!
+    import subprocess
+    from tvb.simulator.backend.cpp import expr_compiler
+
     class MyCustomOsc(Model):
         alpha = NArray(default=np.array([0.8]))
         beta = NArray(default=np.array([0.4]))
@@ -1324,18 +1327,22 @@ def test_model_split_fingerprints_and_single_class_extra_models(tmp_path, monkey
     custom.configure()
 
     def _forbid_collect(*args, **kwargs):
-        raise AssertionError("collect_models() must not be called when only_extra=True")
+        raise AssertionError("collect_models() must not be called for ExprVm custom model")
+
+    def _forbid_subprocess(*args, **kwargs):
+        raise AssertionError("No subprocess compiler may be invoked for ExprVm models")
 
     monkeypatch.setattr(dfungen, "collect_models", _forbid_collect)
-    so_path, model_ids, meta = dfungen.generate_lib(
-        tmp_path,
-        extra_models={"MyCustomOsc": custom},
-        only_extra=True,
-    )
-    assert so_path.exists()
-    assert len(meta) == 1
-    assert set(meta) == {"MyCustomOsc"}
-    assert set(model_ids) == {"MyCustomOsc"}
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    expr_compiler.clear_custom_expr_cache()
+    try:
+        mi = expr_compiler.ensure_custom_expr_model(custom)
+        assert mi.name == "MyCustomOsc"
+        assert mi.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+        assert list(mi.parm_names) == ["alpha", "beta"]
+        assert expr_compiler.has_custom_expr_model("MyCustomOsc")
+    finally:
+        expr_compiler.clear_custom_expr_cache()
 
 
 def test_integrator_level_state_variable_boundaries_parity():
@@ -1588,7 +1595,8 @@ def test_reduced_set_dynamic_n_modes_1_2_3_5():
                 err_msg=f"{cls.__name__} n_modes={n_modes}",
             )
 
-    # ir.compile_network must reject empty derived_data when n_modes == 5.
+    # ir.compile_network auto-computes derived_data when empty at n_modes == 5,
+    # and rejects non-empty derived_data of mismatched size.
     fhn_info = ir.find_model_by_name("ReducedSetFitzHughNagumo")
     assert fhn_info is not None
     sn = ir.SubnetSpec(
@@ -1597,12 +1605,23 @@ def test_reduced_set_dynamic_n_modes_1_2_3_5():
         n_nodes=2,
         n_modes=5,
         dt=0.05,
-        params=np.ones(int(fhn_info.n_parm), dtype=np.float32),
+        params=np.array(fhn_info.default_params, dtype=np.float32),
         derived_data=np.zeros(0, dtype=np.float32),
     )
-    ns = ir.NetworkSpec(subnets=[sn], projections=[])
+    cnet_auto = ir.compile_network(ir.NetworkSpec(subnets=[sn], projections=[]))
+    assert len(cnet_auto.subnets[0].derived_data) == 3 * 25 + 6 * 5
+
+    sn_bad = ir.SubnetSpec(
+        name="fhn5_bad",
+        model_name="ReducedSetFitzHughNagumo",
+        n_nodes=2,
+        n_modes=5,
+        dt=0.05,
+        params=np.array(fhn_info.default_params, dtype=np.float32),
+        derived_data=np.zeros(45, dtype=np.float32),
+    )
     with pytest.raises(ValueError):
-        ir.compile_network(ns)
+        ir.compile_network(ir.NetworkSpec(subnets=[sn_bad], projections=[]))
 
 
 def test_hopfield_dynamic_classic_simulator_and_mixed_rejection():
@@ -2286,49 +2305,56 @@ def test_custom_kernel_larter_oob_and_local_coupling_rejection(tmp_path):
         def dfun(self, state_variables, coupling, local_coupling=0.0):
             return -self.a * state_variables + self.b - self.c + self.d
 
+    from tvb.simulator.backend.cpp import expr_compiler
+
     m = FakeLB()
     m.configure()
-    lib_path, ids, meta = dfungen.generate_lib(
-        tmp_path, extra_models={"LarterBreakspear": m}, start_id=200, only_extra=True
-    )
-    mid = int(ids["LarterBreakspear"])
-    sig = str(meta["LarterBreakspear"]["signature"])
-    n_cvar_m = int(meta["LarterBreakspear"]["n_cvar"])
 
-    # Custom kernel loads cleanly with exported metadata
-    handle = ir.CustomDfunHandle.load(
-        str(lib_path), "tvb_generic_dfun", "LarterBreakspear", mid, 1, n_cvar_m, 4, sig
-    )
-    sn = ir.SubnetSpec(
-        name="lb", model_name="LarterBreakspear", model_id=mid,
-        n_nodes=2, n_modes=1, dt=0.1, integrator=ir.IntegratorKind.Euler,
-        params=np.ones(8, dtype=np.float32),
-        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0)],
-        custom_kernel=handle,
-    )
-    # Must compile cleanly without auto-populating LarterBreakspearQV (which would OOB-read parm 25..29)
-    cnet = ir.compile_network(ir.NetworkSpec(subnets=[sn], projections=[]))
-    plan = ir.plan_monitors(cnet, [ir.MonitorSpec(kind=ir.MonitorKind.Raw, scope=ir.MonitorScope.Local)])
-    runner = ir.IrRunner(cnet, plan)
-    runner.set_initial_state(0, np.ones((1, 2, 1), dtype=np.float32))
-    [(t, y)] = runner.run(3)
-    assert y.shape == (3, 1, 2, 1) and np.all(np.isfinite(y))
+    # 1. Built-in name shadowing with altered equations is rejected loudly.
+    ShadowedBuiltin = type("LarterBreakspear", (FakeLB,), {})
+    m_shadow = ShadowedBuiltin()
+    m_shadow.configure()
+    with pytest.raises(ValueError, match="different equations|LarterBreakspear"):
+        expr_compiler.ensure_custom_expr_model(m_shadow)
 
-    # Attaching local_coupling to a custom kernel must be rejected
-    sn_lc = ir.SubnetSpec(
-        name="lb", model_name="LarterBreakspear", model_id=mid,
-        n_nodes=2, n_modes=1, dt=0.1, integrator=ir.IntegratorKind.Euler,
-        params=np.ones(8, dtype=np.float32),
-        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0)],
-        custom_kernel=handle,
-    )
-    lc_spec = ir.LocalCouplingSpec()
-    lc_spec.weights = np.array([0.5], dtype=np.float32)
-    lc_spec.indices = np.array([1], dtype=np.int32)
-    lc_spec.indptr = np.array([0, 1, 1], dtype=np.int32)
-    sn_lc.local_coupling = lc_spec
-    with pytest.raises((ValueError, RuntimeError)):
-        ir.compile_network(ir.NetworkSpec(subnets=[sn_lc], projections=[]))
+    # 2. Custom ExprVm registration runs cleanly without inheriting LarterBreakspearQV,
+    #    and attaching local_coupling to a custom model without LC sources is rejected.
+    CustomFourParamProbe = type("CustomFourParamProbe", (FakeLB,), {})
+    probe = CustomFourParamProbe()
+    probe.configure()
+    expr_compiler.clear_custom_expr_cache()
+    try:
+        mi = expr_compiler.ensure_custom_expr_model(probe)
+        mid = int(mi.id)
+        assert mid >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
+        sn = ir.SubnetSpec(
+            name="lb", model_name="CustomFourParamProbe", model_id=mid,
+            n_nodes=2, n_modes=1, dt=0.1, integrator=ir.IntegratorKind.Euler,
+            params=np.ones(8, dtype=np.float32),
+            voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0)],
+        )
+        cnet = ir.compile_network(ir.NetworkSpec(subnets=[sn], projections=[]))
+        plan = ir.plan_monitors(cnet, [ir.MonitorSpec(kind=ir.MonitorKind.Raw, scope=ir.MonitorScope.Local)])
+        runner = ir.IrRunner(cnet, plan)
+        runner.set_initial_state(0, np.ones((1, 2, 1), dtype=np.float32))
+        [(t, y)] = runner.run(3)
+        assert y.shape == (3, 1, 2, 1) and np.all(np.isfinite(y))
+
+        sn_lc = ir.SubnetSpec(
+            name="lb", model_name="CustomFourParamProbe", model_id=mid,
+            n_nodes=2, n_modes=1, dt=0.1, integrator=ir.IntegratorKind.Euler,
+            params=np.ones(8, dtype=np.float32),
+            voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0)],
+        )
+        lc_spec = ir.LocalCouplingSpec()
+        lc_spec.weights = np.array([0.5], dtype=np.float32)
+        lc_spec.indices = np.array([1], dtype=np.int32)
+        lc_spec.indptr = np.array([0, 1, 1], dtype=np.int32)
+        sn_lc.local_coupling = lc_spec
+        with pytest.raises((ValueError, RuntimeError)):
+            ir.compile_network(ir.NetworkSpec(subnets=[sn_lc], projections=[]))
+    finally:
+        expr_compiler.clear_custom_expr_cache()
 
 
 _FORMER_NUMBA_MODEL_SPATIAL_PARAM = (

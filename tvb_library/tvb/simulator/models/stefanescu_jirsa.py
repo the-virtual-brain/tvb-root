@@ -36,6 +36,12 @@ from .base import Model
 from tvb.basic.neotraits.api import NArray, Final, List, Range
 
 
+def _sj_param_col(param):
+    """Return *param* reshaped as ``(1, 1)`` for scalars or ``(n_nodes, 1)`` for spatial arrays."""
+    arr = numpy.asarray(param)
+    return arr.reshape((1, 1)) if arr.size == 1 else arr.reshape((-1, 1))
+
+
 class ReducedSetBase(Model):
     number_of_modes = 3
     nu = 1500
@@ -350,8 +356,13 @@ class ReducedSetFitzHughNagumo(ReducedSetBase):
         self.IE_i = trapz(Zv * cV, Zv, axis=1)[newaxis, :].squeeze()
         self.II_i = trapz(Zu * cU, Zu, axis=1)[newaxis, :].squeeze()
 
-        self.m_i = (self.a * intcVdZ).T.squeeze()
-        self.n_i = (self.a * intcUdZ).T.squeeze()
+        a_col = _sj_param_col(self.a)
+        if a_col.shape[0] == 1:
+            self.m_i = a_col[0, 0] * intcVdZ[:, 0]
+            self.n_i = a_col[0, 0] * intcUdZ[:, 0]
+        else:
+            self.m_i = a_col * intcVdZ.T
+            self.n_i = a_col * intcUdZ.T
 
 
 class ReducedSetHindmarshRose(ReducedSetBase):
@@ -721,24 +732,30 @@ class ReducedSetHindmarshRose(ReducedSetBase):
         self.Bik = numpy.dot(intcVdI, trapz(G2 * U, Iu, axis=1)[newaxis, :])
         self.Cik = numpy.dot(intcUdI, intG1VdI).T
 
-        self.a_i = self.a * trapz(cV * V**3, Iv, axis=1)[newaxis, :]
-        self.e_i = self.a * trapz(cU * U**3, Iu, axis=1)[newaxis, :]
-        self.b_i = self.b * trapz(cV * V**2, Iv, axis=1)[newaxis, :]
-        self.f_i = self.b * trapz(cU * U**2, Iu, axis=1)[newaxis, :]
-        self.c_i = (self.c * intcVdI).T
-        self.h_i = (self.c * intcUdI).T
+        a_col = _sj_param_col(self.a)
+        b_col = _sj_param_col(self.b)
+        c_col = _sj_param_col(self.c)
+        d_col = _sj_param_col(self.d)
+
+        self.a_i = a_col * trapz(cV * V**3, Iv, axis=1)[newaxis, :]
+        self.e_i = a_col * trapz(cU * U**3, Iu, axis=1)[newaxis, :]
+        self.b_i = b_col * trapz(cV * V**2, Iv, axis=1)[newaxis, :]
+        self.f_i = b_col * trapz(cU * U**2, Iu, axis=1)[newaxis, :]
+        self.c_i = c_col * intcVdI.T
+        self.h_i = c_col * intcUdI.T
 
         self.IE_i = trapz(Iv * cV, Iv, axis=1)[newaxis, :]
         self.II_i = trapz(Iu * cU, Iu, axis=1)[newaxis, :]
 
         if corrected_d_p:
             # correction identified by Shrey Dutta & Arpan Bannerjee, confirmed by RS
-            self.d_i = self.d * trapz(cV * V**2, Iv, axis=1)[newaxis, :]
-            self.p_i = self.d * trapz(cU * U**2, Iu, axis=1)[newaxis, :]
+            self.d_i = d_col * trapz(cV * V**2, Iv, axis=1)[newaxis, :]
+            self.p_i = d_col * trapz(cU * U**2, Iu, axis=1)[newaxis, :]
         else:
             # typo in the original paper by RS & VJ, kept for comparison purposes.
-            self.d_i = (self.d * intcVdI).T
-            self.p_i = (self.d * intcUdI).T
+            self.d_i = d_col * intcVdI.T
+            self.p_i = d_col * intcUdI.T
 
-        self.m_i = (self.r * self.s * self.xo * intcVdI).T
-        self.n_i = (self.r * self.s * self.xo * intcUdI).T
+        rsx_col = _sj_param_col(self.r) * _sj_param_col(self.s) * _sj_param_col(self.xo)
+        self.m_i = rsx_col * intcVdI.T
+        self.n_i = rsx_col * intcUdI.T

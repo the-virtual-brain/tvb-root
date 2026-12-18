@@ -2735,3 +2735,49 @@ def test_distribute_stage_steps_nonnegative_when_steps_lt_stages():
     assert _distribute_stage_steps(0, 3) == [0, 0, 0]
     assert _distribute_stage_steps(10, 3) == [3, 3, 4]
     assert _distribute_stage_steps(6, 3) == [2, 2, 2]
+
+
+def test_fit_feature_target_from_pipeline_trace_mode_mapping_times():
+    rng = np.random.default_rng(7)
+    t_a = np.arange(80, dtype=np.float64) * 4.0   # 250 Hz -> [0..316 ms]
+    t_b = np.arange(60, dtype=np.float64) * 10.0  # 100 Hz -> [0..590 ms]
+    ts_a = rng.normal(size=(80, 1, 3, 1))
+    ts_b = rng.normal(size=(60, 1, 3, 1))
+
+    pipe = FeaturePipeline(
+        {"mon_a": ["mean", "welch_psd"], "mon_b": ["fc_tril"]},
+        fs={"mon_a": 250.0, "mon_b": 100.0},
+        windows_ms=[(40.0, 280.0)],
+        welch_nperseg=16,
+        welch_noverlap=8,
+    )
+    times_map = {"mon_a": t_a, "mon_b": t_b}
+    traces_map = {"mon_a": ts_a, "mon_b": ts_b}
+    x_obs = pipe.transform(traces_map, times_ms=times_map)
+
+    tgts_flat = FeatureTarget.from_pipeline(
+        pipe,
+        x_obs[0],
+        times=times_map,
+        trace_shape={"mon_a": ts_a.shape, "mon_b": ts_b.shape},
+        monitor_map={"mon_a": 0, "mon_b": 1},
+    )
+    tgts_tuple = FeatureTarget.from_pipeline(
+        pipe,
+        {"mon_a": (t_a, ts_a), "mon_b": (t_b, ts_b)},
+        monitor_map={"mon_a": 0, "mon_b": 1},
+    )
+    tgts_trace = FeatureTarget.from_pipeline(
+        pipe,
+        traces_map,
+        times=times_map,
+        monitor_map={"mon_a": 0, "mon_b": 1},
+    )
+
+    assert len(tgts_trace) == len(tgts_flat) == len(tgts_tuple) == 3
+    for ft_t, ft_tup, ft_f in zip(tgts_trace, tgts_tuple, tgts_flat):
+        assert ft_t.monitor_idx == ft_f.monitor_idx == ft_tup.monitor_idx
+        assert ft_t.feature == ft_f.feature == ft_tup.feature
+        assert ft_t.options["fs"] == pytest.approx(ft_f.options["fs"])
+        np.testing.assert_allclose(ft_t.target_value, ft_tup.target_value, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(ft_t.target_value, ft_f.target_value, rtol=1e-6, atol=1e-6)

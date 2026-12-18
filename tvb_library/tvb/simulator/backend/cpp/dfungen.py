@@ -34,8 +34,8 @@ kernels in ``namespace tvb::gen`` plus optional ``extern "C"`` dispatchers and
 metadata tables).  Code *emission* (``emit_sources``, ``emit_kernels_header``,
 ``emit_meta_cpp``) is deliberately separate from *compilation*: the package
 build emits the sources once and compiles them into the nanobind extension,
-while ``generate_lib`` keeps the runtime g++/ctypes fallback for user-defined
-models.
+while runtime user-defined models compile in-process via ``expr_compiler`` to
+``ExprVm`` bytecode without invoking a C++ compiler.
 
 ``python -m tvb.simulator.backend.cpp.dfungen --emit PATH`` (plus
 optional ``--emit-kernels PATH`` and ``--emit-meta-cpp PATH``) is the CLI
@@ -53,12 +53,8 @@ import inspect
 import json
 import math
 import os
-import shlex
-import shutil
-import subprocess
 import sys
 import tempfile
-import threading
 from pathlib import Path
 
 import numpy as np
@@ -2139,7 +2135,7 @@ def _collect_models(only_supported: bool = False):
     whose kernels ship in the extension.  This is the build-time mode
     (CMake passes ``--only-supported``); the runtime path keeps the default
     full scan so user-defined models and in-tree models outside the supported
-    set stay discoverable for the g++/ctypes fallback.
+    set stay discoverable for the ExprVm custom-model compiler.
     """
     had_numba = "numba" in sys.modules
     _install_build_shims_if_missing()
@@ -2230,6 +2226,64 @@ def _safe_ident(name: str) -> str:
     return "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(name))
 
 
+def _local_coupling_sources_spec(name: str, lc_spec: dict) -> list:
+    """Return canonical list of (LocalSourceKind int, svar_a, svar_b) tuples."""
+    # Mirrors tvb::ir::LocalSourceKind: StateVar=0, StateDiff=1, LarterBreakspearQV=2
+    if name == "ZetterbergJansen":
+        return [(0, 10, -1)]
+    if name == "LarterBreakspear":
+        return [(2, 0, -1)]
+    if name == "JansenRit":
+        return [(1, 1, 2)]
+    if name == "WilsonCowan":
+        return [(0, 0, -1), (0, 1, -1)]
+    if name == "EpileptorRestingState":
+        return [(0, 0, -1), (0, 6, -1)]
+    n_ch = int(lc_spec.get("n_channels", 0))
+    if n_ch == 1:
+        return [(0, 0, -1)]
+    return []
+
+
+def _is_discrete_param_meta(model_name: str, param_name: str) -> bool:
+    if model_name == "Hopfield" and param_name == "dynamic":
+        return True
+    if model_name == "WilsonCowan" and param_name == "shift_sigmoid":
+        return True
+    if model_name in {
+        "Epileptor", "Epileptor2D", "EpileptorCodim3",
+        "EpileptorCodim3SlowMod", "EpileptorRestingState",
+    } and param_name in {"modification", "N"}:
+        return True
+    if model_name == "CerebellarMF" and param_name in {
+        "use_legacy_goc_e_e", "add_noise_mli_pc",
+    }:
+        return True
+    return False
+
+
+_COMPENSATED_F32_MODELS = frozenset({
+    "Epileptor", "Epileptor2D", "EpileptorRestingState",
+    "EpileptorCodim3", "EpileptorCodim3SlowMod",
+    "KIonEx", "MontbrioPazoRoxin",
+    "ReducedWongWang", "ReducedWongWangExcInh",
+    "Kuramoto", "ZetterbergJansen", "JansenRit",
+})
+
+
+def _extract_model_param_default(model, pname: str) -> float:
+    if ":" in pname:
+        base, idx = pname.split(":", 1)
+        raw = getattr(model, base, 0.0)
+        arr = np.asarray(raw, dtype=np.float64).ravel()
+        return float(arr[int(idx)]) if int(idx) < arr.size else 0.0
+    raw = getattr(model, pname, 0.0)
+    if raw is None:
+        return 0.0
+    arr = np.asarray(raw, dtype=np.float64).ravel()
+    return float(arr[0]) if arr.size else 0.0
+
+
 def _build_model_meta_entry(mid: int, name: str, model,
                             n_parm: int, n_cvar: int, n_svar: int,
                             parm_names: list, precision: str) -> dict:
@@ -2248,6 +2302,67 @@ def _build_model_meta_entry(mid: int, name: str, model,
     if name == "Hopfield":
         eff_n_cvar = max(eff_n_cvar, 2)
     kdf = kernel_def_fingerprint(model)
+
+    derived_kind = 0
+    if name == "ReducedSetFitzHughNagumo":
+        derived_kind = 1
+    elif name == "ReducedSetHindmarshRose":
+        derived_kind = 2
+
+    codim3_arc_kind = 0
+    if name == "EpileptorCodim3":
+        codim3_arc_kind = 1
+    elif name == "EpileptorCodim3SlowMod":
+        codim3_arc_kind = 2
+
+    substep_policy = 0
+    if name == "MontbrioPazoRoxin":
+        substep_policy = 1
+    elif name == "KIonEx":
+        substep_policy = 2
+
+    uses_mode_coupling = 1 if derived_kind != 0 else 0
+    default_compensated_f32 = 1 if name in _COMPENSATED_F32_MODELS else 0
+
+    svar_names = [str(s) for s in model.state_variables]
+    default_params = [_extract_model_param_default(model, p) for p in parm_names]
+
+    sv_range = getattr(model, "state_variable_range", None) or {}
+    sv_range_lo = []
+    sv_range_hi = []
+    for sv in svar_names:
+        pair = sv_range.get(sv, (-1.0, 1.0))
+        lo = float(pair[0]) if pair is not None and len(pair) >= 2 and pair[0] is not None else -1.0
+        hi = float(pair[1]) if pair is not None and len(pair) >= 2 and pair[1] is not None else 1.0
+        sv_range_lo.append(lo if math.isfinite(lo) else -1.0)
+        sv_range_hi.append(hi if math.isfinite(hi) else 1.0)
+
+    sv_bounds = getattr(model, "state_variable_boundaries", None) or {}
+    sv_bound_lo = []
+    sv_bound_hi = []
+    for sv in svar_names:
+        pair = sv_bounds.get(sv, None)
+        lo_v = math.nan
+        hi_v = math.nan
+        if pair is not None and len(pair) >= 2:
+            if pair[0] is not None:
+                fv = float(pair[0])
+                if math.isfinite(fv):
+                    lo_v = fv
+            if pair[1] is not None:
+                fv = float(pair[1])
+                if math.isfinite(fv):
+                    hi_v = fv
+        sv_bound_lo.append(lo_v)
+        sv_bound_hi.append(hi_v)
+
+    nonint = set(getattr(model, "non_integrated_variables", None) or ())
+    state_variable_mask = [0 if sv in nonint else 1 for sv in svar_names]
+    discrete_param_mask = [
+        1 if _is_discrete_param_meta(name, p) else 0 for p in parm_names
+    ]
+    lc_sources = _local_coupling_sources_spec(name, lc_spec)
+
     return dict(
         mid=mid,
         n_parm=n_parm,
@@ -2255,7 +2370,7 @@ def _build_model_meta_entry(mid: int, name: str, model,
         n_svar=n_svar,
         n_modes=int(getattr(model, "number_of_modes", 1)),
         parm_names=list(parm_names),
-        svar_names=[str(s) for s in model.state_variables],
+        svar_names=svar_names,
         cvar_indices=cvar_indices,
         stvar_indices=stvar_indices,
         derived_fields=derived_fields,
@@ -2264,6 +2379,19 @@ def _build_model_meta_entry(mid: int, name: str, model,
         precision=precision,
         signature=kdf,
         kernel_def_fingerprint=kdf,
+        derived_kind=derived_kind,
+        codim3_arc_kind=codim3_arc_kind,
+        substep_policy=substep_policy,
+        default_compensated_f32=default_compensated_f32,
+        uses_mode_coupling=uses_mode_coupling,
+        default_params=default_params,
+        sv_range_lo=sv_range_lo,
+        sv_range_hi=sv_range_hi,
+        sv_bound_lo=sv_bound_lo,
+        sv_bound_hi=sv_bound_hi,
+        state_variable_mask=state_variable_mask,
+        discrete_param_mask=discrete_param_mask,
+        lc_sources=lc_sources,
     )
 
 
@@ -2409,9 +2537,14 @@ def _emit_model_kernel(name: str, model):
                          ctx, helper_names, allow_mode=is_combined,
                          precision=precision, helper_map=helper_map,
                          const_map=h_const_map, pos_log_ratio=pos_log_ratio)
-        decls = f"  [[maybe_unused]] const {R} pi = {pi_lit};\n" + "".join(
+        h_shadow = set(arg_names) | helper_names
+        decls = (
+            "" if "pi" in h_shadow else f"  [[maybe_unused]] const {R} pi = {pi_lit};\n"
+        ) + "".join(
             f"  [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};\n"
-            for cname, cval in constants.items())
+            for cname, cval in constants.items()
+            if cname not in h_shadow
+        )
         emitted_hname = helper_map[hname]
         sig_args = ", ".join(f"{helper_T} {a}" for a in arg_names)
         ret_expr = wrap(body) if use_complex else body
@@ -2488,10 +2621,12 @@ def _emit_model_kernel(name: str, model):
     else:
         lines.append("  (void)parr;")
 
+    body_shadow = shadow_base | {f"lc_{ch}" for ch in range(n_lc)} | {iname for iname, _ in inter}
     if not use_complex and not is_hopfield:
         lines.append("#pragma omp simd")
     lines.append("  for (int i = 0; i < Wn; ++i) {")
-    lines.append(f"    [[maybe_unused]] const {R} pi = {pi_lit};")
+    if "pi" not in body_shadow:
+        lines.append(f"    [[maybe_unused]] const {R} pi = {pi_lit};")
 
     for ch in range(n_lc):
         load_lc = f"((kW > 0) ? lc{ch}_ptr[i] : (lc{ch}_ptr ? lc{ch}_ptr[i] : 0.0f))"
@@ -2514,7 +2649,8 @@ def _emit_model_kernel(name: str, model):
         lines.append(f"    [[maybe_unused]] const {T} {pname} = {rhs};")
 
     for cname, cval in constants.items():
-        lines.append(f"    [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};")
+        if cname not in body_shadow:
+            lines.append(f"    [[maybe_unused]] const {R} {cname} = {_fmt_scalar(cval, precision)};")
 
     for si, sv in enumerate(svars):
         elem = f"xarr[(size_t){si} * (size_t)n_node * sw + nb + i]"
@@ -2727,13 +2863,16 @@ def _emit_model_ad_kernel(name: str, model):
                          precision=precision, helper_map=helper_map,
                          ad_mode=True, ad_scalar_ty="HScalar",
                          pos_log_ratio=pos_log_ratio)
+        h_shadow = set(arg_names) | helper_names
         decls = (
-            "  [[maybe_unused]] const HScalar pi = static_cast<HScalar>(tvb::ad::kPiD);\n"
-            + "".join(
-                f"  [[maybe_unused]] const HScalar {cname} = "
-                f"tvb::ad::tvb_cast_scalar<HScalar>({_fmt_scalar(cval, 'double')});\n"
-                for cname, cval in constants.items()
-            )
+            ""
+            if "pi" in h_shadow
+            else "  [[maybe_unused]] const HScalar pi = static_cast<HScalar>(tvb::ad::kPiD);\n"
+        ) + "".join(
+            f"  [[maybe_unused]] const HScalar {cname} = "
+            f"tvb::ad::tvb_cast_scalar<HScalar>({_fmt_scalar(cval, 'double')});\n"
+            for cname, cval in constants.items()
+            if cname not in h_shadow
         )
         emitted_hname = helper_map[hname]
         sig_args = ", ".join(f"const HScalar &{a}" for a in arg_names)
@@ -2764,9 +2903,16 @@ def _emit_model_ad_kernel(name: str, model):
     if n_lc == 0:
         lines.append("  (void)lc;")
     lines.append("  (void)n_parm;")
+    body_shadow = (
+        set(params) | set(svars) | set(cvars) | helper_names
+        | set(dm_names) | set(op_names)
+        | {f"lc_{ch}" for ch in range(n_lc)}
+        | {iname for iname, _ in inter}
+    )
     lines.append("  const size_t sw = (size_t)n_modes;")
     lines.append("  const size_t nb = (size_t)node * sw + (size_t)mode;")
-    lines.append("  [[maybe_unused]] const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);")
+    if "pi" not in body_shadow:
+        lines.append("  [[maybe_unused]] const Inner pi = tvb::ad::tvb_cast_scalar<Inner>(tvb::ad::kPiD);")
 
     default_n_modes = int(getattr(model, "number_of_modes", 1))
     if is_combined:
@@ -2814,8 +2960,9 @@ def _emit_model_ad_kernel(name: str, model):
         lines.append(f"  [[maybe_unused]] const {T} {pname} = {rhs};")
 
     for cname, cval in constants.items():
-        lit = _fmt_scalar(cval, "double")
-        lines.append(f"  [[maybe_unused]] const Inner {cname} = tvb::ad::tvb_cast_scalar<Inner>({lit});")
+        if cname not in body_shadow:
+            lit = _fmt_scalar(cval, "double")
+            lines.append(f"  [[maybe_unused]] const Inner {cname} = tvb::ad::tvb_cast_scalar<Inner>({lit});")
 
     for si, sv in enumerate(svars):
         elem = f"xarr[(size_t){si} * (size_t)n_node * sw + nb]"
@@ -3063,6 +3210,24 @@ static inline int dfun_gen_ad_dispatch(
     return "\n".join(parts), meta
 
 
+def _fmt_f32_lit(val: float) -> str:
+    fv = float(val)
+    if math.isnan(fv):
+        return "std::numeric_limits<float>::quiet_NaN()"
+    if math.isinf(fv):
+        return ("std::numeric_limits<float>::infinity()"
+                if fv > 0.0 else "-std::numeric_limits<float>::infinity()")
+    with np.errstate(over="ignore"):
+        fv32 = float(np.float32(fv))
+    if math.isinf(fv32):
+        return ("std::numeric_limits<float>::infinity()"
+                if fv32 > 0.0 else "-std::numeric_limits<float>::infinity()")
+    s = f"{fv32:.9g}"
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s + "f"
+
+
 def emit_meta_cpp(models: dict = None, start_id: int = _FIRST_MODEL_ID,
                   strict: bool = False, only_supported: bool = False):
     """Emit ``models_meta_gen.cpp`` (Layer 0 metadata table compiled once).
@@ -3072,7 +3237,8 @@ def emit_meta_cpp(models: dict = None, start_id: int = _FIRST_MODEL_ID,
     ``tvb_gen_model_meta`` records containing ``mid``, ``name``, ``n_svar``,
     ``n_cvar``, ``n_parm``, ``n_modes``, ``parm_names``, ``svar_names``,
     ``cvar_indices``, ``stvar_indices``, ``derived_size``, ``n_lc_channels``,
-    ``signature``, and ``kernel_def_fingerprint``.
+    ``signature``, ``kernel_def_fingerprint``, capability traits, defaults,
+    ranges/boundaries, masks, and local coupling source terms.
 
     Returns ``(cpp_text, meta)``.
     """
@@ -3113,20 +3279,66 @@ def emit_meta_cpp(models: dict = None, start_id: int = _FIRST_MODEL_ID,
         else:
             array_defs.append(f"static const int {st_arr}[] = {{-1}};")
 
+        dp_arr = f"_tvb_meta_default_params_{mid}"
+        if m["default_params"]:
+            dp_vals = ", ".join(_fmt_f32_lit(v) for v in m["default_params"])
+            array_defs.append(f"static const float {dp_arr}[] = {{{dp_vals}}};")
+        else:
+            dp_arr = "nullptr"
+
+        rlo_arr = f"_tvb_meta_sv_range_lo_{mid}"
+        rhi_arr = f"_tvb_meta_sv_range_hi_{mid}"
+        blo_arr = f"_tvb_meta_sv_bound_lo_{mid}"
+        bhi_arr = f"_tvb_meta_sv_bound_hi_{mid}"
+        svm_arr = f"_tvb_meta_sv_mask_{mid}"
+        if m["svar_names"]:
+            array_defs.append(f"static const float {rlo_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_range_lo'])}}};")
+            array_defs.append(f"static const float {rhi_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_range_hi'])}}};")
+            array_defs.append(f"static const float {blo_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_bound_lo'])}}};")
+            array_defs.append(f"static const float {bhi_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_bound_hi'])}}};")
+            array_defs.append(f"static const uint8_t {svm_arr}[] = {{{', '.join(str(int(v)) for v in m['state_variable_mask'])}}};")
+        else:
+            rlo_arr = rhi_arr = blo_arr = bhi_arr = svm_arr = "nullptr"
+
+        dpm_arr = f"_tvb_meta_disc_parm_mask_{mid}"
+        if m["discrete_param_mask"]:
+            array_defs.append(f"static const uint8_t {dpm_arr}[] = {{{', '.join(str(int(v)) for v in m['discrete_param_mask'])}}};")
+        else:
+            dpm_arr = "nullptr"
+
+        lc_srcs = m["lc_sources"]
+        lck_arr = f"_tvb_meta_lc_kind_{mid}"
+        lca_arr = f"_tvb_meta_lc_sva_{mid}"
+        lcb_arr = f"_tvb_meta_lc_svb_{mid}"
+        if lc_srcs:
+            array_defs.append(f"static const int {lck_arr}[] = {{{', '.join(str(int(t[0])) for t in lc_srcs)}}};")
+            array_defs.append(f"static const int {lca_arr}[] = {{{', '.join(str(int(t[1])) for t in lc_srcs)}}};")
+            array_defs.append(f"static const int {lcb_arr}[] = {{{', '.join(str(int(t[2])) for t in lc_srcs)}}};")
+        else:
+            lck_arr = lca_arr = lcb_arr = "nullptr"
+
         rows.append(
-            "  {%d, %s, %d, %d, %d, %d, %s, %s, %s, %d, %s, %d, %d, %d, %s, %s}," % (
+            "  {%d, %s, %d, %d, %d, %d, %s, %s, %s, %d, %s, %d, %d, %d, %s, %s, %d, %d, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s}," % (
                 mid, json.dumps(name), m["n_svar"], m["n_cvar"],
                 m["n_parm"], m["n_modes"], p_arr, s_arr,
                 c_arr, len(c_idx), st_arr, len(st_idx),
                 m["derived_size"], m["n_lc_channels"],
                 json.dumps(str(m["signature"])),
                 json.dumps(str(m["kernel_def_fingerprint"])),
+                int(m["derived_kind"]),
+                int(m["codim3_arc_kind"]),
+                int(m["substep_policy"]),
+                int(m["default_compensated_f32"]),
+                int(m["uses_mode_coupling"]),
+                dp_arr, rlo_arr, rhi_arr, blo_arr, bhi_arr,
+                svm_arr, dpm_arr,
+                len(lc_srcs), lck_arr, lca_arr, lcb_arr,
             )
         )
 
     if not rows:
         rows.append(
-            "  {0, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, 0, 0, nullptr, nullptr},"
+            "  {0, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, 0, 0, nullptr, nullptr, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr},"
         )
 
     arrays_block = "\n".join(array_defs)
@@ -3135,6 +3347,9 @@ def emit_meta_cpp(models: dict = None, start_id: int = _FIRST_MODEL_ID,
 
     src = f"""{_GENERATED_BANNER}
 // Layer 0 generated model metadata table (compiled once).
+
+#include <cstdint>
+#include <limits>
 
 #if defined(TVB_HAVE_BUILTIN_GEN) || defined(_MSC_VER) || defined(__CYGWIN__)
 #define TVB_GEN_META_EXPORT
@@ -3162,6 +3377,22 @@ struct tvb_gen_model_meta {{
   int n_lc_channels;
   const char *signature;
   const char *kernel_def_fingerprint;
+  int derived_kind;
+  int codim3_arc_kind;
+  int substep_policy;
+  int default_compensated_f32;
+  int uses_mode_coupling;
+  const float *default_params;
+  const float *sv_range_lo;
+  const float *sv_range_hi;
+  const float *sv_bound_lo;
+  const float *sv_bound_hi;
+  const uint8_t *state_variable_mask;
+  const uint8_t *discrete_param_mask;
+  int n_lc_sources;
+  const int *lc_source_kinds;
+  const int *lc_source_svar_a;
+  const int *lc_source_svar_b;
 }};
 }}
 #endif
@@ -4662,130 +4893,447 @@ def emit_wgsl_shaders(out_dir=None, models: dict = None,
 emit_glsl_shaders = emit_wgsl_shaders
 
 
-def _compiler_supports_flag(cxx_cmd: list, flag: str, cache_dir: Path) -> bool:
-    """Return True if *cxx_cmd* accepts *flag* when compiling a trivial C++ unit."""
-    pid = os.getpid()
-    probe_src = cache_dir / f"_flag_probe_{pid}.cpp"
-    probe_obj = cache_dir / f"_flag_probe_{pid}.o"
+# ---------------------------------------------------------------------------
+# language-neutral stock_models.json catalog export / load / verify
+# ---------------------------------------------------------------------------
+
+_HANDWRITTEN_MODEL_SPECS = (
+    {
+        "id": 10,
+        "name": "ZerlautAdaptationFirstOrder",
+        "module": "tvb.simulator.models.zerlaut",
+        "n_lc_channels": 2,
+        "lc_sources": [[0, 0, -1], [0, 1, -1]],
+        "default_compensated_f32": 1,
+        "parm_names": (
+            "g_L", "E_L_e", "E_L_i", "C_m", "b_e", "a_e", "b_i", "a_i",
+            "tau_w_e", "tau_w_i", "E_e", "E_i", "Q_e", "Q_i", "tau_e", "tau_i",
+            "N_tot", "p_connect_e", "p_connect_i", "g", "K_ext_e", "K_ext_i",
+            "T", "external_input_ex_ex", "external_input_ex_in",
+            "external_input_in_ex", "external_input_in_in", "tau_OU", "weight_noise",
+            *(f"P_e:{k}" for k in range(10)),
+            *(f"P_i:{k}" for k in range(10)),
+        ),
+    },
+    {
+        "id": 11,
+        "name": "ZerlautAdaptationSecondOrder",
+        "module": "tvb.simulator.models.zerlaut",
+        "n_lc_channels": 2,
+        "lc_sources": [[0, 0, -1], [0, 1, -1]],
+        "default_compensated_f32": 1,
+        "parm_names": (
+            "g_L", "E_L_e", "E_L_i", "C_m", "b_e", "a_e", "b_i", "a_i",
+            "tau_w_e", "tau_w_i", "E_e", "E_i", "Q_e", "Q_i", "tau_e", "tau_i",
+            "N_tot", "p_connect_e", "p_connect_i", "g", "K_ext_e", "K_ext_i",
+            "T", "external_input_ex_ex", "external_input_ex_in",
+            "external_input_in_ex", "external_input_in_in", "tau_OU", "weight_noise",
+            "S_i",
+            *(f"P_e:{k}" for k in range(10)),
+            *(f"P_i:{k}" for k in range(10)),
+        ),
+    },
+    {
+        "id": 12,
+        "name": "CerebellarMF",
+        "module": "tvb.simulator.models.cerebellar_mf",
+        "n_lc_channels": 0,
+        "lc_sources": [],
+        "default_compensated_f32": 1,
+        "parm_names": (
+            "g_L_grc", "g_L_goc", "g_L_mli", "g_L_pc",
+            "E_L_grc", "E_L_goc", "E_L_mli", "E_L_pc",
+            "C_m_grc", "C_m_goc", "C_m_mli", "C_m_pc",
+            "E_e", "E_i",
+            "Q_mf_grc", "Q_mf_goc", "Q_grc_goc", "Q_grc_mli", "Q_grc_pc",
+            "Q_goc_grc", "Q_goc_goc", "Q_mli_mli", "Q_mli_pc",
+            "tau_mf_grc", "tau_mf_goc", "tau_grc_goc", "tau_grc_mli", "tau_grc_pc",
+            "tau_goc_grc", "tau_goc_goc", "tau_mli_mli", "tau_mli_pc",
+            "K_mossy_grc", "K_mossy_goc", "K_grc_goc", "K_grc_mli", "K_grc_pc",
+            "K_goc_goc", "K_mli_mli", "K_mli_pc",
+            "N_grc", "N_goc", "N_mli", "N_pc", "N_mossy",
+            "alpha_grc", "alpha_goc", "alpha_mli", "alpha_pc",
+            "T",
+            "tau_OU", "weight_noise",
+            "external_input_ex_ex", "external_input_ex_in", "external_input_in_ex",
+            "frac_mossy", "frac_parallel",
+            "mf_to_grc", "mf_to_goc",
+            "pf_to_goc", "pf_to_mli", "pf_to_pc",
+            *(f"P_grc:{k}" for k in range(5)),
+            *(f"P_goc:{k}" for k in range(5)),
+            *(f"P_mli:{k}" for k in range(5)),
+            *(f"P_pc:{k}" for k in range(5)),
+            "use_legacy_goc_e_e", "add_noise_mli_pc",
+        ),
+    },
+)
+
+
+def _bound_val_json(raw, clamp_sentinel: bool = False):
+    """Convert a bound scalar to JSON-safe float or None."""
+    if raw is None:
+        return None
+    fv = float(raw)
+    if not math.isfinite(fv):
+        return None
+    if clamp_sentinel and abs(fv) >= 1e300:
+        return None
+    return fv
+
+
+def _catalog_bounds_json(sv_bounds, svar_names, clamp_sentinel: bool = False):
+    """Extract JSON-safe (sv_bound_lo, sv_bound_hi) lists."""
+    bounds = sv_bounds or {}
+    blo, bhi = [], []
+    for sv in svar_names:
+        pair = bounds.get(sv)
+        if pair is not None and len(pair) >= 2:
+            blo.append(_bound_val_json(pair[0], clamp_sentinel=clamp_sentinel))
+            bhi.append(_bound_val_json(pair[1], clamp_sentinel=clamp_sentinel))
+        else:
+            blo.append(None)
+            bhi.append(None)
+    return blo, bhi
+
+
+def _extract_sv_ranges(model, svar_names):
+    """Extract finite (sv_range_lo, sv_range_hi) lists for *svar_names*."""
+    sv_range = getattr(model, "state_variable_range", None) or {}
+    rlo, rhi = [], []
+    for sv in svar_names:
+        pair = sv_range.get(sv, (-1.0, 1.0))
+        lo = float(pair[0]) if pair is not None and len(pair) >= 2 and pair[0] is not None else -1.0
+        hi = float(pair[1]) if pair is not None and len(pair) >= 2 and pair[1] is not None else 1.0
+        rlo.append(lo if math.isfinite(lo) else -1.0)
+        rhi.append(hi if math.isfinite(hi) else 1.0)
+    return rlo, rhi
+
+
+def _plain_scalar_const(val, model_name: str) -> float:
+    """Convert a scalar dfun constant to a finite Python float."""
+    arr = np.asarray(val)
+    if arr.size != 1:
+        raise TypeError(f"{model_name}: non-scalar dfun constant {val!r}")
+    return float(arr.ravel()[0])
+
+
+def _extract_single_handwritten_entry(spec: dict) -> dict:
+    """Introspect one handwritten model class into a catalog entry."""
+    name = spec["name"]
+    mod = importlib.import_module(spec["module"])
+    model = getattr(mod, name)()
+    model.configure()
+
+    svar_names = [str(s) for s in model.state_variables]
+    parm_names = list(spec["parm_names"])
+    cvar_indices = [int(v) for v in np.asarray(model.cvar).ravel()]
+    stvar = getattr(model, "stvar", None)
+    stvar_indices = (
+        [int(v) for v in np.asarray(stvar).ravel()]
+        if stvar is not None else list(cvar_indices)
+    )
+    rlo, rhi = _extract_sv_ranges(model, svar_names)
+    blo, bhi = _catalog_bounds_json(
+        getattr(model, "state_variable_boundaries", None),
+        svar_names,
+        clamp_sentinel=True,
+    )
+    nonint = set(getattr(model, "non_integrated_variables", None) or ())
+    sig = f"handwritten:{name}"
+    return {
+        "id": int(spec["id"]),
+        "name": name,
+        "safe_name": _safe_ident(name),
+        "is_handwritten": True,
+        "n_svar": len(svar_names),
+        "n_cvar": max(len(cvar_indices), 1),
+        "n_parm": len(parm_names),
+        "n_modes": int(getattr(model, "number_of_modes", 1)),
+        "svar_names": svar_names,
+        "parm_names": parm_names,
+        "cvar_names": [],
+        "cvar_indices": cvar_indices,
+        "stvar_indices": stvar_indices,
+        "default_params": [_extract_model_param_default(model, p) for p in parm_names],
+        "sv_range_lo": rlo,
+        "sv_range_hi": rhi,
+        "sv_bound_lo": blo,
+        "sv_bound_hi": bhi,
+        "state_variable_mask": [0 if sv in nonint else 1 for sv in svar_names],
+        "discrete_param_mask": [1 if _is_discrete_param_meta(name, p) else 0 for p in parm_names],
+        "derived_size": 0,
+        "n_lc_channels": int(spec["n_lc_channels"]),
+        "lc_sources": [list(t) for t in spec["lc_sources"]],
+        "derived_kind": 0,
+        "codim3_arc_kind": 0,
+        "substep_policy": 0,
+        "default_compensated_f32": int(spec["default_compensated_f32"]),
+        "uses_mode_coupling": 0,
+        "signature": sig,
+        "kernel_def_fingerprint": sig,
+    }
+
+
+def _extract_combined_spec(model, meta_entry: dict) -> dict:
+    """Extract derived-matrix spec fields for combined-mode models."""
+    if getattr(model, "dfun_mode", None) != "combined":
+        return {
+            "derived_matrix_names": [],
+            "derived_matrix_ops": [],
+            "derived_fields": [],
+            "derived_matrices": {},
+        }
+    dm_names = [str(n) for n in getattr(model, "derived_matrix_names", [])]
+    dm_ops = [[str(x) for x in op] for op in getattr(model, "derived_matrix_ops", [])]
+    dm_fields = [
+        [str(dn), [int(s) for s in shape], int(off), int(sz)]
+        for dn, shape, off, sz in meta_entry["derived_fields"]
+    ]
+    dm_mats = {}
+    for dn in dm_names:
+        arr = getattr(model, dn, None)
+        if arr is not None:
+            dm_mats[dn] = np.asarray(arr, dtype=np.float64).tolist()
+    return {
+        "derived_matrix_names": dm_names,
+        "derived_matrix_ops": dm_ops,
+        "derived_fields": dm_fields,
+        "derived_matrices": dm_mats,
+    }
+
+
+def _extract_generated_catalog_entry(mid: int, name: str, model) -> dict:
+    """Extract a complete JSON-serializable catalog entry for a generated model."""
+    parm_names = _model_parm_list(model)
+    svars = [str(s) for s in model.state_variables]
+    cvars = (
+        [str(c) for c in model.coupling_terms]
+        if getattr(model, "coupling_terms", None) else []
+    )
+    svd = dict(getattr(model, "state_variable_dfuns", None) or {})
+    inter = [[str(x) for x in item] for item in (getattr(model, "dfun_intermediates", None) or [])]
+    helpers = [[str(x) for x in h] for h in (getattr(model, "dfun_helpers", None) or [])]
+    consts = {
+        str(k): _plain_scalar_const(v, name)
+        for k, v in dict(getattr(model, "dfun_constants", None) or {}).items()
+    }
+    precision = _detect_precision(name, svd, inter, helpers)
+    meta_entry = _build_model_meta_entry(
+        mid, name, model, len(parm_names), len(cvars), len(svars), parm_names, precision,
+    )
+    blo, bhi = _catalog_bounds_json(
+        getattr(model, "state_variable_boundaries", None),
+        meta_entry["svar_names"],
+        clamp_sentinel=False,
+    )
+    nonint = [str(s) for s in (getattr(model, "non_integrated_variables", None) or ())]
+    entry = {
+        "id": int(mid),
+        "name": name,
+        "safe_name": _safe_ident(name),
+        "is_handwritten": False,
+        "n_svar": int(meta_entry["n_svar"]),
+        "n_cvar": int(meta_entry["n_cvar"]),
+        "n_parm": int(meta_entry["n_parm"]),
+        "n_modes": int(meta_entry["n_modes"]),
+        "svar_names": list(meta_entry["svar_names"]),
+        "parm_names": list(meta_entry["parm_names"]),
+        "cvar_names": cvars,
+        "cvar_indices": list(meta_entry["cvar_indices"]),
+        "stvar_indices": list(meta_entry["stvar_indices"]),
+        "default_params": [float(v) for v in meta_entry["default_params"]],
+        "sv_range_lo": [float(v) for v in meta_entry["sv_range_lo"]],
+        "sv_range_hi": [float(v) for v in meta_entry["sv_range_hi"]],
+        "sv_bound_lo": blo,
+        "sv_bound_hi": bhi,
+        "state_variable_mask": [int(v) for v in meta_entry["state_variable_mask"]],
+        "discrete_param_mask": [int(v) for v in meta_entry["discrete_param_mask"]],
+        "derived_size": int(meta_entry["derived_size"]),
+        "n_lc_channels": int(meta_entry["n_lc_channels"]),
+        "lc_sources": [[int(x) for x in t] for t in meta_entry["lc_sources"]],
+        "derived_kind": int(meta_entry["derived_kind"]),
+        "codim3_arc_kind": int(meta_entry["codim3_arc_kind"]),
+        "substep_policy": int(meta_entry["substep_policy"]),
+        "default_compensated_f32": int(meta_entry["default_compensated_f32"]),
+        "uses_mode_coupling": int(meta_entry["uses_mode_coupling"]),
+        "signature": str(meta_entry["signature"]),
+        "kernel_def_fingerprint": str(meta_entry["kernel_def_fingerprint"]),
+        "precision": precision,
+        "is_inner_double": name in _INNER_DOUBLE_MODELS,
+        "is_complex_double": name in _COMPLEX_DOUBLE_MODELS,
+        "state_variable_dfuns": {str(k): str(v) for k, v in svd.items()},
+        "dfun_intermediates": inter,
+        "dfun_helpers": helpers,
+        "dfun_constants": consts,
+        "dfun_constants_order": list(consts.keys()),
+        "dfun_mode": getattr(model, "dfun_mode", None),
+        "non_integrated_variables": nonint,
+    }
+    entry.update(_extract_combined_spec(model, meta_entry))
+    return entry
+
+
+def _collect_live_catalog_and_models():
+    """Introspect all 30 stock models (3 handwritten + 27 generated)."""
+    models, failures = _collect_models(only_supported=True)
+    if failures:
+        raise DfunGenerationError(_failure_report(failures))
+    entries = [_extract_single_handwritten_entry(spec) for spec in _HANDWRITTEN_MODEL_SPECS]
+    mid = _FIRST_MODEL_ID
+    for name in sorted(models):
+        entries.append(_extract_generated_catalog_entry(mid, name, models[name]))
+        mid += 1
+    entries.sort(key=lambda e: e["id"])
+    return entries, models
+
+
+def _build_catalog_payload(hermetic: bool = False) -> tuple[dict, dict]:
+    """Return ``(catalog_dict, live_generated_models)``."""
+    saved = _enter_hermetic_env() if hermetic else None
     try:
-        probe_src.write_text("int _tvb_flag_probe = 0;\n")
-        res = subprocess.run(
-            [*cxx_cmd, flag, "-c", str(probe_src), "-o", str(probe_obj)],
-            capture_output=True,
-        )
-        return res.returncode == 0
-    except OSError:
-        return False
+        entries, live_models = _collect_live_catalog_and_models()
     finally:
-        probe_src.unlink(missing_ok=True)
-        probe_obj.unlink(missing_ok=True)
+        if saved is not None:
+            _exit_hermetic_env(saved)
+    catalog = {
+        "schema_version": 1,
+        "first_generated_id": _FIRST_MODEL_ID,
+        "hermetic": bool(hermetic),
+        "models": entries,
+    }
+    return catalog, live_models
 
 
-_RUNTIME_BUILD_DIRS = {}
-_RUNTIME_BUILD_LOCK = threading.RLock()
+def _ordered_dfun_constants(entry: dict) -> dict:
+    """Reconstruct ``dfun_constants`` preserving declaration order."""
+    raw = entry.get("dfun_constants", {})
+    order = entry.get("dfun_constants_order") or list(raw.keys())
+    ordered = {str(k): raw[k] for k in order if k in raw}
+    for k, v in raw.items():
+        if str(k) not in ordered:
+            ordered[str(k)] = v
+    return ordered
 
 
-def generate_lib(cache_dir: Path, extra_models: dict = None,
-                 start_id: int = _FIRST_MODEL_ID, exclude=None,
-                 only_extra: bool = False):
-    """Generate + compile the generic dfun shared library (the runtime g++ /
-    ctypes fallback path; stock models come from the prebuilt extension).
-
-    ``start_id`` shifts the emitted ids so this library can occupy a range
-    disjoint from the table already compiled into the extension (see
-    ``emit_sources``); the dispatch table is gap-padded accordingly, so ids
-    below ``start_id`` fall through to the built-in kernels instead of hitting
-    a null slot.
-
-    ``exclude`` optionally names models (class names) to leave out of the
-    emission.
-
-    ``only_extra=True`` skips ``collect_models()`` completely when compiling
-    user-defined ``extra_models``, avoiding scanning ``tvb.simulator.models``
-    at runtime.  Defaults to ``False`` for backwards compatibility.
-
-    Identical emitted source and compiler command reuse a content-addressed
-    library within this process. Artifacts live in a process-private directory
-    below ``cache_dir``: binaries are not reused across processes/ABIs/CPUs.
-    Only a successful compile atomically publishes the final library path.
-
-    Returns (lib_path, model_ids, meta) where model_ids maps model class name
-    to the integer id used in the dispatch table (ids >= 100) and meta is the
-    emit_sources metadata.
-    """
-    if sys.platform == "emscripten":
-        raise NotImplementedError(
-            "Runtime C++ compilation via dfungen.generate_lib is unavailable "
-            "in WebAssembly/Emscripten; use built-in generated kernels."
-        )
-    if sys.platform == "win32":
-        raise NotImplementedError(
-            "Runtime C++ compilation via dfungen.generate_lib is unavailable "
-            "on Windows (POSIX g++/-fPIC/.so fallback is Unix-only); use "
-            "built-in generated kernels."
-        )
-
-    cxx_env = os.environ.get("CXX")
-    if cxx_env:
-        cxx_cmd = shlex.split(cxx_env)
-    else:
-        found = shutil.which("g++") or shutil.which("clang++")
-        if not found:
-            raise RuntimeError(
-                "No C++ compiler found (checked $CXX, g++, clang++); "
-                "cannot compile runtime dfun library."
+def _proxy_from_catalog_entry(entry: dict):
+    """Build a lightweight proxy Model object from a catalog JSON entry."""
+    name = str(entry["name"])
+    svars = [str(s) for s in entry["svar_names"]]
+    parms = [str(p) for p in entry["parm_names"]]
+    attrs = {
+        "state_variables": svars,
+        "coupling_terms": [str(c) for c in entry.get("cvar_names", ())],
+        "parameter_names": parms,
+        "global_parameter_names": list(parms),
+        "spatial_parameter_names": [],
+        "cvar": np.array(entry["cvar_indices"], dtype=np.int32),
+        "stvar": np.array(entry["stvar_indices"], dtype=np.int32),
+        "number_of_modes": int(entry["n_modes"]),
+        "state_variable_dfuns": dict(entry["state_variable_dfuns"]),
+        "dfun_intermediates": [tuple(x) for x in entry.get("dfun_intermediates", ())],
+        "dfun_helpers": [tuple(x) for x in entry.get("dfun_helpers", ())],
+        "dfun_constants": _ordered_dfun_constants(entry),
+        "dfun_mode": entry.get("dfun_mode"),
+        "non_integrated_variables": tuple(entry.get("non_integrated_variables", ())),
+        "state_variable_range": {
+            sv: np.array([float(lo), float(hi)], dtype=np.float64)
+            for sv, lo, hi in zip(svars, entry["sv_range_lo"], entry["sv_range_hi"])
+        },
+        "state_variable_boundaries": {
+            sv: np.array(
+                [
+                    math.nan if lo is None else float(lo),
+                    math.nan if hi is None else float(hi),
+                ],
+                dtype=np.float64,
             )
-        cxx_cmd = [found]
+            for sv, lo, hi in zip(svars, entry["sv_bound_lo"], entry["sv_bound_hi"])
+        },
+        "derived_matrix_names": list(entry.get("derived_matrix_names", ())),
+        "derived_matrix_ops": [tuple(op) for op in entry.get("derived_matrix_ops", ())],
+    }
+    for dn, mat in entry.get("derived_matrices", {}).items():
+        attrs[str(dn)] = np.asarray(mat, dtype=np.float64)
+    for pname, pval in zip(parms, entry["default_params"]):
+        attrs[pname] = np.array([float(pval)], dtype=np.float64)
+    proxy_cls = type(name, (), attrs)
+    proxy_cls.__module__ = "tvb.simulator.backend.cpp.catalog"
+    return proxy_cls()
 
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    if only_extra:
-        models = dict(extra_models) if extra_models else {}
-    else:
-        models = collect_models()
-        if extra_models:
-            models.update(extra_models)
-    if exclude:
-        for name in exclude:
-            models.pop(name, None)
 
-    src, meta = emit_sources(models, start_id=start_id)
-    native_arch = os.environ.get("TVB_CPP_NATIVE_ARCH") == "1"
-    # Process-private roots avoid reusing binaries built with a different ABI,
-    # compiler or CPU in a previous process. Within this process the complete
-    # emitted source (including id layout and packing) identifies the library.
-    key = hashlib.sha256(
-        (repr(cxx_cmd) + f"\nnative={native_arch}\n" + src).encode()
-    ).hexdigest()
-    with _RUNTIME_BUILD_LOCK:
-        root_key = (os.getpid(), str(cache_dir.resolve()))
-        root = _RUNTIME_BUILD_DIRS.get(root_key)
-        if root is None or not root.is_dir():
-            root = Path(tempfile.mkdtemp(prefix="runtime_", dir=cache_dir))
-            _RUNTIME_BUILD_DIRS[root_key] = root
-        build_dir = root / key
-        build_dir.mkdir(exist_ok=True)
-        src_path = build_dir / "models_gen.cpp"
-        so_path = build_dir / "models_gen.so"
-        if not so_path.exists():
-            src_path.write_text(src)
-            partial = build_dir / "models_gen.partial.so"
-            cmd = [
-                *cxx_cmd, "-O3", "-std=c++17", "-fPIC", "-shared",
-                "-ffp-contract=off", "-Wno-unknown-pragmas",
-            ]
-            if native_arch and _compiler_supports_flag(cxx_cmd, "-march=native", build_dir):
-                cmd.append("-march=native")
-            if _compiler_supports_flag(cxx_cmd, "-fopenmp-simd", build_dir):
-                cmd.append("-fopenmp-simd")
-            cmd.extend([f"-I{np.get_include()}", str(src_path), "-o", str(partial)])
-            try:
-                subprocess.run(cmd, check=True, capture_output=True)
-                partial.replace(so_path)
-            finally:
-                partial.unlink(missing_ok=True)
-        model_ids = {name: m["mid"] for name, m in meta.items()}
-        return so_path, model_ids, meta
+def _load_catalog_models(catalog: dict, only_supported: bool = False) -> dict:
+    """Reconstruct expression-driven proxy models from a parsed catalog dict."""
+    if int(catalog.get("schema_version", 0)) != 1:
+        raise ValueError(
+            f"Unsupported stock_models catalog schema_version={catalog.get('schema_version')!r}"
+        )
+    entries = []
+    for entry in catalog.get("models", ()):
+        if entry.get("is_handwritten"):
+            continue
+        name = str(entry["name"])
+        if only_supported and name not in _SUPPORTED_MODEL_CLASSES:
+            continue
+        entries.append((int(entry.get("id", 0)), name, _proxy_from_catalog_entry(entry)))
+    entries.sort(key=lambda item: item[0])
+    return {name: proxy for _mid, name, proxy in entries}
+
+
+def _diff_summary_lines(label: str, expected_text: str, actual_text: str) -> list:
+    """Return a concise mismatch summary between two generated text artifacts."""
+    if expected_text == actual_text:
+        return []
+    import difflib
+    diff = list(difflib.unified_diff(
+        expected_text.splitlines(),
+        actual_text.splitlines(),
+        fromfile=f"catalog:{label}",
+        tofile=f"live:{label}",
+        n=1,
+    ))
+    preview = "\n".join(diff[:20])
+    return [f"{label}: byte-level mismatch ({len(expected_text)} vs {len(actual_text)} chars)\n{preview}"]
+
+
+def _compare_catalog_entries(expected_models: list, actual_models: list) -> list:
+    """Compare catalog model lists entry-by-entry and report differences."""
+    exp_map = {e["name"]: e for e in expected_models}
+    act_map = {e["name"]: e for e in actual_models}
+    diffs = []
+    if set(exp_map) != set(act_map):
+        missing = sorted(set(act_map) - set(exp_map))
+        extra = sorted(set(exp_map) - set(act_map))
+        diffs.append(f"model set mismatch: missing={missing}, extra={extra}")
+    for name in sorted(set(exp_map) & set(act_map)):
+        e_ent, a_ent = exp_map[name], act_map[name]
+        if e_ent != a_ent:
+            bad_keys = [k for k in sorted(set(e_ent) | set(a_ent)) if e_ent.get(k) != a_ent.get(k)]
+            diffs.append(f"{name}: differing fields {bad_keys}")
+    return diffs
+
+
+def _verify_catalog_against_live(catalog_path: Path, entry_name: str, hermetic: bool) -> list:
+    """Verify *catalog_path* against live introspection and code emission."""
+    expected_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    use_hermetic = bool(hermetic or expected_catalog.get("hermetic", False))
+    saved = _enter_hermetic_env() if use_hermetic else None
+    try:
+        live_entries, live_models = _collect_live_catalog_and_models()
+        cat_models = _load_catalog_models(expected_catalog, only_supported=True)
+        diffs = _compare_catalog_entries(expected_catalog.get("models", []), live_entries)
+        live_src, _ = emit_sources(models=live_models, strict=True, entry_name=entry_name, only_supported=True)
+        cat_src, _ = emit_sources(models=cat_models, strict=True, entry_name=entry_name, only_supported=True)
+        diffs.extend(_diff_summary_lines("models_gen.cpp", cat_src, live_src))
+        live_hdr, _ = emit_kernels_header(models=live_models, strict=True, only_supported=True)
+        cat_hdr, _ = emit_kernels_header(models=cat_models, strict=True, only_supported=True)
+        diffs.extend(_diff_summary_lines("models_kernels_gen.hpp", cat_hdr, live_hdr))
+        live_meta, _ = emit_meta_cpp(models=live_models, strict=True, only_supported=True)
+        cat_meta, _ = emit_meta_cpp(models=cat_models, strict=True, only_supported=True)
+        diffs.extend(_diff_summary_lines("models_meta_gen.cpp", cat_meta, live_meta))
+    finally:
+        if saved is not None:
+            _exit_hermetic_env(saved)
+    return diffs
 
 
 # ---------------------------------------------------------------------------
@@ -4838,15 +5386,111 @@ def _compute_inputs_sha256(only_supported: bool) -> str:
     return h.hexdigest()
 
 
-def _main(argv=None) -> int:
-    """Emit to trusted caller-selected paths, like a compiler's output option.
+_HERMETIC_SHIM_KEYS = (
+    "six",
+    "numba",
+    "scipy",
+    "scipy.sparse",
+    "scipy.special",
+    "scipy.integrate",
+    "scipy.stats",
+)
 
-    Absolute paths and outputs outside the working/source directory are
-    intentional: CMake invokes this in the source directory with outputs in
-    its separate binary directory. Existing output files are overwritten.
-    This local build CLI is not a sandbox for untrusted arguments; wrappers
-    accepting such input must enforce their own output-directory policy.
-    """
+
+def _enter_hermetic_env() -> dict:
+    """Install forced pure-NumPy/stdlib shims and snapshot import state."""
+    saved_meta_path = list(sys.meta_path)
+    saved_sys_path = list(sys.path)
+    sys.meta_path[:] = [
+        f for f in sys.meta_path
+        if not (
+            type(f).__module__.startswith("_editable_skbc_")
+            or type(f).__name__.startswith("ScikitBuild")
+        )
+    ]
+    tvb_lib_root = str(Path(__file__).resolve().parents[4])
+    if not sys.path or sys.path[0] != tvb_lib_root:
+        sys.path.insert(0, tvb_lib_root)
+    pre_keys = set(sys.modules.keys())
+    saved_mods = {k: sys.modules[k] for k in _HERMETIC_SHIM_KEYS if k in sys.modules}
+    for mname in list(sys.modules):
+        if mname == "tvb.simulator.models" or mname.startswith("tvb.simulator.models."):
+            saved_mods[mname] = sys.modules[mname]
+    pre_attrs = {
+        mname: dict(vars(mobj))
+        for mname, mobj in list(sys.modules.items())
+        if (mname == "tvb" or mname.startswith("tvb.")) and mobj is not None
+    }
+    _install_build_shims(force=True)
+    return {
+        "meta_path": saved_meta_path,
+        "sys_path": saved_sys_path,
+        "pre_keys": pre_keys,
+        "saved_mods": saved_mods,
+        "pre_attrs": pre_attrs,
+    }
+
+
+def _delattr_quiet(obj, attr: str) -> None:
+    try:
+        delattr(obj, attr)
+    except AttributeError:
+        pass
+
+
+def _setattr_quiet(obj, attr: str, val) -> None:
+    try:
+        setattr(obj, attr, val)
+    except AttributeError:
+        pass
+
+
+def _restore_one_pkg(pmod, orig_dict: dict) -> None:
+    for attr in list(vars(pmod).keys()):
+        if attr not in orig_dict:
+            _delattr_quiet(pmod, attr)
+    for attr, val in orig_dict.items():
+        if vars(pmod).get(attr) is not val:
+            _setattr_quiet(pmod, attr, val)
+
+
+def _restore_pkg_attrs(pre_attrs: dict) -> None:
+    """Restore attribute bindings on pre-existing tvb.* packages."""
+    for pname, orig_dict in pre_attrs.items():
+        pmod = sys.modules.get(pname)
+        if pmod is not None:
+            _restore_one_pkg(pmod, orig_dict)
+
+
+def _restore_model_modules(saved_mods: dict) -> None:
+    """Restore pre-existing tvb.simulator.models* module entries."""
+    for mname in list(sys.modules):
+        if (mname == "tvb.simulator.models" or mname.startswith("tvb.simulator.models.")) and mname not in saved_mods:
+            sys.modules.pop(mname, None)
+    for mname, mobj in saved_mods.items():
+        if mname == "tvb.simulator.models" or mname.startswith("tvb.simulator.models."):
+            sys.modules[mname] = mobj
+
+
+def _exit_hermetic_env(state: dict) -> None:
+    """Restore sys.modules, package bindings, sys.meta_path, and sys.path."""
+    saved_mods = state["saved_mods"]
+    for k in _HERMETIC_SHIM_KEYS:
+        if k in saved_mods:
+            sys.modules[k] = saved_mods[k]
+        else:
+            sys.modules.pop(k, None)
+    for mname in list(sys.modules):
+        if mname not in state["pre_keys"] and (mname == "tvb" or mname.startswith("tvb.")):
+            sys.modules.pop(mname, None)
+    _restore_model_modules(saved_mods)
+    _restore_pkg_attrs(state["pre_attrs"])
+    sys.meta_path[:] = state["meta_path"]
+    sys.path[:] = state["sys_path"]
+
+
+def _build_cli_parser():
+    """Build the dfungen CLI argument parser."""
     import argparse
     parser = argparse.ArgumentParser(
         prog="python -m tvb.simulator.backend.cpp.dfungen",
@@ -4892,189 +5536,128 @@ def _main(argv=None) -> int:
                         help="force controlled pure-NumPy/stdlib shims for "
                              "optional deps (scipy/numba/six) so generated C++ "
                              "is byte-for-byte identical across environments")
-    args = parser.parse_args(argv)
-    if args.out_dir:
-        out_dir = Path(args.out_dir)
-        if not args.emit:
-            args.emit = str(out_dir / "models_gen.cpp")
-        if not args.emit_kernels:
-            args.emit_kernels = str(out_dir / "models_kernels_gen.hpp")
-        if not args.emit_meta_cpp:
-            args.emit_meta_cpp = str(out_dir / "models_meta_gen.cpp")
-        if not args.meta:
-            args.meta = str(out_dir / "models_gen.json")
-        if not args.manifest:
-            args.manifest = str(out_dir / "models_manifest.json")
-    if not (args.emit or args.emit_kernels or args.emit_meta_cpp
-            or args.emit_wgsl_dir):
-        parser.error("at least one of --out-dir, --emit, --emit-kernels, "
-                     "--emit-meta-cpp, --emit-wgsl-dir is required")
-    _hermetic_shim_keys = (
-        "six",
-        "numba",
-        "scipy",
-        "scipy.sparse",
-        "scipy.special",
-        "scipy.integrate",
-        "scipy.stats",
+    parser.add_argument("--export-catalog", metavar="PATH",
+                        help="export language-neutral stock_models.json catalog "
+                             "covering all 30 stock models to PATH")
+    parser.add_argument("--from-catalog", metavar="PATH",
+                        help="emit C++/WGSL/metadata from a stock_models.json "
+                             "catalog without importing tvb.simulator.models.*")
+    parser.add_argument("--verify-catalog", metavar="PATH",
+                        help="verify live Python introspection and C++ emission "
+                             "match catalog PATH byte-for-byte")
+    return parser
+
+
+def _apply_out_dir_defaults(args) -> None:
+    """Populate default output paths when --out-dir is specified."""
+    if not args.out_dir:
+        return
+    out_dir = Path(args.out_dir)
+    defaults = (
+        ("emit", "models_gen.cpp"),
+        ("emit_kernels", "models_kernels_gen.hpp"),
+        ("emit_meta_cpp", "models_meta_gen.cpp"),
+        ("meta", "models_gen.json"),
+        ("manifest", "models_manifest.json"),
     )
-    _saved_sys_modules = None
-    _pre_hermetic_keys = None
-    _pre_tvb_pkg_attrs = None
-    _saved_meta_path = None
-    _saved_sys_path = None
-    try:
-        if args.hermetic:
-            # Suppress scikit-build-core editable auto-rebuild finders on
-            # sys.meta_path so build-time dfungen never recursively invokes
-            # `cmake --build .` on `import tvb.simulator.models`.
-            _saved_meta_path = list(sys.meta_path)
-            _saved_sys_path = list(sys.path)
-            sys.meta_path[:] = [
-                _f for _f in sys.meta_path
-                if not (
-                    type(_f).__module__.startswith("_editable_skbc_")
-                    or type(_f).__name__.startswith("ScikitBuild")
-                )
-            ]
-            _tvb_lib_root = str(Path(__file__).resolve().parents[4])
-            if not sys.path or sys.path[0] != _tvb_lib_root:
-                sys.path.insert(0, _tvb_lib_root)
-            _pre_hermetic_keys = set(sys.modules.keys())
-            _saved_sys_modules = {
-                k: sys.modules[k] for k in _hermetic_shim_keys if k in sys.modules
-            }
-            for _mname in list(sys.modules):
-                if _mname == "tvb.simulator.models" or _mname.startswith("tvb.simulator.models."):
-                    _saved_sys_modules[_mname] = sys.modules[_mname]
-            # R5-N1: Snapshot attribute bindings on ALL pre-existing tvb / tvb.*
-            # packages so shim-loaded child submodules (e.g. tvb.basic.neotraits,
-            # tvb.simulator.models) are detached from every surviving parent package.
-            _pre_tvb_pkg_attrs = {}
-            for _mname, _mobj in list(sys.modules.items()):
-                if (_mname == "tvb" or _mname.startswith("tvb.")) and _mobj is not None:
-                    _pre_tvb_pkg_attrs[_mname] = dict(vars(_mobj))
-            _install_build_shims(force=True)
-        outputs = []
-        artifact_hashes = {}
-        meta = None
-        if args.emit and not (args.emit_kernels or args.emit_meta_cpp or args.emit_wgsl_dir):
-            # Legacy CLI path: preserve exact emit_sources(...) call signature
-            src, meta = emit_sources(strict=args.strict,
-                                     entry_name=args.entry_name,
-                                     only_supported=args.only_supported)
-            emit_path = Path(args.emit)
-            _write_text_atomic(emit_path, src)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
-            artifact_hashes[emit_path.name] = hashlib.sha256(src.encode("utf-8")).hexdigest()
-            outputs.append(emit_path)
+    for attr, fname in defaults:
+        if not getattr(args, attr):
+            setattr(args, attr, str(out_dir / fname))
+
+
+def _record_written(path_str: str, text: str, outputs: list, artifact_hashes: dict) -> None:
+    """Atomically write *text* to *path_str* and record its SHA-256."""
+    out_path = Path(path_str)
+    _write_text_atomic(out_path, text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
+    artifact_hashes[out_path.name] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    outputs.append(out_path)
+
+
+def _emit_multi_artifacts(args, models: dict, outputs: list, artifact_hashes: dict):
+    """Emit all requested C++ and WGSL artifacts from *models*."""
+    meta = None
+    if args.emit:
+        src, meta = emit_sources(
+            models=models, strict=args.strict,
+            entry_name=args.entry_name, only_supported=args.only_supported,
+        )
+        _record_written(args.emit, src, outputs, artifact_hashes)
+    if args.emit_kernels:
+        hdr, k_meta = emit_kernels_header(
+            models=models, strict=args.strict, only_supported=args.only_supported,
+        )
+        meta = k_meta if meta is None else meta
+        _record_written(args.emit_kernels, hdr, outputs, artifact_hashes)
+    if args.emit_meta_cpp:
+        mcpp, m_meta = emit_meta_cpp(
+            models=models, strict=args.strict, only_supported=args.only_supported,
+        )
+        meta = m_meta if meta is None else meta
+        _record_written(args.emit_meta_cpp, mcpp, outputs, artifact_hashes)
+    if args.emit_wgsl_dir:
+        wgsl_dir = Path(args.emit_wgsl_dir)
+        wgsl_files = emit_wgsl_shaders(
+            out_dir=wgsl_dir, models=models,
+            start_id=_FIRST_MODEL_ID, strict=args.strict,
+            only_supported=bool(args.only_supported),
+        )
+        outputs.extend(wgsl_dir / wname for wname in sorted(wgsl_files))
+    return meta
+
+
+def _write_meta_and_manifest(args, meta, artifact_hashes: dict) -> None:
+    """Write optional --meta JSON and --manifest JSON outputs."""
+    if args.meta:
+        meta_path = Path(args.meta)
+        meta_text = json.dumps(meta, indent=2, sort_keys=True) + "\n"
+        _write_text_atomic(meta_path, meta_text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
+        artifact_hashes[meta_path.name] = hashlib.sha256(meta_text.encode("utf-8")).hexdigest()
+    if args.manifest:
+        manifest_path = Path(args.manifest)
+        if args.from_catalog:
+            cat_bytes = Path(args.from_catalog).read_bytes()
+            in_sha = hashlib.sha256(cat_bytes).hexdigest()
         else:
-            # Multi-artifact / v2 path: discover models once
-            models, failures = _collect_models(
-                only_supported=args.only_supported)
+            in_sha = _compute_inputs_sha256(bool(args.only_supported))
+        manifest_obj = {
+            "schema_version": 1,
+            "hermetic": bool(args.hermetic),
+            "only_supported": bool(args.only_supported),
+            "entry_name": str(args.entry_name),
+            "inputs_sha256": in_sha,
+            "artifacts_sha256": dict(sorted(artifact_hashes.items())),
+        }
+        manifest_text = json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n"
+        _write_text_atomic(manifest_path, manifest_text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
+
+
+def _run_emit_cli(args) -> int:
+    """Execute emission mode (from live models or from --from-catalog)."""
+    outputs = []
+    artifact_hashes = {}
+    meta = None
+    legacy_single_emit = (
+        not args.from_catalog
+        and args.emit
+        and not (args.emit_kernels or args.emit_meta_cpp or args.emit_wgsl_dir)
+    )
+    if legacy_single_emit:
+        src, meta = emit_sources(
+            strict=args.strict,
+            entry_name=args.entry_name,
+            only_supported=args.only_supported,
+        )
+        _record_written(args.emit, src, outputs, artifact_hashes)
+    else:
+        if args.from_catalog:
+            catalog = json.loads(Path(args.from_catalog).read_text(encoding="utf-8"))
+            models = _load_catalog_models(catalog, only_supported=bool(args.only_supported))
+        else:
+            models, failures = _collect_models(only_supported=args.only_supported)
             if args.strict and failures:
                 raise DfunGenerationError(_failure_report(failures))
-            if args.emit:
-                src, meta = emit_sources(models=models, strict=args.strict,
-                                         entry_name=args.entry_name,
-                                         only_supported=args.only_supported)
-                emit_path = Path(args.emit)
-                _write_text_atomic(emit_path, src)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
-                artifact_hashes[emit_path.name] = hashlib.sha256(src.encode("utf-8")).hexdigest()
-                outputs.append(emit_path)
-            if args.emit_kernels:
-                hdr, k_meta = emit_kernels_header(
-                    models=models, strict=args.strict,
-                    only_supported=args.only_supported)
-                meta = k_meta if meta is None else meta
-                kern_path = Path(args.emit_kernels)
-                _write_text_atomic(kern_path, hdr)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
-                artifact_hashes[kern_path.name] = hashlib.sha256(hdr.encode("utf-8")).hexdigest()
-                outputs.append(kern_path)
-            if args.emit_meta_cpp:
-                mcpp, m_meta = emit_meta_cpp(
-                    models=models, strict=args.strict,
-                    only_supported=args.only_supported)
-                meta = m_meta if meta is None else meta
-                mcpp_path = Path(args.emit_meta_cpp)
-                _write_text_atomic(mcpp_path, mcpp)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
-                artifact_hashes[mcpp_path.name] = hashlib.sha256(mcpp.encode("utf-8")).hexdigest()
-                outputs.append(mcpp_path)
-
-        if args.emit_wgsl_dir:
-            wgsl_dir = Path(args.emit_wgsl_dir)
-            wgsl_files = emit_wgsl_shaders(
-                out_dir=wgsl_dir, models=models,
-                start_id=_FIRST_MODEL_ID, strict=args.strict,
-                only_supported=bool(args.only_supported),
-            )
-            for wname in sorted(wgsl_files):
-                outputs.append(wgsl_dir / wname)
-
-        if args.meta:
-            meta_path = Path(args.meta)
-            meta_text = json.dumps(meta, indent=2, sort_keys=True) + "\n"
-            _write_text_atomic(meta_path, meta_text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
-            artifact_hashes[meta_path.name] = hashlib.sha256(meta_text.encode("utf-8")).hexdigest()
-
-        if args.manifest:
-            manifest_path = Path(args.manifest)
-            manifest_obj = {
-                "schema_version": 1,
-                "hermetic": bool(args.hermetic),
-                "only_supported": bool(args.only_supported),
-                "entry_name": str(args.entry_name),
-                "inputs_sha256": _compute_inputs_sha256(bool(args.only_supported)),
-                "artifacts_sha256": dict(sorted(artifact_hashes.items())),
-            }
-            manifest_text = json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n"
-            _write_text_atomic(manifest_path, manifest_text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
-    except Exception as exc:
-        print(f"dfungen: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        if _saved_sys_modules is not None:
-            for k in _hermetic_shim_keys:
-                if k in _saved_sys_modules:
-                    sys.modules[k] = _saved_sys_modules[k]
-                else:
-                    sys.modules.pop(k, None)
-            # Remove any tvb.* modules newly imported under hermetic shims
-            # (e.g. cold-process tvb.basic.neotraits._core or tvb.simulator.models.*).
-            if _pre_hermetic_keys is not None:
-                for _mname in list(sys.modules):
-                    if _mname not in _pre_hermetic_keys and (
-                        _mname == "tvb" or _mname.startswith("tvb.")
-                    ):
-                        sys.modules.pop(_mname, None)
-            for _mname in list(sys.modules):
-                if _mname == "tvb.simulator.models" or _mname.startswith("tvb.simulator.models."):
-                    if _mname not in _saved_sys_modules:
-                        sys.modules.pop(_mname, None)
-            for _mname, _mobj in _saved_sys_modules.items():
-                if _mname == "tvb.simulator.models" or _mname.startswith("tvb.simulator.models."):
-                    sys.modules[_mname] = _mobj
-            # R5-N1: Restore/detach attribute bindings on EVERY pre-existing tvb.* package.
-            if _pre_tvb_pkg_attrs is not None:
-                for _pname, _orig_dict in _pre_tvb_pkg_attrs.items():
-                    _pmod = sys.modules.get(_pname)
-                    if _pmod is None:
-                        continue
-                    for _attr in list(vars(_pmod).keys()):
-                        if _attr not in _orig_dict:
-                            try:
-                                delattr(_pmod, _attr)
-                            except AttributeError:
-                                pass
-                    for _attr, _val in _orig_dict.items():
-                        if vars(_pmod).get(_attr) is not _val:
-                            try:
-                                setattr(_pmod, _attr, _val)
-                            except AttributeError:
-                                pass
-        if _saved_meta_path is not None:
-            sys.meta_path[:] = _saved_meta_path
-        if _saved_sys_path is not None:
-            sys.path[:] = _saved_sys_path
+        meta = _emit_multi_artifacts(args, models, outputs, artifact_hashes)
+    _write_meta_and_manifest(args, meta, artifact_hashes)
     suffix = " from the supported set" if args.only_supported else ""
     out_str = ", ".join(str(p) for p in outputs)
     n_emitted = len(meta) if meta is not None else len(outputs)
@@ -5082,6 +5665,66 @@ def _main(argv=None) -> int:
           f"ids {_FIRST_MODEL_ID}..{_FIRST_MODEL_ID + n_emitted - 1} "
           f"-> {out_str}")
     return 0
+
+
+def _run_export_catalog(path_str: str, hermetic: bool) -> int:
+    """Export all 30 stock models to *path_str* as deterministic JSON."""
+    catalog, _ = _build_catalog_payload(hermetic=hermetic)
+    text = json.dumps(catalog, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    out_path = Path(path_str)
+    _write_text_atomic(out_path, text)  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected output paths.
+    print(f"dfungen: exported {len(catalog['models'])} stock models -> {out_path}")
+    return 0
+
+
+def _run_verify_catalog(path_str: str, entry_name: str, hermetic: bool) -> int:
+    """Verify catalog JSON against live Python introspection and C++ emission."""
+    diffs = _verify_catalog_against_live(Path(path_str), entry_name, hermetic)
+    if diffs:
+        print(f"dfungen: catalog verification failed for {path_str}:", file=sys.stderr)
+        for d in diffs:
+            print(f"  {d}", file=sys.stderr)
+        return 1
+    print(f"dfungen: catalog verified ({path_str})")
+    return 0
+
+
+def _main(argv=None) -> int:
+    """Emit to trusted caller-selected paths, like a compiler's output option."""
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+    _apply_out_dir_defaults(args)
+    has_emit_target = bool(
+        args.emit or args.emit_kernels or args.emit_meta_cpp or args.emit_wgsl_dir or args.from_catalog
+    )
+    active_modes = sum([bool(args.export_catalog), bool(args.verify_catalog), has_emit_target])
+    if active_modes > 1:
+        parser.error("--export-catalog, --verify-catalog, and emit/--from-catalog flags are mutually exclusive")
+    if args.export_catalog:
+        try:
+            return _run_export_catalog(args.export_catalog, bool(args.hermetic))
+        except Exception as exc:
+            print(f"dfungen: {exc}", file=sys.stderr)
+            return 1
+    if args.verify_catalog:
+        try:
+            return _run_verify_catalog(args.verify_catalog, args.entry_name, bool(args.hermetic))
+        except Exception as exc:
+            print(f"dfungen: {exc}", file=sys.stderr)
+            return 1
+    if not (args.emit or args.emit_kernels or args.emit_meta_cpp or args.emit_wgsl_dir):
+        parser.error("at least one of --out-dir, --emit, --emit-kernels, "
+                     "--emit-meta-cpp, --emit-wgsl-dir, --export-catalog, "
+                     "--verify-catalog is required")
+    hermetic_state = _enter_hermetic_env() if (args.hermetic and not args.from_catalog) else None
+    try:
+        return _run_emit_cli(args)
+    except Exception as exc:
+        print(f"dfungen: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if hermetic_state is not None:
+            _exit_hermetic_env(hermetic_state)
 
 
 if __name__ == "__main__":

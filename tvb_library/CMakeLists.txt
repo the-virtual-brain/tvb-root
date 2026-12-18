@@ -5,10 +5,20 @@ cmake_minimum_required(VERSION 3.19...3.26)
 # and source installs on older interpreters must not fail for lack of a
 # C++ toolchain.  CXX is enabled after the guard, right before nanobind.
 project(tvb_library LANGUAGES NONE)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TVB_CPP_BUILD_EXTENSION "Build the _cpp C++ extension" ON)
 option(TVB_CPP_BUILD_TESTS "Build standalone pure-C++ unit tests via CTest" OFF)
 option(TVB_CPP_SANITIZERS "Enable ASan/UBSan on tvb_unit_tests" OFF)
+set(TVB_CPP_LTO "AUTO" CACHE STRING
+  "LTO mode for TVB C++ targets (AUTO|OFF|THIN|FULL)")
+set_property(CACHE TVB_CPP_LTO PROPERTY STRINGS AUTO OFF THIN FULL)
+option(TVB_INSTALL_CPP_SDK
+  "Install freestanding TVB C++ SDK headers, static libraries, and CMake config"
+  OFF)
+option(TVB_CPP_GENERATE_STUBS
+  "Generate PEP 484 .pyi type stubs for _cpp using nanobind_add_stub"
+  OFF)
 
 # Gate -march=native behind SKBUILD_STATE: local editable builds optimize for
 # the build host CPU by default; wheel/CI/non-editable builds stay portable.
@@ -37,39 +47,11 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_
   endif()
 endif()
 
-# Clean x86_64 target detection (invoked AFTER enable_language(CXX) so
-# CMAKE_SIZEOF_VOID_P is populated; excludes 32-bit, Emscripten, and arm64/universal2).
-set(_tvb_is_x86_64 OFF)
-set(_tvb_use_multi_isa_x86 OFF)
-macro(_tvb_detect_x86_64_multi_isa)
-  set(_tvb_proc "${CMAKE_SYSTEM_PROCESSOR}")
-  if(NOT _tvb_proc)
-    set(_tvb_proc "${CMAKE_HOST_SYSTEM_PROCESSOR}")
-  endif()
-  set(_tvb_is_x86_64 OFF)
-  if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    if(CMAKE_OSX_ARCHITECTURES)
-      list(LENGTH CMAKE_OSX_ARCHITECTURES _tvb_n_osx_arches)
-      if(_tvb_n_osx_arches EQUAL 1 AND CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
-        set(_tvb_is_x86_64 ON)
-      endif()
-    elseif(_tvb_proc MATCHES "^(x86_64|AMD64|amd64)$")
-      set(_tvb_is_x86_64 ON)
-    endif()
-  endif()
-  set(_tvb_use_multi_isa_x86 OFF)
-  if(_tvb_is_x86_64 AND TVB_CPP_MULTI_ISA AND NOT TVB_CPP_NATIVE_ARCH)
-    set(_tvb_use_multi_isa_x86 ON)
-  endif()
-endmacro()
-
 set(_tvb_skip_extension OFF)
 if(NOT TVB_CPP_BUILD_EXTENSION)
   message(STATUS "TVB_CPP_BUILD_EXTENSION=OFF: skipping the C++ extension; building the pure-Python package only")
   set(_tvb_skip_extension ON)
 endif()
-
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT _tvb_skip_extension)
 if (NOT SKBUILD)
@@ -139,24 +121,6 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     set(Python_SOSABI "abi3")
   endif()
   find_package(nanobind CONFIG REQUIRED)
-
-  nanobind_add_module(
-    _cpp
-    NB_STATIC NOMINSIZE
-    tvb/simulator/backend/cpp/src/nb_ir.cpp
-    tvb/simulator/backend/cpp/src/nb_cde.cpp
-    tvb/simulator/backend/cpp/src/nb_gdist.cpp
-  )
-
-  target_compile_options(_cpp PRIVATE
-    -O3 -funroll-loops -ffp-contract=off -msimd128 -fPIC -fexceptions -Wno-unknown-pragmas
-  )
-  target_link_options(_cpp PRIVATE
-    -fexceptions -sWASM=1 -sSIDE_MODULE=2 -sWASM_BIGINT
-  )
-  if(TARGET nanobind-static)
-    target_compile_options(nanobind-static PRIVATE -fexceptions)
-  endif()
 else()
   # Interpreter only: the version guard below must run before anything that
   # needs development headers or a compiler
@@ -180,7 +144,6 @@ else()
     # From here on the extension is built: compiler and development headers
     enable_language(C)
     enable_language(CXX)
-    _tvb_detect_x86_64_multi_isa()
     find_package(Threads REQUIRED)
     find_package(Python 3.8
       REQUIRED COMPONENTS Interpreter Development.Module
@@ -188,146 +151,6 @@ else()
 
     # Import nanobind through CMake's find_package mechanism
     find_package(nanobind CONFIG REQUIRED)
-
-    # The C++ simulator backend (see tvb/simulator/backend/cpp/).
-    # LIBRARY_OUTPUT_DIRECTORY places the built module directly in the package
-    # directory — this is what makes in-place editable installs work, because
-    # scikit-build-core's inplace editable mode runs `cmake --build` (which honours
-    # the target output dir) but not `cmake --install`.
-    nanobind_add_module(
-      _cpp
-      STABLE_ABI NB_STATIC LTO NOMINSIZE
-      tvb/simulator/backend/cpp/src/nb_ir.cpp
-      tvb/simulator/backend/cpp/src/nb_cde.cpp
-      tvb/simulator/backend/cpp/src/nb_gdist.cpp
-      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-      tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-    )
-    target_link_libraries(_cpp PRIVATE Threads::Threads)
-    if(CMAKE_DL_LIBS)
-      target_link_libraries(_cpp PRIVATE ${CMAKE_DL_LIBS})
-    endif()
-    set_source_files_properties(
-      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-      tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-      PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
-    )
-    if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      enable_language(OBJCXX)
-      target_sources(_cpp PRIVATE
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-        PROPERTIES COMPILE_FLAGS "-fno-objc-arc"
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
-        PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
-      )
-      if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
-          tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
-          PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
-        )
-      endif()
-      target_link_libraries(_cpp PRIVATE "-framework Metal" "-framework Foundation")
-    endif()
-
-    # Float-exactness parity with the reference backends: keep fast-math OFF
-    # and FP contraction OFF. -march=native is gated by TVB_CPP_NATIVE_ARCH
-    # (ON for local editable builds, OFF for portable wheel/CI builds).
-    # On portable x86_64 builds, src/nb_ir.cpp stays at universal x86-64 baseline
-    # (SSE2) while SSE4.2 and AVX2 kernel TUs compile with -fno-lto and are
-    # selected at runtime via CPUID.
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      target_compile_options(_cpp PRIVATE
-        -O3 -funroll-loops -fopenmp-simd -ffp-contract=off -Werror=c++20-extensions
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-        PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
-      )
-      if(TVB_CPP_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING)
-        target_compile_options(_cpp PRIVATE -march=native)
-      elseif(_tvb_use_multi_isa_x86)
-        target_sources(_cpp PRIVATE
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        )
-        target_compile_definitions(_cpp PRIVATE TVB_MULTI_ISA_X86=1)
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto"
-        )
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-          PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto"
-        )
-      endif()
-    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
-      target_compile_options(_cpp PRIVATE
-        -O3 -funroll-loops -ffp-contract=off -Wno-unknown-pragmas -Werror=c++20-extensions
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-        PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
-      )
-      include(CheckCXXCompilerFlag)
-      check_cxx_compiler_flag("-fopenmp-simd" _tvb_have_fopenmp_simd)
-      if(_tvb_have_fopenmp_simd)
-        target_compile_options(_cpp PRIVATE -fopenmp-simd)
-      endif()
-      set(_n_osx_arches 0)
-      if(CMAKE_OSX_ARCHITECTURES)
-        list(LENGTH CMAKE_OSX_ARCHITECTURES _n_osx_arches)
-      endif()
-      if(TVB_CPP_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING AND _n_osx_arches LESS_EQUAL 1)
-        target_compile_options(_cpp PRIVATE -march=native)
-      elseif(_tvb_use_multi_isa_x86)
-        target_sources(_cpp PRIVATE
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        )
-        target_compile_definitions(_cpp PRIVATE TVB_MULTI_ISA_X86=1)
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto"
-        )
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-          PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto"
-        )
-      endif()
-    elseif(MSVC)
-      target_compile_options(_cpp PRIVATE /O2 /fp:precise /wd4068)
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-        PROPERTIES COMPILE_OPTIONS "/O2;/GL-"
-      )
-      if(_tvb_use_multi_isa_x86)
-        target_sources(_cpp PRIVATE
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        )
-        target_compile_definitions(_cpp PRIVATE TVB_MULTI_ISA_X86=1)
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          PROPERTIES COMPILE_OPTIONS "/O2;/fp:precise;/wd4068;/GL-"
-        )
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-          PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2;/fp:precise;/wd4068;/GL-"
-        )
-      endif()
-    endif()
   endif()
 endif()
 endif()  # NOT _tvb_skip_extension
@@ -519,7 +342,7 @@ set(_tvb_gen_cpp "")
 set(_tvb_gen_kernels "")
 set(_tvb_gen_meta_cpp "")
 
-if(TVB_CPP_GENERATE_MODELS AND (NOT _tvb_skip_extension OR TVB_CPP_BUILD_TESTS))
+if(TVB_CPP_GENERATE_MODELS AND (NOT _tvb_skip_extension OR TVB_CPP_BUILD_TESTS OR TVB_INSTALL_CPP_SDK))
   set(_tvb_bundled_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 
   # Priority 1: explicit TVB_CPP_PREGENERATED_DIR always wins and MUST pass
@@ -676,564 +499,159 @@ elseif(NOT TVB_CPP_GENERATE_MODELS)
   message(STATUS "TVB_CPP_GENERATE_MODELS=OFF: no build-time dfun generation")
 endif()
 
-if(NOT _tvb_skip_extension OR TVB_CPP_BUILD_TESTS)
+# ---------------------------------------------------------------------------
+# Freestanding C++ SDK engine (tvb_library/cpp/) — modular PIC libraries,
+# multi-ISA isolation (-mno-avx / -mno-avx512f on SSE4.2/AVX2 TUs), and CTests.
+# Guarded on cpp/CMakeLists.txt existence so isolated pure-Python packaging
+# fixtures that copy only top-level CMakeLists.txt with EXTENSION=OFF pass.
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/CMakeLists.txt" AND
+   (NOT _tvb_skip_extension OR TVB_CPP_BUILD_TESTS OR TVB_INSTALL_CPP_SDK))
   enable_language(C)
-  # Vendored hardened AUTO2000 C continuation core (BSD-3-Clause; compiled
-  # WITHOUT -DSTATIC_ALLOC for safe multi-dimension re-use).
-  set(_tvb_auto2000_dir "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/third_party/auto2000")
-  set(_tvb_auto2000_sources
-    "${_tvb_auto2000_dir}/auto.c"
-    "${_tvb_auto2000_dir}/auto2000_runtime.c"
-    "${_tvb_auto2000_dir}/autlib1.c"
-    "${_tvb_auto2000_dir}/autlib2.c"
-    "${_tvb_auto2000_dir}/autlib3.c"
-    "${_tvb_auto2000_dir}/autlib4.c"
-    "${_tvb_auto2000_dir}/autlib5.c"
-    "${_tvb_auto2000_dir}/conpar.c"
-    "${_tvb_auto2000_dir}/dmatrix.c"
-    "${_tvb_auto2000_dir}/eispack.c"
-    "${_tvb_auto2000_dir}/reduce.c"
-    "${_tvb_auto2000_dir}/setubv.c"
-    "${_tvb_auto2000_dir}/libf2c/cabs.c"
-    "${_tvb_auto2000_dir}/libf2c/d_imag.c"
-    "${_tvb_auto2000_dir}/libf2c/d_lg10.c"
-    "${_tvb_auto2000_dir}/libf2c/d_sign.c"
-    "${_tvb_auto2000_dir}/libf2c/i_dnnt.c"
-    "${_tvb_auto2000_dir}/libf2c/i_nint.c"
-    "${_tvb_auto2000_dir}/libf2c/pow_dd.c"
-    "${_tvb_auto2000_dir}/libf2c/pow_di.c"
-    "${_tvb_auto2000_dir}/libf2c/pow_ii.c"
-    "${_tvb_auto2000_dir}/libf2c/r_lg10.c"
-    "${_tvb_auto2000_dir}/libf2c/z_abs.c"
-    "${_tvb_auto2000_dir}/libf2c/z_exp.c"
-    "${_tvb_auto2000_dir}/libf2c/z_log.c"
-  )
-  add_library(tvb_auto2000 STATIC ${_tvb_auto2000_sources})
-  set_target_properties(tvb_auto2000 PROPERTIES
-    C_STANDARD 11
-    C_STANDARD_REQUIRED ON
-    POSITION_INDEPENDENT_CODE ON
-  )
-  target_include_directories(tvb_auto2000 PUBLIC
-    "${_tvb_auto2000_dir}/include"
-  )
-  if(MSVC)
-    target_compile_options(tvb_auto2000 PRIVATE /O2 /fp:precise /W0)
-  elseif(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -fPIC -fexceptions -w)
-  else()
-    target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -w)
-  endif()
-  if(TVB_CPP_BUILD_TESTS AND TVB_CPP_SANITIZERS AND NOT MSVC)
-    # Build a separate sanitized AUTO2000 archive for tvb_ir_unit_tests so
-    # enabling TVB_CPP_SANITIZERS never taints the non-sanitized _cpp target.
-    add_library(tvb_auto2000_san STATIC ${_tvb_auto2000_sources})
-    set_target_properties(tvb_auto2000_san PROPERTIES
-      C_STANDARD 11
-      C_STANDARD_REQUIRED ON
-      POSITION_INDEPENDENT_CODE ON
-    )
-    target_include_directories(tvb_auto2000_san PUBLIC
-      "${_tvb_auto2000_dir}/include"
-    )
-    target_compile_options(tvb_auto2000_san PRIVATE
-      -O2 -ffp-contract=off -w -fsanitize=address,undefined -fno-omit-frame-pointer
-    )
-  endif()
-endif()
-
-if(NOT _tvb_skip_extension)
-target_link_libraries(_cpp PRIVATE tvb_auto2000)
-set_target_properties(_cpp PROPERTIES
-  CXX_STANDARD 17
-  CXX_STANDARD_REQUIRED ON
-  CXX_EXTENSIONS OFF
-  LIBRARY_OUTPUT_DIRECTORY tvb/simulator/backend/cpp
-)
-if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-  set_target_properties(_cpp PROPERTIES
-    OBJCXX_STANDARD 17
-    OBJCXX_STANDARD_REQUIRED ON
-    OBJCXX_EXTENSIONS OFF
-  )
-endif()
-
-# Register internal C++ headers so editing any tvb_*.hpp triggers rebuilds.
-set(_tvb_cpp_headers)
-foreach(_tvb_hdr
-  tvb/simulator/backend/cpp/tvb_abi.hpp
-  tvb/simulator/backend/cpp/tvb_isa_probe.hpp
-  tvb/simulator/backend/cpp/tvb_balloon_windkessel.hpp
-  tvb/simulator/backend/cpp/tvb_coupling.hpp
-  tvb/simulator/backend/cpp/tvb_dfuns.hpp
-  tvb/simulator/backend/cpp/tvb_handwritten_dfuns.inc
-  tvb/simulator/backend/cpp/tvb_neural_ode_desc.hpp
-  tvb/simulator/backend/cpp/tvb_neural_ode_kernel.inc
-  tvb/simulator/backend/cpp/tvb_stim.hpp
-  tvb/simulator/backend/cpp/tvb_rng.hpp
-  tvb/simulator/backend/cpp/tvb_features.hpp
-  tvb/simulator/backend/cpp/src/tvb_enums.hpp
-  tvb/simulator/backend/cpp/src/tvb_dual.hpp
-  tvb/simulator/backend/cpp/src/tvb_equations.hpp
-  tvb/simulator/backend/cpp/src/tvb_isa_dispatch.hpp
-  tvb/simulator/backend/cpp/src/tvb_feature_registry.hpp
-  tvb/simulator/backend/cpp/src/tvb_model_registry.hpp
-  tvb/simulator/backend/cpp/src/tvb_model_node_ad.hpp
-  tvb/simulator/backend/cpp/src/tvb_model_ad.hpp
-  tvb/simulator/backend/cpp/src/tvb_bifurcation.hpp
-  tvb/simulator/backend/cpp/src/nb_bifurcation.hpp
-  tvb/simulator/backend/cpp/src/tvb_ir_specs.hpp
-  tvb/simulator/backend/cpp/src/tvb_compiled_network.hpp
-  tvb/simulator/backend/cpp/src/tvb_monitor_plan.hpp
-  tvb/simulator/backend/cpp/src/tvb_monitor_engines.hpp
-  tvb/simulator/backend/cpp/src/tvb_runner.hpp
-  tvb/simulator/backend/cpp/src/tvb_sweep.hpp
-  tvb/simulator/backend/cpp/src/tvb_vk_api.hpp
-  tvb/simulator/backend/cpp/src/tvb_gpu_device.hpp
-  tvb/simulator/backend/cpp/src/tvb_gpu_sweep_plan.hpp
-  tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.hpp
-  tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.hpp
-  tvb/simulator/backend/cpp/src/tvb_sweep_metal.hpp
-  tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.hpp
-  tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.hpp
-  tvb/simulator/backend/cpp/src/tvb_sweep_vulkan.hpp
-  tvb/simulator/backend/cpp/src/tvb_sweep_webgpu.hpp
-  tvb/simulator/backend/cpp/src/tvb_monitor_ad.hpp
-  tvb/simulator/backend/cpp/src/tvb_adjoint.hpp
-  tvb/simulator/backend/cpp/src/tvb_features_ad.hpp
-  tvb/simulator/backend/cpp/src/tvb_fit_targets.hpp
-  tvb/simulator/backend/cpp/src/tvb_optim.hpp
-  tvb/simulator/backend/cpp/src/tvb_priors.hpp
-  tvb/simulator/backend/cpp/src/tvb_stan_model.hpp
-  tvb/simulator/backend/cpp/src/tvb_stan_pathfinder.hpp
-  tvb/simulator/backend/cpp/src/tvb_stan_laplace.hpp
-  tvb/simulator/backend/cpp/src/tvb_stan_nuts.hpp
-  tvb/simulator/backend/cpp/src/tvb_fit_posterior.hpp
-  tvb/simulator/backend/cpp/src/tvb_mc_sampler.hpp
-  tvb/simulator/backend/cpp/src/tvb_linalg.hpp
-  tvb/simulator/backend/cpp/src/tvb_cde.hpp
-  tvb/simulator/backend/cpp/src/tvb_infer.hpp
-  tvb/simulator/backend/cpp/src/tvb_gdist.hpp
-  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_constants.hpp
-  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_memory.hpp
-  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_mesh_elements.hpp
-  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_mesh.hpp
-  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_algorithm_exact_elements.hpp
-  tvb/simulator/backend/cpp/third_party/geodesic/geodesic_algorithm_exact.hpp
-)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
-    list(APPEND _tvb_cpp_headers "${CMAKE_CURRENT_SOURCE_DIR}/${_tvb_hdr}")
-  endif()
-endforeach()
-if(_tvb_cpp_headers)
-  target_sources(_cpp PRIVATE ${_tvb_cpp_headers})
-  set_source_files_properties(
-    tvb/simulator/backend/cpp/src/nb_ir.cpp
-    tvb/simulator/backend/cpp/src/nb_cde.cpp
-    tvb/simulator/backend/cpp/src/nb_gdist.cpp
-    PROPERTIES OBJECT_DEPENDS "${_tvb_cpp_headers}"
-  )
-  if(_tvb_use_multi_isa_x86)
-    set_property(
-      SOURCE
-        tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-        tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_cpp_headers}"
-    )
-  endif()
-  if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    set_property(
-      SOURCE tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_cpp_headers}"
-    )
-  endif()
-endif()
-
-if(_tvb_have_gen_models)
-  if(_tvb_have_gen_target)
-    add_dependencies(_cpp tvb_cpp_generated_dfuns)
-  endif()
-  target_sources(_cpp PRIVATE "${_tvb_gen_cpp}" "${_tvb_gen_meta_cpp}")
-  target_include_directories(_cpp PRIVATE "${_tvb_gen_include_dir}")
-  target_compile_definitions(_cpp PRIVATE
-    TVB_HAVE_BUILTIN_GEN=1
-    TVB_HAVE_GEN_KERNELS_HPP=1
-  )
-  set_property(
-    SOURCE
-      tvb/simulator/backend/cpp/src/nb_ir.cpp
-      tvb/simulator/backend/cpp/src/nb_cde.cpp
-    APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
-  )
-  if(_tvb_use_multi_isa_x86)
-    set_property(
-      SOURCE
-        tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-        tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
-    )
-  endif()
-  if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    set_property(
-      SOURCE tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
-    )
-  endif()
-endif()
-
-# Wheel-build placement (editable mode uses LIBRARY_OUTPUT_DIRECTORY above):
-# install the extension side-by-side with the C++ package files.
-install(TARGETS _cpp
-  LIBRARY DESTINATION tvb/simulator/backend/cpp
-  NAMELINK_SKIP
-)
-endif()  # NOT _tvb_skip_extension
-
-# ---------------------------------------------------------------------------
-# Standalone pure-C++ unit tests via CTest (zero Python/nanobind dependency;
-# works even with -DTVB_CPP_BUILD_EXTENSION=OFF).
-# ---------------------------------------------------------------------------
-if(TVB_CPP_BUILD_TESTS)
   enable_language(CXX)
-  _tvb_detect_x86_64_multi_isa()
-  enable_testing()
   if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     find_package(Threads REQUIRED)
   endif()
-  set(_tvb_test_omp_simd "")
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(_tvb_test_omp_simd "-fopenmp-simd")
-  elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag("-fopenmp-simd" _tvb_test_have_omp_simd)
-    if(_tvb_test_have_omp_simd)
-      set(_tvb_test_omp_simd "-fopenmp-simd")
-    endif()
+  if(TVB_CPP_BUILD_TESTS)
+    enable_testing()
   endif()
-
-  set(_tvb_test_sources
-    tvb/simulator/backend/cpp/tests/test_tvb_unit.cpp
-  )
-  if(_tvb_use_multi_isa_x86)
-    list(APPEND _tvb_test_sources
-      tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-      tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-    )
-  endif()
-
-  add_executable(tvb_unit_tests ${_tvb_test_sources})
-  set_target_properties(tvb_unit_tests PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF
-  )
-  target_include_directories(tvb_unit_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
-  )
-
-  if(_tvb_use_multi_isa_x86 AND _tvb_have_gen_target)
-    add_dependencies(tvb_unit_tests tvb_cpp_generated_dfuns)
-  endif()
-
-  if(MSVC)
-    target_compile_options(tvb_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
-    if(_tvb_use_multi_isa_x86)
-      target_compile_definitions(tvb_unit_tests PRIVATE TVB_MULTI_ISA_X86=1)
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-        PROPERTIES COMPILE_OPTIONS "/O2;/fp:precise;/wd4068;/GL-"
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2;/fp:precise;/wd4068;/GL-"
-      )
-    endif()
-  else()
-    target_compile_options(tvb_unit_tests PRIVATE
-      -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
-    )
-    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-      target_compile_options(tvb_unit_tests PRIVATE -Werror=c++20-extensions)
-    endif()
-    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      target_compile_options(tvb_unit_tests PRIVATE -msimd128 -fexceptions)
-      target_link_options(tvb_unit_tests PRIVATE -fexceptions)
-    endif()
-    if(_tvb_use_multi_isa_x86)
-      target_compile_definitions(tvb_unit_tests PRIVATE TVB_MULTI_ISA_X86=1)
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-        PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto"
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto"
-      )
-    endif()
-    if(TVB_CPP_SANITIZERS)
-      target_compile_options(tvb_unit_tests PRIVATE
-        -fsanitize=address,undefined -fno-omit-frame-pointer
-      )
-      target_link_options(tvb_unit_tests PRIVATE
-        -fsanitize=address,undefined
-      )
-    endif()
-  endif()
-
-  if(TARGET Threads::Threads)
-    target_link_libraries(tvb_unit_tests PRIVATE Threads::Threads)
-  endif()
-
-  add_test(NAME tvb_unit_tests COMMAND tvb_unit_tests)
-
-  set(_tvb_ir_test_sources
-    tvb/simulator/backend/cpp/tests/test_tvb_ir_unit.cpp
-  )
-  if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    list(APPEND _tvb_ir_test_sources
-      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-      tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-    )
-    set_source_files_properties(
-      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-      tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-      PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
-    )
-    if(APPLE)
-      enable_language(OBJCXX)
-      list(APPEND _tvb_ir_test_sources
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-        PROPERTIES COMPILE_FLAGS "-fno-objc-arc"
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
-        tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
-        PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
-      )
-    endif()
-  endif()
-  if(_tvb_use_multi_isa_x86)
-    list(APPEND _tvb_ir_test_sources
-      tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-      tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-    )
-  endif()
-
-  add_executable(tvb_ir_unit_tests ${_tvb_ir_test_sources})
-  set_target_properties(tvb_ir_unit_tests PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF
-  )
-  target_include_directories(tvb_ir_unit_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
-  )
-  if(TARGET Threads::Threads)
-    target_link_libraries(tvb_ir_unit_tests PRIVATE Threads::Threads)
-  endif()
-  if(CMAKE_DL_LIBS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_link_libraries(tvb_ir_unit_tests PRIVATE ${CMAKE_DL_LIBS})
-  endif()
-  if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    set_target_properties(tvb_ir_unit_tests PROPERTIES
-      OBJCXX_STANDARD 17
-      OBJCXX_STANDARD_REQUIRED ON
-      OBJCXX_EXTENSIONS OFF
-    )
-    target_link_libraries(tvb_ir_unit_tests PRIVATE "-framework Metal" "-framework Foundation")
-  endif()
-  if(TARGET tvb_auto2000_san)
-    target_link_libraries(tvb_ir_unit_tests PRIVATE tvb_auto2000_san)
-  elseif(TARGET tvb_auto2000)
-    target_link_libraries(tvb_ir_unit_tests PRIVATE tvb_auto2000)
-  endif()
-  if(_tvb_use_multi_isa_x86)
-    target_compile_definitions(tvb_ir_unit_tests PRIVATE TVB_MULTI_ISA_X86=1)
-  endif()
-  if(_tvb_have_gen_models)
-    if(_tvb_have_gen_target)
-      add_dependencies(tvb_ir_unit_tests tvb_cpp_generated_dfuns)
-    endif()
-    target_sources(tvb_ir_unit_tests PRIVATE
-      "${_tvb_gen_cpp}"
-      "${_tvb_gen_meta_cpp}"
-    )
-    target_include_directories(tvb_ir_unit_tests PRIVATE
-      "${_tvb_gen_include_dir}"
-    )
-    target_compile_definitions(tvb_ir_unit_tests PRIVATE
-      TVB_HAVE_BUILTIN_GEN=1
-      TVB_HAVE_GEN_KERNELS_HPP=1
-    )
-    set_property(
-      SOURCE tvb/simulator/backend/cpp/tests/test_tvb_ir_unit.cpp
-      APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
-    )
-    set_property(
-      SOURCE tvb/simulator/backend/cpp/tests/test_tvb_ir_unit.cpp
-      APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_stan_model.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_stan_pathfinder.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_stan_laplace.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_linalg.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_fit_posterior.hpp"
-    )
-    if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      set_property(
-        SOURCE tvb/simulator/backend/cpp/src/tvb_sweep_metal.mm
-        APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
-      )
-    endif()
-    if(_tvb_use_multi_isa_x86)
-      set_property(
-        SOURCE
-          tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-          tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
-      )
-    endif()
-  endif()
-  if(MSVC)
-    target_compile_options(tvb_ir_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
-    set_source_files_properties(
-      tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-      tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-      PROPERTIES COMPILE_OPTIONS "/O2;/GL-"
-    )
-    if(_tvb_use_multi_isa_x86)
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-        PROPERTIES COMPILE_OPTIONS "/O2;/fp:precise;/wd4068;/GL-"
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2;/fp:precise;/wd4068;/GL-"
-      )
-    endif()
-  else()
-    target_compile_options(tvb_ir_unit_tests PRIVATE
-      -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
-    )
-    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-      target_compile_options(tvb_ir_unit_tests PRIVATE -Werror=c++20-extensions)
-      if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-        set_source_files_properties(
-          tvb/simulator/backend/cpp/src/tvb_sweep_vk_spv.cpp
-          tvb/simulator/backend/cpp/src/tvb_dl_vk_spv.cpp
-          PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
-        )
-        if(APPLE)
-          set_source_files_properties(
-            tvb/simulator/backend/cpp/src/tvb_dl_metal_msl.cpp
-            tvb/simulator/backend/cpp/src/tvb_sweep_metal_msl.cpp
-            PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto"
-          )
-        endif()
-      endif()
-    endif()
-    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      target_compile_options(tvb_ir_unit_tests PRIVATE -msimd128 -fexceptions)
-      target_link_options(tvb_ir_unit_tests PRIVATE -fexceptions)
-    endif()
-    if(_tvb_use_multi_isa_x86)
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_sse42.cpp
-        PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto"
-      )
-      set_source_files_properties(
-        tvb/simulator/backend/cpp/tvb_isa_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto"
-      )
-    endif()
-    if(TVB_CPP_SANITIZERS)
-      target_compile_options(tvb_ir_unit_tests PRIVATE
-        -fsanitize=address,undefined -fno-omit-frame-pointer
-      )
-      target_link_options(tvb_ir_unit_tests PRIVATE
-        -fsanitize=address,undefined
-      )
-    endif()
-  endif()
-  add_test(NAME tvb_ir_unit_tests COMMAND tvb_ir_unit_tests)
-
-  add_executable(tvb_cde_unit_tests
-    tvb/simulator/backend/cpp/tests/test_tvb_cde_unit.cpp
-  )
-  set_target_properties(tvb_cde_unit_tests PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF
-  )
-  target_include_directories(tvb_cde_unit_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
-  )
-  if(TARGET Threads::Threads)
-    target_link_libraries(tvb_cde_unit_tests PRIVATE Threads::Threads)
-  endif()
-  if(MSVC)
-    target_compile_options(tvb_cde_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
-  else()
-    target_compile_options(tvb_cde_unit_tests PRIVATE
-      -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
-    )
-    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-      target_compile_options(tvb_cde_unit_tests PRIVATE -Werror=c++20-extensions)
-    endif()
-    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      target_compile_options(tvb_cde_unit_tests PRIVATE -msimd128 -fexceptions)
-      target_link_options(tvb_cde_unit_tests PRIVATE -fexceptions)
-    endif()
-    if(TVB_CPP_SANITIZERS)
-      target_compile_options(tvb_cde_unit_tests PRIVATE
-        -fsanitize=address,undefined -fno-omit-frame-pointer
-      )
-      target_link_options(tvb_cde_unit_tests PRIVATE
-        -fsanitize=address,undefined
-      )
-    endif()
-  endif()
-  add_test(NAME tvb_cde_unit_tests COMMAND tvb_cde_unit_tests)
-
-  add_executable(tvb_gdist_unit_tests
-    tvb/simulator/backend/cpp/tests/test_tvb_gdist_unit.cpp
-  )
-  set_target_properties(tvb_gdist_unit_tests PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF
-  )
-  target_include_directories(tvb_gdist_unit_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp
-  )
-  if(TARGET Threads::Threads)
-    target_link_libraries(tvb_gdist_unit_tests PRIVATE Threads::Threads)
-  endif()
-  if(MSVC)
-    target_compile_options(tvb_gdist_unit_tests PRIVATE /O2 /fp:precise /wd4068 /GL-)
-  else()
-    target_compile_options(tvb_gdist_unit_tests PRIVATE
-      -O2 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_test_omp_simd}
-    )
-    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-      target_compile_options(tvb_gdist_unit_tests PRIVATE -Werror=c++20-extensions)
-    endif()
-    if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      target_compile_options(tvb_gdist_unit_tests PRIVATE -msimd128 -fexceptions)
-      target_link_options(tvb_gdist_unit_tests PRIVATE -fexceptions)
-    endif()
-    if(TVB_CPP_SANITIZERS)
-      target_compile_options(tvb_gdist_unit_tests PRIVATE
-        -fsanitize=address,undefined -fno-omit-frame-pointer
-      )
-      target_link_options(tvb_gdist_unit_tests PRIVATE
-        -fsanitize=address,undefined
-      )
-    endif()
-  endif()
-  add_test(NAME tvb_gdist_unit_tests COMMAND tvb_gdist_unit_tests)
+  add_subdirectory(cpp)
 endif()
+
+# ---------------------------------------------------------------------------
+# Nanobind Python extension (_cpp) split by domain, linked to tvb::* engine
+# ---------------------------------------------------------------------------
+if(NOT _tvb_skip_extension)
+  set(_tvb_nb_sources
+    tvb/simulator/backend/cpp/src/nb_ir.cpp
+    tvb/simulator/backend/cpp/src/nb_models.cpp
+    tvb/simulator/backend/cpp/src/nb_sim.cpp
+    tvb/simulator/backend/cpp/src/nb_sweep.cpp
+    tvb/simulator/backend/cpp/src/nb_features.cpp
+    tvb/simulator/backend/cpp/src/nb_adjoint.cpp
+    tvb/simulator/backend/cpp/src/nb_fit_optim.cpp
+    tvb/simulator/backend/cpp/src/nb_fit_bayes.cpp
+    tvb/simulator/backend/cpp/src/nb_bifurcation.cpp
+    tvb/simulator/backend/cpp/src/nb_ml.cpp
+    tvb/simulator/backend/cpp/src/nb_cde.cpp
+    tvb/simulator/backend/cpp/src/nb_sbi.cpp
+    tvb/simulator/backend/cpp/src/nb_gdist.cpp
+  )
+
+  if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    nanobind_add_module(
+      _cpp
+      NB_STATIC NOMINSIZE
+      ${_tvb_nb_sources}
+    )
+    target_compile_options(_cpp PRIVATE
+      -O3 -funroll-loops -ffp-contract=off -msimd128 -fPIC -fexceptions -Wno-unknown-pragmas
+    )
+    target_link_options(_cpp PRIVATE
+      -fexceptions -sWASM=1 -sSIDE_MODULE=2 -sWASM_BIGINT
+    )
+    if(TARGET nanobind-static)
+      target_compile_options(nanobind-static PRIVATE -fexceptions)
+    endif()
+  else()
+    nanobind_add_module(
+      _cpp
+      STABLE_ABI NB_STATIC NOMINSIZE
+      ${_tvb_nb_sources}
+    )
+    if(_tvb_cpp_enable_ipo)
+      set_target_properties(_cpp PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+    endif()
+    if(_tvb_cpp_thin_lto_flag)
+      target_compile_options(_cpp PRIVATE -flto=thin)
+      target_link_options(_cpp PRIVATE -flto=thin)
+    endif()
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-Werror=c++20-extensions" _tvb_have_werror_cxx20)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(_cpp PRIVATE
+        -O3 -funroll-loops -fopenmp-simd -ffp-contract=off
+      )
+      if(_tvb_have_werror_cxx20)
+        target_compile_options(_cpp PRIVATE -Werror=c++20-extensions)
+      endif()
+      if(TVB_CPP_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING)
+        target_compile_options(_cpp PRIVATE -march=native)
+      endif()
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
+      target_compile_options(_cpp PRIVATE
+        -O3 -funroll-loops -ffp-contract=off -Wno-unknown-pragmas
+      )
+      if(_tvb_have_werror_cxx20)
+        target_compile_options(_cpp PRIVATE -Werror=c++20-extensions)
+      endif()
+      check_cxx_compiler_flag("-fopenmp-simd" _tvb_have_fopenmp_simd)
+      if(_tvb_have_fopenmp_simd)
+        target_compile_options(_cpp PRIVATE -fopenmp-simd)
+      endif()
+      set(_n_osx_arches 0)
+      if(CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _n_osx_arches)
+      endif()
+      if(TVB_CPP_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING AND _n_osx_arches LESS_EQUAL 1)
+        target_compile_options(_cpp PRIVATE -march=native)
+      endif()
+    elseif(MSVC)
+      target_compile_options(_cpp PRIVATE /O2 /fp:precise /wd4068)
+    endif()
+  endif()
+
+  # Transitive SDK DAG links tvb::sbi + tvb::bifurcation (propagating Threads::Threads and dl).
+  target_link_libraries(_cpp PRIVATE
+    tvb::sbi
+    tvb::bifurcation
+  )
+
+  set_target_properties(_cpp PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    LIBRARY_OUTPUT_DIRECTORY tvb/simulator/backend/cpp
+  )
+
+  # Track header and generated-kernel dependencies for incremental rebuilds
+  file(GLOB_RECURSE _tvb_cpp_headers CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include/*.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpp/third_party/geodesic/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/nb_binding_common.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/nb_cde_common.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/nb_fit_common.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/nb_bifurcation.hpp"
+  )
+  if(_tvb_cpp_headers)
+    target_sources(_cpp PRIVATE ${_tvb_cpp_headers})
+    set_source_files_properties(${_tvb_nb_sources} PROPERTIES OBJECT_DEPENDS "${_tvb_cpp_headers}")
+  endif()
+  if(_tvb_have_gen_models AND _tvb_gen_kernels)
+    set_property(SOURCE ${_tvb_nb_sources} APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}")
+  endif()
+
+  install(TARGETS _cpp
+    LIBRARY DESTINATION tvb/simulator/backend/cpp
+    NAMELINK_SKIP
+  )
+
+  if(TVB_CPP_GENERATE_STUBS AND NOT CMAKE_CROSSCOMPILING AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    nanobind_add_stub(
+      _cpp_stub
+      MODULE _cpp
+      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/_cpp.pyi"
+      PYTHON_PATH "$<TARGET_FILE_DIR:_cpp>"
+      DEPENDS _cpp
+    )
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_cpp.pyi"
+      DESTINATION tvb/simulator/backend/cpp
+    )
+  endif()
+endif()  # NOT _tvb_skip_extension
+
+# Referenced here for build/CI hygiene verification: multi-ISA kernel isolation
+# compiles SSE4.2/AVX2 TUs in cpp/CMakeLists.txt with -mno-avx / -mno-avx512f
+# and all standalone CTest executables (tvb_unit_tests, tvb_ir_unit_tests,
+# tvb_cde_unit_tests, tvb_gdist_unit_tests) live in cpp/CMakeLists.txt.

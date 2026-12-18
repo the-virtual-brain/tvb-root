@@ -439,6 +439,7 @@ class FitProblem(ReprHTMLMixin):
         self._base_mon_specs = [_clone_ir_obj(_ir.MonitorSpec, ms) for ms in self.mon_specs]
         self._seed_lock = threading.Lock()
         self._seed_cache: Dict[int, Any] = {}
+        self._cpp_posterior_cache: Dict[Any, Any] = {}
         self._frozen_indices: set[int] = set()
 
         for tgt in self.targets:
@@ -468,6 +469,7 @@ class FitProblem(ReprHTMLMixin):
     def freeze(self, paths: Sequence[str]) -> List[int]:
         for p in paths:
             self._frozen_indices.update(self.layout.resolve_z_indices(str(p)))
+        self._cpp_posterior_cache.clear()
         return self.frozen_indices
 
     def unfreeze(self, paths: Optional[Sequence[str]] = None) -> List[int]:
@@ -477,6 +479,7 @@ class FitProblem(ReprHTMLMixin):
             for p in paths:
                 for idx in self.layout.resolve_z_indices(str(p)):
                     self._frozen_indices.discard(idx)
+        self._cpp_posterior_cache.clear()
         return self.frozen_indices
 
     def _neural_ode_layer_z_indices(self, path: str, layers: Sequence[int]) -> List[int]:
@@ -520,12 +523,14 @@ class FitProblem(ReprHTMLMixin):
     def freeze_neural_ode_layers(self, path: str, layers: Sequence[int]) -> List[int]:
         """Freeze specific affine layers of a ``NeuralODE`` weight parameter (supports negative indices)."""
         self._frozen_indices.update(self._neural_ode_layer_z_indices(path, layers))
+        self._cpp_posterior_cache.clear()
         return self.frozen_indices
 
     def unfreeze_neural_ode_layers(self, path: str, layers: Sequence[int]) -> List[int]:
         """Unfreeze specific affine layers of a ``NeuralODE`` weight parameter (supports negative indices)."""
         for idx in self._neural_ode_layer_z_indices(path, layers):
             self._frozen_indices.discard(idx)
+        self._cpp_posterior_cache.clear()
         return self.frozen_indices
 
     def set_neural_ode_trainable_layers(
@@ -545,6 +550,7 @@ class FitProblem(ReprHTMLMixin):
                 self._frozen_indices.discard(idx)
             else:
                 self._frozen_indices.add(idx)
+        self._cpp_posterior_cache.clear()
         return self.frozen_indices
 
     def _build_config(
@@ -1524,6 +1530,7 @@ def simulate(
         prob.monitor_plan = _ir.plan_monitors(prob.compiled_net, prob.mon_specs)
         prob._base_net_spec = _clone_network_spec(prob.net_spec)
         prob._seed_cache.clear()
+        prob._cpp_posterior_cache.clear()
     return prob.predict(param_map)
 
 

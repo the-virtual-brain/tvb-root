@@ -480,7 +480,7 @@ class Surface(HasTraits):
         edges = self._normalized_edge_vectors()
         a0 = _angle(edges[:, 1, :], edges[:, 2, :])
         a1 = _angle(edges[:, 0, :], - edges[:, 1, :])
-        a2 = 2 * numpy.pi - a0 - a1
+        a2 = numpy.pi - a0 - a1
         angles = numpy.hstack([a0, a1, a2])
         self.log.debug("triangle_angles")
         self.log.debug(narray_describe(angles))

@@ -1994,3 +1994,211 @@ def test_single_run_heterogeneous_master_clock_afferents(width):
     t_act, d_act = out_m[1][s_idx]
     assert len(t_act) >= 6
     np.testing.assert_allclose(d_act[:6, 0, 0, 0], expected_13[:6], atol=1e-6)
+
+
+def test_run_mosaic_slice_master_grid_zoh_preserves_periodic_monitor_grids():
+    sn_fast = Subnetwork(
+        name="fast",
+        nnodes=1,
+        model=models.Linear(gamma=np.array([-0.1])),
+        scheme=integrators.EulerDeterministic(dt=0.1),
+    ).configure()
+    sn_slow = Subnetwork(
+        name="slow",
+        nnodes=1,
+        model=models.Linear(gamma=np.array([-0.1])),
+        scheme=integrators.EulerDeterministic(dt=0.2),
+    ).configure()
+    ns = NetworkSet(subnets=[sn_fast, sn_slow], projections=[]).configure()
+    x0 = [np.ones((1, 1, 1), dtype=np.float32), np.ones((1, 1, 1), dtype=np.float32)]
+
+    # 1. Point-raw monitors still ZOH-expand slow subnet onto the nstep=10 master grid.
+    for mon in (monitors.Raw(), monitors.AfferentCoupling()):
+        (t_f, y_f), (t_s, y_s) = run_mosaic_slice(
+            ns,
+            nstep=10,
+            initial_states=x0,
+            monitors=[mon],
+            split_per_subnet=True,
+            master_grid_zoh=True,
+        )
+        assert t_f.shape == (10,) and t_s.shape == (10,)
+        assert y_f.shape[0] == 10 and y_s.shape[0] == 10
+        np.testing.assert_allclose(t_s, t_f, rtol=1e-12, atol=1e-12)
+
+    # 2. Periodic monitors with identical target grids (both istep_local > 1 and
+    #    period == dt_slow) must NOT duplicate samples or timestamps on slow.
+    for mon, exp_t in (
+        (monitors.TemporalAverage(period=0.4), np.array([0.2, 0.6])),
+        (monitors.SubSample(period=0.4), np.array([0.4, 0.8])),
+        (monitors.AfferentCouplingTemporalAverage(period=0.4), np.array([0.2, 0.6])),
+        (monitors.TemporalAverage(period=0.2), np.array([0.1, 0.3, 0.5, 0.7, 0.9])),
+        (monitors.SubSample(period=0.2), np.array([0.2, 0.4, 0.6, 0.8, 1.0])),
+    ):
+        (t_f, y_f), (t_s, y_s) = run_mosaic_slice(
+            ns,
+            nstep=10,
+            initial_states=x0,
+            monitors=[mon],
+            split_per_subnet=True,
+            master_grid_zoh=True,
+        )
+        np.testing.assert_allclose(t_f, exp_t, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(t_s, exp_t, rtol=1e-6, atol=1e-6)
+        assert y_s.shape == y_f.shape
+        assert np.all(np.diff(t_s) > 0)
+
+
+def test_multi_dt_banded_welch_rerun_preserves_n_sweep_and_rng_mode():
+    from tvb.simulator.mosaic import Simulator as MosaicSimulator
+
+    sn0 = Subnetwork(
+        name="fast",
+        model=models.Generic2dOscillator(),
+        nnodes=2,
+        scheme=integrators.EulerStochastic(dt=0.5),
+    )
+    sn1 = Subnetwork(
+        name="slow",
+        model=models.Generic2dOscillator(),
+        nnodes=2,
+        scheme=integrators.EulerStochastic(dt=1.0),
+    )
+    ns = NetworkSet(subnets=[sn0, sn1], projections=[])
+    x0_0 = np.array([[[0.5], [1.0]], [[0.2], [-0.3]]], dtype=np.float32)
+    x0_1 = np.array([[[0.5], [1.0]], [[0.2], [-0.3]]], dtype=np.float32)
+    fp = {"lo": 0.1, "hi": 0.4, "welch_nperseg": 16, "welch_noverlap": 8}
+
+    # 1. Explicit n_sweep with empty param_grid and retain_traces=False must propagate n_sweep to secondary banded rerun.
+    r_ns = ir_adapters.run_ir_sweep_result(
+        ns,
+        nstep=64,
+        n_sweep=3,
+        initial_states=[x0_0, x0_1],
+        features=["welch_psd"],
+        feature_params=fp,
+        retain_traces=False,
+        seed=42,
+        device="cpu",
+    )
+    assert r_ns.online_features["fast"]["welch_psd"].shape[0] == 3
+    assert r_ns.online_features["slow"]["welch_psd"].shape[0] == 3
+
+    # 2. mosaic.Simulator(rng_mode="numpy") with retain_traces=False must match retain_traces=True on slow subnet features.
+    msim = MosaicSimulator(nets=ns, rng_mode="numpy", simulation_length=64.0).configure()
+    kw = dict(
+        param_grid={"slow.a": [-2.0, -1.8]},
+        initial_states=[x0_0, x0_1],
+        features=["welch_psd"],
+        feature_params=fp,
+        seed=42,
+        device="cpu",
+    )
+    r_t = ir_adapters.run_ir_sweep_result(msim, retain_traces=True, **kw)
+    r_f = ir_adapters.run_ir_sweep_result(msim, retain_traces=False, **kw)
+    np.testing.assert_allclose(
+        r_f.online_features["fast"]["welch_psd"],
+        r_t.online_features["fast"]["welch_psd"],
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        r_f.online_features["slow"]["welch_psd"],
+        r_t.online_features["slow"]["welch_psd"],
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_multi_dt_stft_tokens_uses_per_subnet_fs_retained_and_rerun():
+    """Secondary dt subnets must evaluate stft_tokens with per-subnet fs under retain_traces=True and False."""
+    from tvb.simulator import coupling
+    from tvb.simulator.backend.cpp import features as feat_mod
+
+    m_fast = models.Generic2dOscillator(tau=np.array([1.0]))
+    m_slow = models.Generic2dOscillator(tau=np.array([2.0]))
+    sn_f = Subnetwork(
+        name="fast",
+        model=m_fast,
+        nnodes=2,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+    )
+    sn_s = Subnetwork(
+        name="slow",
+        model=m_slow,
+        nnodes=2,
+        scheme=integrators.HeunDeterministic(dt=2.0),
+    )
+    W = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
+    ns = NetworkSet(
+        subnets=[sn_f, sn_s],
+        projections=[
+            InterProjection(
+                source=sn_f,
+                target=sn_s,
+                source_cvar="V",
+                target_cvar="V",
+                weights=W,
+                coupling=coupling.Linear(),
+            ),
+            InterProjection(
+                source=sn_s,
+                target=sn_f,
+                source_cvar="V",
+                target_cvar="V",
+                weights=W,
+                coupling=coupling.Linear(),
+            ),
+        ],
+    )
+    x0 = [
+        np.array([[[0.1], [0.2]], [[-0.1], [0.0]]], dtype=np.float32),
+        np.array([[[0.2], [0.1]], [[0.0], [0.1]]], dtype=np.float32),
+    ]
+    fp = {"stft_win_samples": 16, "stft_hop_samples": 8, "stft_f_max_hz": 0.15}
+    pgrid = {"slow.a": np.array([-2.0, -1.8], dtype=np.float32)}
+
+    r_t = ir_adapters.run_ir_sweep_result(
+        ns,
+        nstep=256,
+        param_grid=pgrid,
+        initial_states=x0,
+        features=["stft_tokens"],
+        feature_params=fp,
+        retain_traces=True,
+        device="cpu",
+    )
+    r_f = ir_adapters.run_ir_sweep_result(
+        ns,
+        nstep=256,
+        param_grid=pgrid,
+        initial_states=x0,
+        features=["stft_tokens"],
+        feature_params=fp,
+        retain_traces=False,
+        device="cpu",
+    )
+
+    assert r_t.online_features["fast"]["stft_tokens"].shape == (2, 31, 4)
+    assert r_t.online_features["slow"]["stft_tokens"].shape == (2, 7, 10)
+    assert r_f.online_features["slow"]["stft_tokens"].shape == (2, 7, 10)
+    for si in range(2):
+        ref_fast = dict(
+            feat_mod.compute_features(r_t.raw["fast"][si], ["stft_tokens"], fs=2.0, **fp)
+        )["stft_tokens"]
+        ref_slow = dict(
+            feat_mod.compute_features(r_t.raw["slow"][si], ["stft_tokens"], fs=0.5, **fp)
+        )["stft_tokens"]
+        np.testing.assert_allclose(
+            r_t.online_features["fast"]["stft_tokens"][si], ref_fast, rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            r_t.online_features["slow"]["stft_tokens"][si], ref_slow, rtol=1e-5, atol=1e-5
+        )
+    np.testing.assert_allclose(
+        r_f.online_features["slow"]["stft_tokens"],
+        r_t.online_features["slow"]["stft_tokens"],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+

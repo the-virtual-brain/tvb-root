@@ -4717,3 +4717,87 @@ def test_mosaic_python_global_monitor_honors_variables_of_interest():
     assert d_py.shape[1] == 1
     np.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
+
+
+def test_compiled_wide_host_monitors_preserve_sweep_lanes():
+    """Host-fallback Projection and merged host monitors on width>1 must preserve lanes without summing them."""
+    be = CppBackend()
+
+    # 1. Heterogeneous multi-dt unmerged subnets with Projection (routes through host _apply_monitors)
+    sn_fast = Subnetwork(
+        name="fast",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    ).configure()
+    sn_slow = Subnetwork(
+        name="slow",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=1.0),
+        nnodes=2,
+    ).configure()
+    ns_het = NetworkSet(subnets=[sn_fast, sn_slow], projections=[]).configure()
+    sim_het_w1 = be.compile(ns_het, width=1)
+    sim_het_w4 = be.compile(ns_het, width=4)
+
+    proj_het = monitors.Projection(period=2.0, obsnoise=None)
+    proj_het._gain = np.array([[1.0, 0.5], [0.2, 0.8]], dtype=np.float64)
+
+    x0_het_w4 = [
+        np.stack([np.full((2, 2, 1), float(l + 1), dtype=np.float32) for l in range(4)], axis=-1),
+        np.stack([np.full((2, 2, 1), float(l + 1), dtype=np.float32) for l in range(4)], axis=-1),
+    ]
+    out_het_w4 = sim_het_w4.run(10, initial_states=x0_het_w4, monitors=[proj_het])
+    for lane in range(4):
+        out_lane = sim_het_w1.run(
+            10,
+            initial_states=[x0_het_w4[0][..., lane : lane + 1], x0_het_w4[1][..., lane : lane + 1]],
+            monitors=[proj_het],
+        )
+        for si in range(2):
+            t_w4, d_w4 = out_het_w4[0][si]
+            t_w1, d_w1 = out_lane[0][si]
+            assert d_w4.shape == (2, 1, 2, 4)
+            np.testing.assert_allclose(t_w4, t_w1, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(d_w4[..., lane], d_w1[..., 0], rtol=1e-5, atol=1e-5)
+
+    # 2. Merged same-dt subnets with host fallback (enable_kernel_monitors=False)
+    sn_m0 = Subnetwork(
+        name="m0",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+        node_indices=np.array([0, 1]),
+    ).configure()
+    sn_m1 = Subnetwork(
+        name="m1",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+        node_indices=np.array([2, 3]),
+    ).configure()
+    ns_merged = NetworkSet(subnets=[sn_m0, sn_m1], projections=[]).configure()
+    sim_m_w1 = be.compile(ns_merged, width=1)
+    sim_m_w4 = be.compile(ns_merged, width=4)
+    sim_m_w1.enable_kernel_monitors = False
+    sim_m_w4.enable_kernel_monitors = False
+
+    ga = monitors.GlobalAverage(period=1.0)
+    sa = monitors.SpatialAverage(period=1.0)
+    sa.spatial_mean = np.array([[0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 0.5, 0.5]], dtype=np.float64)
+    proj_m = monitors.Projection(period=1.0, obsnoise=None)
+    proj_m._gain = np.array([[1.0, 0.5, 0.2, 0.8]], dtype=np.float64)
+
+    out_m_w4 = sim_m_w4.run(4, initial_states=x0_het_w4, monitors=[ga, sa, proj_m])
+    for lane in range(4):
+        out_m_l = sim_m_w1.run(
+            4,
+            initial_states=[x0_het_w4[0][..., lane : lane + 1], x0_het_w4[1][..., lane : lane + 1]],
+            monitors=[ga, sa, proj_m],
+        )
+        for mi in range(3):
+            t_w4, d_w4 = out_m_w4[mi][0]
+            t_w1, d_w1 = out_m_l[mi][0]
+            assert d_w4.shape[-1] == 4
+            np.testing.assert_allclose(t_w4, t_w1, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(d_w4[..., lane], d_w1[..., 0], rtol=1e-5, atol=1e-5)

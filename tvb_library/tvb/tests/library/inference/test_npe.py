@@ -555,3 +555,32 @@ def test_sample_prior_predictive_per_node_scalar_model_param_override_parity():
             net, prior_mosaic, feature_pipeline=pipe, n_sims=2, seed=0, backend="cpp", n_steps=20
         )
         np.testing.assert_allclose(mb_np.features, mb_cpp.features, rtol=1e-4, atol=1e-4)
+
+
+def test_npe_numpy_backend_accepts_flow_block_aliases():
+    from tvb.inference import BoxUniform, NPE
+
+    rng = np.random.default_rng(0)
+    prior = BoxUniform([-1.0], [1.0], names=["a"])
+    theta = prior.sample(16, rng=rng)
+    x_tok = rng.normal(size=(16, 3, 2))
+    x_vec = rng.normal(size=(16, 4))
+
+    cases = [
+        ("AttnMAF", {"d_model": 8, "n_heads": 2, "enc_blocks": 1, "n_blocks": 2, "hidden_dims": (8,)}, x_tok, "flow_blocks", 2),
+        ("MAF", {"flow_blocks": 2, "hidden_dims": (8,)}, x_vec, "n_blocks", 2),
+        ("NSF", {"flow_blocks": 2, "hidden_dims": (8,)}, x_vec, "n_blocks", 2),
+    ]
+    for est_kind, kw, x_in, attr_name, expected_blocks in cases:
+        npe_np = NPE(est_kind, estimator_kwargs=kw, backend="numpy").fit(
+            prior, theta, x_in, n_epochs=1, batch_size=8, seed=0
+        )
+        assert npe_np.is_trained
+        assert getattr(npe_np._estimators[0], attr_name) == expected_blocks
+        assert np.all(np.isfinite(npe_np.log_prob(theta[:2], x_in[0])))
+        if _has_cpp_infer():
+            npe_cpp = NPE(est_kind, estimator_kwargs=kw, backend="cpp").fit(
+                prior, theta, x_in, n_epochs=1, batch_size=8, seed=0
+            )
+            assert npe_cpp.is_trained
+

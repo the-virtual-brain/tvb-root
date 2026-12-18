@@ -173,3 +173,31 @@ class TestCouplingShape(BaseTestCase):
 
         for _ in sim(simulation_length=sim.integrator.dt * 2):
             pass
+
+
+def test_sparse_coupling_reused_across_connectivities():
+    """Reusing a SparseCoupling across different SparseHistory sparsity patterns must not use stale _lri indices."""
+    z = numpy.zeros((3, 3), dtype=int)
+    w1 = numpy.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    w2 = numpy.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+    state = numpy.array([[[1.0], [2.0], [3.0]]])
+
+    h1 = SparseHistory(w1, z, numpy.r_[0], 1)
+    h1.update(0, state)
+    h2 = SparseHistory(w2, z, numpy.r_[0], 1)
+    h2.update(0, state)
+
+    # Expanding nnz (w1 -> w2) must match fresh coupling
+    c = coupling.Linear(a=numpy.array([1.0]), b=numpy.array([0.0]))
+    c.configure()
+    out1 = c(0, h1)
+    numpy.testing.assert_allclose(out1.ravel(), [2.0, 1.0, 0.0])
+
+    c.configure()
+    out2_reused = c(0, h2)
+    numpy.testing.assert_allclose(out2_reused.ravel(), [3.0, 3.0, 3.0])
+
+    # Shrinking nnz (w2 -> w1) without crashing or returning stale indices
+    out1_again = c(0, h1)
+    numpy.testing.assert_allclose(out1_again.ravel(), [2.0, 1.0, 0.0])
+

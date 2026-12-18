@@ -82,8 +82,8 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
     if taus > 1:
         y = y[:y.shape[0] // taus * taus].reshape((-1, taus)).mean(axis=1)
 
-    # compute embedding of signal dims m, m+1, initialize match counts to 0
-    Y1 = subseq(y, m)
+    # compute embedding of signal dims m, m+1 over the same N - m templates
+    Y1 = subseq(y[:-1], m)
     Y2 = subseq(y, m + 1)
     c1 = 0
     c2 = 0

@@ -214,15 +214,21 @@ class Model(HasTraits):
                 ts, ys = self.stationary_trajectory(coupling_i, **kwargs)
                 return ts, ys
 
-            out = [ys for ts, ys in map(mapped, coupling)]
+            results = list(map(mapped, coupling))
+            if not results:
+                return numpy.empty((0,), dtype=numpy.float64), numpy.empty((0,), dtype=numpy.float64)
+            ts = results[0][0]
+            out = [ys for _, ys in results]
             return ts, numpy.array(out)
 
         state = initial_conditions
-        if type(state) == type(None):
+        if state is None:
             n_mode = self.number_of_modes
             state = numpy.empty((self.nvar, n_mode))
             for i, (lo, hi) in enumerate(self.state_variable_range.values()):
                 state[i, :] = numpy.random.uniform(size=n_mode) * (hi - lo) / 2. + lo
+        else:
+            state = numpy.array(state, dtype=numpy.float64, copy=True)
         state = state[:, numpy.newaxis]
 
         out = [state.copy()]

@@ -409,11 +409,17 @@ class KIonEx(Model):
         def h(n):
             return 1.1 - 1.0 / (1.0 + numpy.exp(-8.0 * (n - 0.4)))
 
+        def _pos_log_ratio(a, b):
+            ap = numpy.where(numpy.isfinite(a) & (a < 1.0e-6), 1.0e-6, a)
+            bp = numpy.where(numpy.isfinite(b) & (b < 1.0e-6), 1.0e-6, b)
+            with numpy.errstate(divide="ignore", invalid="ignore"):
+                return numpy.log(ap) - numpy.log(bp)
+
         def I_K_form(V,n,K_o,K_i):
-            return (g_Kl+g_K*n)*(V- 26.64*(numpy.log(K_o)-numpy.log(K_i))) 
+            return (g_Kl+g_K*n)*(V- 26.64*_pos_log_ratio(K_o, K_i))
 
         def I_Na_form(V,Na_o,Na_i,n):
-            return (g_Nal+g_Na*m_inf(V)*h(n))*(V- 26.64*(numpy.log(Na_o)-numpy.log(Na_i)))
+            return (g_Nal+g_Na*m_inf(V)*h(n))*(V- 26.64*_pos_log_ratio(Na_o, Na_i))
 
         def I_Cl_form(V):
             return g_Cl*(V+ 26.64*numpy.log(Cl_o0/Cl_i0)) 
@@ -509,16 +515,24 @@ def get_numba_dfun_kionex():
         return 1.1 - 1.0 / (1.0 + numpy.exp(-8.0 * (n - 0.4)))
 
     @njit
+    def _pos_log_ratio(a, b):
+        if not numpy.isfinite(a) or not numpy.isfinite(b):
+            return numpy.log(a) - numpy.log(b)
+        ap = a if a > 1.0e-6 else 1.0e-6
+        bp = b if b > 1.0e-6 else 1.0e-6
+        return numpy.log(ap) - numpy.log(bp)
+
+    @njit
     def I_K_form(V, n, K_o, K_i):
         g_K = 22.0  # nS  # maximal potassium conductance
         g_Kl = 0.12  # nS  # potassium leak conductance
-        return (g_Kl + g_K * n) * (V - 26.64 * (numpy.log(K_o) - numpy.log(K_i)))
+        return (g_Kl + g_K * n) * (V - 26.64 * _pos_log_ratio(K_o, K_i))
 
     @njit
     def I_Na_form(V, Na_o, Na_i, n):
         g_Na = 40.0  # nS   # maximal sodiumconductance
         g_Nal = 0.02  # nS  # sodium leak conductance
-        return (g_Nal + g_Na * m_inf(V) * h(n)) * (V - 26.64 * (numpy.log(Na_o) - numpy.log(Na_i)))
+        return (g_Nal + g_Na * m_inf(V) * h(n)) * (V - 26.64 * _pos_log_ratio(Na_o, Na_i))
 
     @njit
     def I_Cl_form(V):
