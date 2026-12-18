@@ -80,7 +80,11 @@ class MosaicSimulatorController(BurstBaseController):
         self.mosaic_simulator_service = MosaicSimulatorService()
 
     def get_available_mosaic_bursts(self, project_id):
-        return self.burst_service.get_available_mosaic_bursts(project_id)
+        bursts = self.burst_service.get_available_mosaic_bursts(project_id)
+        # the Edit pane of every entry reports the size of what that simulation produced, the way the
+        # classic History column does
+        self.burst_service.populate_burst_disk_usage(bursts)
+        return bursts
 
     def _prepare_connectivity_form(self):
         self.context.set_mosaic_simulator()

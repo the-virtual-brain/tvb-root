@@ -466,11 +466,40 @@ function loadMosaicBurstHistory() {
         success: function (response) {
             const historyElem = $("#section-view-history");
             renderWithMathjax(historyElem, response, true);
+            // No setupMenuEvents here, deliberately, as in the classic loadBurstHistory: the Edit panes
+            // are wired by the hover script the column carries, and the generic click menu fights it -
+            // it remembers the pane it opened, so the click after a hover-out only closes it again.
             _markMosaicReview();
             scheduleMosaicHistoryUpdate();
         },
         error: function () {
             displayMessage("Mosaic simulator history could not be loaded.", "errorMessage");
+        }
+    });
+}
+
+/**
+ * Stop a Mosaic simulation that is still running, or remove a finished one together with everything it
+ * produced. Both are the one action the classic History column offers under the same button, and the
+ * same endpoint serves them: which of the two happens is decided by the simulation's own status.
+ */
+function cancelOrRemoveMosaicSimulation(burstId) {
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/cancel_or_remove_burst/" + burstId,
+        showBlockerOverlay: true,
+        success: function () {
+            const removed = String(burstId);
+            if (MOSAIC_REVIEWED_BURST !== null && String(MOSAIC_REVIEWED_BURST.id) === removed) {
+                // the wizard is showing what this simulation was launched with, which is gone now
+                resetToNewMosaicSimulator();
+            } else if (String(MOSAIC_RESULTS_BURST_ID) === removed) {
+                _clearMosaicResultsColumn();
+            }
+            loadMosaicBurstHistory();
+        },
+        error: function () {
+            displayMessage("This Mosaic simulation could not be cancelled or removed.", "errorMessage");
         }
     });
 }
@@ -589,7 +618,9 @@ function updateMosaicHistoryStatus() {
         url: "/burst/mosaic/get_mosaic_history_status/",
         data: {burst_ids: JSON.stringify(burstIds)},
         success: function (response) {
-            const ended = $.parseJSON(response).filter(function (entry) {
+            const statuses = $.parseJSON(response);
+            _updateMosaicElapsedTime(statuses);
+            const ended = statuses.filter(function (entry) {
                 return entry[1] !== "running";
             });
             if (ended.length === 0) {
@@ -608,6 +639,23 @@ function updateMosaicHistoryStatus() {
             displayMessage("The Mosaic simulation status could not be updated.", "errorMessage");
             scheduleMosaicHistoryUpdate();
         }
+    });
+}
+
+/**
+ * Show in the Edit pane of every running simulation how long it has been going, as the classic History
+ * column does. A simulation that has not ended has no processing time of its own - that is measured
+ * between its start and its finish - so until then this poll is the only thing that can report it.
+ *
+ * Addressed by simulation id rather than by position: the answer only carries the running ones, while
+ * the column lists every simulation.
+ */
+function _updateMosaicElapsedTime(statuses) {
+    statuses.forEach(function (entry) {
+        if (entry[1] !== "running") {
+            return;
+        }
+        $("#mosaic_extension_" + entry[0]).find(".burst-prop-processtime span").text(" ~ " + entry[4]);
     });
 }
 

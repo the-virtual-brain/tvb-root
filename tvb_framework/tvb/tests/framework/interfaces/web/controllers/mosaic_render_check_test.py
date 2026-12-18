@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Temporary check: what the Mosaic Simulator endpoints actually put on the wire."""
 
+import datetime
 import json
 import re
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from cherrypy.lib.sessions import RamSession
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.basic.profile import TvbProfile
 from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel
-from tvb.core.entities.model.model_burst import Dynamic
+from tvb.core.entities.model.model_burst import BurstConfiguration, Dynamic
 from tvb.core.entities.storage import dao
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.interfaces.web.controllers.common import KEY_PROJECT, KEY_USER
@@ -588,3 +589,64 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert launch and 'action-launch' not in launch.group(0)
         assert 'mosaicLaunchSimulation(this.parentElement)' in summary_html
         assert 'disabled="disabled"' not in summary_html
+
+    @staticmethod
+    def _pane_of(history_html, burst_id):
+        """:return: the Edit pane of one History entry, sliced out of the rendered column"""
+        pane = history_html[history_html.index('id="mosaic_extension_{}"'.format(burst_id)):]
+        return pane[:pane.index('</nav>')]
+
+    def test_what_the_history_column_returns(self):
+        """
+        Render the History column, with a finished simulation and a running one, so both states of the
+        Edit pane are covered.
+        """
+        started = datetime.datetime.now()
+        finished = BurstConfiguration(self.test_project.id, name='finished run')
+        finished.start_time = started
+        finished.finish_time = started + datetime.timedelta(seconds=42)
+        finished.status = BurstConfiguration.BURST_FINISHED
+        finished = dao.store_entity(finished)
+
+        running = BurstConfiguration(self.test_project.id, name='running run')
+        running.start_time = started
+        running = dao.store_entity(running)
+
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True),                 patch('cherrypy.session', self.sess_mock, create=True),                 patch.object(self.mosaic_controller.burst_service, 'get_available_mosaic_bursts',
+                             return_value=[finished, running]):
+            history_html = self.mosaic_controller.load_mosaic_history()
+
+        # every entry opens the configuration it was launched with, as before
+        assert 'loadMosaicSimulation({})'.format(finished.id) in history_html
+        # and now carries the Edit pane of the classic column
+        assert 'id="mosaic_action_menu_{}"'.format(finished.id) in history_html
+        assert 'class="action action-edit action-menu"' in history_html
+        # the pane is only full width while the nav is hovered - section_burst.css widens it on :hover and
+        # the pane is 100% of the nav - so the hover class and its script have to travel with the column,
+        # or the pane is left as a sliver against the edge once the mouse leaves
+        assert 'class="inline-menu inline-hover-menu"' in history_html
+        assert 'nav.inline-hover-menu .extension' in history_html
+        assert """$(this).css('display', 'none')""" in history_html
+
+        finished_pane = history_html[history_html.index('id="mosaic_extension_{}"'.format(finished.id)):]
+        finished_pane = finished_pane[:finished_pane.index('</nav>')]
+        # what the simulation cost and when it was made. A running simulation has no processing time of
+        # its own, so the pane leaves room for the poll to report the elapsed one into
+        assert 'Processing time' in finished_pane and '42' in finished_pane
+        assert '<span></span>' in self._pane_of(history_html, running.id)
+        assert 'Created' in finished_pane and started.strftime('%Y/%m/%d %H:%M') in finished_pane
+        # a finished one is removed, and says nothing about still running
+        assert 'cancelOrRemoveMosaicSimulation({})'.format(finished.id) in finished_pane
+        assert 'Delete' in finished_pane and 'Cancel' not in finished_pane
+        assert 'still running' not in finished_pane
+
+        running_pane = history_html[history_html.index('id="mosaic_extension_{}"'.format(running.id)):]
+        running_pane = running_pane[:running_pane.index('</nav>')]
+        # a running one says so, and is cancelled rather than deleted
+        assert 'This simulation is still running' in running_pane
+        # 'Delete' appears nowhere in a running entry: not as the label, not in the button title
+        assert 'Cancel' in running_pane and 'Delete' not in running_pane
+
+        # the functionalities left out of this release are not offered by either
+        for left_out in ('copyBurst', 'branchBurst', 'Export ZIP', 'renameBurstEntry'):
+            assert left_out not in history_html
