@@ -516,6 +516,38 @@ def _rhat_basic(x: np.ndarray) -> float:
     return math.sqrt((between / within + n - 1.0) / n)
 
 
+def _accumulate_geyer_ips_rho(
+    acov: np.ndarray, mean_var: float, var_plus: float, n: int
+) -> Tuple[np.ndarray, int]:
+    """Compute monotone Geyer initial positive sequence autocorrelations up to ``max_t``."""
+    rho = np.zeros(n, dtype=np.float64)
+    rho_even = 1.0
+    rho[0] = rho_even
+    rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, 1]))) / var_plus
+    rho[1] = rho_odd
+    # Track max_t explicitly so loops that exit via t < n - 3 (including n == 4)
+    # do not drop the initial or last accepted Geyer IPS pair.
+    max_t = 1 if rho_even + rho_odd > 0.0 else -1
+    rho_next_even = 1.0 if max_t < 0 else 0.0
+    t = 1
+    while t < n - 3 and rho_even + rho_odd > 0.0:
+        rho_even = 1.0 - (mean_var - float(np.mean(acov[:, t + 1]))) / var_plus
+        rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, t + 2]))) / var_plus
+        if rho_even + rho_odd < 0.0:
+            rho_next_even = rho_even
+            break
+        rho[t + 1] = rho_even
+        rho[t + 2] = rho_odd
+        max_t = t + 2
+        t += 2
+    if rho_next_even > 0.0 and max_t + 1 < n:
+        rho[max_t + 1] = rho_next_even
+    for t_idx in range(1, max_t - 1, 2):
+        if rho[t_idx + 1] + rho[t_idx + 2] > rho[t_idx - 1] + rho[t_idx]:
+            rho[t_idx + 1] = rho[t_idx + 2] = 0.5 * (rho[t_idx - 1] + rho[t_idx])
+    return rho, max_t
+
+
 def _ess_basic(x: np.ndarray) -> float:
     arr = np.asarray(x, dtype=np.float64)
     m, n = arr.shape
@@ -532,53 +564,55 @@ def _ess_basic(x: np.ndarray) -> float:
     if var_plus <= 0.0:
         return float("nan")
 
-    rho = np.zeros(n, dtype=np.float64)
-    rho_even = 1.0
-    rho[0] = rho_even
-    rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, 1]))) / var_plus
-    rho[1] = rho_odd
-    t = 1
-    while t < n - 3 and rho_even + rho_odd > 0.0:
-        rho_even = 1.0 - (mean_var - float(np.mean(acov[:, t + 1]))) / var_plus
-        rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, t + 2]))) / var_plus
-        if rho_even + rho_odd >= 0.0:
-            rho[t + 1] = rho_even
-            rho[t + 2] = rho_odd
-        t += 2
-    max_t = t - 2
-    if rho_even > 0.0 and max_t + 1 < n:
-        rho[max_t + 1] = rho_even
-    t = 1
-    while t <= max_t - 2:
-        if rho[t + 1] + rho[t + 2] > rho[t - 1] + rho[t]:
-            rho[t + 1] = rho[t + 2] = 0.5 * (rho[t - 1] + rho[t])
-        t += 2
+    rho, max_t = _accumulate_geyer_ips_rho(acov, mean_var, var_plus, n)
     tau = -1.0 + 2.0 * float(np.sum(rho[: max_t + 1])) + float(np.sum(rho[max_t + 1 : max_t + 2]))
     tau = max(tau, 1.0 / math.log10(m * n))
     return float(m * n / tau)
 
 
-def _per_parameter(chains: np.ndarray, fn: Callable[[np.ndarray], float]) -> np.ndarray:
+def _validate_chains(chains: np.ndarray) -> np.ndarray:
     c = np.asarray(chains, dtype=np.float64)
     if c.ndim == 2:
         c = c[..., None]
     elif c.ndim != 3:
         raise ValueError(f"chains must be 2D (C, N) or 3D (C, N, D), got {c.shape}.")
+    n_chains, n_draws, dim = c.shape
+    if n_chains < 1 or n_draws < 1 or dim <= 0:
+        raise ValueError(
+            f"chains must have n_chains >= 1, n_draws >= 1, and dim >= 1; got shape {c.shape}."
+        )
+    return c
+
+
+def _per_parameter(chains: np.ndarray, fn: Callable[[np.ndarray], float]) -> np.ndarray:
+    c = _validate_chains(chains)
     return np.asarray([fn(c[:, :, k]) for k in range(c.shape[2])], dtype=np.float64)
 
 
-def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
-    """Rank-normalized split R-hat [Vehtari et al. 2021] across ``(chains, draws, dim)``."""
-    b = str(backend or "auto").strip().lower()
+def _dispatch_diagnostic(
+    chains: np.ndarray,
+    backend: str,
+    cpp_method: str,
+    np_one_fn: Callable[[np.ndarray], float],
+) -> np.ndarray:
+    b = ("auto" if backend is None else str(backend)).strip().lower()
+    if b not in ("auto", "cpp", "numpy"):
+        raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'cpp', or 'numpy'.")
+    c = _validate_chains(chains)
     if b != "numpy":
         cpp_infer = _get_cpp_infer()
         if cpp_infer is not None:
             return np.asarray(
-                cpp_infer.rhat(np.ascontiguousarray(chains, dtype=np.float64)),
+                getattr(cpp_infer, cpp_method)(np.ascontiguousarray(c, dtype=np.float64)),
                 dtype=np.float64,
             )
         if b == "cpp":
             raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
+    return _per_parameter(c, np_one_fn)
+
+
+def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
+    """Rank-normalized split R-hat [Vehtari et al. 2021] across ``(chains, draws, dim)``."""
 
     def one(x: np.ndarray) -> float:
         if not np.all(np.isfinite(x)):
@@ -588,42 +622,22 @@ def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
         tail = _rhat_basic(_z_scale(_split_chains(folded)))
         return float(max(bulk, tail))
 
-    return _per_parameter(chains, one)
+    return _dispatch_diagnostic(chains, backend, "rhat", one)
 
 
 def ess_bulk(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
     """Bulk effective sample size from rank-normalized split chains."""
-    b = str(backend or "auto").strip().lower()
-    if b != "numpy":
-        cpp_infer = _get_cpp_infer()
-        if cpp_infer is not None:
-            return np.asarray(
-                cpp_infer.ess_bulk(np.ascontiguousarray(chains, dtype=np.float64)),
-                dtype=np.float64,
-            )
-        if b == "cpp":
-            raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
     def one(x: np.ndarray) -> float:
         if not np.all(np.isfinite(x)):
             return float("nan")
         return _ess_basic(_z_scale(_split_chains(x)))
 
-    return _per_parameter(chains, one)
+    return _dispatch_diagnostic(chains, backend, "ess_bulk", one)
 
 
 def ess_tail(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
     """Tail effective sample size (minimum of 5% and 95% quantile indicator ESS)."""
-    b = str(backend or "auto").strip().lower()
-    if b != "numpy":
-        cpp_infer = _get_cpp_infer()
-        if cpp_infer is not None:
-            return np.asarray(
-                cpp_infer.ess_tail(np.ascontiguousarray(chains, dtype=np.float64)),
-                dtype=np.float64,
-            )
-        if b == "cpp":
-            raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
     def one(x: np.ndarray) -> float:
         if not np.all(np.isfinite(x)):
@@ -639,4 +653,4 @@ def ess_tail(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
             return e05
         return min(e05, e95)
 
-    return _per_parameter(chains, one)
+    return _dispatch_diagnostic(chains, backend, "ess_tail", one)

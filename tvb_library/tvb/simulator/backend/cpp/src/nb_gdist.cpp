@@ -30,9 +30,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -53,6 +55,18 @@ nb::ndarray<nb::numpy, T> vec_to_zero_copy_ndarray(
     std::vector<T>&& vec,
     std::initializer_list<size_t> shape_list) {
   std::vector<size_t> shape(shape_list);
+  size_t expected = 1u;
+  for (size_t s : shape) {
+    if (s != 0u && expected > std::numeric_limits<size_t>::max() / s) {
+      throw std::overflow_error("vec_to_zero_copy_ndarray: shape overflow");
+    }
+    expected *= s;
+  }
+  if (vec.size() != expected) {
+    throw std::invalid_argument(
+        "vec_to_zero_copy_ndarray: vector size (" + std::to_string(vec.size()) +
+        ") does not match shape product (" + std::to_string(expected) + ")");
+  }
   auto heap_vec = std::make_unique<std::vector<T>>(std::move(vec));
   if (heap_vec->empty()) {
     // Ensure data() is non-null even for zero-length ndarrays.

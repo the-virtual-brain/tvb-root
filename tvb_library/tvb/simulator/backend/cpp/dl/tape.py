@@ -59,6 +59,56 @@ _B_NAME_TO_OP = {
     "div": O.B_DIV,
 }
 
+_UNARY_BWD_SPEC = {
+    O.U_TANH: (O.B_TANH_BWD, True, 1.0),
+    O.U_RELU: (O.B_RELU_BWD, False, 1.0),
+    O.U_GELU: (O.B_GELU_BWD, False, 1.0),
+    O.U_SIGMOID: (O.B_SIG_BWD, True, 1.0),
+    O.U_SILU: (O.B_SILU_BWD, False, 1.0),
+    O.U_SOFTPLUS: (O.B_SOFTPLUS_BWD, False, 1.0),
+    O.U_EXP: (O.B_MUL, True, 1.0),
+    O.U_LOG: (O.B_DIV, False, 1.0),
+    O.U_SQUARE: (O.B_MUL, False, 2.0),
+    O.U_SQRT: (O.B_DIV, True, 0.5),
+}
+
+
+def _validate_binary_shapes(a: "T", b: "T") -> tuple[tuple[int, ...], int]:
+    out_shape = np.broadcast_shapes(a.shape, b.shape)
+    n = int(np.prod(out_shape)) if out_shape else 1
+    big_shape = a.shape if a.size >= b.size else b.shape
+    small_shape = b.shape if a.size >= b.size else a.shape
+    trimmed = small_shape
+    while len(trimmed) > 0 and trimmed[0] == 1:
+        trimmed = trimmed[1:]
+    suffix_ok = len(trimmed) == 0 or (len(big_shape) >= len(trimmed) and big_shape[-len(trimmed):] == trimmed)
+    if not (n == max(a.size, b.size) and n % a.size == 0 and n % b.size == 0 and suffix_ok):
+        raise ValueError(
+            f"Incompatible broadcast shapes {a.shape} and {b.shape} "
+            "(expected trailing suffix broadcast)"
+        )
+    return out_shape, n
+
+
+def _compute_reduce_shape(
+    shape: tuple[int, ...], axis: int | None, keepdims: bool
+) -> tuple[int, int, int, tuple[int, ...]]:
+    if axis is None:
+        size = int(np.prod(shape)) if shape else 1
+        out_shape = (1,) * len(shape) if keepdims else (1,)
+        return 1, size, 1, out_shape
+    ax = axis if axis >= 0 else len(shape) + axis
+    if ax < 0 or ax >= len(shape):
+        raise ValueError(f"axis {axis} out of range for shape {shape}")
+    outer = int(np.prod(shape[:ax])) if ax > 0 else 1
+    axis_len = shape[ax]
+    inner = int(np.prod(shape[ax + 1 :])) if ax + 1 < len(shape) else 1
+    if keepdims:
+        out_shape = shape[:ax] + (1,) + shape[ax + 1 :]
+    else:
+        out_shape = (shape[:ax] + shape[ax + 1 :]) or (1,)
+    return outer, axis_len, inner, out_shape
+
 
 def _gemm_total(batch: int, M: int, N: int) -> int:
     return int(batch) * ((int(M) + 7) // 8) * ((int(N) + 7) // 8) * 64
@@ -270,48 +320,28 @@ class Graph:
         return out
 
     # ---- unary & binary ops ----------------------------------------------
+    def _bwd_unary(self, x: T, y: T, uop: int, alpha: float, x_ref: list[int], y_ref: list[int]) -> None:
+        if not x.rg:
+            return
+        dx, dy, n = self._g(x), y.grad, x.size
+        if uop == O.U_AFFINE:
+            if not math.isclose(float(alpha), 0.0, abs_tol=0.0):
+                self._acc_copy(dy.off, dx.off, n, alpha)
+            return
+        spec = _UNARY_BWD_SPEC.get(uop)
+        if spec is None:
+            raise ValueError(f"Unsupported unary op {uop}")
+        bop, use_y, sc = spec
+        ref_off = y_ref[0] if use_y else x_ref[0]
+        self._e(O.PID_BIN, [dy.off, ref_off, dx.off, n, bop | O.ACC, n, fbits(sc), n], n)
+
     def unary(self, x: T, op, alpha: float = 1.0, beta: float = 0.0, name: str = "") -> T:
         uop = _U_NAME_TO_OP[op] if isinstance(op, str) else int(op)
         y = self.tensor(x.shape, name, x.rg)
         self._e(O.PID_UN, [x.off, y.off, x.size, uop, fbits(alpha), fbits(beta)], x.size)
         x_ref = self._save_for_bwd(x) if x.rg else [x.off]
         y_ref = self._save_for_bwd(y) if x.rg else [y.off]
-
-        def bwd():
-            if not x.rg:
-                return
-            dx = self._g(x)
-            dy = y.grad
-            n = x.size
-            x_off = x_ref[0]
-            y_off = y_ref[0]
-            if uop == O.U_AFFINE:
-                if not math.isclose(float(alpha), 0.0, abs_tol=0.0):
-                    self._acc_copy(dy.off, dx.off, n, alpha)
-            elif uop == O.U_TANH:
-                self._e(O.PID_BIN, [dy.off, y_off, dx.off, n, O.B_TANH_BWD | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_RELU:
-                self._e(O.PID_BIN, [dy.off, x_off, dx.off, n, O.B_RELU_BWD | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_GELU:
-                self._e(O.PID_BIN, [dy.off, x_off, dx.off, n, O.B_GELU_BWD | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_SIGMOID:
-                self._e(O.PID_BIN, [dy.off, y_off, dx.off, n, O.B_SIG_BWD | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_SILU:
-                self._e(O.PID_BIN, [dy.off, x_off, dx.off, n, O.B_SILU_BWD | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_SOFTPLUS:
-                self._e(O.PID_BIN, [dy.off, x_off, dx.off, n, O.B_SOFTPLUS_BWD | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_EXP:
-                self._e(O.PID_BIN, [dy.off, y_off, dx.off, n, O.B_MUL | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_LOG:
-                self._e(O.PID_BIN, [dy.off, x_off, dx.off, n, O.B_DIV | O.ACC, n, fbits(1.0), n], n)
-            elif uop == O.U_SQUARE:
-                self._e(O.PID_BIN, [dy.off, x_off, dx.off, n, O.B_MUL | O.ACC, n, fbits(2.0), n], n)
-            elif uop == O.U_SQRT:
-                self._e(O.PID_BIN, [dy.off, y_off, dx.off, n, O.B_DIV | O.ACC, n, fbits(0.5), n], n)
-            else:
-                raise ValueError(f"Unsupported unary op {uop}")
-
-        self.nodes.append((y, bwd))
+        self.nodes.append((y, lambda: self._bwd_unary(x, y, uop, alpha, x_ref, y_ref)))
         return y
 
     def act(self, x: T, kind: str, name: str = "") -> T:
@@ -343,87 +373,62 @@ class Graph:
         else:
             raise ValueError(f"Cannot reduce gradient of size {n} into {dst.size}")
 
+    def _bwd_bin_term(
+        self, lhs_off: int, rhs_off: int, rhs_size: int, dst: T,
+        out_shape: tuple[int, ...], n: int, bop: int, alpha: float, tag: str,
+    ) -> None:
+        if dst.size == n:
+            self._e(O.PID_BIN, [lhs_off, rhs_off, dst.off, n, bop | O.ACC, rhs_size, fbits(alpha), n], n)
+            return
+        tmp = self.tensor(out_shape, tag)
+        self._e(O.PID_BIN, [lhs_off, rhs_off, tmp.off, n, bop, rhs_size, fbits(alpha), n], n)
+        self._emit_bcast_acc(tmp, dst, n, 1.0)
+
+    def _bwd_binary_div(
+        self, a: T, b: T, dc: T, a_off: int, b_off: int,
+        alpha: float, out_shape: tuple[int, ...], n: int, name: str,
+    ) -> None:
+        if a.rg:
+            self._bwd_bin_term(dc.off, b_off, b.size, self._g(a), out_shape, n, O.B_DIV, alpha, name + ".da")
+        if b.rg:
+            dc_a = self.tensor(out_shape, name + ".dca")
+            self._e(O.PID_BIN, [dc.off, a_off, dc_a.off, n, O.B_MUL, a.size, fbits(-alpha), n], n)
+            b2 = self.tensor(b.shape, name + ".b2")
+            self._e(O.PID_UN, [b_off, b2.off, b.size, O.U_SQUARE, 0, 0], b.size)
+            self._bwd_bin_term(dc_a.off, b2.off, b.size, self._g(b), out_shape, n, O.B_DIV, 1.0, name + ".db")
+
+    def _bwd_binary(
+        self, a: T, b: T, c: T, bop: int, alpha: float,
+        out_shape: tuple[int, ...], n: int, name: str, a_ref: list[int], b_ref: list[int],
+    ) -> None:
+        dc, a_off, b_off = c.grad, a_ref[0], b_ref[0]
+        if bop in (O.B_ADD, O.B_SUB):
+            b_scale = alpha if bop == O.B_ADD else -alpha
+            if a.rg:
+                self._emit_bcast_acc(dc, self._g(a), n, 1.0)
+            if b.rg:
+                self._emit_bcast_acc(dc, self._g(b), n, b_scale)
+            return
+        if bop == O.B_MUL:
+            if a.rg:
+                self._bwd_bin_term(dc.off, b_off, b.size, self._g(a), out_shape, n, O.B_MUL, alpha, name + ".da")
+            if b.rg:
+                self._bwd_bin_term(dc.off, a_off, a.size, self._g(b), out_shape, n, O.B_MUL, alpha, name + ".db")
+            return
+        if bop == O.B_DIV:
+            self._bwd_binary_div(a, b, dc, a_off, b_off, alpha, out_shape, n, name)
+            return
+        raise ValueError(f"Unsupported binary op {bop}")
+
     def binary(self, a: T, b: T, op, alpha: float = 1.0, name: str = "") -> T:
         bop = _B_NAME_TO_OP[op] if isinstance(op, str) else int(op)
-        out_shape = np.broadcast_shapes(a.shape, b.shape)
-        n = int(np.prod(out_shape)) if out_shape else 1
-        big_shape = a.shape if a.size >= b.size else b.shape
-        small_shape = b.shape if a.size >= b.size else a.shape
-        trimmed = small_shape
-        while len(trimmed) > 0 and trimmed[0] == 1:
-            trimmed = trimmed[1:]
-        if not (
-            n == max(a.size, b.size)
-            and n % a.size == 0
-            and n % b.size == 0
-            and (
-                len(trimmed) == 0
-                or (len(big_shape) >= len(trimmed) and big_shape[-len(trimmed):] == trimmed)
-            )
-        ):
-            raise ValueError(
-                f"Incompatible broadcast shapes {a.shape} and {b.shape} "
-                "(expected trailing suffix broadcast)"
-            )
+        out_shape, n = _validate_binary_shapes(a, b)
         c = self.tensor(out_shape, name, a.rg or b.rg)
         self._e(O.PID_BIN, [a.off, b.off, c.off, n, bop, b.size, fbits(alpha), a.size], n)
         a_ref = self._save_for_bwd(a) if (bop in (O.B_MUL, O.B_DIV) and b.rg) else [a.off]
-        b_ref = self._save_for_bwd(b) if (
-            (bop == O.B_MUL and a.rg) or (bop == O.B_DIV and (a.rg or b.rg))
-        ) else [b.off]
-
-        def bwd():
-            dc = c.grad
-            a_off = a_ref[0]
-            b_off = b_ref[0]
-            if bop == O.B_ADD:
-                if a.rg:
-                    self._emit_bcast_acc(dc, self._g(a), n, 1.0)
-                if b.rg:
-                    self._emit_bcast_acc(dc, self._g(b), n, alpha)
-            elif bop == O.B_SUB:
-                if a.rg:
-                    self._emit_bcast_acc(dc, self._g(a), n, 1.0)
-                if b.rg:
-                    self._emit_bcast_acc(dc, self._g(b), n, -alpha)
-            elif bop == O.B_MUL:
-                if a.rg:
-                    if a.size == n:
-                        self._e(O.PID_BIN, [dc.off, b_off, self._g(a).off, n, O.B_MUL | O.ACC, b.size, fbits(alpha), n], n)
-                    else:
-                        tmp = self.tensor(out_shape, name + ".da")
-                        self._e(O.PID_BIN, [dc.off, b_off, tmp.off, n, O.B_MUL, b.size, fbits(alpha), n], n)
-                        self._emit_bcast_acc(tmp, self._g(a), n, 1.0)
-                if b.rg:
-                    if b.size == n:
-                        self._e(O.PID_BIN, [dc.off, a_off, self._g(b).off, n, O.B_MUL | O.ACC, a.size, fbits(alpha), n], n)
-                    else:
-                        tmp = self.tensor(out_shape, name + ".db")
-                        self._e(O.PID_BIN, [dc.off, a_off, tmp.off, n, O.B_MUL, a.size, fbits(alpha), n], n)
-                        self._emit_bcast_acc(tmp, self._g(b), n, 1.0)
-            elif bop == O.B_DIV:
-                if a.rg:
-                    if a.size == n:
-                        self._e(O.PID_BIN, [dc.off, b_off, self._g(a).off, n, O.B_DIV | O.ACC, b.size, fbits(alpha), n], n)
-                    else:
-                        tmp = self.tensor(out_shape, name + ".da")
-                        self._e(O.PID_BIN, [dc.off, b_off, tmp.off, n, O.B_DIV, b.size, fbits(alpha), n], n)
-                        self._emit_bcast_acc(tmp, self._g(a), n, 1.0)
-                if b.rg:
-                    dc_a = self.tensor(out_shape, name + ".dca")
-                    self._e(O.PID_BIN, [dc.off, a_off, dc_a.off, n, O.B_MUL, a.size, fbits(-alpha), n], n)
-                    b2 = self.tensor(b.shape, name + ".b2")
-                    self._e(O.PID_UN, [b_off, b2.off, b.size, O.U_SQUARE, 0, 0], b.size)
-                    if b.size == n:
-                        self._e(O.PID_BIN, [dc_a.off, b2.off, self._g(b).off, n, O.B_DIV | O.ACC, b.size, fbits(1.0), n], n)
-                    else:
-                        tmp = self.tensor(out_shape, name + ".db")
-                        self._e(O.PID_BIN, [dc_a.off, b2.off, tmp.off, n, O.B_DIV, b.size, fbits(1.0), n], n)
-                        self._emit_bcast_acc(tmp, self._g(b), n, 1.0)
-            else:
-                raise ValueError(f"Unsupported binary op {bop}")
-
-        self.nodes.append((c, bwd))
+        save_b = (bop == O.B_MUL and a.rg) or (bop == O.B_DIV and (a.rg or b.rg))
+        b_ref = self._save_for_bwd(b) if save_b else [b.off]
+        self.nodes.append((c, lambda: self._bwd_binary(a, b, c, bop, alpha, out_shape, n, name, a_ref, b_ref)))
         return c
 
     def add(self, a: T, b: T, alpha: float = 1.0, name: str = "") -> T:
@@ -448,21 +453,59 @@ class Graph:
         return self.matmul(A, B, M, N, K, batch=batch, tA=tA, tB=tB, alpha=alpha,
                            bcast_a=bcast_a, bcast_b=bcast_b, out=C)
 
+    def _resolve_matmul_out(
+        self, A: T, B: T, batch: int, M: int, N: int, name: str, out: T | None
+    ) -> T:
+        if out is None:
+            return self.tensor((batch, M, N), name, A.rg or B.rg)
+        disjoint_a = out.off + out.size <= A.off or A.off + A.size <= out.off
+        disjoint_b = out.off + out.size <= B.off or B.off + B.size <= out.off
+        if not (disjoint_a and disjoint_b):
+            raise ValueError("matmul out tensor cannot overlap input A or B")
+        self._prepare_inplace_write(out)
+        out.rg = out.rg or A.rg or B.rg
+        return out
+
+    def _bwd_matmul_a(
+        self, dC: T, b_off: int, A: T, M: int, N: int, K: int,
+        batch: int, tA: bool, tB: bool, alpha: float, bcast_a: bool, bcast_b: bool, name: str,
+    ) -> None:
+        dA = self._g(A)
+        dA_tmp = self.tensor((batch, M, K), name + ".dA_b") if (bcast_a and batch > 1) else None
+        acc_fl = 0 if dA_tmp is not None else O.G_ACC
+        dst_off = dA_tmp.off if dA_tmp is not None else dA.off
+        if not tA:
+            gfl = acc_fl | (0 if tB else O.G_TB) | (O.G_BCAST_B if bcast_b else 0)
+            self._gemm(dC.off, b_off, dst_off, M, K, N, batch, gfl, alpha)
+        else:
+            gfl = acc_fl | (O.G_TA if tB else 0) | O.G_TB | (O.G_BCAST_A if bcast_b else 0)
+            self._gemm(b_off, dC.off, dst_off, K, M, N, batch, gfl, alpha)
+        if dA_tmp is not None:
+            self._e(O.PID_RED_AXIS, [dA_tmp.off, dA.off, 1, batch, M * K, 1, fbits(1.0)], M * K)
+
+    def _bwd_matmul_b(
+        self, dC: T, a_off: int, B: T, M: int, N: int, K: int,
+        batch: int, tA: bool, tB: bool, alpha: float, bcast_a: bool, bcast_b: bool, name: str,
+    ) -> None:
+        dB = self._g(B)
+        dB_tmp = self.tensor((batch, K, N), name + ".dB_b") if (bcast_b and batch > 1) else None
+        acc_fl = 0 if dB_tmp is not None else O.G_ACC
+        dst_off = dB_tmp.off if dB_tmp is not None else dB.off
+        if not tB:
+            gfl = acc_fl | (0 if tA else O.G_TA) | (O.G_BCAST_A if bcast_a else 0)
+            self._gemm(a_off, dC.off, dst_off, K, N, M, batch, gfl, alpha)
+        else:
+            gfl = acc_fl | O.G_TA | (O.G_TB if tA else 0) | (O.G_BCAST_B if bcast_a else 0)
+            self._gemm(dC.off, a_off, dst_off, N, K, M, batch, gfl, alpha)
+        if dB_tmp is not None:
+            self._e(O.PID_RED_AXIS, [dB_tmp.off, dB.off, 1, batch, K * N, 1, fbits(1.0)], K * N)
+
     def matmul(
         self, A: T, B: T, M: int, N: int, K: int,
         batch: int = 1, tA: bool = False, tB: bool = False, alpha: float = 1.0,
         bcast_a: bool = False, bcast_b: bool = False, name: str = "", out: T | None = None,
     ) -> T:
-        if out is None:
-            C = self.tensor((batch, M, N), name, A.rg or B.rg)
-        else:
-            C = out
-            if not (C.off + C.size <= A.off or A.off + A.size <= C.off) or not (
-                C.off + C.size <= B.off or B.off + B.size <= C.off
-            ):
-                raise ValueError("matmul out tensor cannot overlap input A or B")
-            self._prepare_inplace_write(C)
-            C.rg = C.rg or A.rg or B.rg
+        C = self._resolve_matmul_out(A, B, batch, M, N, name, out)
         fl = (
             (O.G_TA if tA else 0)
             | (O.G_TB if tB else 0)
@@ -475,46 +518,10 @@ class Graph:
         b_ref = self._save_for_bwd(B) if A.rg else [B.off]
 
         def bwd():
-            dC = C.grad
-            a_off = a_ref[0]
-            b_off = b_ref[0]
             if A.rg:
-                dA = self._g(A)
-                if bcast_a and batch > 1:
-                    dA_tmp = self.tensor((batch, M, K), name + ".dA_b")
-                    acc_fl = 0
-                    dst_off = dA_tmp.off
-                else:
-                    dA_tmp = None
-                    acc_fl = O.G_ACC
-                    dst_off = dA.off
-                if not tA:
-                    gfl = acc_fl | (0 if tB else O.G_TB) | (O.G_BCAST_B if bcast_b else 0)
-                    self._gemm(dC.off, b_off, dst_off, M, K, N, batch, gfl, alpha)
-                else:
-                    gfl = acc_fl | (O.G_TA if tB else 0) | O.G_TB | (O.G_BCAST_A if bcast_b else 0)
-                    self._gemm(b_off, dC.off, dst_off, K, M, N, batch, gfl, alpha)
-                if dA_tmp is not None:
-                    self._e(O.PID_RED_AXIS, [dA_tmp.off, dA.off, 1, batch, M * K, 1, fbits(1.0)], M * K)
-
+                self._bwd_matmul_a(C.grad, b_ref[0], A, M, N, K, batch, tA, tB, alpha, bcast_a, bcast_b, name)
             if B.rg:
-                dB = self._g(B)
-                if bcast_b and batch > 1:
-                    dB_tmp = self.tensor((batch, K, N), name + ".dB_b")
-                    acc_fl = 0
-                    dst_off = dB_tmp.off
-                else:
-                    dB_tmp = None
-                    acc_fl = O.G_ACC
-                    dst_off = dB.off
-                if not tB:
-                    gfl = acc_fl | (0 if tA else O.G_TA) | (O.G_BCAST_A if bcast_a else 0)
-                    self._gemm(a_off, dC.off, dst_off, K, N, M, batch, gfl, alpha)
-                else:
-                    gfl = acc_fl | O.G_TA | (O.G_TB if tA else 0) | (O.G_BCAST_B if bcast_a else 0)
-                    self._gemm(dC.off, a_off, dst_off, N, K, M, batch, gfl, alpha)
-                if dB_tmp is not None:
-                    self._e(O.PID_RED_AXIS, [dB_tmp.off, dB.off, 1, batch, K * N, 1, fbits(1.0)], K * N)
+                self._bwd_matmul_b(C.grad, a_ref[0], B, M, N, K, batch, tA, tB, alpha, bcast_a, bcast_b, name)
 
         self.nodes.append((C, bwd))
         return C
@@ -565,76 +572,58 @@ class Graph:
         self.nodes.append((y, bwd))
         return y
 
+    def _bwd_reduce_sum(
+        self, x: T, y: T, outer: int, axis_len: int, inner: int, scale: float, name: str
+    ) -> None:
+        if not x.rg:
+            return
+        dx, dy = self._g(x), y.grad
+        if outer == 1:
+            self._e(O.PID_BIN, [dx.off, dy.off, dx.off, x.size, O.B_ADD, inner, fbits(scale), x.size], x.size)
+            return
+        if not math.isclose(float(scale), 1.0, rel_tol=0.0, abs_tol=0.0):
+            dy_s = self.tensor(y.shape, name + ".dys")
+            self._e(O.PID_UN, [dy.off, dy_s.off, y.size, O.U_AFFINE, fbits(scale), fbits(0.0)], y.size)
+        else:
+            dy_s = dy
+        oi = outer * inner
+        tmp = self.tensor((axis_len, oi), name + ".bcast")
+        self._e(O.PID_BIN, [dy_s.off, dy_s.off, tmp.off, x.size, O.B_ADD, oi, fbits(0.0), oi], x.size)
+        self._e(O.PID_TRANSPOSE, [tmp.off, dx.off, 1, axis_len, outer, inner, 1], x.size)
+
     def reduce_sum(
         self, x: T, axis: int | None = None, scale: float = 1.0,
         keepdims: bool = False, name: str = "",
     ) -> T:
-        if axis is None:
-            outer, axis_len, inner = 1, x.size, 1
-            out_shape = (1,) * len(x.shape) if keepdims else (1,)
-        else:
-            ax = axis if axis >= 0 else len(x.shape) + axis
-            if ax < 0 or ax >= len(x.shape):
-                raise ValueError(f"axis {axis} out of range for shape {x.shape}")
-            outer = int(np.prod(x.shape[:ax])) if ax > 0 else 1
-            axis_len = x.shape[ax]
-            inner = int(np.prod(x.shape[ax + 1 :])) if ax + 1 < len(x.shape) else 1
-            if keepdims:
-                out_shape = x.shape[:ax] + (1,) + x.shape[ax + 1 :]
-            else:
-                out_shape = x.shape[:ax] + x.shape[ax + 1 :]
-                if not out_shape:
-                    out_shape = (1,)
-
+        outer, axis_len, inner, out_shape = _compute_reduce_shape(x.shape, axis, keepdims)
         y = self.tensor(out_shape, name, x.rg)
-        total = outer * inner
-        self._e(O.PID_RED_AXIS, [x.off, y.off, outer, axis_len, inner, 0, fbits(scale)], total)
-
-        def bwd():
-            if not x.rg:
-                return
-            dx = self._g(x)
-            dy = y.grad
-            if outer == 1:
-                self._e(
-                    O.PID_BIN,
-                    [dx.off, dy.off, dx.off, x.size, O.B_ADD, inner, fbits(scale), x.size],
-                    x.size,
-                )
-            else:
-                if not math.isclose(float(scale), 1.0, rel_tol=0.0, abs_tol=0.0):
-                    dy_s = self.tensor(y.shape, name + ".dys")
-                    self._e(O.PID_UN, [dy.off, dy_s.off, y.size, O.U_AFFINE, fbits(scale), fbits(0.0)], y.size)
-                else:
-                    dy_s = dy
-                tmp = self.tensor((axis_len, outer * inner), name + ".bcast")
-                oi = outer * inner
-                self._e(O.PID_BIN, [dy_s.off, dy_s.off, tmp.off, x.size, O.B_ADD, oi, fbits(0.0), oi], x.size)
-                self._e(O.PID_TRANSPOSE, [tmp.off, dx.off, 1, axis_len, outer, inner, 1], x.size)
-
-        self.nodes.append((y, bwd))
+        self._e(O.PID_RED_AXIS, [x.off, y.off, outer, axis_len, inner, 0, fbits(scale)], outer * inner)
+        self.nodes.append((y, lambda: self._bwd_reduce_sum(x, y, outer, axis_len, inner, scale, name)))
         return y
 
     # ---- normalization, attention, RoPE, embedding, xent ------------------
+    def _bwd_layernorm(
+        self, x: T, gamma: T, beta: T, y: T, x_ref: list[int], g_ref: list[int],
+        stats: int, rows: int, cols: int,
+    ) -> None:
+        dy = y.grad
+        if x.rg:
+            self._e(O.PID_LN_BWD, [x_ref[0], g_ref[0], dy.off, self._g(x).off, stats, rows, cols, 0, 1, 0], rows)
+        if gamma.rg or beta.rg:
+            odg = self._g(gamma).off if gamma.rg else O.NO_BIAS
+            odb = self._g(beta).off if beta.rg else O.NO_BIAS
+            self._e(O.PID_LN_BWD, [x_ref[0], g_ref[0], dy.off, odg, stats, rows, cols, 1, 1, odb], cols)
+
     def layernorm(self, x: T, gamma: T, beta: T, eps: float = O.LN_EPS, name: str = "") -> T:
         cols = x.shape[-1]
         rows = x.size // cols
-        y = self.tensor(x.shape, name, x.rg or gamma.rg or beta.rg)
+        needs_bwd = x.rg or gamma.rg or beta.rg
+        y = self.tensor(x.shape, name, needs_bwd)
         stats = self._alloc(2 * rows)
         self._e(O.PID_LN, [x.off, gamma.off, beta.off, y.off, stats, rows, cols, fbits(eps)], rows)
-        x_ref = self._save_for_bwd(x) if (x.rg or gamma.rg or beta.rg) else [x.off]
-        g_ref = self._save_for_bwd(gamma) if (x.rg or gamma.rg or beta.rg) else [gamma.off]
-
-        def bwd():
-            dy = y.grad
-            if x.rg:
-                self._e(O.PID_LN_BWD, [x_ref[0], g_ref[0], dy.off, self._g(x).off, stats, rows, cols, 0, 1, 0], rows)
-            if gamma.rg or beta.rg:
-                odg = self._g(gamma).off if gamma.rg else O.NO_BIAS
-                odb = self._g(beta).off if beta.rg else O.NO_BIAS
-                self._e(O.PID_LN_BWD, [x_ref[0], g_ref[0], dy.off, odg, stats, rows, cols, 1, 1, odb], cols)
-
-        self.nodes.append((y, bwd))
+        x_ref = self._save_for_bwd(x) if needs_bwd else [x.off]
+        g_ref = self._save_for_bwd(gamma) if needs_bwd else [gamma.off]
+        self.nodes.append((y, lambda: self._bwd_layernorm(x, gamma, beta, y, x_ref, g_ref, stats, rows, cols)))
         return y
 
     def softmax(self, x: T, scale: float = 1.0, causal: bool = False, seq_q: int = 0, name: str = "") -> T:
@@ -720,6 +709,27 @@ class Graph:
         return loss
 
     # ---- vision / spatial ops (PR #820) ----------------------------------
+    def _bwd_conv2d(
+        self, x: T, W: T, b: T | None, y: T, w_ref: list[int], x_ref: list[int],
+        B: int, C_in: int, H_in: int, W_in: int, C_out: int, stride: int,
+    ) -> None:
+        dy = y.grad
+        if x.rg:
+            self._e(
+                O.PID_CONV2D_3X3,
+                [1 | O.ACC, self._g(x).off, w_ref[0], O.NO_BIAS, dy.off, B, C_in, H_in, W_in, C_out, stride],
+                B * C_in * H_in * W_in,
+            )
+        if W.rg or (b is not None and b.rg):
+            odW = self._g(W).off if W.rg else self._alloc(W.size)
+            odb = self._g(b).off if (b is not None and b.rg) else O.NO_BIAS
+            tot = C_out * C_in * 9 + (0 if odb == O.NO_BIAS else C_out)
+            self._e(
+                O.PID_CONV2D_3X3,
+                [2 | O.ACC, x_ref[0], odW, odb, dy.off, B, C_in, H_in, W_in, C_out, stride],
+                tot,
+            )
+
     def conv2d_3x3(self, x: T, W: T, b: T | None = None, stride: int = 1, name: str = "") -> T:
         B, C_in, H_in, W_in = x.shape
         C_out, C_in_w, kh, kw = W.shape
@@ -728,35 +738,16 @@ class Graph:
         H_out = (H_in - 1) // stride + 1
         W_out = (W_in - 1) // stride + 1
         ob = b.off if b is not None else O.NO_BIAS
-        rg = x.rg or W.rg or (b is not None and b.rg)
-        y = self.tensor((B, C_out, H_out, W_out), name, rg)
+        b_rg = b is not None and b.rg
+        y = self.tensor((B, C_out, H_out, W_out), name, x.rg or W.rg or b_rg)
         self._e(
             O.PID_CONV2D_3X3,
             [0, x.off, W.off, ob, y.off, B, C_in, H_in, W_in, C_out, stride],
             B * C_out * H_out * W_out,
         )
         w_ref = self._save_for_bwd(W) if x.rg else [W.off]
-        x_ref = self._save_for_bwd(x) if (W.rg or (b is not None and b.rg)) else [x.off]
-
-        def bwd():
-            dy = y.grad
-            if x.rg:
-                self._e(
-                    O.PID_CONV2D_3X3,
-                    [1 | O.ACC, self._g(x).off, w_ref[0], O.NO_BIAS, dy.off, B, C_in, H_in, W_in, C_out, stride],
-                    B * C_in * H_in * W_in,
-                )
-            if W.rg or (b is not None and b.rg):
-                odW = self._g(W).off if W.rg else self._alloc(W.size)
-                odb = self._g(b).off if (b is not None and b.rg) else O.NO_BIAS
-                tot = C_out * C_in * 9 + (0 if odb == O.NO_BIAS else C_out)
-                self._e(
-                    O.PID_CONV2D_3X3,
-                    [2 | O.ACC, x_ref[0], odW, odb, dy.off, B, C_in, H_in, W_in, C_out, stride],
-                    tot,
-                )
-
-        self.nodes.append((y, bwd))
+        x_ref = self._save_for_bwd(x) if (W.rg or b_rg) else [x.off]
+        self.nodes.append((y, lambda: self._bwd_conv2d(x, W, b, y, w_ref, x_ref, B, C_in, H_in, W_in, C_out, stride)))
         return y
 
     def maxpool2d_2x2(self, x: T, name: str = "") -> T:
@@ -821,28 +812,32 @@ class Graph:
         return y
 
     # ---- neuro / cognitive heads (PR #820) -------------------------------
+    def _bwd_conn_kl(
+        self, mu: T, lv: T, y: T, mu_ref: list[int], lv_ref: list[int],
+        mu0_ref: list[int], lv0_ref: list[int], n: int, scale: float,
+    ) -> None:
+        if not (mu.rg or lv.rg):
+            return
+        odmu = self._g(mu).off if mu.rg else self._alloc(n)
+        odlv = self._g(lv).off if lv.rg else self._alloc(n)
+        self._e(
+            O.PID_CONN_KL,
+            [1 | O.ACC, mu_ref[0], lv_ref[0], mu0_ref[0], lv0_ref[0], y.grad.off, odmu, odlv, n, fbits(scale)],
+            n,
+        )
+
     def conn_kl(self, mu: T, lv: T, mu0: T, lv0: T, scale: float = 1.0, name: str = "") -> T:
         n = mu.size
         if lv.size != n or mu0.size != n or lv0.size != n:
             raise ValueError("conn_kl inputs must all have matching element counts")
-        y = self.tensor(mu.shape, name, mu.rg or lv.rg)
+        needs_bwd = mu.rg or lv.rg
+        y = self.tensor(mu.shape, name, needs_bwd)
         self._e(O.PID_CONN_KL, [0, mu.off, lv.off, mu0.off, lv0.off, y.off, 0, 0, n, fbits(scale)], n)
-        mu_ref = self._save_for_bwd(mu) if (mu.rg or lv.rg) else [mu.off]
-        lv_ref = self._save_for_bwd(lv) if (mu.rg or lv.rg) else [lv.off]
-        mu0_ref = self._save_for_bwd(mu0) if (mu.rg or lv.rg) else [mu0.off]
-        lv0_ref = self._save_for_bwd(lv0) if (mu.rg or lv.rg) else [lv0.off]
-
-        def bwd():
-            if mu.rg or lv.rg:
-                odmu = self._g(mu).off if mu.rg else self._alloc(n)
-                odlv = self._g(lv).off if lv.rg else self._alloc(n)
-                self._e(
-                    O.PID_CONN_KL,
-                    [1 | O.ACC, mu_ref[0], lv_ref[0], mu0_ref[0], lv0_ref[0], y.grad.off, odmu, odlv, n, fbits(scale)],
-                    n,
-                )
-
-        self.nodes.append((y, bwd))
+        mu_ref = self._save_for_bwd(mu) if needs_bwd else [mu.off]
+        lv_ref = self._save_for_bwd(lv) if needs_bwd else [lv.off]
+        mu0_ref = self._save_for_bwd(mu0) if needs_bwd else [mu0.off]
+        lv0_ref = self._save_for_bwd(lv0) if needs_bwd else [lv0.off]
+        self.nodes.append((y, lambda: self._bwd_conn_kl(mu, lv, y, mu_ref, lv_ref, mu0_ref, lv0_ref, n, scale)))
         return y
 
     def hazard_nll(self, z: T, obs: T, scale: float = 1.0, name: str = "") -> T:
@@ -947,35 +942,36 @@ class Graph:
         return y
 
     # ---- backward / optimizer --------------------------------------------
+    def _find_scalar_target(self) -> T | None:
+        for t, _ in reversed(self.nodes):
+            if t.size == 1 and t.rg:
+                return t
+        for t, _ in reversed(self.nodes):
+            if t.size == 1:
+                return t
+        return None
+
+    def _seed_backward(self, loss: T | None, gb: int) -> None:
+        if loss is not None:
+            param_grad_hi = 2 * self.P if self.P is not None else 0
+            for t, _ in self.nodes:
+                if t.grad is not None and param_grad_hi <= t.grad.off < gb:
+                    self.zero(t.grad.off, t.grad.size)
+            self.fill(self._g(loss).off, loss.size, 1.0)
+            return
+        if any(isinstance(t.grad, T) for t, _ in self.nodes):
+            return
+        target = self._find_scalar_target()
+        if target is not None:
+            self.fill(self._g(target).off, target.size, 1.0)
+
     def backward(self, loss: T | None = None) -> None:
         gb = self.cur
         zero_idx = len(self.cmds)
         self._e(O.PID_UN, [0, 0, 1, O.U_AFFINE, 0, 0], 1)  # placeholder zeroing [gb, cur_end)
         if self.P:
             self.zero(self.P, self.P)
-        if loss is not None:
-            param_grad_hi = 2 * self.P if self.P is not None else 0
-            for t, _ in self.nodes:
-                if t.grad is not None and t.grad.off >= param_grad_hi and t.grad.off < gb:
-                    self.zero(t.grad.off, t.grad.size)
-            g_loss = self._g(loss)
-            self.fill(g_loss.off, loss.size, 1.0)
-        else:
-            has_seed = any(isinstance(t.grad, T) for t, _ in self.nodes)
-            if not has_seed:
-                target = None
-                for t, _ in reversed(self.nodes):
-                    if t.size == 1 and t.rg:
-                        target = t
-                        break
-                if target is None:
-                    for t, _ in reversed(self.nodes):
-                        if t.size == 1:
-                            target = t
-                            break
-                if target is not None:
-                    g_t = self._g(target)
-                    self.fill(g_t.off, target.size, 1.0)
+        self._seed_backward(loss, gb)
         for t, fn in reversed(self.nodes):
             if t.grad is not None:
                 fn()

@@ -294,3 +294,89 @@ class TestStim(BaseMosaicTest):
             "Stim coupling should not be identically zero"
         assert np.all(np.isfinite(coupling)), \
             "Stim coupling contains non-finite values"
+
+
+def test_mosaic_intra_projection_deepcopy_preserves_target_model_and_cvar():
+    import copy
+    from tvb.simulator.models import Epileptor
+    from tvb.simulator.mosaic import NetworkSet, coupling as mc
+
+    ep = Epileptor(Kf=np.array([1.0]))
+    ep.configure()
+    sn_unconfigured = Subnetwork(
+        name="ep",
+        model=ep,
+        scheme=HeunDeterministic(dt=0.1),
+        nnodes=2,
+        projections=[
+            IntraProjection(
+                source_cvar="x2",
+                target_cvar="x2",
+                weights=sp.csr_matrix([[0.0, 0.5], [0.5, 0.0]]),
+                cfun=mc.Difference(a=1.0),
+            )
+        ],
+    )
+    sn_from_unconfigured = copy.deepcopy(sn_unconfigured).configure()
+    assert sn_from_unconfigured.projections[0]._target_model is sn_from_unconfigured.model
+
+    nets = NetworkSet(subnets=[sn_unconfigured.configure()]).configure()
+    nets_copy = copy.deepcopy(nets)
+    assert nets_copy.subnets[0].projections[0]._target_model is nets_copy.subnets[0].model
+
+    x = np.zeros((6, 2, 1))
+    x[0, :, 0] = [1.0, 2.0]
+    x[1, :, 0] = [100.0, 200.0]
+    x[3, :, 0] = [10.0, 20.0]
+
+    nets.init_projection_buffers(nets.States(x))
+    nets_copy.init_projection_buffers(nets_copy.States(x))
+
+    c_orig = nets.subnets[0].cfun(1, x)
+    c_copy = nets_copy.subnets[0].cfun(1, x)
+    np.testing.assert_allclose(c_copy, c_orig, rtol=1e-12, atol=1e-12)
+
+    nx_orig = nets.step(1, nets.States(x)).ep
+    nx_copy = nets_copy.step(1, nets_copy.States(x)).ep
+    np.testing.assert_allclose(nx_copy, nx_orig, rtol=1e-12, atol=1e-12)
+
+
+def test_mosaic_local_connectivity_projection_deepcopy_preserves_effective_matrix():
+    import copy
+    from tvb.simulator.models import Generic2dOscillator
+    from tvb.simulator.mosaic.local_projection import LocalConnectivityProjection
+
+    mat = sp.csr_matrix([[0.0, 0.25, 0.0, 0.0],
+                         [0.25, 0.0, 0.25, 0.0],
+                         [0.0, 0.25, 0.0, 0.25],
+                         [0.0, 0.0, 0.25, 0.0]])
+    lcp = LocalConnectivityProjection(
+        matrix=mat,
+        coupling_strength=np.array([0.5, 1.0, 1.5, 2.0]),
+        n_vertices=4,
+    )
+    sn = Subnetwork(
+        name="surf",
+        model=Generic2dOscillator(),
+        scheme=HeunDeterministic(dt=0.1),
+        nnodes=6,
+        local_connectivity=lcp,
+    ).configure()
+
+    sn_copy = copy.deepcopy(sn)
+    assert sn_copy.local_connectivity._effective_matrix is not None
+    assert sn_copy.local_connectivity.effective_matrix.shape == (6, 6)
+    assert sn_copy.local_connectivity.effective_matrix is not sn.local_connectivity.effective_matrix
+    assert sn_copy.local_connectivity.matrix is not sn.local_connectivity.matrix
+    np.testing.assert_allclose(
+        sn_copy.local_connectivity.effective_matrix.toarray(),
+        sn.local_connectivity.effective_matrix.toarray(),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    x0 = np.linspace(-0.5, 0.5, 2 * 6).reshape((2, 6, 1))
+    nx_orig = sn.step(0, x0.copy())
+    nx_copy = sn_copy.step(0, x0.copy())
+    np.testing.assert_allclose(nx_copy, nx_orig, rtol=1e-12, atol=1e-12)
+

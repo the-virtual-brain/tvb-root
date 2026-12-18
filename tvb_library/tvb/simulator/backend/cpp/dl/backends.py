@@ -43,6 +43,44 @@ def _cpp_ir():
         return None
 
 
+def _cpp_ml():
+    try:
+        from .. import _cpp
+
+        return getattr(_cpp, "ml", None)
+    except Exception:
+        return None
+
+
+def _run_cpu_tape(tape) -> dict[str, Any]:
+    ml = _cpp_ml()
+    run_cpu = getattr(ml, "run_dl_tape_cpu", None) if ml is not None else None
+    if run_cpu is not None:
+        static_u32, sim_init_u32, _, meta_u32, pc_u32, sim_total, mf_total, out_total, _ = (
+            tape_arrays(tape)
+        )
+        res = run_cpu(
+            static_u32,
+            sim_init_u32,
+            meta_u32,
+            pc_u32,
+            sim_total,
+            mf_total,
+            out_total,
+        )
+        return {
+            "out": np.asarray(res["out"], dtype=np.float32),
+            "device_used": "cpu",
+            "device_name": str(res.get("device_name", "cpp-cpu")),
+        }
+    res = _run_numpy(tape, np.float32)
+    return {
+        "out": np.asarray(res["out"], dtype=np.float32),
+        "device_used": "cpu",
+        "device_name": str(res.get("device_name", "numpy-cpu")),
+    }
+
+
 def _has_metal() -> bool:
     ir = _cpp_ir()
     fn = getattr(ir, "has_metal_device", None) if ir is not None else None
@@ -93,6 +131,27 @@ def available_dl_backends() -> list[str]:
     return backends
 
 
+def _auto_native_gpu_device() -> str:
+    """Choose default native GPU backend ('metal', 'vulkan', or 'cpu')."""
+    if not _has_hardware_gpu():
+        return "cpu"
+    ir = _cpp_ir()
+    avail_fn = getattr(ir, "available_sweep_devices", None) if ir is not None else None
+    if avail_fn is not None:
+        devs = avail_fn()
+        for backend_name, probe_fn in (("metal", _has_metal), ("vulkan", _has_vulkan)):
+            has_hw = any(
+                bool(getattr(d, "is_hardware_gpu", False))
+                and str(getattr(d, "id", "")).startswith(backend_name)
+                for d in devs
+            )
+            if has_hw and probe_fn():
+                return backend_name
+    if _has_metal():
+        return "metal"
+    return "vulkan" if _has_vulkan() else "cpu"
+
+
 def resolve_dl_device(device: str | None = "auto") -> str:
     """Resolve ``'auto'`` or normalize an explicit DL backend device string."""
     raw = "auto" if device is None else str(device).strip()
@@ -100,31 +159,7 @@ def resolve_dl_device(device: str | None = "auto") -> str:
     if norm in ("", "auto"):
         if sys.platform == "emscripten":
             return "webgpu" if _has_webgpu() else "cpu"
-        if _has_hardware_gpu():
-            ir = _cpp_ir()
-            avail_fn = getattr(ir, "available_sweep_devices", None) if ir is not None else None
-            if avail_fn is not None:
-                devs = avail_fn()
-                has_hw_metal = any(
-                    bool(getattr(d, "is_hardware_gpu", False))
-                    and str(getattr(d, "id", "")).startswith("metal")
-                    for d in devs
-                )
-                has_hw_vulkan = any(
-                    bool(getattr(d, "is_hardware_gpu", False))
-                    and str(getattr(d, "id", "")).startswith("vulkan")
-                    for d in devs
-                )
-                if has_hw_metal and _has_metal():
-                    return "metal"
-                if has_hw_vulkan and _has_vulkan():
-                    return "vulkan"
-            if _has_metal():
-                return "metal"
-            if _has_vulkan():
-                return "vulkan"
-        return "cpu"
-
+        return _auto_native_gpu_device()
     if norm in ("cpu", "cpu-openmp"):
         return "cpu"
     if re.fullmatch(r"(vulkan|metal|webgpu)(:\d+)?", norm):
@@ -197,13 +232,9 @@ def run_tape(tape, device: str = "auto") -> dict[str, Any]:
     t0 = time.perf_counter()
     resolved = resolve_dl_device(device)
     if resolved == "cpu":
-        res = _run_numpy(tape, np.float32)
-        return {
-            "out": np.asarray(res["out"], dtype=np.float32),
-            "device_used": "cpu",
-            "device_name": str(res.get("device_name", "numpy-cpu")),
-            "wall_s": time.perf_counter() - t0,
-        }
+        out = _run_cpu_tape(tape)
+        out["wall_s"] = time.perf_counter() - t0
+        return out
 
     ir = _cpp_ir()
     run_fn = getattr(ir, "run_gpu_tape", None) if ir is not None else None

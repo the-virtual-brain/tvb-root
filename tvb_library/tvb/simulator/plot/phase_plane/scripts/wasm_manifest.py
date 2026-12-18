@@ -44,25 +44,31 @@ def _gzip_size(data: bytes) -> int:
 def collect_input_files(tvb_library_root: Path) -> list[Path]:
     """Return deterministically sorted list of all source inputs affecting the WASM build."""
     cpp_dir = tvb_library_root / "tvb" / "simulator" / "backend" / "cpp"
+    cpp_engine_dir = tvb_library_root / "cpp"
     models_dir = tvb_library_root / "tvb" / "simulator" / "models"
-    auto2000_dir = cpp_dir / "third_party" / "auto2000"
+    auto2000_dir = cpp_engine_dir / "third_party" / "auto2000"
     scripts_dir = (
         tvb_library_root / "tvb" / "simulator" / "plot" / "phase_plane" / "scripts"
     )
 
     explicit_files = [
         cpp_dir / "dfungen.py",
-        cpp_dir / "tvb_abi.hpp",
-        cpp_dir / "tvb_dfuns.hpp",
-        cpp_dir / "tvb_handwritten_dfuns.inc",
-        cpp_dir / "tvb_neural_ode_desc.hpp",
-        cpp_dir / "tvb_neural_ode_kernel.inc",
-        cpp_dir / "src" / "tvb_enums.hpp",
-        cpp_dir / "src" / "tvb_dual.hpp",
-        cpp_dir / "src" / "tvb_model_registry.hpp",
-        cpp_dir / "src" / "tvb_model_node_ad.hpp",
-        cpp_dir / "src" / "tvb_bifurcation.hpp",
-        cpp_dir / "src" / "tvb_dyn_wasm_bridge.cpp",
+        cpp_engine_dir / "include" / "tvb" / "core" / "tvb_abi.hpp",
+        cpp_engine_dir / "include" / "tvb" / "core" / "tvb_enums.hpp",
+        cpp_engine_dir / "include" / "tvb" / "core" / "tvb_dual.hpp",
+        cpp_engine_dir / "include" / "tvb" / "models" / "tvb_dfuns.hpp",
+        cpp_engine_dir / "include" / "tvb" / "models" / "tvb_handwritten_dfuns.inc",
+        cpp_engine_dir / "include" / "tvb" / "models" / "tvb_neural_ode_desc.hpp",
+        cpp_engine_dir / "include" / "tvb" / "models" / "tvb_neural_ode_kernel.inc",
+        cpp_engine_dir / "include" / "tvb" / "models" / "tvb_model_registry.hpp",
+        cpp_engine_dir / "include" / "tvb" / "models" / "tvb_model_node_ad.hpp",
+        cpp_engine_dir / "include" / "tvb" / "models" / "expr_vm.hpp",
+        cpp_engine_dir / "models" / "catalog" / "stock_models.json",
+        cpp_engine_dir / "include" / "tvb" / "bifurcation" / "tvb_bifurcation.hpp",
+        cpp_engine_dir / "include" / "tvb" / "bifurcation" / "phase_plane_engine.hpp",
+        cpp_engine_dir / "src" / "expr_vm.cpp",
+        cpp_engine_dir / "src" / "phase_plane_engine.cpp",
+        cpp_engine_dir / "src" / "tvb_dyn_wasm_bridge.cpp",
         scripts_dir / "build_dyn_wasm.sh",
     ]
 

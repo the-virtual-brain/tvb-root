@@ -424,9 +424,7 @@ class Gamma(HRFKernelEquation):
 
         self.parameters["factorial"] = product
         _pattern = super().evaluate(var)
-        _pattern /= max(_pattern)
-        _pattern *= self.parameters["a"]
-        return _pattern
+        return (_pattern / numpy.max(_pattern)) * self.parameters["a"]
 
 
 class DoubleExponential(HRFKernelEquation):
@@ -472,10 +470,7 @@ class DoubleExponential(HRFKernelEquation):
         represented by ``var``.
         """
         _pattern = super().evaluate(var)
-        _pattern /= max(_pattern)
-
-        _pattern *= self.parameters["a"]
-        return _pattern
+        return (_pattern / numpy.max(_pattern)) * self.parameters["a"]
 
 
 class FirstOrderVolterra(HRFKernelEquation):

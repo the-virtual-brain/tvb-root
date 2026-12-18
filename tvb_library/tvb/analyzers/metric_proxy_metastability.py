@@ -114,13 +114,12 @@ def compute_proxy_metastability_metric(params):
     else:
         start_tpt = 0
 
-    if start_tpt > tpts:
+    start_tpt = int(start_tpt)
+    if start_tpt >= tpts:
         log.warning("The time-series is shorter than the starting point")
         log.debug("Will divide the time-series into %d segments." % segment)
         # Lazy strategy
         start_tpt = int((segment - 1) * (tpts // segment))
-
-    start_tpt = int(start_tpt)
     time_series_diffs = remove_mean(time_series.data[start_tpt:, :], axis=2)
     v_data = abs(time_series_diffs).mean(axis=2)
 

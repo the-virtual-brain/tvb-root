@@ -21,7 +21,7 @@ from .priors import (
     LaplacePrior,
     RegularizedHorseshoePrior,
 )
-from .problem import FitProblem
+from .problem import FitProblem, _is_builtin_cpp_target
 from .result import LaplaceResult, NutsResult, PathfinderResult
 from .shooting import ShootingProblem
 
@@ -467,7 +467,6 @@ class _ForwardUState:
     total_lj: float = 0.0
     grad_lj_u: Optional[np.ndarray] = None
     stick_cache: List[Tuple[Any, int, int, np.ndarray]] = field(default_factory=list)
-    scalar_jacs: List[Tuple[List[int], List[int], np.ndarray]] = field(default_factory=list)
 
 
 def _fd_logdet_jac_grad_2d(
@@ -479,17 +478,25 @@ def _fd_logdet_jac_grad_2d(
     """Central finite-difference gradient of log|det J| for a custom 2D bijector."""
     glj = np.zeros(len(rel_idx), dtype=np.float64)
     for ii, r_i in enumerate(rel_idx):
+        h_step = eps_fd * max(1.0, abs(float(sl_u[r_i])))
         up = sl_u.copy()
         um = sl_u.copy()
-        up[r_i] += eps_fd
-        um[r_i] -= eps_fd
+        up[r_i] += h_step
+        um[r_i] -= h_step
         _, jp = bijector.forward_and_jac(up)
         _, jm = bijector.forward_and_jac(um)
         sp, lp_p = np.linalg.slogdet(np.asarray(jp)[np.ix_(rel_idx, rel_idx)])
         sm, lp_m = np.linalg.slogdet(np.asarray(jm)[np.ix_(rel_idx, rel_idx)])
-        if sp <= 0.0 or sm <= 0.0 or not np.isfinite(lp_p) or not np.isfinite(lp_m):
+        if (
+            abs(sp) <= 0.0
+            or abs(sm) <= 0.0
+            or not np.isfinite(sp)
+            or not np.isfinite(sm)
+            or not np.isfinite(lp_p)
+            or not np.isfinite(lp_m)
+        ):
             return None
-        glj[ii] = (lp_p - lp_m) / (2.0 * eps_fd)
+        glj[ii] = (lp_p - lp_m) / (2.0 * h_step)
     return glj
 
 
@@ -502,17 +509,18 @@ def _fd_log_abs_jac_grad_1d(
     """Central finite-difference gradient of sum log|J_i| for a custom 1D bijector."""
     glj = np.zeros(len(rel_idx), dtype=np.float64)
     for ii, r_i in enumerate(rel_idx):
+        h_step = eps_fd * max(1.0, abs(float(sl_u[r_i])))
         up = sl_u.copy()
         um = sl_u.copy()
-        up[r_i] += eps_fd
-        um[r_i] -= eps_fd
+        up[r_i] += h_step
+        um[r_i] -= h_step
         _, jp = bijector.forward_and_jac(up)
         _, jm = bijector.forward_and_jac(um)
         jp_i = abs(float(np.asarray(jp).ravel()[r_i]))
         jm_i = abs(float(np.asarray(jm).ravel()[r_i]))
         if jp_i <= 0.0 or jm_i <= 0.0 or not np.isfinite(jp_i) or not np.isfinite(jm_i):
             return None
-        glj[ii] = (np.log(jp_i) - np.log(jm_i)) / (2.0 * eps_fd)
+        glj[ii] = (np.log(jp_i) - np.log(jm_i)) / (2.0 * h_step)
     return glj
 
 
@@ -523,17 +531,17 @@ def _eval_custom_bijector_jac_2d(
     rel_idx: List[int],
     *,
     need_grad_info: bool,
-) -> Optional[Tuple[float, Optional[np.ndarray], np.ndarray]]:
+) -> Optional[Tuple[float, Optional[np.ndarray]]]:
     sub_j = jac_arr[np.ix_(rel_idx, rel_idx)]
     sign, logdet = np.linalg.slogdet(sub_j)
-    if sign <= 0.0 or not np.isfinite(logdet):
+    if abs(sign) <= 0.0 or not np.isfinite(sign) or not np.isfinite(logdet):
         return None
     if not need_grad_info:
-        return float(logdet), None, sub_j
+        return float(logdet), None
     glj = _fd_logdet_jac_grad_2d(bijector, sl_u, rel_idx)
     if glj is None:
         return None
-    return float(logdet), glj, sub_j
+    return float(logdet), glj
 
 
 def _eval_custom_bijector_jac_1d(
@@ -543,17 +551,17 @@ def _eval_custom_bijector_jac_1d(
     rel_idx: List[int],
     *,
     need_grad_info: bool,
-) -> Optional[Tuple[float, Optional[np.ndarray], np.ndarray]]:
+) -> Optional[Tuple[float, Optional[np.ndarray]]]:
     jac_act = np.asarray(jac_arr, dtype=np.float64).ravel()[rel_idx]
     if np.any(np.abs(jac_act) <= 0.0) or not np.all(np.isfinite(jac_act)):
         return None
     lj_val = float(np.sum(np.log(np.abs(jac_act))))
     if not need_grad_info:
-        return lj_val, None, jac_act
+        return lj_val, None
     glj = _fd_log_abs_jac_grad_1d(bijector, sl_u, rel_idx)
     if glj is None:
         return None
-    return lj_val, glj, jac_act
+    return lj_val, glj
 
 
 def _apply_builtin_scalar_slot(
@@ -565,12 +573,12 @@ def _apply_builtin_scalar_slot(
     st: _ForwardUState,
 ) -> bool:
     specs = sl.bijector.to_cpp_spec(sl.z_stop - sl.z_start)
-    th_full, dth_dz = _fit.bijector_forward(sl_u, specs)
+    th_full, _ = _fit.bijector_forward(sl_u, specs)
     th_full_arr = np.asarray(th_full, dtype=np.float64)
     if not np.all(np.isfinite(th_full_arr[rel_idx])):
         return False
     st.theta[th_idx] = th_full_arr[rel_idx]
-    if not (st.need_jac or st.need_grad_info):
+    if not st.need_jac:
         return True
     active_specs = [specs[r] for r in rel_idx]
     lj_act, glj_act = _fit.bijector_log_abs_det_jac_and_grad(st.u_arr[u_idx], active_specs)
@@ -582,7 +590,6 @@ def _apply_builtin_scalar_slot(
         if not np.all(np.isfinite(glj_arr)):
             return False
         st.grad_lj_u[u_idx] = glj_arr
-        st.scalar_jacs.append((u_idx, th_idx, np.asarray(dth_dz, dtype=np.float64)[rel_idx]))
     return True
 
 
@@ -596,10 +603,10 @@ def _apply_custom_scalar_slot(
 ) -> bool:
     th_full, jac_full = sl.bijector.forward_and_jac(sl_u)
     th_arr = np.asarray(th_full, dtype=np.float64).ravel()
-    if not np.all(np.isfinite(th_arr)):
+    if not np.all(np.isfinite(th_arr[rel_idx])):
         return False
-    st.theta[sl.z_start : sl.z_stop] = th_arr
-    if not (st.need_jac or st.need_grad_info):
+    st.theta[th_idx] = th_arr[rel_idx]
+    if not st.need_jac:
         return True
     jac_arr = np.asarray(jac_full, dtype=np.float64)
     if jac_arr.ndim == 2:
@@ -612,11 +619,10 @@ def _apply_custom_scalar_slot(
         )
     if parsed is None:
         return False
-    lj_val, glj, sub_jac = parsed
+    lj_val, glj = parsed
     st.total_lj += lj_val
     if st.need_grad_info:
         st.grad_lj_u[u_idx] = glj
-        st.scalar_jacs.append((u_idx, th_idx, sub_jac))
     return True
 
 
@@ -634,17 +640,17 @@ def _apply_simplex_slot(sl: Any, u_start: int, k: int, st: _ForwardUState) -> bo
     if not np.all(np.isfinite(z_sl)) or np.min(z_sl) < -500.0:
         return False
     st.z_prob[sl.z_start : sl.z_stop] = z_sl
-    if not (st.need_jac or st.need_grad_info):
-        return True
-    lj_sp, glj_sp = _fit.stick_breaking_simplex_log_abs_det_jac_and_grad(u_blk)
-    if not np.isfinite(lj_sp):
-        return False
-    st.total_lj += float(lj_sp)
-    if st.need_grad_info:
-        glj_sp_arr = np.asarray(glj_sp, dtype=np.float64)
-        if not np.all(np.isfinite(glj_sp_arr)):
+    if st.need_jac:
+        lj_sp, glj_sp = _fit.stick_breaking_simplex_log_abs_det_jac_and_grad(u_blk)
+        if not np.isfinite(lj_sp):
             return False
-        st.grad_lj_u[u_start : u_start + k - 1] = glj_sp_arr
+        st.total_lj += float(lj_sp)
+        if st.need_grad_info:
+            glj_sp_arr = np.asarray(glj_sp, dtype=np.float64)
+            if not np.all(np.isfinite(glj_sp_arr)):
+                return False
+            st.grad_lj_u[u_start : u_start + k - 1] = glj_sp_arr
+    if st.need_grad_info:
         st.stick_cache.append((sl, u_start, k, np.asarray(z_stick, dtype=np.float64)))
     return True
 
@@ -652,10 +658,18 @@ def _apply_simplex_slot(sl: Any, u_start: int, k: int, st: _ForwardUState) -> bo
 class _PyLayoutPosteriorBridge:
     """Python posterior bridge matching CppFitPosterior parameterization & Jacobian."""
 
-    def __init__(self, problem: Any, z0: np.ndarray, *, loss_scale: float):
+    def __init__(
+        self,
+        problem: Any,
+        z0: np.ndarray,
+        *,
+        loss_scale: float,
+        include_bijector_log_jac: bool = True,
+    ):
         self.problem = problem
         self.layout = problem.layout
         self.loss_scale = float(loss_scale)
+        self.include_bijector_log_jac = bool(include_bijector_log_jac)
         self.theta_dim = int(problem.dim)
         self.param_dim = int(self.layout.dim)
         self.z0 = np.ascontiguousarray(z0, dtype=np.float64).ravel()
@@ -726,7 +740,6 @@ class _PyLayoutPosteriorBridge:
                 {
                     "grad_lj_u": st.grad_lj_u,
                     "stick_cache": st.stick_cache,
-                    "scalar_jacs": st.scalar_jacs,
                 }
             )
         return st.theta, float(st.total_lj), info
@@ -769,7 +782,9 @@ class _PyLayoutPosteriorBridge:
     def log_prob(self, u: np.ndarray) -> float:
         if not np.all(np.isfinite(u)):
             return -float("inf")
-        _, lj, info = self._u_to_theta_impl(u, need_grad_info=False)
+        _, lj, info = self._u_to_theta_impl(
+            u, need_grad_info=False, need_jac=self.include_bijector_log_jac
+        )
         if not np.isfinite(lj) or info is None:
             return -float("inf")
         ev = self.problem.evaluate(info["z_prob"], compute_grad=False)
@@ -796,7 +811,9 @@ class _PyLayoutPosteriorBridge:
         zero_g = np.zeros(self.active_dim, dtype=np.float64)
         if not np.all(np.isfinite(u)):
             return -float("inf"), zero_g
-        theta, lj, info = self._u_to_theta_impl(u, need_grad_info=True)
+        theta, lj, info = self._u_to_theta_impl(
+            u, need_grad_info=True, need_jac=self.include_bijector_log_jac
+        )
         if not np.isfinite(lj) or info is None:
             return -float("inf"), zero_g
 
@@ -915,9 +932,58 @@ def _populate_cpp_posterior_defaults(cfg: Any, problem: FitProblem) -> None:
             cfg.add_codim3_base_arc(int(si), np.asarray(arc, dtype=np.float64))
 
 
-def _try_build_cpp_posterior(problem: FitProblem, z0_arr: np.ndarray, *, loss_scale: float) -> Optional[Any]:
+def _frozen_cache_key(
+    frozen: set, z_arr: np.ndarray, loss_scale: float, include_log_jac: bool, extra: tuple = ()
+) -> Tuple[Any, ...]:
+    frz = tuple(sorted(frozen))
+    fvals = (
+        np.ascontiguousarray(z_arr[list(frz)], dtype=np.float64).tobytes()
+        if frz
+        else b""
+    )
+    return (frz, fvals, float(loss_scale), bool(include_log_jac)) + extra
+
+
+def _cache_put(cache: Optional[Dict[Any, Any]], key: Any, value: Any, max_entries: int = 16) -> None:
+    """Insert *value* into *cache* with bounded FIFO eviction."""
+    if cache is None:
+        return
+    if len(cache) >= max_entries:
+        cache.pop(next(iter(cache)), None)
+    cache[key] = value
+
+
+def _try_build_cpp_posterior(
+    problem: FitProblem,
+    z0_arr: np.ndarray,
+    *,
+    loss_scale: float,
+    include_bijector_log_jac: bool = True,
+) -> Optional[Any]:
     if not problem._all_cpp_targets():
         return None
+    cache = getattr(problem, "_cpp_posterior_cache", None)
+    key = _frozen_cache_key(
+        set(problem._frozen_indices),
+        z0_arr,
+        loss_scale,
+        include_bijector_log_jac,
+        extra=(
+            id(problem),
+            int(problem.n_steps),
+            int(problem.burn_in_steps),
+            int(getattr(problem, "segment_length", 0)),
+            int(getattr(problem, "max_checkpoints", 0)),
+            int(getattr(problem, "pool_memory_budget_bytes", 0)),
+            len(getattr(problem, "targets", ())),
+            len(getattr(problem, "priors", ())),
+            len(getattr(problem, "seeds", ()) or ()),
+            id(problem.compiled_net),
+        ),
+    )
+    if cache is not None and key in cache:
+        return cache[key]
+
     theta0 = np.ascontiguousarray(problem.layout.unpack(z0_arr)["theta"], dtype=np.float64)
     built = _build_cpp_slots_and_priors(problem, theta0, set(problem._frozen_indices))
     if built is None:
@@ -968,9 +1034,112 @@ def _try_build_cpp_posterior(problem: FitProblem, z0_arr: np.ndarray, *, loss_sc
     cfg.priors = cpp_priors
     cfg.theta_dim = int(problem.dim)
     cfg.loss_scale = float(loss_scale)
+    cfg.include_bijector_log_jac = bool(include_bijector_log_jac)
     cfg.pool_memory_budget_bytes = int(problem.pool_memory_budget_bytes)
     _populate_cpp_posterior_defaults(cfg, problem)
-    return _fit.CppFitPosterior(cfg)
+    post = _fit.CppFitPosterior(cfg)
+    _cache_put(cache, key, post)
+    return post
+
+
+def _try_build_cpp_shooting_posterior(
+    problem: ShootingProblem,
+    z0_arr: np.ndarray,
+    *,
+    loss_scale: float,
+    include_bijector_log_jac: bool = True,
+) -> Optional[Any]:
+    if not all(_is_builtin_cpp_target(t) for t in problem._win_targets):
+        return None
+    p_dim = int(problem.param_dim)
+    s_dim = int(problem.state_flat_dim)
+    frozen_all = set(problem._frozen_indices)
+    expected_state_frz = (
+        set(range(p_dim, p_dim + s_dim)) if getattr(problem, "_freeze_x0_active", False) else set()
+    )
+    actual_state_frz = {i for i in frozen_all if i >= p_dim}
+    if actual_state_frz != expected_state_frz:
+        return None
+
+    cache = getattr(problem, "_cpp_shooting_posterior_cache", None)
+    key = _frozen_cache_key(
+        frozen_all,
+        z0_arr,
+        loss_scale,
+        include_bijector_log_jac,
+        extra=(
+            id(problem),
+            bool(problem._freeze_x0_active),
+            int(problem.steps_per_window),
+            float(getattr(problem, "continuity_weight", 0.0)),
+            float(getattr(problem, "anchor_x0_weight", 0.0)),
+            len(getattr(problem, "_win_targets", ())),
+        ),
+    )
+    if cache is not None and key in cache:
+        return cache[key]
+
+    base = problem.base_problem
+    param_frozen = {i for i in frozen_all if i < p_dim}
+    if p_dim > 0:
+        theta0_p = np.ascontiguousarray(problem.layout.unpack(z0_arr[:p_dim])["theta"], dtype=np.float64)
+        built = _build_cpp_slots_and_priors(base, theta0_p, param_frozen)
+        if built is None:
+            return None
+        cpp_slots, cpp_priors = built
+    else:
+        cpp_slots, cpp_priors = [], []
+
+    base_cfg = _ir.AdjointConfig(
+        n_steps=int(problem.steps_per_window),
+        segment_length=int(base.segment_length),
+        max_checkpoints=int(base.max_checkpoints),
+        worker_scratch_budget_bytes=int(base.worker_scratch_budget_bytes),
+        collect_outputs=True,
+        collect_final_states=True,
+        initial_histories=list(base._initial_histories),
+        derived_recompute=list(problem.layout.derived_recompute),
+        want_grad_initial_states=True,
+        want_grad_subnet_params=bool(problem.layout.want_grad_subnet_params),
+        want_grad_neural_ode_weights=bool(problem.layout.want_grad_neural_ode_weights),
+        want_grad_coupling_params=bool(problem.layout.want_grad_coupling_params),
+        want_grad_coupling_scale=bool(problem.layout.want_grad_coupling_scale),
+        want_grad_proj_weights=bool(problem.layout.want_grad_proj_weights),
+        want_grad_proj_cv=bool(problem.layout.want_grad_proj_cv),
+        want_grad_proj_lengths=bool(problem.layout.want_grad_proj_lengths),
+        want_grad_monitor_params=bool(problem.layout.want_grad_monitor_params),
+        want_grad_stim_scales=bool(problem.layout.want_grad_stim_scales),
+    )
+
+    cfg = _fit.CppShootingPosteriorConfig()
+    cfg.base_config = base_cfg
+    cfg.window_nets = [np_pair[0] for np_pair in problem._window_net_plans]
+    cfg.window_plans = [np_pair[1] for np_pair in problem._window_net_plans]
+    cfg.resize_window_targets(int(problem.n_windows))
+    for w, wt in enumerate(problem._win_targets):
+        cfg.set_window_targets(w, [wt.to_cpp_spec()])
+    cfg.param_slots = cpp_slots
+    cfg.priors = cpp_priors
+    cfg.param_theta_dim = p_dim
+    cfg.n_windows = int(problem.n_windows)
+    cfg.state_flat_dim = s_dim
+    cfg.subnet_state_sizes = [int(np.prod(sh)) for sh in problem.state_shapes]
+    cfg.continuity_weight = float(problem.continuity_weight)
+    cfg.anchor_x0_weight = float(problem.anchor_x0_weight)
+    if problem.anchor_x0_weight > 0.0 and problem._x0_anchor:
+        cfg.x0_anchor = np.concatenate([np.asarray(a, dtype=np.float64).ravel() for a in problem._x0_anchor])
+    cfg.freeze_x0 = bool(problem._freeze_x0_active)
+    if cfg.freeze_x0:
+        cfg.frozen_x0_win0 = np.ascontiguousarray(z0_arr[p_dim : p_dim + s_dim], dtype=np.float64)
+    cfg.loss_scale = float(loss_scale)
+    cfg.include_bijector_log_jac = bool(include_bijector_log_jac)
+    cfg.pool_memory_budget_bytes = int(problem.pool_memory_budget_bytes)
+    cfg.max_workers = int(problem.max_workers)
+    _populate_cpp_posterior_defaults(cfg, base)
+
+    sp = _fit.CppShootingPosterior(cfg)
+    _cache_put(cache, key, sp)
+    return sp
 
 
 def _coerce_shooting_z0(problem: ShootingProblem, z0: Any) -> np.ndarray:
@@ -1008,7 +1177,7 @@ class _PosteriorHandle:
         self._active_scalar_th_idx: List[int] = []
         self._simplex_slots: List[Tuple[Any, int, int]] = []
 
-        if isinstance(problem, _fit.CppFitPosterior):
+        if isinstance(problem, (_fit.CppFitPosterior, _fit.CppShootingPosterior)):
             self._init_from_cpp_posterior(problem, z0)
         elif isinstance(problem, FitProblem):
             self._init_from_fit_problem(problem, z0)
@@ -1065,10 +1234,21 @@ class _PosteriorHandle:
         )
         if int(problem.dim) > p_dim:
             theta0[p_dim:] = z0_arr[p_dim:]
-        self.py_bridge = _PyLayoutPosteriorBridge(problem, z0_arr, loss_scale=self.loss_scale)
-        self.active_dim = int(self.py_bridge.active_dim)
-        self.theta_dim = int(self.py_bridge.theta_dim)
-        self.u0 = np.asarray(self.py_bridge.theta_to_u(theta0), dtype=np.float64)
+        cpp_sp = _try_build_cpp_shooting_posterior(
+            problem, z0_arr, loss_scale=self.loss_scale
+        )
+        if cpp_sp is not None:
+            self.cpp_posterior = cpp_sp
+            self.active_dim = int(cpp_sp.dim)
+            self.theta_dim = int(cpp_sp.theta_dim)
+            self.u0 = np.asarray(cpp_sp.theta_to_u(theta0), dtype=np.float64)
+        else:
+            self.py_bridge = _PyLayoutPosteriorBridge(
+                problem, z0_arr, loss_scale=self.loss_scale
+            )
+            self.active_dim = int(self.py_bridge.active_dim)
+            self.theta_dim = int(self.py_bridge.theta_dim)
+            self.u0 = np.asarray(self.py_bridge.theta_to_u(theta0), dtype=np.float64)
 
     def _init_from_callable(self, problem: Any, z0: Any) -> None:
         cb = _PyCallablePosteriorBridge(problem)

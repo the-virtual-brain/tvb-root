@@ -43,6 +43,7 @@ valid from the very first integration step.
 """
 
 import numpy as np
+import pytest
 from scipy import sparse as sp
 from tvb.tests.library.simulator.mosaic.test_validation_base import ValidationTestBase
 from tvb.simulator import simulator as classic_simulator
@@ -78,6 +79,7 @@ class TestValidationSingleModel(ValidationTestBase):
         simulation_length = 100.0
         coupling_strength = 0.004
 
+        pytest.importorskip("tvb_data")
         conn_classic = Connectivity.from_file()
         conn_classic.configure()
 
@@ -166,6 +168,7 @@ class TestValidationSingleModel(ValidationTestBase):
         simulation_length = 100.0
         coupling_strength = 0.004
 
+        pytest.importorskip("tvb_data")
         conn_classic = Connectivity.from_file()
         conn_classic.configure()
 

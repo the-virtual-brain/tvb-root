@@ -1436,3 +1436,42 @@ def test_fit_neural_ode_params_none_uses_model_param_values():
     np.testing.assert_allclose(mt_none.in_mean, mt_exp.in_mean, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(res_tn.loss, res_te.loss, rtol=1e-5, atol=1e-8)
 
+
+def test_fit_neural_ode_derivatives_2d_and_mapping_params():
+    from tvb.simulator.fit import fit_neural_ode_derivatives
+
+    m = NeuralODE(
+        state_variables=("x", "y"),
+        cvar=np.array([0], dtype=np.int32),
+        param_names=("I", "g"),
+        param_values={"I": 5.0, "g": 0.25},
+        hidden_dims=(8,),
+        seed=0,
+    )
+    m.configure()
+    rng = np.random.default_rng(7)
+    x_2d = rng.normal(size=(10, 2)).astype(np.float32)
+    c0 = np.zeros((1, 10, 1), dtype=np.float64)
+    dx_2d = m.dfun(x_2d.T[:, :, None].astype(np.float64), c0)[:, :, 0].T.astype(np.float32)
+
+    r_exp = fit_neural_ode_derivatives(
+        m, x_2d, dx_2d, params=np.array([5.0, 0.25]), n_steps=0, auto_normalize=False, update_model=False
+    )
+    r_none_2d = fit_neural_ode_derivatives(
+        m, x_2d, dx_2d, params=None, n_steps=0, auto_normalize=False, update_model=False
+    )
+    r_map_2d = fit_neural_ode_derivatives(
+        m, x_2d, dx_2d, params={"I": 5.0}, n_steps=0, auto_normalize=False, update_model=False
+    )
+    np.testing.assert_allclose(r_none_2d.loss, r_exp.loss, rtol=1e-6, atol=1e-12)
+    np.testing.assert_allclose(r_map_2d.loss, r_exp.loss, rtol=1e-6, atol=1e-12)
+
+    # Multi-batch 3D time-series with multi-parameter dict must align to (n_batch, n_parm), not raveled 1D.
+    x_3d = np.broadcast_to(x_2d[:, :, None], (10, 2, 2)).copy()
+    dx_3d = np.broadcast_to(dx_2d[:, :, None], (10, 2, 2)).copy()
+    r_map_3d = fit_neural_ode_derivatives(
+        m, x_3d, dx_3d, params={"I": [4.0, 5.0], "g": 0.25}, n_steps=0, auto_normalize=False, update_model=False
+    )
+    assert np.isfinite(r_map_3d.loss)
+
+

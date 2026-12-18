@@ -37,6 +37,7 @@ import pytest
 
 class TestStep(BaseTestCase):
     def _sim(self):
+        pytest.importorskip("tvb_data")
         dt = 0.1
         model=lab.models.ReducedWongWang()
         connectivity = lab.connectivity.Connectivity().from_file()

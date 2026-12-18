@@ -49,8 +49,17 @@ import numpy as np
 from typing import List
 
 import tvb.basic.neotraits.api as t
-from tvb.simulator.monitors import EEG, MEG, iEEG, BalloonWindkessel, Monitor, Projection
+from tvb.simulator.monitors import (
+    EEG,
+    MEG,
+    iEEG,
+    BalloonWindkessel,
+    Monitor,
+    Projection,
+    SpatialAverage,
+)
 from .network import NetworkSet
+from .subnetwork import _configure_spatial_average_monitor
 
 
 class Simulator(t.HasTraits):
@@ -227,6 +236,16 @@ class Simulator(t.HasTraits):
             return "python"
         return "cpp"
 
+    def _single_subnet_region_mapping(self):
+        """Return region mapping when ``nets`` has a single subnetwork."""
+        if len(self.nets.subnets) != 1:
+            return None
+        sn0 = self.nets.subnets[0]
+        rm = getattr(sn0, "surface_region_mapping", None)
+        if rm is None and getattr(sn0, "local_connectivity", None) is not None:
+            rm = getattr(sn0.local_connectivity, "region_mapping", None)
+        return rm
+
     def validate_vois(self):
         """Configure monitor stock buffers based on total variables of interest.
 
@@ -256,6 +275,12 @@ class Simulator(t.HasTraits):
                 vois = getattr(monitor, "variables_of_interest", None)
                 n_mon_vois = len(vois) if vois is not None else total_vois
                 monitor._config_stock(n_mon_vois, num_nodes, 1)
+            elif isinstance(monitor, SpatialAverage):
+                _configure_spatial_average_monitor(
+                    monitor,
+                    num_nodes,
+                    surface_region_mapping=self._single_subnet_region_mapping(),
+                )
             elif isinstance(monitor, Projection) and (
                 getattr(monitor, "_gain_is_explicit", False)
                 or getattr(monitor, "_gain", None) is not None
@@ -620,8 +645,24 @@ class Simulator(t.HasTraits):
             rng = random_state
         return self.nets.random_states(rng)
 
+    @staticmethod
+    def _reset_monitor_accumulators(monitor) -> None:
+        """Zero per-run accumulation buffers on a monitor instance."""
+        inst_vars = vars(monitor)
+        for attr in ("_stock", "_interim_stock", "_state"):
+            buf = inst_vars.get(attr)
+            if isinstance(buf, np.ndarray) and buf.ndim > 0:
+                buf.fill(0.0)
+
     def _run_python(self, initial_conditions=None, random_state=None):
         """Run simulation using the Python NetworkSet.step loop."""
+        for mon in self.monitors:
+            self._reset_monitor_accumulators(mon)
+        for sn in self.nets.subnets:
+            for rec in sn.monitors:
+                rec.configure(self.simulation_length)
+                self._reset_monitor_accumulators(rec.monitor)
+
         mts = [[] for _ in self.monitors]
         mxs = [[] for _ in self.monitors]
 

@@ -1,0 +1,13 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+if(NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  find_dependency(Threads)
+  if(@_tvb_need_blas_dep@)
+    find_dependency(BLAS)
+  endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/tvbTargets.cmake")
+
+check_required_components(tvb)

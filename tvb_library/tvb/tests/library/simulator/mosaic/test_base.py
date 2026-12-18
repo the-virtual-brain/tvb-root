@@ -40,6 +40,7 @@ weight and length matrices extracted from the global connectivity.
 """
 
 import numpy as np
+import pytest
 import scipy.sparse
 from tvb.tests.library.base_testcase import BaseTestCase
 from tvb.simulator.models import JansenRit, ReducedSetFitzHughNagumo
@@ -106,6 +107,7 @@ class BaseMosaicTest(BaseTestCase):
             Fully assembled and buffer-configured network with all three
             inter-subnet projections.
         """
+        pytest.importorskip("tvb_data")
         conn = Connectivity.from_file()
         conn.configure()
         np.random.seed(42)

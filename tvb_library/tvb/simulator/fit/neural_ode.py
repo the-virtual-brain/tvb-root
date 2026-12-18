@@ -300,10 +300,12 @@ def _flatten_deriv_samples(
     lc_flat = _align_deriv_aux_input(
         local_coupling, int(model.n_lc_channels), "local_coupling", n_time, n_batch, is_ts
     )
-    if params is None and int(model.n_parm) > 0:
-        params = model.pack_conditioning_params(n_batch)
-    elif isinstance(params, Mapping) and int(model.n_parm) > 0:
-        params = _resolve_neural_ode_batch_params(model, params, n_batch)
+    if int(model.n_parm) > 0:
+        n_param_rows = n_batch if is_ts else n_time
+        if params is None:
+            params = model.pack_conditioning_params(n_param_rows)
+        elif isinstance(params, Mapping):
+            params = _pack_neural_ode_mapping_params(model, params, n_param_rows)
     p_flat = _align_deriv_aux_input(
         params, int(model.n_parm), "params", n_time, n_batch, is_ts
     )

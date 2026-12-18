@@ -294,7 +294,7 @@ def fastica(X, n_components=None, algorithm="parallel", whiten=True,
                   " should be one of 'logcosh', 'exp', 'cube' or callable"
                   % fun)
 
-    X = validate_and_transpose_source(X)
+    X = validate_and_transpose_source(X, copy=whiten)
     n, p = X.shape
 
     if not whiten and n_components is not None:
@@ -383,7 +383,8 @@ def fastica(X, n_components=None, algorithm="parallel", whiten=True,
                 return None, W, S
 
 
-def validate_and_transpose_source(X):
+def validate_and_transpose_source(X, copy=False):
+    X = numpy.asarray(X)
     # Raise error if input is scalar or 1D
     if X.ndim == 0:
         raise ValueError(
@@ -398,6 +399,9 @@ def validate_and_transpose_source(X):
             "your data has a single feature or array.reshape(1, -1) "
             "if it contains a single sample.".format(X))
 
+    if not numpy.issubdtype(X.dtype, numpy.floating):
+        X = X.astype(numpy.float64)
+
     if numpy.issubdtype(X.dtype, numpy.floating) and X.dtype.itemsize < 8:
         sum_result = numpy.sum(X, dtype=numpy.float64)
     else:
@@ -407,5 +411,5 @@ def validate_and_transpose_source(X):
     if not is_finite:
         raise ValueError("Input contains infinity or a value too large for {}.".format(X.dtype))
 
-    return X.T
+    return numpy.array(X.T, copy=True) if copy else X.T
 

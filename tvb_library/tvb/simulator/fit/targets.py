@@ -845,6 +845,22 @@ class FeatureTarget(BaseTarget):
             if arr_t.ndim >= 2:
                 is_trace_mode = True
 
+        def _resolve_times_for_monitor(
+            t_arg: Any, mkey: Any, mon_idx: int
+        ) -> Optional[np.ndarray]:
+            if isinstance(t_arg, Mapping):
+                t_raw = next(
+                    (t_arg[k] for k in (mkey, mon_idx, str(mon_idx)) if k in t_arg),
+                    None,
+                )
+            else:
+                t_raw = t_arg
+            return (
+                np.asarray(t_raw, dtype=np.float64).ravel()
+                if t_raw is not None
+                else None
+            )
+
         out_targets: List[FeatureTarget] = []
         if is_trace_mode:
             for ei, ent in enumerate(pipeline._entries):
@@ -865,10 +881,15 @@ class FeatureTarget(BaseTarget):
                     raw_ent = target
                 if isinstance(raw_ent, tuple) and len(raw_ent) == 2:
                     t_mon, arr_mon = raw_ent
+                    t_arr_m = (
+                        np.asarray(t_mon, dtype=np.float64).ravel()
+                        if t_mon is not None
+                        else _resolve_times_for_monitor(times, ent["monitor"], mon_idx)
+                    )
                 else:
-                    t_mon, arr_mon = times, raw_ent
+                    arr_mon = raw_ent
+                    t_arr_m = _resolve_times_for_monitor(times, ent["monitor"], mon_idx)
                 arr_mon_nd = np.asarray(arr_mon)
-                t_arr_m = np.asarray(t_mon, dtype=np.float64).ravel() if t_mon is not None else None
                 eff_fs = _entry_fs(ei, ent, mon_idx, t_arr_m)
                 if arr_mon_nd.ndim == 4:
                     v_list_tr = [int(v) for v in vois] if vois is not None else list(range(int(arr_mon_nd.shape[1])))
@@ -954,11 +975,7 @@ class FeatureTarget(BaseTarget):
             C_dim = V_eff * S_eff * M_eff
             n_pairs = (S_eff * (S_eff - 1) // 2) if S_eff >= 2 else 0
 
-            if isinstance(times, Mapping):
-                t_raw = next((times[k] for k in (ent["monitor"], mon_idx, str(mon_idx)) if k in times), None)
-            else:
-                t_raw = times
-            t_arr_m = np.asarray(t_raw, dtype=np.float64).ravel() if t_raw is not None else None
+            t_arr_m = _resolve_times_for_monitor(times, ent["monitor"], mon_idx)
             eff_fs = _entry_fs(ei, ent, mon_idx, t_arr_m)
             fs_for_grid = float(eff_fs)
             if win_specs != [(None, None)]:

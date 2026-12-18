@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 465" width="880" height="465" role="img" aria-label="TVB C++17 SDK 9-Tier Acyclic Dependency DAG">
+  <style>
+    :root {
+      --bg: transparent;
+      --box-fill: #f4f7fb;
+      --box-stroke: #4b6584;
+      --core-fill: #e7f0fa;
+      --core-stroke: #2c5282;
+      --top-fill: #edf7ed;
+      --top-stroke: #2f855a;
+      --text-main: #1a202c;
+      --text-sub: #4a5568;
+      --edge: #64748b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: transparent;
+        --box-fill: #1c2432;
+        --box-stroke: #6382a6;
+        --core-fill: #182b44;
+        --core-stroke: #63b3ed;
+        --top-fill: #173026;
+        --top-stroke: #68d391;
+        --text-main: #e2e8f0;
+        --text-sub: #a0aec0;
+        --edge: #7b93b2;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .title { font-size: 13.5px; font-weight: 700; fill: var(--text-main); }
+    .sub { font-size: 10.5px; fill: var(--text-sub); }
+    .tier { font-size: 10px; font-weight: 700; fill: var(--text-sub); letter-spacing: 0.4px; }
+    .node { fill: var(--box-fill); stroke: var(--box-stroke); stroke-width: 1.5; rx: 8; ry: 8; }
+    .core { fill: var(--core-fill); stroke: var(--core-stroke); stroke-width: 2; rx: 8; ry: 8; }
+    .top { fill: var(--top-fill); stroke: var(--top-stroke); stroke-width: 2; rx: 8; ry: 8; }
+    .arrow { fill: none; stroke: var(--edge); stroke-width: 1.5; marker-end: url(#ah); }
+    .dash { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--edge)" />
+    </marker>
+  </defs>
+
+  <rect width="880" height="465" fill="var(--bg)" />
+
+  <!-- Edges (upward consumer -> dependency) -->
+  <!-- Umbrella tvb.hpp -> bifurcation, sbi, ml -->
+  <path class="arrow dash" d="M 350 40 L 145 86" />
+  <path class="arrow dash" d="M 440 50 L 440 86" />
+  <path class="arrow dash" d="M 530 40 L 735 176" />
+
+  <!-- sbi -> fit, ml -->
+  <path class="arrow" d="M 440 140 L 440 176" />
+  <path class="arrow" d="M 540 126 L 675 176" />
+
+  <!-- fit -> sim -->
+  <path class="arrow" d="M 440 230 L 440 266" />
+
+  <!-- bifurcation -> models -->
+  <path class="arrow" d="M 145 140 L 210 356" />
+
+  <!-- ml -> gpu, core -->
+  <path class="arrow" d="M 735 230 L 735 266" />
+  <path class="arrow" d="M 635 218 Q 575 280 515 392" />
+
+  <!-- sim -> models, gdist, gpu -->
+  <path class="arrow" d="M 380 320 L 280 356" />
+  <path class="arrow" d="M 505 320 L 660 356" />
+  <path class="arrow" d="M 540 294 L 633 294" />
+
+  <!-- models, gdist, gpu -> core -->
+  <path class="arrow" d="M 285 402 L 338 416" />
+  <path class="arrow" d="M 635 402 L 542 416" />
+  <path class="arrow" d="M 655 320 L 542 402" />
+
+  <!-- Top Umbrella -->
+  <rect class="top" x="340" y="14" width="200" height="36" />
+  <text class="title" x="440" y="31" text-anchor="middle">&lt;tvb/tvb.hpp&gt;</text>
+  <text class="sub" x="440" y="44" text-anchor="middle">Top-level SDK Umbrella</text>
+
+  <!-- Tier 5 / Tier 2 (left) -->
+  <rect class="node" x="45" y="88" width="200" height="52" />
+  <text class="title" x="145" y="109" text-anchor="middle">tvb::bifurcation</text>
+  <text class="sub" x="145" y="124" text-anchor="middle">&lt;tvb/bifurcation.hpp&gt;</text>
+  <text class="sub" x="145" y="136" text-anchor="middle">Phase plane, PRC, AUTO-2000</text>
+
+  <rect class="node" x="340" y="88" width="200" height="52" />
+  <text class="title" x="440" y="109" text-anchor="middle">tvb::sbi</text>
+  <text class="sub" x="440" y="124" text-anchor="middle">&lt;tvb/sbi.hpp&gt;</text>
+  <text class="sub" x="440" y="136" text-anchor="middle">NPE posterior, MC sweep, SBC</text>
+
+  <!-- Tier 4 & Peer Tier ML -->
+  <rect class="node" x="340" y="178" width="200" height="52" />
+  <text class="title" x="440" y="199" text-anchor="middle">tvb::fit</text>
+  <text class="sub" x="440" y="214" text-anchor="middle">&lt;tvb/fit.hpp&gt;</text>
+  <text class="sub" x="440" y="226" text-anchor="middle">Adjoint VJP, AdamW, Stan NUTS</text>
+
+  <rect class="node" x="635" y="178" width="200" height="52" />
+  <text class="title" x="735" y="199" text-anchor="middle">tvb::ml</text>
+  <text class="sub" x="735" y="214" text-anchor="middle">&lt;tvb/ml.hpp&gt;</text>
+  <text class="sub" x="735" y="226" text-anchor="middle">20-op DlGraph / DlTape, CDEs</text>
+
+  <!-- Tier 3 & GPU -->
+  <rect class="node" x="340" y="268" width="200" height="52" />
+  <text class="title" x="440" y="289" text-anchor="middle">tvb::sim</text>
+  <text class="sub" x="440" y="304" text-anchor="middle">&lt;tvb/sim.hpp&gt;</text>
+  <text class="sub" x="440" y="316" text-anchor="middle">Session, IrRunner, SweepRunner</text>
+
+  <rect class="node" x="635" y="268" width="200" height="52" />
+  <text class="title" x="735" y="289" text-anchor="middle">tvb::gpu</text>
+  <text class="sub" x="735" y="304" text-anchor="middle">&lt;tvb/gpu.hpp&gt;</text>
+  <text class="sub" x="735" y="316" text-anchor="middle">GpuContext, ShaderArchive, VK</text>
+
+  <!-- Tier 1: Models, Gdist -->
+  <rect class="node" x="85" y="358" width="200" height="52" />
+  <text class="title" x="185" y="379" text-anchor="middle">tvb::models</text>
+  <text class="sub" x="185" y="394" text-anchor="middle">&lt;tvb/models.hpp&gt;</text>
+  <text class="sub" x="185" y="406" text-anchor="middle">Registry, ExprVm, .configure(), AD</text>
+
+  <rect class="node" x="635" y="358" width="200" height="52" />
+  <text class="title" x="735" y="379" text-anchor="middle">tvb::gdist</text>
+  <text class="sub" x="735" y="394" text-anchor="middle">&lt;tvb/gdist.hpp&gt;</text>
+  <text class="sub" x="735" y="406" text-anchor="middle">Geodesic mesh &amp; local coupling</text>
+
+  <!-- Tier 0: Core -->
+  <rect class="core" x="340" y="394" width="200" height="56" />
+  <text class="title" x="440" y="416" text-anchor="middle">tvb::core</text>
+  <text class="sub" x="440" y="431" text-anchor="middle">&lt;tvb/core.hpp&gt;</text>
+  <text class="sub" x="440" y="443" text-anchor="middle">ThreadPool, Dual, Linalg, RNG, ABI</text>
+</svg>

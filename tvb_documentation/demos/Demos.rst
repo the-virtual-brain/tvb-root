@@ -180,6 +180,7 @@ examples.
 .. _Next-Generation Theta-Neuron Population Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/theta_neuron_models.ipynb
 .. _Reproduce Gast et al. 2024 PNAS Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Gast_2024_PNAS.ipynb
 .. _Wilson-Cowan Neural Mass Phase-Plane Analysis: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/remake_figure_WilsonCowan.ipynb
+.. _Custom Robinson Corticothalamic DDE Model and EEG Spectra: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/custom_model_robinson_eeg_spectra.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -567,6 +568,14 @@ Next-Generation & Mean-Field Models
       :target: `Simulate Gast-Solla-Kennedy Resting State`_
 
       `Simulate Gast-Solla-Kennedy Resting State`_
+
+
+.. figure:: figures/custom_model_robinson_eeg_spectra.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Custom Robinson Corticothalamic DDE Model and EEG Spectra`_
+
+      `Custom Robinson Corticothalamic DDE Model and EEG Spectra`_
 
 
 Parameter Fitting and Autodiff

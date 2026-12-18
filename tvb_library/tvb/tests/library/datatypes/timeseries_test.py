@@ -134,3 +134,126 @@ class TestTimeseries(BaseTestCase):
             ts.get_subspace_by_index([5])
         with pytest.raises(IndexError):
             ts.get_subspace_by_index([-1])
+
+    def test_datatypes_timeseries_get_subspace_by_index_without_space_labels(self):
+        data = numpy.arange(10 * 2 * 5 * 1, dtype=numpy.float64).reshape((10, 2, 5, 1))
+        t = numpy.arange(10, dtype=numpy.float64)
+
+        ts_default = time_series.TimeSeries(data=data, time=t, sample_period=1.0)
+        ts_default.configure()
+        sub_default = ts_default.get_subspace_by_index([0, 3])
+        assert sub_default.data.shape == (10, 2, 2, 1)
+        numpy.testing.assert_array_equal(sub_default.data, data[:, :, [0, 3], :])
+        numpy.testing.assert_array_equal(sub_default.time, t)
+        assert sub_default.space_labels.size == 0
+
+        ts_sv_only = time_series.TimeSeries(
+            data=data,
+            sample_period=1.0,
+            labels_dimensions={"State Variable": ["V", "W"]},
+        )
+        ts_sv_only.configure()
+        sub_sv = ts_sv_only.get_subspace_by_index([1, 4])
+        numpy.testing.assert_array_equal(sub_sv.data, data[:, :, [1, 4], :])
+        assert list(sub_sv.variables_labels) == ["V", "W"]
+        assert sub_sv.space_labels.size == 0
+
+        ts_empty_space = time_series.TimeSeries(
+            data=data,
+            sample_period=1.0,
+            labels_dimensions={"Space": []},
+        )
+        ts_empty_space.configure()
+        sub_empty = ts_empty_space.get_subspace_by_index([2])
+        numpy.testing.assert_array_equal(sub_empty.data, data[:, :, [2], :])
+        assert sub_empty.space_labels.size == 0
+
+    def test_analyzers_balloon_abs_diff_time_vector(self):
+        from tvb.analyzers.fmri_balloon import BalloonModel, NeuralInputTransformations
+
+        t_ms = numpy.arange(10.0)
+        data = numpy.linspace(0.0, 1.0, 10)[:, None, None, None]
+        ts = time_series.TimeSeries(
+            data=data,
+            time=t_ms,
+            sample_period=1.0,
+            sample_period_unit="ms",
+        )
+        ts.configure()
+
+        bold_none = BalloonModel(
+            time_series=ts,
+            neural_input_transformation=NeuralInputTransformations.NONE,
+        ).evaluate()
+        bold_diff = BalloonModel(
+            time_series=ts,
+            neural_input_transformation=NeuralInputTransformations.ABS_DIFF,
+        ).evaluate()
+
+        assert bold_diff.data.shape[0] == ts.data.shape[0] - 1
+        assert bold_diff.time.shape == (ts.data.shape[0] - 1,)
+        numpy.testing.assert_allclose(bold_diff.time, bold_none.time[1:], rtol=1e-12, atol=1e-12)
+        assert numpy.all(numpy.diff(bold_diff.time) > 0)
+
+    def test_analyzers_info_sampen_template_alignment(self):
+        from tvb.analyzers.info import sampen
+
+        # Constant and strictly periodic signals must satisfy c2 == c1 -> p == 1.0, SampEn == 0.0
+        e_c, p_c, c2_c, c1_c = sampen(numpy.zeros(5), m=2, r=0.1, qse=False, info=True)
+        assert (int(c2_c), int(c1_c)) == (3, 3)
+        assert numpy.isclose(p_c, 1.0)
+        assert numpy.isclose(e_c, 0.0, atol=1e-12)
+
+        y_alt = numpy.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+        e_a, p_a, c2_a, c1_a = sampen(y_alt, m=2, r=0.1, qse=False, info=True)
+        assert (int(c2_a), int(c1_a)) == (2, 2)
+        assert numpy.isclose(p_a, 1.0)
+        assert numpy.isclose(e_a, 0.0, atol=1e-12)
+
+        # General non-periodic oracle: verify exact N - m template counts against Richman & Moorman (2000)
+        y = numpy.array([0.0, 0.05, 0.5, 0.0, 0.05, 0.9, 0.0, 0.05, 0.5])
+        m, r = 2, 0.1
+        n_tpl = len(y) - m
+        ref_c1 = sum(
+            1
+            for i in range(n_tpl)
+            for j in range(i + 1, n_tpl)
+            if numpy.max(numpy.abs(y[i : i + m] - y[j : j + m])) < r
+        )
+        ref_c2 = sum(
+            1
+            for i in range(n_tpl)
+            for j in range(i + 1, n_tpl)
+            if numpy.max(numpy.abs(y[i : i + m + 1] - y[j : j + m + 1])) < r
+        )
+        e_g, p_g, c2_g, c1_g = sampen(y, m=m, r=r, qse=False, info=True)
+        assert (int(c2_g), int(c1_g)) == (ref_c2, ref_c1)
+        assert numpy.isclose(p_g, ref_c2 / ref_c1)
+        assert numpy.isclose(e_g, -numpy.log(ref_c2 / ref_c1))
+
+    def test_analyzers_windowed_metrics_start_point_equals_duration_fallback(self):
+        import warnings
+        from tvb.analyzers.metric_proxy_metastability import compute_proxy_metastability_metric
+        from tvb.analyzers.metric_variance_global import compute_variance_global_metric
+        from tvb.analyzers.metric_variance_of_node_variance import compute_variance_of_node_variance_metric
+
+        data = numpy.random.RandomState(0).randn(500, 1, 10, 1)
+        ts = time_series.TimeSeries(data=data, sample_period=1.0)
+        ts.configure()
+        params_eq = {"time_series": ts, "start_point": 500.0, "segment": 4}
+        params_gt = {"time_series": ts, "start_point": 501.0, "segment": 4}
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            gv_eq = compute_variance_global_metric(params_eq)
+            vnv_eq = compute_variance_of_node_variance_metric(params_eq)
+            pm_eq = compute_proxy_metastability_metric(params_eq)
+
+        gv_gt = compute_variance_global_metric(params_gt)
+        vnv_gt = compute_variance_of_node_variance_metric(params_gt)
+        pm_gt = compute_proxy_metastability_metric(params_gt)
+
+        assert numpy.isfinite(gv_eq) and numpy.isclose(gv_eq, gv_gt, rtol=1e-12, atol=1e-12)
+        assert numpy.isfinite(vnv_eq) and numpy.isclose(vnv_eq, vnv_gt, rtol=1e-12, atol=1e-12)
+        assert numpy.isfinite(pm_eq["Metastability"]) and numpy.isclose(pm_eq["Metastability"], pm_gt["Metastability"], rtol=1e-12, atol=1e-12)
+        assert numpy.isfinite(pm_eq["Synchrony"]) and numpy.isclose(pm_eq["Synchrony"], pm_gt["Synchrony"], rtol=1e-12, atol=1e-12)

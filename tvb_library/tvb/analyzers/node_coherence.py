@@ -66,23 +66,38 @@ def _hamming(M, sym=True):
     return w
 
 
+def _coherence_mlab_slice(slice_data, sample_rate, nfft, out):
+    nnode = slice_data.shape[1]
+    centered = slice_data.astype(numpy.float64, copy=True)
+    centered -= centered.mean(axis=0)[numpy.newaxis, :]
+    freq = None
+    for n1 in range(nnode):
+        for n2 in range(nnode):
+            cxy, freq = mlab.cohere(
+                centered[:, n1],
+                centered[:, n2],
+                NFFT=nfft,
+                Fs=sample_rate,
+                detrend=detrend_linear,
+                window=mlab.window_none,
+            )
+            out[:, n1, n2] = cxy
+    return freq
+
+
 def coherence_mlab(data, sample_rate, nfft=256):
     _, nsvar, nnode, nmode = data.shape
     # (frequency, nodes, nodes, state-variables, modes)
-    coh_shape = nfft/2 + 1, nnode, nnode, nsvar, nmode
+    coh_shape = nfft // 2 + 1, nnode, nnode, nsvar, nmode
     coh = numpy.zeros(coh_shape)
+    freq = numpy.fft.rfftfreq(nfft, 1.0 / sample_rate)
     for mode in range(nmode):
         for var in range(nsvar):
-            data = data[:, var, :, mode].copy()
-            data -= data.mean(axis=0)[numpy.newaxis, :]
-            for n1 in range(nnode):
-                for n2 in range(nnode):
-                    cxy, freq = mlab.cohere(data[:, n1], data[:, n2],
-                                            NFFT=nfft,
-                                            Fs=sample_rate,
-                                            detrend=detrend_linear,
-                                            window=mlab.window_none)
-                    coh[:, n1, n2, var, mode] = cxy
+            slice_freq = _coherence_mlab_slice(
+                data[:, var, :, mode], sample_rate, nfft, coh[:, :, :, var, mode]
+            )
+            if slice_freq is not None:
+                freq = slice_freq
     return coh, freq
 
 

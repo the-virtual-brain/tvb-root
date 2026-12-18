@@ -1,0 +1,22 @@
+/* Custom Doxygen stylesheet for TVB C++17 SDK */
+
+table.markdownTable {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+table.markdownTable th,
+table.markdownTable td {
+  white-space: nowrap;
+}
+
+.contents img {
+  max-width: 100%;
+  height: auto;
+}
+
+h1, h2 {
+  line-height: 1.35;
+}

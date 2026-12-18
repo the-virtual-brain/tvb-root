@@ -137,12 +137,18 @@ class SparseCoupling(Coupling):
 
     """
 
+    def configure(self):
+        super(SparseCoupling, self).configure()
+        self._cached_lri_src = None
+
     def _lri(self, nnz_row_el_idx):
         "Flat array of indices afferent, non-zero-weight connections."
-        if not hasattr(self, '_cached_lri'):
+        if (not hasattr(self, '_cached_lri')
+                or getattr(self, '_cached_lri_src', None) is not nnz_row_el_idx):
             rows = numpy.r_[-1, nnz_row_el_idx]
             self._cached_lri, = numpy.argwhere(numpy.diff(rows)).T
             self._cached_nzr = numpy.unique(nnz_row_el_idx)
+            self._cached_lri_src = nnz_row_el_idx
             self.log.debug('lri.size %d nzr.size %d', self._cached_lri.size, self._cached_nzr.size)
         return self._cached_lri, self._cached_nzr
 

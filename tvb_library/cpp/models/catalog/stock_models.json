@@ -1,0 +1,5499 @@
+{
+  "first_generated_id": 100,
+  "hermetic": false,
+  "models": [
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [],
+      "default_compensated_f32": 1,
+      "default_params": [
+        10.0,
+        -65.0,
+        -65.0,
+        200.0,
+        60.0,
+        4.0,
+        0.0,
+        0.0,
+        500.0,
+        1.0,
+        0.0,
+        -80.0,
+        1.5,
+        5.0,
+        5.0,
+        5.0,
+        10000.0,
+        0.05,
+        0.05,
+        0.2,
+        400.0,
+        0.0,
+        20.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        5.0,
+        10.5,
+        -0.04983106,
+        0.005063550882777035,
+        -0.023470121807314552,
+        0.0022951513725067503,
+        -0.0004105302652029825,
+        0.010547051343547399,
+        -0.03659252821136933,
+        0.007437487505797858,
+        0.001265064721846073,
+        -0.04072161294490446,
+        -0.05149122024209484,
+        0.004003689190271077,
+        -0.008352013668528155,
+        0.0002414237992765705,
+        -0.0005070645080016026,
+        0.0014345394104282397,
+        -0.014686689498949967,
+        0.004502706285435741,
+        0.0028472190352532454,
+        -0.015357804594594548
+      ],
+      "derived_kind": 0,
+      "derived_size": 0,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 10,
+      "is_handwritten": true,
+      "kernel_def_fingerprint": "handwritten:ZerlautAdaptationFirstOrder",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ],
+        [
+          0,
+          1,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 2,
+      "n_modes": 1,
+      "n_parm": 49,
+      "n_svar": 5,
+      "name": "ZerlautAdaptationFirstOrder",
+      "parm_names": [
+        "g_L",
+        "E_L_e",
+        "E_L_i",
+        "C_m",
+        "b_e",
+        "a_e",
+        "b_i",
+        "a_i",
+        "tau_w_e",
+        "tau_w_i",
+        "E_e",
+        "E_i",
+        "Q_e",
+        "Q_i",
+        "tau_e",
+        "tau_i",
+        "N_tot",
+        "p_connect_e",
+        "p_connect_i",
+        "g",
+        "K_ext_e",
+        "K_ext_i",
+        "T",
+        "external_input_ex_ex",
+        "external_input_ex_in",
+        "external_input_in_ex",
+        "external_input_in_in",
+        "tau_OU",
+        "weight_noise",
+        "P_e:0",
+        "P_e:1",
+        "P_e:2",
+        "P_e:3",
+        "P_e:4",
+        "P_e:5",
+        "P_e:6",
+        "P_e:7",
+        "P_e:8",
+        "P_e:9",
+        "P_i:0",
+        "P_i:1",
+        "P_i:2",
+        "P_i:3",
+        "P_i:4",
+        "P_i:5",
+        "P_i:6",
+        "P_i:7",
+        "P_i:8",
+        "P_i:9"
+      ],
+      "safe_name": "ZerlautAdaptationFirstOrder",
+      "signature": "handwritten:ZerlautAdaptationFirstOrder",
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        0.0,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        0.25,
+        0.25,
+        200.0,
+        0.0,
+        0.0
+      ],
+      "sv_range_lo": [
+        0.001,
+        0.001,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "E",
+        "I",
+        "W_e",
+        "W_i",
+        "ou_drift"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [],
+      "default_compensated_f32": 1,
+      "default_params": [
+        10.0,
+        -65.0,
+        -65.0,
+        200.0,
+        60.0,
+        4.0,
+        0.0,
+        0.0,
+        500.0,
+        1.0,
+        0.0,
+        -80.0,
+        1.5,
+        5.0,
+        5.0,
+        5.0,
+        10000.0,
+        0.05,
+        0.05,
+        0.2,
+        400.0,
+        0.0,
+        20.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        5.0,
+        10.5,
+        1.0,
+        -0.04983106,
+        0.005063550882777035,
+        -0.023470121807314552,
+        0.0022951513725067503,
+        -0.0004105302652029825,
+        0.010547051343547399,
+        -0.03659252821136933,
+        0.007437487505797858,
+        0.001265064721846073,
+        -0.04072161294490446,
+        -0.05149122024209484,
+        0.004003689190271077,
+        -0.008352013668528155,
+        0.0002414237992765705,
+        -0.0005070645080016026,
+        0.0014345394104282397,
+        -0.014686689498949967,
+        0.004502706285435741,
+        0.0028472190352532454,
+        -0.015357804594594548
+      ],
+      "derived_kind": 0,
+      "derived_size": 0,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 11,
+      "is_handwritten": true,
+      "kernel_def_fingerprint": "handwritten:ZerlautAdaptationSecondOrder",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ],
+        [
+          0,
+          1,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 2,
+      "n_modes": 1,
+      "n_parm": 50,
+      "n_svar": 8,
+      "name": "ZerlautAdaptationSecondOrder",
+      "parm_names": [
+        "g_L",
+        "E_L_e",
+        "E_L_i",
+        "C_m",
+        "b_e",
+        "a_e",
+        "b_i",
+        "a_i",
+        "tau_w_e",
+        "tau_w_i",
+        "E_e",
+        "E_i",
+        "Q_e",
+        "Q_i",
+        "tau_e",
+        "tau_i",
+        "N_tot",
+        "p_connect_e",
+        "p_connect_i",
+        "g",
+        "K_ext_e",
+        "K_ext_i",
+        "T",
+        "external_input_ex_ex",
+        "external_input_ex_in",
+        "external_input_in_ex",
+        "external_input_in_in",
+        "tau_OU",
+        "weight_noise",
+        "S_i",
+        "P_e:0",
+        "P_e:1",
+        "P_e:2",
+        "P_e:3",
+        "P_e:4",
+        "P_e:5",
+        "P_e:6",
+        "P_e:7",
+        "P_e:8",
+        "P_e:9",
+        "P_i:0",
+        "P_i:1",
+        "P_i:2",
+        "P_i:3",
+        "P_i:4",
+        "P_i:5",
+        "P_i:6",
+        "P_i:7",
+        "P_i:8",
+        "P_i:9"
+      ],
+      "safe_name": "ZerlautAdaptationSecondOrder",
+      "signature": "handwritten:ZerlautAdaptationSecondOrder",
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        0.0,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        0.25,
+        0.25,
+        0.0005,
+        0.0005,
+        0.0005,
+        200.0,
+        0.0,
+        0.0
+      ],
+      "sv_range_lo": [
+        0.001,
+        0.001,
+        0.0,
+        -0.0005,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "E",
+        "I",
+        "C_ee",
+        "C_ei",
+        "C_ii",
+        "W_e",
+        "W_i",
+        "ou_drift"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1
+      ],
+      "cvar_names": [],
+      "default_compensated_f32": 1,
+      "default_params": [
+        0.29,
+        3.3,
+        1.6,
+        7.1,
+        -62.0,
+        -62.0,
+        -68.0,
+        -59.0,
+        7.0,
+        145.0,
+        14.6,
+        334.0,
+        0.0,
+        -80.0,
+        0.23,
+        0.24,
+        0.437,
+        0.154,
+        1.126,
+        0.336,
+        1.12,
+        0.532,
+        1.244,
+        1.9,
+        5.0,
+        1.25,
+        0.64,
+        1.1,
+        4.5,
+        5.0,
+        2.0,
+        2.8,
+        4.0,
+        35.0,
+        501.98,
+        243.96,
+        374.5,
+        16.2,
+        14.2,
+        10.28,
+        28615.0,
+        70.0,
+        446.0,
+        99.0,
+        2336.0,
+        2.0,
+        1.3,
+        5.0,
+        5.0,
+        3.5,
+        3.5,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        -0.426,
+        0.007,
+        0.023,
+        0.482,
+        0.216,
+        -0.144,
+        0.003,
+        0.011,
+        0.031,
+        0.011,
+        -0.128,
+        -0.001,
+        0.012,
+        -0.093,
+        -0.063,
+        -0.08,
+        0.009,
+        0.004,
+        0.006,
+        0.014,
+        1.0,
+        0.0
+      ],
+      "derived_kind": 0,
+      "derived_size": 0,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1
+      ],
+      "id": 12,
+      "is_handwritten": true,
+      "kernel_def_fingerprint": "handwritten:CerebellarMF",
+      "lc_sources": [],
+      "n_cvar": 2,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 84,
+      "n_svar": 5,
+      "name": "CerebellarMF",
+      "parm_names": [
+        "g_L_grc",
+        "g_L_goc",
+        "g_L_mli",
+        "g_L_pc",
+        "E_L_grc",
+        "E_L_goc",
+        "E_L_mli",
+        "E_L_pc",
+        "C_m_grc",
+        "C_m_goc",
+        "C_m_mli",
+        "C_m_pc",
+        "E_e",
+        "E_i",
+        "Q_mf_grc",
+        "Q_mf_goc",
+        "Q_grc_goc",
+        "Q_grc_mli",
+        "Q_grc_pc",
+        "Q_goc_grc",
+        "Q_goc_goc",
+        "Q_mli_mli",
+        "Q_mli_pc",
+        "tau_mf_grc",
+        "tau_mf_goc",
+        "tau_grc_goc",
+        "tau_grc_mli",
+        "tau_grc_pc",
+        "tau_goc_grc",
+        "tau_goc_goc",
+        "tau_mli_mli",
+        "tau_mli_pc",
+        "K_mossy_grc",
+        "K_mossy_goc",
+        "K_grc_goc",
+        "K_grc_mli",
+        "K_grc_pc",
+        "K_goc_goc",
+        "K_mli_mli",
+        "K_mli_pc",
+        "N_grc",
+        "N_goc",
+        "N_mli",
+        "N_pc",
+        "N_mossy",
+        "alpha_grc",
+        "alpha_goc",
+        "alpha_mli",
+        "alpha_pc",
+        "T",
+        "tau_OU",
+        "weight_noise",
+        "external_input_ex_ex",
+        "external_input_ex_in",
+        "external_input_in_ex",
+        "frac_mossy",
+        "frac_parallel",
+        "mf_to_grc",
+        "mf_to_goc",
+        "pf_to_goc",
+        "pf_to_mli",
+        "pf_to_pc",
+        "P_grc:0",
+        "P_grc:1",
+        "P_grc:2",
+        "P_grc:3",
+        "P_grc:4",
+        "P_goc:0",
+        "P_goc:1",
+        "P_goc:2",
+        "P_goc:3",
+        "P_goc:4",
+        "P_mli:0",
+        "P_mli:1",
+        "P_mli:2",
+        "P_mli:3",
+        "P_mli:4",
+        "P_pc:0",
+        "P_pc:1",
+        "P_pc:2",
+        "P_pc:3",
+        "P_pc:4",
+        "use_legacy_goc_e_e",
+        "add_noise_mli_pc"
+      ],
+      "safe_name": "CerebellarMF",
+      "signature": "handwritten:CerebellarMF",
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        null
+      ],
+      "sv_range_hi": [
+        500.0,
+        5000.0,
+        15000.0,
+        38000.0,
+        0.0
+      ],
+      "sv_range_lo": [
+        500.0,
+        5000.0,
+        15000.0,
+        38000.0,
+        0.0
+      ],
+      "svar_names": [
+        "GrC",
+        "GoC",
+        "MLI",
+        "PC",
+        "noise"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "cvar_names": [
+        "Coupling_Term_r"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        0.5,
+        0.95,
+        -10.0,
+        1.0,
+        20.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 100,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "76c686eb19c48dd53bab035b2e5280730c101dceab50c81aa9cd2a2548c2a372",
+      "lc_sources": [],
+      "n_cvar": 4,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 5,
+      "n_svar": 4,
+      "name": "CoombesByrne",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "Delta",
+        "alpha",
+        "v_syn",
+        "k",
+        "eta"
+      ],
+      "precision": "float",
+      "safe_name": "CoombesByrne",
+      "signature": "76c686eb19c48dd53bab035b2e5280730c101dceab50c81aa9cd2a2548c2a372",
+      "state_variable_dfuns": {
+        "V": "V**2 - math.pi**2 * r**2 + eta + (v_syn - V) * g + Coupling_Term_r",
+        "g": "alpha * q",
+        "q": "alpha * (k * math.pi * r - g - 2 * q)",
+        "r": "Delta / math.pi + 2 * V * r - g * r"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        6.0,
+        10.0,
+        2.0,
+        0.7
+      ],
+      "sv_range_lo": [
+        0.0,
+        -10.0,
+        1.0,
+        -0.5
+      ],
+      "svar_names": [
+        "r",
+        "V",
+        "g",
+        "q"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1
+      ],
+      "cvar_names": [
+        "Coupling_Term_r"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        1.0,
+        1.0,
+        -4.0,
+        2.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "g",
+          "k * math.pi * r"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 101,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "73e6ed59bb0dd13427f41260021f1e6828e61344d2a26eafe4d08546cac11bfc",
+      "lc_sources": [],
+      "n_cvar": 2,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 4,
+      "n_svar": 2,
+      "name": "CoombesByrne2D",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "Delta",
+        "k",
+        "v_syn",
+        "eta"
+      ],
+      "precision": "float",
+      "safe_name": "CoombesByrne2D",
+      "signature": "73e6ed59bb0dd13427f41260021f1e6828e61344d2a26eafe4d08546cac11bfc",
+      "state_variable_dfuns": {
+        "V": "V**2 - math.pi**2 * r**2 + eta + (v_syn - V) * g + Coupling_Term_r",
+        "r": "Delta / math.pi + 2 * V * r - g * r"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null
+      ],
+      "sv_range_hi": [
+        2.0,
+        1.5
+      ],
+      "sv_range_lo": [
+        0.0,
+        -2.0
+      ],
+      "svar_names": [
+        "r",
+        "V"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        310.0,
+        125.0,
+        0.16,
+        0.000641,
+        100.0,
+        1.4,
+        1.0,
+        0.15,
+        615.0,
+        177.0,
+        0.087,
+        0.001,
+        10.0,
+        1.0,
+        0.7,
+        0.382,
+        0.0,
+        2.0,
+        0.0,
+        1.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "cc",
+          "G * J_N * Coupling_Term"
+        ],
+        [
+          "jnSe",
+          "J_N * S_e"
+        ],
+        [
+          "x_e",
+          "M_i * (a_e * (w_p * jnSe - J_i * S_i + W_e * I_o + cc + I_ext) - b_e)"
+        ],
+        [
+          "H_e",
+          "x_e / (1.0 - math.exp(-d_e * x_e))"
+        ],
+        [
+          "x_i",
+          "M_i * (a_i * (jnSe - S_i + W_i * I_o + lamda * cc) - b_i)"
+        ],
+        [
+          "H_i",
+          "x_i / (1.0 - math.exp(-d_i * x_i))"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 102,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "05bb8aa2be0ba9dbcc0171ff804516a073dc6e2d7752bfe36340843c89231274",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 20,
+      "n_svar": 2,
+      "name": "DecoBalancedExcInh",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "a_e",
+        "b_e",
+        "d_e",
+        "gamma_e",
+        "tau_e",
+        "w_p",
+        "W_e",
+        "J_N",
+        "a_i",
+        "b_i",
+        "d_i",
+        "gamma_i",
+        "tau_i",
+        "J_i",
+        "W_i",
+        "I_o",
+        "I_ext",
+        "G",
+        "lamda",
+        "M_i"
+      ],
+      "precision": "float",
+      "safe_name": "DecoBalancedExcInh",
+      "signature": "05bb8aa2be0ba9dbcc0171ff804516a073dc6e2d7752bfe36340843c89231274",
+      "state_variable_dfuns": {
+        "S_e": "-(S_e / tau_e) + (1.0 - S_e) * H_e * gamma_e",
+        "S_i": "-(S_i / tau_i) + H_i * gamma_i"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.0,
+        1.0
+      ],
+      "sv_bound_lo": [
+        0.0,
+        0.0
+      ],
+      "sv_range_hi": [
+        1.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "S_e",
+        "S_i"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1,
+        4,
+        5
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        0.0,
+        1.0,
+        -5.0,
+        10.0,
+        0.0,
+        1.0,
+        -5.0,
+        10.0,
+        1.0,
+        0.0,
+        10.0,
+        0.0,
+        15.0,
+        5.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 103,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "26eed40855ce4a6b0547a6776fe70acba72565c3c90743f1f079f12cdcfc79c3",
+      "lc_sources": [],
+      "n_cvar": 4,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 14,
+      "n_svar": 8,
+      "name": "DumontGutkin",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "I_e",
+        "Delta_e",
+        "eta_e",
+        "tau_e",
+        "I_i",
+        "Delta_i",
+        "eta_i",
+        "tau_i",
+        "tau_s",
+        "J_ee",
+        "J_ei",
+        "J_ie",
+        "J_ii",
+        "Gamma"
+      ],
+      "precision": "float",
+      "safe_name": "DumontGutkin",
+      "signature": "26eed40855ce4a6b0547a6776fe70acba72565c3c90743f1f079f12cdcfc79c3",
+      "state_variable_dfuns": {
+        "V_e": "1 / tau_e * (V_e**2 + eta_e - tau_e**2 * math.pi**2 * r_e**2 + tau_e * s_ee - tau_e * s_ei + I_e)",
+        "V_i": "1 / tau_i * (V_i**2 + eta_i - tau_i**2 * math.pi**2 * r_i**2 + tau_i * s_ie - tau_i * s_ii + I_i)",
+        "r_e": "1 / tau_e * (Delta_e / (math.pi * tau_e) + 2 * V_e * r_e)",
+        "r_i": "1 / tau_i * (Delta_i / (math.pi * tau_i) + 2 * V_i * r_i)",
+        "s_ee": "1 / tau_s * (-s_ee + J_ee * r_e + Coupling_Term)",
+        "s_ei": "1 / tau_s * (-s_ei + J_ei * r_i)",
+        "s_ie": "1 / tau_s * (-s_ie + J_ie * r_e + Gamma * Coupling_Term)",
+        "s_ii": "1 / tau_s * (-s_ii + J_ii * r_i)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1,
+        4,
+        5
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null,
+        null,
+        null,
+        1.7976931348623157e+308,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null,
+        null,
+        null,
+        0.0,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        2.0,
+        1.5,
+        1.0,
+        1.0,
+        2.0,
+        1.5,
+        1.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        -2.0,
+        -1.0,
+        -1.0,
+        0.0,
+        -2.0,
+        -1.0,
+        -1.0
+      ],
+      "svar_names": [
+        "r_e",
+        "V_e",
+        "s_ee",
+        "s_ei",
+        "r_i",
+        "V_i",
+        "s_ie",
+        "s_ii"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        3
+      ],
+      "cvar_names": [
+        "Coupling_Term_pop1",
+        "Coupling_Term_pop2"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        1.0,
+        3.0,
+        1.0,
+        5.0,
+        0.00035,
+        -1.6,
+        3.1,
+        0.0,
+        0.45,
+        10.0,
+        6.0,
+        2.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "f1",
+          "(-a * x1**2 + b * x1) if x1 < nb.float32(0.0) else (slope - x2 + nb.float32(0.6) * (z - nb.float32(4.0))**2)"
+        ],
+        [
+          "zterm",
+          "(nb.float32(-0.1) * z**7) if z < nb.float32(0.0) else nb.float32(0.0)"
+        ],
+        [
+          "h",
+          "(x0 + nb.float32(3.0) / (nb.float32(1.0) + exp(-(x1 + nb.float32(0.5)) / nb.float32(0.1)))) if modification > nb.float32(0.5) else (nb.float32(4.0) * (x1 - x0) + zterm)"
+        ],
+        [
+          "f2",
+          "nb.float32(0.0) if x2 < nb.float32(-0.25) else aa * (x2 + nb.float32(0.25))"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "id": 104,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "0142e96a74d03716ebf7904a8656544d4e31a677995bdc8a353d9155be7bc943",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 2,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 17,
+      "n_svar": 6,
+      "name": "Epileptor",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "r",
+        "x0",
+        "Iext",
+        "slope",
+        "Iext2",
+        "tau",
+        "aa",
+        "bb",
+        "Kvf",
+        "Kf",
+        "Ks",
+        "tt",
+        "modification"
+      ],
+      "precision": "float",
+      "safe_name": "Epileptor",
+      "signature": "0142e96a74d03716ebf7904a8656544d4e31a677995bdc8a353d9155be7bc943",
+      "state_variable_dfuns": {
+        "g": "tt * (nb.float32(-0.01) * (g - nb.float32(0.1) * x1))",
+        "x1": "tt * (y1 - z + Iext + Kvf * Coupling_Term_pop1 + f1 * x1)",
+        "x2": "tt * (-y2 + x2 - x2**3 + Iext2 + bb * g - nb.float32(0.3) * (z - nb.float32(3.5)) + Kf * Coupling_Term_pop2)",
+        "y1": "tt * (c - d * x1**2 - y1)",
+        "y2": "tt * ((-y2 + f2) / tau)",
+        "z": "tt * (r * (h - z + Ks * Coupling_Term_pop1))"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        3
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        1.0,
+        2.0,
+        5.0,
+        0.0,
+        2.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        -2.0,
+        -20.0,
+        2.0,
+        -2.0,
+        0.0,
+        -1.0
+      ],
+      "svar_names": [
+        "x1",
+        "y1",
+        "z",
+        "x2",
+        "y2",
+        "g"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        1.0,
+        3.0,
+        1.0,
+        5.0,
+        0.00035,
+        -1.6,
+        3.1,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "f1",
+          "(a * x1**2 + (d - b) * x1) if x1 < nb.float32(0.0) else (-slope - nb.float32(0.6) * (z - nb.float32(4.0))**2 + d * x1)"
+        ],
+        [
+          "zterm",
+          "(nb.float32(-0.1) * z**7) if z < nb.float32(0.0) else nb.float32(0.0)"
+        ],
+        [
+          "h",
+          "(x0 + nb.float32(3.0) / (nb.float32(1.0) + exp(-(x1 + nb.float32(0.5)) / nb.float32(0.1)))) if modification > nb.float32(0.5) else (nb.float32(4.0) * (x1 - x0) + zterm)"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "id": 105,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "e286e9b8c26e4f9eb50bd48086183901d3f34d69b3203634258754760959609a",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 12,
+      "n_svar": 2,
+      "name": "Epileptor2D",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "r",
+        "x0",
+        "Iext",
+        "slope",
+        "Kvf",
+        "Ks",
+        "tt",
+        "modification"
+      ],
+      "precision": "float",
+      "safe_name": "Epileptor2D",
+      "signature": "e286e9b8c26e4f9eb50bd48086183901d3f34d69b3203634258754760959609a",
+      "state_variable_dfuns": {
+        "x1": "tt * (c - z + Iext + Kvf * Coupling_Term - f1 * x1)",
+        "z": "tt * (r * (h - z + Ks * Coupling_Term))"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        1.0,
+        5.0
+      ],
+      "sv_range_lo": [
+        -2.0,
+        2.0
+      ],
+      "svar_names": [
+        "x1",
+        "z"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 1,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        1.0,
+        0.4,
+        0.001,
+        0.3,
+        0.0,
+        1.0,
+        1.0,
+        0.8620777992969515,
+        0.057130155782875114,
+        0.5035454430928249,
+        -0.12772637215914673,
+        0.9860427529126566,
+        0.10679729998222241
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "cos_z",
+          "math.cos(z)"
+        ],
+        [
+          "sin_z",
+          "math.sin(z)"
+        ],
+        [
+          "mu2",
+          "R * (E0 * cos_z + F0 * sin_z)"
+        ],
+        [
+          "mu1",
+          "-R * (E1 * cos_z + F1 * sin_z)"
+        ],
+        [
+          "nu",
+          "R * (E2 * cos_z + F2 * sin_z)"
+        ],
+        [
+          "disc",
+          "mu1**2 / 4.0 - mu2**3 / 27.0"
+        ],
+        [
+          "sqrt_disc",
+          "(disc + 0j) ** 0.5"
+        ],
+        [
+          "q1",
+          "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"
+        ],
+        [
+          "q2",
+          "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"
+        ],
+        [
+          "xs",
+          "(q1 + q2).real if N == 1 else ((-0.5 * (q1.real + q2.real) - 0.8660254037844386 * (q1.imag - q2.imag)) if N == 2 else (-0.5 * (q1.real + q2.real) + 0.8660254037844386 * (q1.imag - q2.imag)))"
+        ],
+        [
+          "dist",
+          "math.sqrt((x - xs)**2 + y**2)"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 106,
+      "is_complex_double": true,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "db0542f3a12a82cb6e326e90633e4667cc77bc74291e3ce3f7d948b27f9e6ac3",
+      "lc_sources": [],
+      "n_cvar": 1,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 13,
+      "n_svar": 3,
+      "name": "EpileptorCodim3",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "b",
+        "R",
+        "c",
+        "dstar",
+        "Ks",
+        "N",
+        "modification",
+        "E0",
+        "E1",
+        "E2",
+        "F0",
+        "F1",
+        "F2"
+      ],
+      "precision": "complex",
+      "safe_name": "EpileptorCodim3",
+      "signature": "db0542f3a12a82cb6e326e90633e4667cc77bc74291e3ce3f7d948b27f9e6ac3",
+      "state_variable_dfuns": {
+        "x": "-y",
+        "y": "x**3 - mu2 * x - mu1 - y * (nu + b * x + x**2)",
+        "z": "-c * (dist - dstar + modification * 0.1 * (z - 0.5)**7 + Ks * Coupling_Term)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        0.6,
+        0.1,
+        0.15
+      ],
+      "sv_range_lo": [
+        0.4,
+        -0.1,
+        0.0
+      ],
+      "svar_names": [
+        "x",
+        "y",
+        "z"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 2,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        1.0,
+        0.4,
+        0.002,
+        0.0001,
+        0.00012,
+        0.3,
+        0.0,
+        1.0,
+        1.0,
+        0.6828118536062834,
+        -0.1373624431971044,
+        0.7175650017759184,
+        0.6668986342569372,
+        -0.283900603503873,
+        -0.688946049380043,
+        0.6074590548430177,
+        0.11524223221507456,
+        0.7859470240438057,
+        0.7906599797342726,
+        0.007551253473249879,
+        -0.612208930854151
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "cos_uA",
+          "math.cos(uA)"
+        ],
+        [
+          "sin_uA",
+          "math.sin(uA)"
+        ],
+        [
+          "cos_uB",
+          "math.cos(uB)"
+        ],
+        [
+          "sin_uB",
+          "math.sin(uB)"
+        ],
+        [
+          "A0",
+          "R * (G0 * cos_uA + H0 * sin_uA)"
+        ],
+        [
+          "A1",
+          "R * (G1 * cos_uA + H1 * sin_uA)"
+        ],
+        [
+          "A2",
+          "R * (G2 * cos_uA + H2 * sin_uA)"
+        ],
+        [
+          "B0",
+          "R * (L0 * cos_uB + M0 * sin_uB)"
+        ],
+        [
+          "B1",
+          "R * (L1 * cos_uB + M1 * sin_uB)"
+        ],
+        [
+          "B2",
+          "R * (L2 * cos_uB + M2 * sin_uB)"
+        ],
+        [
+          "norm_A",
+          "math.sqrt(A0 * A0 + A1 * A1 + A2 * A2)"
+        ],
+        [
+          "E0",
+          "A0 / norm_A"
+        ],
+        [
+          "E1",
+          "A1 / norm_A"
+        ],
+        [
+          "E2",
+          "A2 / norm_A"
+        ],
+        [
+          "C0",
+          "A1 * B2 - A2 * B1"
+        ],
+        [
+          "C1",
+          "A2 * B0 - A0 * B2"
+        ],
+        [
+          "C2",
+          "A0 * B1 - A1 * B0"
+        ],
+        [
+          "Fx",
+          "C1 * A2 - C2 * A1"
+        ],
+        [
+          "Fy",
+          "C2 * A0 - C0 * A2"
+        ],
+        [
+          "Fz",
+          "C0 * A1 - C1 * A0"
+        ],
+        [
+          "norm_F",
+          "math.sqrt(Fx * Fx + Fy * Fy + Fz * Fz)"
+        ],
+        [
+          "F0",
+          "Fx / norm_F"
+        ],
+        [
+          "F1",
+          "Fy / norm_F"
+        ],
+        [
+          "F2",
+          "Fz / norm_F"
+        ],
+        [
+          "cos_z",
+          "math.cos(z)"
+        ],
+        [
+          "sin_z",
+          "math.sin(z)"
+        ],
+        [
+          "mu2",
+          "R * (E0 * cos_z + F0 * sin_z)"
+        ],
+        [
+          "mu1",
+          "-R * (E1 * cos_z + F1 * sin_z)"
+        ],
+        [
+          "nu",
+          "R * (E2 * cos_z + F2 * sin_z)"
+        ],
+        [
+          "disc",
+          "mu1**2 / 4.0 - mu2**3 / 27.0"
+        ],
+        [
+          "sqrt_disc",
+          "(disc + 0j) ** 0.5"
+        ],
+        [
+          "q1",
+          "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"
+        ],
+        [
+          "q2",
+          "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"
+        ],
+        [
+          "xs",
+          "(q1 + q2).real if N == 1 else ((-0.5 * (q1.real + q2.real) - 0.8660254037844386 * (q1.imag - q2.imag)) if N == 2 else (-0.5 * (q1.real + q2.real) + 0.8660254037844386 * (q1.imag - q2.imag)))"
+        ],
+        [
+          "dist",
+          "math.sqrt((x - xs)**2 + y**2)"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 107,
+      "is_complex_double": true,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "f7198d59427de0ae89bb6c6b45385eda73d52a68bb7cbd575d6ce9c629fe7dab",
+      "lc_sources": [],
+      "n_cvar": 1,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 21,
+      "n_svar": 5,
+      "name": "EpileptorCodim3SlowMod",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "b",
+        "R",
+        "c",
+        "cA",
+        "cB",
+        "dstar",
+        "Ks",
+        "N",
+        "modification",
+        "G0",
+        "G1",
+        "G2",
+        "H0",
+        "H1",
+        "H2",
+        "L0",
+        "L1",
+        "L2",
+        "M0",
+        "M1",
+        "M2"
+      ],
+      "precision": "complex",
+      "safe_name": "EpileptorCodim3SlowMod",
+      "signature": "f7198d59427de0ae89bb6c6b45385eda73d52a68bb7cbd575d6ce9c629fe7dab",
+      "state_variable_dfuns": {
+        "uA": "cA",
+        "uB": "cB",
+        "x": "-y",
+        "y": "x**3 - mu2 * x - mu1 - y * (nu + b * x + x**2)",
+        "z": "-c * (dist - dstar + modification * 0.1 * (z - 0.5)**7 + Ks * Coupling_Term)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        0.6,
+        0.1,
+        0.1,
+        0.0,
+        0.0
+      ],
+      "sv_range_lo": [
+        0.4,
+        -0.1,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "x",
+        "y",
+        "z",
+        "uA",
+        "uB"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        3,
+        6
+      ],
+      "cvar_names": [
+        "Coupling_Term_x1",
+        "Coupling_Term_x2",
+        "Coupling_Term_x_rs"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        -1.6,
+        3.1,
+        0.45,
+        1.0,
+        3.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        5.0,
+        0.00035,
+        0.0,
+        0.0,
+        6.0,
+        2.0,
+        10.0,
+        1.0,
+        0.0,
+        -2.0,
+        -10.0,
+        0.02,
+        3.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "id": 108,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "04e752c7f4bcc3e44c3c3e2bace27d7a72e3a149e645eb73348ac60171483860",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ],
+        [
+          0,
+          6,
+          -1
+        ]
+      ],
+      "n_cvar": 3,
+      "n_lc_channels": 2,
+      "n_modes": 1,
+      "n_parm": 28,
+      "n_svar": 8,
+      "name": "EpileptorRestingState",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "x0",
+        "Iext",
+        "Iext2",
+        "a",
+        "b",
+        "slope",
+        "tt",
+        "Kvf",
+        "c",
+        "d",
+        "r",
+        "Ks",
+        "Kf",
+        "aa",
+        "bb",
+        "tau",
+        "tau_rs",
+        "I_rs",
+        "a_rs",
+        "b_rs",
+        "d_rs",
+        "e_rs",
+        "f_rs",
+        "alpha_rs",
+        "beta_rs",
+        "gamma_rs",
+        "K_rs",
+        "modification"
+      ],
+      "precision": "float",
+      "safe_name": "EpileptorRestingState",
+      "signature": "04e752c7f4bcc3e44c3c3e2bace27d7a72e3a149e645eb73348ac60171483860",
+      "state_variable_dfuns": {
+        "g": "tt * (-0.01 * (g - 0.1 * x1))",
+        "x1": "tt * (y1 - z + Iext + Kvf * Coupling_Term_x1 + ((-a * x1**2 + b * x1) if x1 < 0.0 else (slope - x2 + 0.6 * (z - 4.0)**2)) * x1)",
+        "x2": "tt * (-y2 + x2 - x2**3 + Iext2 + bb * g - 0.3 * (z - 3.5) + Kf * Coupling_Term_x2)",
+        "x_rs": "d_rs * tau_rs * (alpha_rs * y_rs - f_rs * x_rs**3 + e_rs * x_rs**2 + gamma_rs * I_rs + gamma_rs * K_rs * Coupling_Term_x_rs)",
+        "y1": "tt * (c - d * x1**2 - y1)",
+        "y2": "tt * ((-y2 + (0.0 if x2 < -0.25 else aa * (x2 + 0.25))) / tau)",
+        "y_rs": "d_rs * (a_rs + b_rs * x_rs - beta_rs * y_rs) / tau_rs",
+        "z": "tt * (r * (4 * (x1 - x0) + (-0.1 * z**7 if z < 0.0 else 0.0) - z + Ks * Coupling_Term_x1))"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        3,
+        6
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        -1.4,
+        -10.0,
+        4.0,
+        -0.9,
+        0.01,
+        1.0,
+        4.0,
+        6.0
+      ],
+      "sv_range_lo": [
+        -1.8,
+        -15.0,
+        3.6,
+        -1.1,
+        0.001,
+        -1.0,
+        -2.0,
+        -6.0
+      ],
+      "svar_names": [
+        "x1",
+        "y1",
+        "z",
+        "x2",
+        "y2",
+        "g",
+        "x_rs",
+        "y_rs"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "cvar_names": [
+        "Coupling_Term_r",
+        "Coupling_Term_V"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        1.0,
+        10.0,
+        0.5,
+        0.0,
+        2.0,
+        21.2132,
+        -6.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 109,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "3943f67ab14ffcc2cda3bc6b723f89a01ce4c736d7b00403e373427c62ebcaef",
+      "lc_sources": [],
+      "n_cvar": 4,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 9,
+      "n_svar": 4,
+      "name": "GastSchmidtKnosche_SD",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "tau",
+        "tau_A",
+        "alpha",
+        "I",
+        "Delta",
+        "J",
+        "eta",
+        "cr",
+        "cv"
+      ],
+      "precision": "float",
+      "safe_name": "GastSchmidtKnosche_SD",
+      "signature": "3943f67ab14ffcc2cda3bc6b723f89a01ce4c736d7b00403e373427c62ebcaef",
+      "state_variable_dfuns": {
+        "A": "1 / tau_A * B",
+        "B": "1 / tau_A * (-2 * B - A + alpha * r)",
+        "V": "1 / tau * (V**2 - math.pi**2 * tau**2 * r**2 + eta + J * tau * r * (1 - A) + I + cr * Coupling_Term_r + cv * Coupling_Term_V)",
+        "r": "1 / tau * (Delta / (math.pi * tau) + 2 * V * r)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        4.0,
+        0.3,
+        0.4,
+        0.3
+      ],
+      "sv_range_lo": [
+        0.0,
+        -3.0,
+        0.0,
+        -0.2
+      ],
+      "svar_names": [
+        "r",
+        "V",
+        "A",
+        "B"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "cvar_names": [
+        "Coupling_Term_r",
+        "Coupling_Term_V"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        1.0,
+        10.0,
+        1.0,
+        0.0,
+        2.0,
+        21.2132,
+        1.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 110,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "9f5e7573a8738f34c9403374b76f8faaba20bcb0c8129cdbdbc13ddb561a1689",
+      "lc_sources": [],
+      "n_cvar": 4,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 9,
+      "n_svar": 4,
+      "name": "GastSchmidtKnosche_SF",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "tau",
+        "tau_A",
+        "alpha",
+        "I",
+        "Delta",
+        "J",
+        "eta",
+        "cr",
+        "cv"
+      ],
+      "precision": "float",
+      "safe_name": "GastSchmidtKnosche_SF",
+      "signature": "9f5e7573a8738f34c9403374b76f8faaba20bcb0c8129cdbdbc13ddb561a1689",
+      "state_variable_dfuns": {
+        "A": "1 / tau_A * B",
+        "B": "1 / tau_A * (-2 * B - A + alpha * r)",
+        "V": "1 / tau * (V**2 - math.pi**2 * tau**2 * r**2 + eta + J * tau * r + I - A + cr * Coupling_Term_r + cv * Coupling_Term_V)",
+        "r": "1 / tau * (Delta / (math.pi * tau) + 2 * V * r)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        2.0,
+        1.5,
+        1.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        -2.0,
+        -1.0,
+        -1.0
+      ],
+      "svar_names": [
+        "r",
+        "V",
+        "A",
+        "B"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1
+      ],
+      "cvar_names": [
+        "Coupling_Term_r",
+        "Coupling_Term_V"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        100.0,
+        0.7,
+        -60.0,
+        -40.0,
+        -2.0,
+        33.33,
+        6.0,
+        10.0,
+        0.5,
+        0.0,
+        20.0,
+        1.0,
+        -55.0,
+        -40.0,
+        0.025,
+        5.0,
+        8.0,
+        0.0,
+        2.0,
+        0.0,
+        16.0,
+        16.0,
+        4.0,
+        4.0,
+        0.0,
+        -65.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 111,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "1a03a5a4c82c89d02c59a0d992b1b9b9daf28cf611f62ad848e5f3fbcb0a2404",
+      "lc_sources": [],
+      "n_cvar": 2,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 28,
+      "n_svar": 8,
+      "name": "GastSollaKennedy",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "C",
+        "k",
+        "v_r",
+        "v_theta",
+        "b",
+        "tau_u",
+        "tau_s",
+        "kappa",
+        "Delta",
+        "I",
+        "C_i",
+        "k_i",
+        "v_r_i",
+        "v_theta_i",
+        "b_i",
+        "tau_u_i",
+        "tau_s_i",
+        "kappa_i",
+        "Delta_i",
+        "I_i",
+        "J_rr",
+        "J_rf",
+        "J_fr",
+        "J_ff",
+        "E_AMPA",
+        "E_GABA",
+        "cr",
+        "cv"
+      ],
+      "precision": "float",
+      "safe_name": "GastSollaKennedy",
+      "signature": "1a03a5a4c82c89d02c59a0d992b1b9b9daf28cf611f62ad848e5f3fbcb0a2404",
+      "state_variable_dfuns": {
+        "r": "(r * (k * (2 * v - v_r - v_theta) - s * J_rr - s_i * J_rf) + Delta * k**2 * np.sign(v - v_r) * (v - v_r) / (np.pi * C)) / C",
+        "r_i": "(r_i * (k_i * (2 * v_i - v_r_i - v_theta_i) - s * J_fr - s_i * J_ff) + Delta_i * k_i**2 * np.sign(v_i - v_r_i) * (v_i - v_r_i) / (np.pi * C_i)) / C_i",
+        "s": "-s / tau_s + r",
+        "s_i": "-s_i / tau_s_i + r_i",
+        "u": "b * (v - v_r) / tau_u - u / tau_u + kappa * r",
+        "u_i": "b_i * (v_i - v_r_i) / tau_u_i - u_i / tau_u_i + kappa_i * r_i",
+        "v": "(- np.pi * C * r * (Delta * np.sign(v - v_r) + np.pi * C * r / k) + I + s * J_rr * (E_AMPA - v) + s_i * J_rf * (E_GABA - v) + k * (v - v_r) * (v - v_theta) - u + cr * Coupling_Term_r + cv * Coupling_Term_V) / C",
+        "v_i": "(- np.pi * C_i * r_i * (Delta_i * np.sign(v_i - v_r_i) + np.pi * C_i * r_i / k_i) + I_i + s * J_fr * (E_AMPA - v_i) + s_i * J_ff * (E_GABA - v_i) + k_i * (v_i - v_r_i) * (v_i - v_theta_i) - u_i) / C_i"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        1
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null,
+        null,
+        null,
+        1.7976931348623157e+308,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null,
+        null,
+        null,
+        0.0,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        0.5,
+        -40.0,
+        20.0,
+        5.0,
+        0.5,
+        -40.0,
+        20.0,
+        5.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        -70.0,
+        0.0,
+        0.0,
+        0.0,
+        -70.0,
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "r",
+        "v",
+        "u",
+        "s",
+        "r_i",
+        "v_i",
+        "u_i",
+        "s_i"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        1.0,
+        0.0,
+        -2.0,
+        -10.0,
+        0.0,
+        0.02,
+        3.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 112,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "55347e1343db0ce70e71426ee6e4f232668738bad03e8d40181bf66806336cf9",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 12,
+      "n_svar": 2,
+      "name": "Generic2dOscillator",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "tau",
+        "I",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "alpha",
+        "beta",
+        "gamma"
+      ],
+      "precision": "float",
+      "safe_name": "Generic2dOscillator",
+      "signature": "55347e1343db0ce70e71426ee6e4f232668738bad03e8d40181bf66806336cf9",
+      "state_variable_dfuns": {
+        "V": "d * tau * (alpha * W - f * V**3 + e * V**2 + g * V + gamma * I + gamma * Coupling_Term)",
+        "W": "d * (a + b * V + c * V**2 - beta * W) / tau"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        4.0,
+        6.0
+      ],
+      "sv_range_lo": [
+        -2.0,
+        -6.0
+      ],
+      "svar_names": [
+        "V",
+        "W"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        1.0,
+        5.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        1
+      ],
+      "id": 113,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "712388a69f91c80a094366197651ae876afde88cac4ef8072cfc81d8864cb4ae",
+      "lc_sources": [],
+      "n_cvar": 2,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 3,
+      "n_svar": 2,
+      "name": "Hopfield",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "taux",
+        "tauT",
+        "dynamic"
+      ],
+      "precision": "float",
+      "safe_name": "Hopfield",
+      "signature": "712388a69f91c80a094366197651ae876afde88cac4ef8072cfc81d8864cb4ae",
+      "state_variable_dfuns": {
+        "theta": "(-x + Coupling_Term) / taux",
+        "x": "(-x + Coupling_Term) / taux"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        2.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        -1.0,
+        0.0
+      ],
+      "svar_names": [
+        "x",
+        "theta"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        1,
+        2
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        3.25,
+        22.0,
+        0.1,
+        0.05,
+        5.52,
+        0.0025,
+        0.56,
+        135.0,
+        1.0,
+        0.8,
+        0.25,
+        0.25,
+        0.22
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [
+        [
+          "sigm_jr",
+          "x, nu_max, r, v0",
+          "2.0 * nu_max / (1.0 + exp(r * (v0 - x)))"
+        ]
+      ],
+      "dfun_intermediates": [
+        [
+          "sigm_y1_y2",
+          "sigm_jr(y1 - y2, nu_max, r, v0)"
+        ],
+        [
+          "sigm_y0_1",
+          "sigm_jr(a_1 * J * y0, nu_max, r, v0)"
+        ],
+        [
+          "sigm_y0_3",
+          "sigm_jr(a_3 * J * y0, nu_max, r, v0)"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 114,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "b8e994cb23754ed9f69a0729944ae20c8c86bb6bcad35ad2d11dd1e5e6dc9ada",
+      "lc_sources": [
+        [
+          1,
+          1,
+          2
+        ]
+      ],
+      "n_cvar": 2,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 13,
+      "n_svar": 6,
+      "name": "JansenRit",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "A",
+        "B",
+        "a",
+        "b",
+        "v0",
+        "nu_max",
+        "r",
+        "J",
+        "a_1",
+        "a_2",
+        "a_3",
+        "a_4",
+        "mu"
+      ],
+      "precision": "float",
+      "safe_name": "JansenRit",
+      "signature": "b8e994cb23754ed9f69a0729944ae20c8c86bb6bcad35ad2d11dd1e5e6dc9ada",
+      "state_variable_dfuns": {
+        "y0": "y3",
+        "y1": "y4",
+        "y2": "y5",
+        "y3": "A * a * sigm_y1_y2 - 2.0 * a * y3 - a**2 * y0",
+        "y4": "A * a * (mu + a_2 * J * sigm_y0_1 + Coupling_Term) - 2.0 * a * y4 - a**2 * y1",
+        "y5": "B * b * (a_4 * J * sigm_y0_3) - 2.0 * b * y5 - b**2 * y2"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        1,
+        2
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        1.0,
+        500.0,
+        50.0,
+        6.0,
+        20.0,
+        500.0
+      ],
+      "sv_range_lo": [
+        -1.0,
+        -500.0,
+        -50.0,
+        -6.0,
+        -20.0,
+        -500.0
+      ],
+      "svar_names": [
+        "y0",
+        "y1",
+        "y2",
+        "y3",
+        "y4",
+        "y5"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        0.0,
+        5.5,
+        0.1,
+        0.0,
+        1.0,
+        -40.0,
+        0.5,
+        -20.0,
+        -0.5,
+        -31.0,
+        1.0,
+        4.0,
+        0.04,
+        0.001
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {
+        "Chn": 0.4,
+        "Ckp": 5.5,
+        "Cl_i0": 5.0,
+        "Cl_o0": 112.0,
+        "Cmna": -24.0,
+        "Cnap": 21.0,
+        "Cnk": -19.0,
+        "DChn": -8.0,
+        "DCkp": 1.0,
+        "DCmna": 12.0,
+        "DCnap": 2.0,
+        "DCnk": 18.0,
+        "K_i0": 130.0,
+        "K_o0": 4.8,
+        "Na_i0": 16.0,
+        "Na_o0": 138.0,
+        "g_Cl": 7.5,
+        "g_K": 22.0,
+        "g_Kl": 0.12,
+        "g_Na": 40.0,
+        "g_Nal": 0.02,
+        "rho": 250.0,
+        "w_i": 2160.0,
+        "w_o": 720.0
+      },
+      "dfun_constants_order": [
+        "Cnap",
+        "DCnap",
+        "Ckp",
+        "DCkp",
+        "Cmna",
+        "DCmna",
+        "Chn",
+        "DChn",
+        "Cnk",
+        "DCnk",
+        "g_Cl",
+        "g_Na",
+        "g_K",
+        "g_Nal",
+        "g_Kl",
+        "rho",
+        "w_i",
+        "w_o",
+        "Na_i0",
+        "Na_o0",
+        "K_i0",
+        "K_o0",
+        "Cl_i0",
+        "Cl_o0"
+      ],
+      "dfun_helpers": [
+        [
+          "m_inf",
+          "V",
+          "1.0/(1.0+exp((Cmna-V)/DCmna))"
+        ],
+        [
+          "n_inf",
+          "V",
+          "1.0/(1.0+exp((Cnk-V)/DCnk))"
+        ],
+        [
+          "h_gate",
+          "n",
+          "1.1 - 1.0 / (1.0 + exp(-8.0 * (n - 0.4)))"
+        ],
+        [
+          "I_K_form",
+          "V, n, K_o, K_i",
+          "(g_Kl+g_K*n)*(V - 26.64*(log(K_o)-log(K_i)))"
+        ],
+        [
+          "I_Na_form",
+          "V, Na_o, Na_i, n",
+          "(g_Nal+g_Na*m_inf(V)*h_gate(n))*(V - 26.64*(log(Na_o)-log(Na_i)))"
+        ],
+        [
+          "I_Cl_form",
+          "V",
+          "g_Cl*(V + 26.64*log(Cl_o0/Cl_i0))"
+        ],
+        [
+          "I_pump_form",
+          "Na_i, K_o",
+          "rho*(1.0/(1.0+exp((Cnap-Na_i)/DCnap))*(1.0/(1.0+exp((Ckp-K_o)/DCkp))))"
+        ]
+      ],
+      "dfun_intermediates": [
+        [
+          "beta",
+          "w_i / w_o"
+        ],
+        [
+          "DNa_i",
+          "-DKi"
+        ],
+        [
+          "DNa_o",
+          "-beta * DNa_i"
+        ],
+        [
+          "DK_o",
+          "-beta * DKi"
+        ],
+        [
+          "K_i",
+          "K_i0 + DKi"
+        ],
+        [
+          "Na_i",
+          "Na_i0 + DNa_i"
+        ],
+        [
+          "Na_o",
+          "Na_o0 + DNa_o"
+        ],
+        [
+          "K_o",
+          "K_o0 + DK_o + Kg"
+        ],
+        [
+          "ninf",
+          "n_inf(V)"
+        ],
+        [
+          "I_K",
+          "I_K_form(V, n, K_o, K_i)"
+        ],
+        [
+          "I_Na",
+          "I_Na_form(V, Na_o, Na_i, n)"
+        ],
+        [
+          "I_Cl",
+          "I_Cl_form(V)"
+        ],
+        [
+          "I_pump",
+          "I_pump_form(Na_i, K_o)"
+        ],
+        [
+          "r",
+          "R_minus * x / pi"
+        ],
+        [
+          "Vdot",
+          "(-1.0/Cm) * (I_Na + I_K + I_Cl + I_pump)"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 115,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "5207a105f760a64f83323980029bed583d89f8fa66ecfd5514d16f946714cdc9",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 14,
+      "n_svar": 5,
+      "name": "KIonEx",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "E",
+        "K_bath",
+        "J",
+        "eta",
+        "Delta",
+        "c_minus",
+        "R_minus",
+        "c_plus",
+        "R_plus",
+        "Vstar",
+        "Cm",
+        "tau_n",
+        "gamma",
+        "epsilon"
+      ],
+      "precision": "float",
+      "safe_name": "KIonEx",
+      "signature": "5207a105f760a64f83323980029bed583d89f8fa66ecfd5514d16f946714cdc9",
+      "state_variable_dfuns": {
+        "DKi": "-(gamma / w_i) * (I_K - 2.0 * I_pump)",
+        "Kg": "epsilon * (K_bath - K_o)",
+        "V": "(Vdot - R_minus*x**2 + eta + J*r*(E-V) + (R_minus/pi)*Coupling_Term*(E-V)) if V <= Vstar else (Vdot - R_plus*x**2 + eta + J*r*(E-V) + (R_minus/pi)*Coupling_Term*(E-V))",
+        "n": "(ninf - n) / tau_n",
+        "x": "(Delta + 2*R_minus*(V-c_minus)*x - J*r*x) if V <= Vstar else (Delta + 2*R_plus*(V-c_plus)*x - J*r*x)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        1
+      ],
+      "substep_policy": 2,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        1.7976931348623157e+308,
+        1.7976931348623157e+308,
+        1.7976931348623157e+308,
+        1.7976931348623157e+308
+      ],
+      "sv_bound_lo": [
+        0.0,
+        -500.0,
+        0.0,
+        -100.0,
+        -100.0
+      ],
+      "sv_range_hi": [
+        1.0,
+        10.0,
+        1.0,
+        0.0,
+        -5.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        -90.0,
+        0.0,
+        -10.0,
+        -20.0
+      ],
+      "svar_names": [
+        "x",
+        "V",
+        "n",
+        "DKi",
+        "Kg"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        1.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0
+      ],
+      "id": 116,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "e4cc8075142ac96d3e85d0ff80325843ab7c2d2dc278abc440e2f4f671add2dd",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 1,
+      "n_svar": 1,
+      "name": "Kuramoto",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "omega"
+      ],
+      "precision": "float",
+      "safe_name": "Kuramoto",
+      "signature": "e4cc8075142ac96d3e85d0ff80325843ab7c2d2dc278abc440e2f4f671add2dd",
+      "state_variable_dfuns": {
+        "theta": "omega + Coupling_Term"
+      },
+      "state_variable_mask": [
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null
+      ],
+      "sv_bound_lo": [
+        null
+      ],
+      "sv_range_hi": [
+        6.283185307179586
+      ],
+      "sv_range_lo": [
+        0.0
+      ],
+      "svar_names": [
+        "theta"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        1.1,
+        2.0,
+        0.5,
+        0.7,
+        6.7,
+        0.0,
+        -0.01,
+        0.3,
+        1.0,
+        -0.7,
+        -0.5,
+        0.53,
+        0.3,
+        0.15,
+        0.15,
+        1.0,
+        2.0,
+        2.0,
+        0.1,
+        0.1,
+        1.0,
+        0.4,
+        0.4,
+        0.3,
+        0.25,
+        0.0,
+        0.65,
+        0.0,
+        0.7,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "m_Ca",
+          "0.5 * (1.0 + math.tanh((V - TCa) / d_Ca))"
+        ],
+        [
+          "m_Na",
+          "0.5 * (1.0 + math.tanh((V - TNa) / d_Na))"
+        ],
+        [
+          "m_K",
+          "0.5 * (1.0 + math.tanh((V - TK) / d_K))"
+        ],
+        [
+          "QV",
+          "0.5 * QV_max * (1.0 + math.tanh((V - VT) / d_V))"
+        ],
+        [
+          "QZ",
+          "0.5 * QZ_max * (1.0 + math.tanh((Z - ZT) / d_Z))"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 117,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "04de7b4fc2bca0d1075bcc2e51ddd657217a2b7e34b18af49895fa97e208ff74",
+      "lc_sources": [
+        [
+          2,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 32,
+      "n_svar": 3,
+      "name": "LarterBreakspear",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "gCa",
+        "gK",
+        "gL",
+        "phi",
+        "gNa",
+        "TK",
+        "TCa",
+        "TNa",
+        "VCa",
+        "VK",
+        "VL",
+        "VNa",
+        "d_K",
+        "d_Na",
+        "d_Ca",
+        "tau_K",
+        "aei",
+        "aie",
+        "b",
+        "C",
+        "ane",
+        "ani",
+        "aee",
+        "Iext",
+        "rNMDA",
+        "VT",
+        "d_V",
+        "ZT",
+        "d_Z",
+        "QV_max",
+        "QZ_max",
+        "t_scale"
+      ],
+      "precision": "float",
+      "safe_name": "LarterBreakspear",
+      "signature": "04de7b4fc2bca0d1075bcc2e51ddd657217a2b7e34b18af49895fa97e208ff74",
+      "state_variable_dfuns": {
+        "V": "t_scale * (-(gCa + (1.0 - C) * rNMDA * aee * QV + C * rNMDA * aee * Coupling_Term) * m_Ca * (V - VCa) - gK * W * (V - VK) - gL * (V - VL) - (gNa * m_Na + (1.0 - C) * aee * QV + C * aee * Coupling_Term) * (V - VNa) - aie * Z * QZ + ane * Iext)",
+        "W": "t_scale * phi * (m_K - W) / tau_K",
+        "Z": "t_scale * b * (ani * Iext + aei * V * QV)"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        1.5,
+        1.5,
+        1.5
+      ],
+      "sv_range_lo": [
+        -1.5,
+        -1.5,
+        -1.5
+      ],
+      "svar_names": [
+        "V",
+        "W",
+        "Z"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "c"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        -10.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0
+      ],
+      "id": 118,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "e3d3a7df8382846096ef17172c825d4d0c7eefe9bed6efd3dd4a4e626d69efcd",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 1,
+      "n_svar": 1,
+      "name": "Linear",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "gamma"
+      ],
+      "precision": "float",
+      "safe_name": "Linear",
+      "signature": "e3d3a7df8382846096ef17172c825d4d0c7eefe9bed6efd3dd4a4e626d69efcd",
+      "state_variable_dfuns": {
+        "x": "gamma * x + c"
+      },
+      "state_variable_mask": [
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null
+      ],
+      "sv_bound_lo": [
+        null
+      ],
+      "sv_range_hi": [
+        1.0
+      ],
+      "sv_range_lo": [
+        -1.0
+      ],
+      "svar_names": [
+        "x"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1
+      ],
+      "cvar_names": [
+        "Coupling_Term_r",
+        "Coupling_Term_V"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        1.0,
+        1.0,
+        -5.0,
+        15.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 119,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "98a88d9e3d555b02420e18509f09771ab8ad2f0f6d23fe3c83f1c77872db0ed7",
+      "lc_sources": [],
+      "n_cvar": 2,
+      "n_lc_channels": 0,
+      "n_modes": 1,
+      "n_parm": 7,
+      "n_svar": 2,
+      "name": "MontbrioPazoRoxin",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "tau",
+        "Delta",
+        "eta",
+        "J",
+        "I",
+        "cr",
+        "cv"
+      ],
+      "precision": "float",
+      "safe_name": "MontbrioPazoRoxin",
+      "signature": "98a88d9e3d555b02420e18509f09771ab8ad2f0f6d23fe3c83f1c77872db0ed7",
+      "state_variable_dfuns": {
+        "V": "1/tau * ( V*V - pi*pi*tau*tau*r*r + eta + J * tau * r + I + cr * Coupling_Term_r + cv * Coupling_Term_V)",
+        "r": "1/tau * ( Delta / (pi * tau) + 2 * V * r)"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        1
+      ],
+      "substep_policy": 1,
+      "sv_bound_hi": [
+        1.7976931348623157e+308,
+        null
+      ],
+      "sv_bound_lo": [
+        0.0,
+        null
+      ],
+      "sv_range_hi": [
+        2.0,
+        1.5
+      ],
+      "sv_range_lo": [
+        0.0,
+        -2.0
+      ],
+      "svar_names": [
+        "r",
+        "V"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        2
+      ],
+      "cvar_names": [
+        "c_xi",
+        "c_alpha"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        3.0,
+        0.45,
+        0.9,
+        0.5,
+        0.15,
+        0.15,
+        0.35,
+        0.0
+      ],
+      "derived_fields": [
+        [
+          "Aik",
+          [
+            3,
+            3
+          ],
+          0,
+          9
+        ],
+        [
+          "Bik",
+          [
+            3,
+            3
+          ],
+          9,
+          9
+        ],
+        [
+          "Cik",
+          [
+            3,
+            3
+          ],
+          18,
+          9
+        ],
+        [
+          "IE_i",
+          [
+            3
+          ],
+          27,
+          3
+        ],
+        [
+          "II_i",
+          [
+            3
+          ],
+          30,
+          3
+        ],
+        [
+          "e_i",
+          [
+            3
+          ],
+          33,
+          3
+        ],
+        [
+          "f_i",
+          [
+            3
+          ],
+          36,
+          3
+        ],
+        [
+          "m_i",
+          [
+            3
+          ],
+          39,
+          3
+        ],
+        [
+          "n_i",
+          [
+            3
+          ],
+          42,
+          3
+        ]
+      ],
+      "derived_kind": 1,
+      "derived_matrices": {
+        "Aik": [
+          [
+            0.33281658111902224,
+            0.18525241779532708,
+            0.332816581119024
+          ],
+          [
+            0.5984537933538553,
+            0.3331114447027477,
+            0.5984537933538584
+          ],
+          [
+            0.3328165811190204,
+            0.18525241779532609,
+            0.3328165811190222
+          ]
+        ],
+        "Bik": [
+          [
+            0.33281658111902224,
+            0.5984537933538553,
+            0.3328165811190204
+          ],
+          [
+            0.18525241779532708,
+            0.3331114447027477,
+            0.18525241779532609
+          ],
+          [
+            0.332816581119024,
+            0.5984537933538584,
+            0.3328165811190222
+          ]
+        ],
+        "Cik": [
+          [
+            0.33281658111902224,
+            0.18525241779532708,
+            0.332816581119024
+          ],
+          [
+            0.5984537933538553,
+            0.3331114447027477,
+            0.5984537933538584
+          ],
+          [
+            0.3328165811190204,
+            0.18525241779532609,
+            0.3328165811190222
+          ]
+        ],
+        "IE_i": [
+          -0.6280522659370896,
+          0.0,
+          0.6280522659370984
+        ],
+        "II_i": [
+          -0.6280522659370896,
+          0.0,
+          0.6280522659370984
+        ],
+        "e_i": [
+          1.0283127964183951,
+          3.319000979132601,
+          1.028312796418383
+        ],
+        "f_i": [
+          1.0283127964183951,
+          3.319000979132601,
+          1.028312796418383
+        ],
+        "m_i": [
+          0.44376177872965,
+          0.24700675116130505,
+          0.4437617787296524
+        ],
+        "n_i": [
+          0.44376177872965,
+          0.24700675116130505,
+          0.4437617787296524
+        ]
+      },
+      "derived_matrix_names": [
+        "Aik",
+        "Bik",
+        "Cik",
+        "e_i",
+        "f_i",
+        "IE_i",
+        "II_i",
+        "m_i",
+        "n_i"
+      ],
+      "derived_matrix_ops": [
+        [
+          "Axi",
+          "Aik",
+          "xi"
+        ],
+        [
+          "Balpha",
+          "Bik",
+          "alpha"
+        ],
+        [
+          "Cxi",
+          "Cik",
+          "xi"
+        ]
+      ],
+      "derived_size": 45,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": "combined",
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 120,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "c2cb353b9e547bc476a9c9eb29a74965d112c0ee50a151552c4ac4a568f047c0",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 2,
+      "n_lc_channels": 1,
+      "n_modes": 3,
+      "n_parm": 8,
+      "n_svar": 4,
+      "name": "ReducedSetFitzHughNagumo",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "tau",
+        "a",
+        "b",
+        "K11",
+        "K12",
+        "K21",
+        "sigma",
+        "mu"
+      ],
+      "precision": "float",
+      "safe_name": "ReducedSetFitzHughNagumo",
+      "signature": "c2cb353b9e547bc476a9c9eb29a74965d112c0ee50a151552c4ac4a568f047c0",
+      "state_variable_dfuns": {
+        "alpha": "tau * (alpha_{m} - f_i_{m} * alpha_{m}**3 / nb.float32(3.0) - beta_{m}) + K21 * (Cxi_{m} - alpha_{m}) + tau * (II_i_{m} + c_xi_{m})",
+        "beta": "nb.float32(1.0) / tau * (alpha_{m} - b * beta_{m} + n_i_{m})",
+        "eta": "nb.float32(1.0) / tau * (xi_{m} - b * eta_{m} + m_i_{m})",
+        "xi": "tau * (xi_{m} - e_i_{m} * xi_{m}**3 / nb.float32(3.0) - eta_{m}) + K11 * (Axi_{m} - xi_{m}) - K12 * (Balpha_{m} - xi_{m}) + tau * (IE_i_{m} + c_xi_{m})"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        2
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        4.0,
+        3.0,
+        4.0,
+        3.0
+      ],
+      "sv_range_lo": [
+        -4.0,
+        -3.0,
+        -4.0,
+        -3.0
+      ],
+      "svar_names": [
+        "xi",
+        "eta",
+        "alpha",
+        "beta"
+      ],
+      "uses_mode_coupling": 1
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        3
+      ],
+      "cvar_names": [
+        "c_xi",
+        "c_alpha"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        0.006,
+        1.0,
+        3.0,
+        1.0,
+        5.0,
+        4.0,
+        -1.6,
+        0.5,
+        0.1,
+        0.15,
+        0.3,
+        3.3
+      ],
+      "derived_fields": [
+        [
+          "Aik",
+          [
+            3,
+            3
+          ],
+          0,
+          9
+        ],
+        [
+          "Bik",
+          [
+            3,
+            3
+          ],
+          9,
+          9
+        ],
+        [
+          "Cik",
+          [
+            3,
+            3
+          ],
+          18,
+          9
+        ],
+        [
+          "IE_i",
+          [
+            1,
+            3
+          ],
+          27,
+          3
+        ],
+        [
+          "II_i",
+          [
+            1,
+            3
+          ],
+          30,
+          3
+        ],
+        [
+          "a_i",
+          [
+            1,
+            3
+          ],
+          33,
+          3
+        ],
+        [
+          "b_i",
+          [
+            1,
+            3
+          ],
+          36,
+          3
+        ],
+        [
+          "c_i",
+          [
+            1,
+            3
+          ],
+          39,
+          3
+        ],
+        [
+          "d_i",
+          [
+            1,
+            3
+          ],
+          42,
+          3
+        ],
+        [
+          "e_i",
+          [
+            1,
+            3
+          ],
+          45,
+          3
+        ],
+        [
+          "f_i",
+          [
+            1,
+            3
+          ],
+          48,
+          3
+        ],
+        [
+          "h_i",
+          [
+            1,
+            3
+          ],
+          51,
+          3
+        ],
+        [
+          "m_i",
+          [
+            1,
+            3
+          ],
+          54,
+          3
+        ],
+        [
+          "n_i",
+          [
+            1,
+            3
+          ],
+          57,
+          3
+        ],
+        [
+          "p_i",
+          [
+            1,
+            3
+          ],
+          60,
+          3
+        ]
+      ],
+      "derived_kind": 2,
+      "derived_matrices": {
+        "Aik": [
+          [
+            0.3328165811190222,
+            0.18525241779532708,
+            0.33281658111902396
+          ],
+          [
+            0.5984537933538552,
+            0.3331114447027477,
+            0.5984537933538584
+          ],
+          [
+            0.3328165811190205,
+            0.18525241779532614,
+            0.3328165811190223
+          ]
+        ],
+        "Bik": [
+          [
+            0.3328165811190222,
+            0.5984537933538552,
+            0.3328165811190205
+          ],
+          [
+            0.18525241779532708,
+            0.3331114447027477,
+            0.18525241779532614
+          ],
+          [
+            0.33281658111902396,
+            0.5984537933538584,
+            0.3328165811190223
+          ]
+        ],
+        "Cik": [
+          [
+            0.3328165811190222,
+            0.18525241779532708,
+            0.33281658111902396
+          ],
+          [
+            0.5984537933538552,
+            0.3331114447027477,
+            0.5984537933538584
+          ],
+          [
+            0.3328165811190205,
+            0.18525241779532614,
+            0.3328165811190223
+          ]
+        ],
+        "IE_i": [
+          [
+            2.5144556680297034,
+            1.6770146433674569,
+            3.511250087765018
+          ]
+        ],
+        "II_i": [
+          [
+            2.5144556680297034,
+            1.6770146433674569,
+            3.511250087765018
+          ]
+        ],
+        "a_i": [
+          [
+            1.1996982624881274,
+            3.872167808988035,
+            1.199698262488115
+          ]
+        ],
+        "b_i": [
+          [
+            3.285922147950731,
+            5.903347379317289,
+            3.285922147950714
+          ]
+        ],
+        "c_i": [
+          [
+            0.9129857205749542,
+            0.508186255565896,
+            0.9129857205749592
+          ]
+        ],
+        "d_i": [
+          [
+            5.476536913251219,
+            9.838912298862148,
+            5.47653691325119
+          ]
+        ],
+        "e_i": [
+          [
+            1.1996982624881274,
+            3.872167808988035,
+            1.199698262488115
+          ]
+        ],
+        "f_i": [
+          [
+            3.285922147950731,
+            5.903347379317289,
+            3.285922147950714
+          ]
+        ],
+        "h_i": [
+          [
+            0.9129857205749542,
+            0.508186255565896,
+            0.9129857205749592
+          ]
+        ],
+        "m_i": [
+          [
+            -0.035058651670078246,
+            -0.01951435221373041,
+            -0.03505865167007843
+          ]
+        ],
+        "n_i": [
+          [
+            -0.035058651670078246,
+            -0.01951435221373041,
+            -0.03505865167007843
+          ]
+        ],
+        "p_i": [
+          [
+            5.476536913251219,
+            9.838912298862148,
+            5.47653691325119
+          ]
+        ]
+      },
+      "derived_matrix_names": [
+        "Aik",
+        "Bik",
+        "Cik",
+        "a_i",
+        "b_i",
+        "c_i",
+        "d_i",
+        "e_i",
+        "f_i",
+        "h_i",
+        "p_i",
+        "IE_i",
+        "II_i",
+        "m_i",
+        "n_i"
+      ],
+      "derived_matrix_ops": [
+        [
+          "Axi",
+          "Aik",
+          "xi"
+        ],
+        [
+          "Balpha",
+          "Bik",
+          "alpha"
+        ],
+        [
+          "Cxi",
+          "Cik",
+          "xi"
+        ]
+      ],
+      "derived_size": 63,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [],
+      "dfun_mode": "combined",
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 121,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "4106c68fc941fba572cb2f2a1fc312a9d2911a676c49cfa77b93ce23afad9b65",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 2,
+      "n_lc_channels": 1,
+      "n_modes": 3,
+      "n_parm": 12,
+      "n_svar": 6,
+      "name": "ReducedSetHindmarshRose",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "r",
+        "a",
+        "b",
+        "c",
+        "d",
+        "s",
+        "xo",
+        "K11",
+        "K12",
+        "K21",
+        "sigma",
+        "mu"
+      ],
+      "precision": "float",
+      "safe_name": "ReducedSetHindmarshRose",
+      "signature": "4106c68fc941fba572cb2f2a1fc312a9d2911a676c49cfa77b93ce23afad9b65",
+      "state_variable_dfuns": {
+        "alpha": "beta_{m} - e_i_{m} * alpha_{m}**3 + f_i_{m} * alpha_{m}**2 - gamma_{m} + K21 * (Cxi_{m} - alpha_{m}) + II_i_{m} + c_xi_{m}",
+        "beta": "h_i_{m} - p_i_{m} * alpha_{m}**2 - beta_{m}",
+        "eta": "c_i_{m} - d_i_{m} * xi_{m}**2 - eta_{m}",
+        "gamma": "r * s * alpha_{m} - r * gamma_{m} - n_i_{m}",
+        "tau": "r * s * xi_{m} - r * tau_{m} - m_i_{m}",
+        "xi": "eta_{m} - a_i_{m} * xi_{m}**3 + b_i_{m} * xi_{m}**2 - tau_{m} + K11 * (Axi_{m} - xi_{m}) - K12 * (Balpha_{m} - xi_{m}) + IE_i_{m} + c_xi_{m}"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        3
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        4.0,
+        20.0,
+        10.0,
+        4.0,
+        20.0,
+        10.0
+      ],
+      "sv_range_lo": [
+        -4.0,
+        -25.0,
+        2.0,
+        -4.0,
+        -20.0,
+        2.0
+      ],
+      "svar_names": [
+        "xi",
+        "eta",
+        "tau",
+        "alpha",
+        "beta",
+        "gamma"
+      ],
+      "uses_mode_coupling": 1
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term_S"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        0.27,
+        0.108,
+        154.0,
+        0.641,
+        100.0,
+        0.6,
+        0.2609,
+        0.33
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "x_ww",
+          "w * J_N * S + I_o + J_N * Coupling_Term_S"
+        ],
+        [
+          "H_ww",
+          "(a * x_ww - b) / (nb.float32(1.0) - exp(-d * (a * x_ww - b)))"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 122,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "f07855f7bfc47f377434a66913416f5cb427aa2b832cd2b82413800dfdbe9c3f",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 8,
+      "n_svar": 1,
+      "name": "ReducedWongWang",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "a",
+        "b",
+        "d",
+        "gamma",
+        "tau_s",
+        "w",
+        "J_N",
+        "I_o"
+      ],
+      "precision": "float",
+      "safe_name": "ReducedWongWang",
+      "signature": "f07855f7bfc47f377434a66913416f5cb427aa2b832cd2b82413800dfdbe9c3f",
+      "state_variable_dfuns": {
+        "S": "-(S / tau_s) + (nb.float32(1.0) - S) * H_ww * gamma"
+      },
+      "state_variable_mask": [
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.0
+      ],
+      "sv_bound_lo": [
+        0.0
+      ],
+      "sv_range_hi": [
+        1.0
+      ],
+      "sv_range_lo": [
+        0.0
+      ],
+      "svar_names": [
+        "S"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        310.0,
+        125.0,
+        0.16,
+        0.000641,
+        100.0,
+        1.4,
+        1.0,
+        0.15,
+        615.0,
+        177.0,
+        0.087,
+        0.001,
+        10.0,
+        1.0,
+        0.7,
+        0.382,
+        0.0,
+        2.0,
+        0.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "cc",
+          "G * J_N * Coupling_Term"
+        ],
+        [
+          "jnSe",
+          "J_N * S_e"
+        ],
+        [
+          "x_e",
+          "a_e * (w_p * jnSe - J_i * S_i + W_e * I_o + cc + I_ext) - b_e"
+        ],
+        [
+          "H_e",
+          "x_e / (1.0 - math.exp(-d_e * x_e))"
+        ],
+        [
+          "x_i",
+          "a_i * (jnSe - S_i + W_i * I_o + lamda * cc) - b_i"
+        ],
+        [
+          "H_i",
+          "x_i / (1.0 - math.exp(-d_i * x_i))"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 123,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "54b25981c03f5affdbb86130c75113b400b1de31fd3fde102462f0878d94c610",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 19,
+      "n_svar": 2,
+      "name": "ReducedWongWangExcInh",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "a_e",
+        "b_e",
+        "d_e",
+        "gamma_e",
+        "tau_e",
+        "w_p",
+        "W_e",
+        "J_N",
+        "a_i",
+        "b_i",
+        "d_i",
+        "gamma_i",
+        "tau_i",
+        "J_i",
+        "W_i",
+        "I_o",
+        "I_ext",
+        "G",
+        "lamda"
+      ],
+      "precision": "float",
+      "safe_name": "ReducedWongWangExcInh",
+      "signature": "54b25981c03f5affdbb86130c75113b400b1de31fd3fde102462f0878d94c610",
+      "state_variable_dfuns": {
+        "S_e": "-(S_e / tau_e) + (1.0 - S_e) * H_e * gamma_e",
+        "S_i": "-(S_i / tau_i) + H_i * gamma_i"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        1.0,
+        1.0
+      ],
+      "sv_bound_lo": [
+        0.0,
+        0.0
+      ],
+      "sv_range_hi": [
+        1.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "S_e",
+        "S_i"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1
+      ],
+      "cvar_names": [
+        "Coupling_Term_x",
+        "Coupling_Term_y"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        -0.5,
+        1.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "rad_sq",
+          "x * x + y * y"
+        ],
+        [
+          "amp",
+          "a - rad_sq"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0
+      ],
+      "id": 124,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "956ff11a2e72ccf918e1c86a442bd0dfb62919cb8500dce90099925270981904",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ]
+      ],
+      "n_cvar": 2,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 2,
+      "n_svar": 2,
+      "name": "SupHopf",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "a",
+        "omega"
+      ],
+      "precision": "float",
+      "safe_name": "SupHopf",
+      "signature": "956ff11a2e72ccf918e1c86a442bd0dfb62919cb8500dce90099925270981904",
+      "state_variable_dfuns": {
+        "x": "amp * x - omega * y + Coupling_Term_x",
+        "y": "amp * y + omega * x + Coupling_Term_y"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        5.0,
+        5.0
+      ],
+      "sv_range_lo": [
+        -5.0,
+        -5.0
+      ],
+      "svar_names": [
+        "x",
+        "y"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        0,
+        1
+      ],
+      "cvar_names": [
+        "Coupling_Term_E"
+      ],
+      "default_compensated_f32": 0,
+      "default_params": [
+        12.0,
+        4.0,
+        13.0,
+        11.0,
+        10.0,
+        10.0,
+        1.2,
+        2.8,
+        1.0,
+        0.0,
+        1.0,
+        4.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [],
+      "dfun_intermediates": [
+        [
+          "x_e",
+          "alpha_e * (c_ee * E - c_ei * I + P - theta_e + Coupling_Term_E)"
+        ],
+        [
+          "x_i",
+          "alpha_i * (c_ie * E - c_ii * I + Q - theta_i)"
+        ],
+        [
+          "s_e",
+          "c_e * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_e*(x_e - b_e))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_e * b_e))) if shift_sigmoid > nb.float32(0.5) else c_e / (nb.float32(1.0)+exp(-a_e*(x_e - b_e)))"
+        ],
+        [
+          "s_i",
+          "c_i * (nb.float32(1.0)/(nb.float32(1.0)+exp(-a_i*(x_i - b_i))) - nb.float32(1.0)/(nb.float32(1.0)+exp(a_i * b_i))) if shift_sigmoid > nb.float32(0.5) else c_i / (nb.float32(1.0)+exp(-a_i*(x_i - b_i)))"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "id": 125,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "ed76a9e051585b32e163096741541307ae2d44471d0c822e4a5ca354bad6e0f2",
+      "lc_sources": [
+        [
+          0,
+          0,
+          -1
+        ],
+        [
+          0,
+          1,
+          -1
+        ]
+      ],
+      "n_cvar": 2,
+      "n_lc_channels": 2,
+      "n_modes": 1,
+      "n_parm": 23,
+      "n_svar": 2,
+      "name": "WilsonCowan",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "c_ee",
+        "c_ei",
+        "c_ie",
+        "c_ii",
+        "tau_e",
+        "tau_i",
+        "a_e",
+        "b_e",
+        "c_e",
+        "theta_e",
+        "a_i",
+        "b_i",
+        "c_i",
+        "theta_i",
+        "r_e",
+        "r_i",
+        "k_e",
+        "k_i",
+        "P",
+        "Q",
+        "alpha_e",
+        "alpha_i",
+        "shift_sigmoid"
+      ],
+      "precision": "float",
+      "safe_name": "WilsonCowan",
+      "signature": "ed76a9e051585b32e163096741541307ae2d44471d0c822e4a5ca354bad6e0f2",
+      "state_variable_dfuns": {
+        "E": "(-E + (k_e - r_e * E) * s_e) / tau_e",
+        "I": "(-I + (k_i - r_i * I) * s_i) / tau_i"
+      },
+      "state_variable_mask": [
+        1,
+        1
+      ],
+      "stvar_indices": [
+        0,
+        1
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        1.0,
+        1.0
+      ],
+      "sv_range_lo": [
+        0.0,
+        0.0
+      ],
+      "svar_names": [
+        "E",
+        "I"
+      ],
+      "uses_mode_coupling": 0
+    },
+    {
+      "codim3_arc_kind": 0,
+      "cvar_indices": [
+        10
+      ],
+      "cvar_names": [
+        "Coupling_Term"
+      ],
+      "default_compensated_f32": 1,
+      "default_params": [
+        3.25,
+        22.0,
+        0.1,
+        0.05,
+        0.0025,
+        0.56,
+        6.0,
+        135.0,
+        108.0,
+        33.75,
+        33.75,
+        15.0,
+        1.0,
+        1.0,
+        1.0,
+        0.12,
+        0.12,
+        0.12
+      ],
+      "derived_fields": [],
+      "derived_kind": 0,
+      "derived_matrices": {},
+      "derived_matrix_names": [],
+      "derived_matrix_ops": [],
+      "derived_size": 0,
+      "dfun_constants": {},
+      "dfun_constants_order": [],
+      "dfun_helpers": [
+        [
+          "sigm_zj",
+          "sv, e0, rho_1, rho_2",
+          "(2.0 * e0) / (1.0 + exp(rho_1 * (rho_2 - sv)))"
+        ]
+      ],
+      "dfun_intermediates": [
+        [
+          "Heke",
+          "He * ke"
+        ],
+        [
+          "Hiki",
+          "Hi * ki"
+        ],
+        [
+          "ke_2",
+          "2.0 * ke"
+        ],
+        [
+          "ki_2",
+          "2.0 * ki"
+        ],
+        [
+          "keke",
+          "ke * ke"
+        ],
+        [
+          "kiki",
+          "ki * ki"
+        ],
+        [
+          "sigm_v2_v3",
+          "sigm_zj(v2 - v3, e0, rho_1, rho_2)"
+        ],
+        [
+          "sigm_v1",
+          "sigm_zj(v1, e0, rho_1, rho_2)"
+        ],
+        [
+          "sigm_v4_v5",
+          "sigm_zj(v4 - v5, e0, rho_1, rho_2)"
+        ],
+        [
+          "coupled_input",
+          "sigm_zj(Coupling_Term, e0, rho_1, rho_2)"
+        ]
+      ],
+      "dfun_mode": null,
+      "discrete_param_mask": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "id": 126,
+      "is_complex_double": false,
+      "is_handwritten": false,
+      "is_inner_double": false,
+      "kernel_def_fingerprint": "ac5563792e1bfb9682d2fbf74e7b313eb48c4c09412826370d1bbab67d9fea86",
+      "lc_sources": [
+        [
+          0,
+          10,
+          -1
+        ]
+      ],
+      "n_cvar": 1,
+      "n_lc_channels": 1,
+      "n_modes": 1,
+      "n_parm": 18,
+      "n_svar": 12,
+      "name": "ZetterbergJansen",
+      "non_integrated_variables": [],
+      "parm_names": [
+        "He",
+        "Hi",
+        "ke",
+        "ki",
+        "e0",
+        "rho_1",
+        "rho_2",
+        "gamma_1",
+        "gamma_2",
+        "gamma_3",
+        "gamma_4",
+        "gamma_5",
+        "gamma_1T",
+        "gamma_2T",
+        "gamma_3T",
+        "P",
+        "U",
+        "Q"
+      ],
+      "precision": "float",
+      "safe_name": "ZetterbergJansen",
+      "signature": "ac5563792e1bfb9682d2fbf74e7b313eb48c4c09412826370d1bbab67d9fea86",
+      "state_variable_dfuns": {
+        "v1": "y1",
+        "v2": "y2",
+        "v3": "y3",
+        "v4": "y4",
+        "v5": "y5",
+        "v6": "y2 - y3",
+        "v7": "y4 - y5",
+        "y1": "Heke * (gamma_1 * sigm_v2_v3 + gamma_1T * (U + coupled_input)) - ke_2 * y1 - keke * v1",
+        "y2": "Heke * (gamma_2 * sigm_v1 + gamma_2T * (P + coupled_input)) - ke_2 * y2 - keke * v2",
+        "y3": "Hiki * (gamma_4 * sigm_v4_v5) - ki_2 * y3 - kiki * v3",
+        "y4": "Heke * (gamma_3 * sigm_v2_v3 + gamma_3T * (Q + coupled_input)) - ke_2 * y4 - keke * v4",
+        "y5": "Hiki * (gamma_5 * sigm_v4_v5) - ki_2 * y5 - kiki * v5"
+      },
+      "state_variable_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stvar_indices": [
+        10
+      ],
+      "substep_policy": 0,
+      "sv_bound_hi": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_bound_lo": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "sv_range_hi": [
+        100.0,
+        500.0,
+        50.0,
+        6.0,
+        6.0,
+        6.0,
+        20.0,
+        20.0,
+        20.0,
+        500.0,
+        20.0,
+        20.0
+      ],
+      "sv_range_lo": [
+        -100.0,
+        -500.0,
+        -100.0,
+        -100.0,
+        -100.0,
+        -100.0,
+        -100.0,
+        -100.0,
+        -100.0,
+        -500.0,
+        -100.0,
+        -100.0
+      ],
+      "svar_names": [
+        "v1",
+        "y1",
+        "v2",
+        "y2",
+        "v3",
+        "y3",
+        "v4",
+        "y4",
+        "v5",
+        "y5",
+        "v6",
+        "v7"
+      ],
+      "uses_mode_coupling": 0
+    }
+  ],
+  "schema_version": 1
+}

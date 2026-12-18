@@ -826,7 +826,6 @@ if (!globalThis.__tvbSyncWebGpuBridge) {
     beginChunks() {
       this._pendingMetas = [];
       this._pendingPcs = [];
-      this.reqId = 0;
     }
 
     pushChunk(metaArr, pcArr) {
@@ -864,7 +863,13 @@ if (!globalThis.__tvbSyncWebGpuBridge) {
       } else {
         const blob = new Blob([WORKER_SRC], { type: "application/javascript" });
         const url = URL.createObjectURL(blob);
-        this.worker = new Worker(url);
+        try {
+          this.worker = new Worker(url);
+        } finally {
+          if (typeof URL.revokeObjectURL === "function") {
+            URL.revokeObjectURL(url);
+          }
+        }
       }
       this.worker.onerror = (ev) => {
         const ctrl = new Int32Array(this.ctrlSab);
@@ -998,7 +1003,6 @@ if (!globalThis.__tvbSyncWebGpuBridge) {
       const chunkPcs = this._pendingPcs;
       this._pendingMetas = [];
       this._pendingPcs = [];
-      this.reqId = 0;
       const transfers = [
         staticBuf,
         simInitBuf,

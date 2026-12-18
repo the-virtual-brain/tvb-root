@@ -257,6 +257,7 @@ class ShootingProblem(ReprHTMLMixin):
         self._frozen_indices: set[int] = set()
         if self._freeze_x0_active:
             self._frozen_indices.update(range(self.param_dim, self.param_dim + self.state_flat_dim))
+        self._cpp_shooting_posterior_cache: Dict[Any, Any] = {}
 
     def initial_z(self) -> np.ndarray:
         z = np.zeros(self.dim, dtype=np.float64)
@@ -302,6 +303,7 @@ class ShootingProblem(ReprHTMLMixin):
         if other_paths:
             for idx in self.base_problem.freeze(other_paths):
                 self._frozen_indices.add(idx)
+        self._cpp_shooting_posterior_cache.clear()
         return sorted(self._frozen_indices)
 
     def unfreeze(self, paths: Optional[Sequence[str]] = None) -> List[int]:
@@ -326,6 +328,7 @@ class ShootingProblem(ReprHTMLMixin):
                     else set()
                 )
                 self._frozen_indices = set(self.base_problem.frozen_indices) | x0_kept
+        self._cpp_shooting_posterior_cache.clear()
         return sorted(self._frozen_indices)
 
     @property

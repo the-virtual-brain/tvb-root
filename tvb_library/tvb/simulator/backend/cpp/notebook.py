@@ -285,6 +285,11 @@ def _sweep_classic_simulator(
         if raw_feats
         else None
     )
+    fp_wins = None
+    if feature_params is not None:
+        eff_fp_nb = _ir_adapters._lower_feature_params(feature_params)
+        if eff_fp_nb.windows_ms:
+            fp_wins = [tuple(map(float, w)) for w in eff_fp_nb.windows_ms]
     res = SweepResult(
         tavg=tavg,
         merged_tavg=merged_tavg,
@@ -295,6 +300,7 @@ def _sweep_classic_simulator(
         elapsed=float(elapsed),
         param_keys=param_keys,
         online_features=online_features,
+        online_feature_windows=fp_wins,
     )
     res.monitor_outputs = mon_outputs
     res.n_sweep = int(getattr(ir_res, "n_sweep", sweep_values.shape[0]))

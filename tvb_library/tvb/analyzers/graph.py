@@ -224,24 +224,23 @@ def get_components_sizes(A):
     # and check that is undirected. 
 
     # Check if it is square
-    if A.shape[0] != A.shape[1]:
+    A = numpy.asarray(A)
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError('The input matrix is not square')
-    else:
-        pass
+    if A.shape[0] == 0:
+        return 0
 
     # Binarize without modifying the original matrix (in case A is weighted)
-    temp_A = A.copy()
-    temp_A[temp_A > 0] = 1.0    
+    temp_A = numpy.array(A, dtype=float, copy=True)
+    temp_A[temp_A > 0] = 1.0
 
     # Set diagonal elements to one
     if numpy.diag(A).sum() != A.shape[0]:
-       numpy.fill_diagonal(temp_A, 1.0)
-    
-    # build a networkX graph to get largest connected component.
-    components = networkx.connected_components(networkx.from_numpy_matrix(numpy.matrix(temp_A)))
-    # For the time being returns the size of the largest component
-    component_sizes = [len(x) for x in components][0]
-    return component_sizes
+        numpy.fill_diagonal(temp_A, 1.0)
+
+    # Build a NetworkX graph and return the size of the largest connected component.
+    components = networkx.connected_components(networkx.from_numpy_array(temp_A))
+    return max((len(x) for x in components), default=0)
 
 
 

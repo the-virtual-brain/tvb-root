@@ -318,6 +318,7 @@ def test_parity_curved_sphere_mesh_against_legacy_cython():
 
 def test_parity_tvb_surfaces_against_legacy_cython():
     cython_gdist = _import_legacy_cython_gdist()
+    pytest.importorskip("tvb_data")
 
     eeg = surfaces.EEGCap.from_file()
     eeg_v = np.ascontiguousarray(eeg.vertices, dtype=np.float64)
@@ -405,6 +406,7 @@ def test_distance_matrix_of_selected_points_parity_and_cutoff():
     assert (abs(m_cut - m_cut.T) > 1e-12).nnz == 0
 
     # CorticalSurface selected points across both hemispheres
+    pytest.importorskip("tvb_data")
     cortex = surfaces.CorticalSurface.from_file()
     cx_v = np.ascontiguousarray(cortex.vertices, dtype=np.float64)
     cx_t = np.ascontiguousarray(cortex.triangles, dtype=np.int32)
@@ -416,6 +418,7 @@ def test_distance_matrix_of_selected_points_parity_and_cutoff():
 
 
 def test_multicore_bitwise_determinism():
+    pytest.importorskip("tvb_data")
     eeg = surfaces.EEGCap.from_file()
     v = np.ascontiguousarray(eeg.vertices, dtype=np.float64)
     t = np.ascontiguousarray(eeg.triangles, dtype=np.int32)
@@ -430,6 +433,7 @@ def test_multicore_bitwise_determinism():
 
 
 def test_compute_gdist_columns_and_stimuli_surface_parity():
+    pytest.importorskip("tvb_data")
     cortex = surfaces.CorticalSurface.from_file()
     cortex.configure()
     cx_v = np.ascontiguousarray(cortex.vertices, dtype=np.float64)
@@ -485,6 +489,7 @@ def test_surface_mesh_cache_mutation_deepcopy_and_pickle():
 
 
 def test_local_connectivity_compute_parity_with_double_gaussian():
+    pytest.importorskip("tvb_data")
     eeg = surfaces.EEGCap.from_file()
     gdist_mat = tvb_gdist.local_gdist_matrix(
         np.ascontiguousarray(eeg.vertices, dtype=np.float64),

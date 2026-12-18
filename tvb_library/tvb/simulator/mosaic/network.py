@@ -52,6 +52,7 @@ from .inter_projection import InterProjection
 from .intra_projection import IntraProjection
 from .base_projection import BaseProjection, _deepcopy_mosaic_hastraits
 from .coupling import from_classic_coupling
+from .cvar_utils import model_coupling_slot_count
 from .recorder import Recorder
 from .local_projection import (
     pool_surface_to_rois,
@@ -696,11 +697,14 @@ class NetworkSet(t.HasTraits):
     @staticmethod
     def _default_projection_cvars(src_model, tgt_model, cfun):
         """Derive compatible default ``(source_cvar, target_cvar)`` arrays."""
-        src_cvar = np.asarray(src_model.cvar, dtype=np.int_).copy()
-        if getattr(cfun, "n_cvar_in", 1) == 2 and len(src_cvar) == 2:
-            tgt_cvar = np.array([0], dtype=np.int_)
-        elif len(src_cvar) == len(tgt_model.cvar):
-            tgt_cvar = np.arange(len(tgt_model.cvar), dtype=np.int_)
+        raw_src_cvar = np.asarray(src_model.cvar, dtype=np.int_).copy()
+        if getattr(cfun, "n_cvar_in", 1) == 2 and len(raw_src_cvar) == 2:
+            return raw_src_cvar, np.array([0], dtype=np.int_)
+        n_src_slots = model_coupling_slot_count(src_model)
+        n_tgt_slots = model_coupling_slot_count(tgt_model)
+        src_cvar = raw_src_cvar[:n_src_slots]
+        if len(src_cvar) == n_tgt_slots:
+            tgt_cvar = np.arange(n_tgt_slots, dtype=np.int_)
         else:
             tgt_cvar = np.array([0], dtype=np.int_)
         return src_cvar, tgt_cvar

@@ -108,6 +108,27 @@ def get_numba_dfun_epileptor():
     return _numba_dfun
 
 
+def _epileptor_energy_h(x1, z, x0, modification, where=numpy.where):
+    """Compute the slow permittivity drive term h with elementwise modification."""
+    mod_mask = numpy.asarray(modification, dtype=bool)
+    if (
+        mod_mask.ndim == 1
+        and mod_mask.shape[0] > 1
+        and x1.ndim == 2
+        and x1.shape[0] == mod_mask.shape[0]
+    ):
+        mod_mask = mod_mask[:, numpy.newaxis]
+    z_term = where(z < 0.0, -0.1 * z ** 7, 0.0)
+    default_h = 4 * (x1 - x0) + z_term
+    if not numpy.any(mod_mask):
+        return default_h
+    arg = numpy.clip((x1 + 0.5) / 0.1, -500.0, 500.0)
+    mod_h = x0 + 3.0 / (1.0 + numpy.exp(-arg))
+    if numpy.all(mod_mask):
+        return mod_h
+    return where(mod_mask, mod_h, default_h)
+
+
 class Epileptor(Model):
     r"""
     The Epileptor is a composite neural mass model of six dimensions which
@@ -405,12 +426,7 @@ class Epileptor(Model):
         ydot[1] = self.tt * (self.c - self.d * y[0] ** 2 - y[1])
 
         # energy
-        if_ydot2 = -0.1 * y[2] ** 7
-        else_ydot2 = 0
-        if self.modification:
-            h = self.x0 + 3.0 / (1.0 + numpy.exp(-(y[0] + 0.5) / 0.1))
-        else:
-            h = 4 * (y[0] - self.x0) + where(y[2] < 0.0, if_ydot2, else_ydot2)
+        h = _epileptor_energy_h(y[0], y[2], self.x0, self.modification, where=where)
         ydot[2] = self.tt * (self.r * (h - y[2] + self.Ks * c_pop1))
 
         # population 2
@@ -700,13 +716,7 @@ class Epileptor2D(Model):
         )
 
         # energy
-        if_ydot1 = -0.1 * y[1] ** 7
-        else_ydot1 = 0
-
-        if self.modification:
-            h = self.x0 + 3.0 / (1.0 + numpy.exp(-(y[0] + 0.5) / 0.1))
-        else:
-            h = 4 * (y[0] - self.x0) + where(y[1] < 0.0, if_ydot1, else_ydot1)
+        h = _epileptor_energy_h(y[0], y[1], self.x0, self.modification, where=where)
 
         ydot[1] = self.tt * (self.r * (h - y[1] + self.Ks * c_pop))
 

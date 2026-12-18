@@ -129,18 +129,19 @@ class SpatioTemporalPattern(SpatialPattern):
         be taken as when surfaces are considered the returned array can be
         potentially quite large.
         """
-        pattern = None
-        if temporal_indices is not None and spatial_indices is None:
-            pattern = self._spatial_pattern * self._temporal_pattern[0, temporal_indices]
-        elif temporal_indices is None and spatial_indices is None:
-            pattern = self._spatial_pattern * self._temporal_pattern
-        elif temporal_indices is not None and spatial_indices is not None:
-            pattern = self._spatial_pattern[spatial_indices, 0] * self._temporal_pattern[0, temporal_indices]
-        elif temporal_indices is None and spatial_indices is not None:
-            pattern = self._spatial_pattern[spatial_indices, 0] * self._temporal_pattern
-        else:
-            self.log.error("%s: Well, that shouldn't be possible..." % repr(self))
-        return pattern
+        spatial_slice = (
+            self._spatial_pattern
+            if spatial_indices is None
+            else self._spatial_pattern[spatial_indices, :]
+        )
+        temporal_slice = (
+            self._temporal_pattern
+            if temporal_indices is None
+            else self._temporal_pattern[:, temporal_indices]
+        )
+        if spatial_slice.ndim == 1 and temporal_slice.ndim == 1:
+            return (spatial_slice * temporal_slice)[0]
+        return spatial_slice * temporal_slice
 
 
 class StimuliRegion(SpatioTemporalPattern):

@@ -106,3 +106,23 @@ class TestEquations(BaseTestCase):
         dt = equations.PulseTrain()
         assert dt.parameters == {'onset': 30.0, 'tau': 13.0, 'T': 42.0, 'amp': 1.0}
         np.testing.assert_allclose( dt.evaluate(t)[10:], dt.evaluate(t[10:]))
+
+
+def test_equations_gamma_and_double_exponential_2d_and_get_series_data():
+    """Gamma.evaluate and DoubleExponential.evaluate must normalize by numpy.max across 1D, 2D, scalar, and get_series_data."""
+    t1d = np.arange(0.0, 6.0, 1.0)
+    for cls in (equations.Gamma, equations.DoubleExponential):
+        eq = cls()
+        expected = eq.evaluate(t1d)
+        assert np.all(np.isfinite(expected))
+
+        series, _ = eq.get_series_data(min_range=0.0, max_range=5.0, step=1.0)
+        actual_series = np.array([y for _, y in series])
+        np.testing.assert_allclose(actual_series, expected, rtol=1e-12, atol=1e-12)
+
+        actual_2d = eq.evaluate(t1d.reshape(2, 3))
+        np.testing.assert_allclose(actual_2d, expected.reshape(2, 3), rtol=1e-12, atol=1e-12)
+
+        scalar_val = eq.evaluate(np.float64(2.0))
+        assert np.isfinite(scalar_val)
+

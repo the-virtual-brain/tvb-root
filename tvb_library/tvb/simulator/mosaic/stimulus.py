@@ -33,6 +33,7 @@ simulation step via the same coupling interface used by projections.
 """
 
 import copy
+import math
 
 import numpy as np
 from .base_projection import _deepcopy_mosaic_hastraits
@@ -181,8 +182,9 @@ class Stim(t.HasTraits):
         # Set dt from target's scheme
         self.dt = self.target.scheme.dt
 
-        # Create time vector
-        self.time = np.arange(0.0, simulation_length + self.dt, self.dt)
+        # Create time vector matching ceil(simulation_length / dt) simulation steps
+        n_steps = int(math.ceil(simulation_length / self.dt))
+        self.time = np.arange(0, n_steps + 1, dtype=np.float64) * self.dt
 
         # Configure temporal pattern
         if hasattr(self.stimulus, "configure_time"):
@@ -192,6 +194,48 @@ class Stim(t.HasTraits):
         if hasattr(self.stimulus, "configure_space"):
             # StimuliRegion needs configure_space called to set up spatial pattern
             self.stimulus.configure_space()
+
+    def _align_stimulus_spatial_pattern(
+        self, temporal_value: np.ndarray, n_nodes: int
+    ) -> np.ndarray:
+        """Align evaluated stimulus spatial axis to ``n_nodes`` (surface pad or ROI slice)."""
+        from tvb.datatypes import patterns
+
+        n_stim = temporal_value.shape[0]
+        if n_stim == n_nodes:
+            return temporal_value
+
+        if isinstance(self.stimulus, patterns.StimuliSurface) and n_stim < n_nodes:
+            n_verts = int(getattr(self.target, "n_vertices", 0) or 0)
+            pat_surf = getattr(self.stimulus, "surface", None)
+            pat_n_verts = int(getattr(pat_surf, "number_of_vertices", 0) or 0)
+            if n_stim == n_verts or n_stim == pat_n_verts:
+                padded = np.zeros(
+                    (n_nodes,) + temporal_value.shape[1:], dtype=temporal_value.dtype
+                )
+                padded[:n_stim] = temporal_value
+                return padded
+
+        node_indices = getattr(self.target, "node_indices", None)
+        node_idx_arr = (
+            np.asarray(node_indices, dtype=np.intp).ravel()
+            if node_indices is not None
+            else None
+        )
+        if (
+            node_idx_arr is not None
+            and n_stim > n_nodes
+            and node_idx_arr.size == n_nodes
+            and int(np.min(node_idx_arr)) >= 0
+            and int(np.max(node_idx_arr)) < n_stim
+        ):
+            return temporal_value[node_idx_arr, :]
+
+        raise ValueError(
+            f"Stimulus spatial size {n_stim} != n_nodes ({n_nodes}) "
+            "for target subnetwork; set matching node_indices to slice a "
+            "full-connectome stimulus."
+        )
 
     def get_coupling(self, step: int) -> np.ndarray:
         """Evaluate the stimulus at the given step and return the coupling contribution.
@@ -224,29 +268,7 @@ class Stim(t.HasTraits):
 
         n_cvar = len(self.target_cvar)
         n_nodes = self.target.nnodes
-
-        # Slice a full-connectome StimuliRegion by target.node_indices before applying weights
-        if temporal_value.shape[0] != n_nodes:
-            node_indices = getattr(self.target, "node_indices", None)
-            node_idx_arr = (
-                np.asarray(node_indices, dtype=np.intp).ravel()
-                if node_indices is not None
-                else None
-            )
-            if (
-                node_idx_arr is not None
-                and temporal_value.shape[0] > n_nodes
-                and node_idx_arr.size == n_nodes
-                and int(np.min(node_idx_arr)) >= 0
-                and int(np.max(node_idx_arr)) < temporal_value.shape[0]
-            ):
-                temporal_value = temporal_value[node_idx_arr, :]
-            else:
-                raise ValueError(
-                    f"Stimulus spatial size {temporal_value.shape[0]} != n_nodes ({n_nodes}) "
-                    f"for target subnetwork; set matching node_indices to slice a "
-                    "full-connectome stimulus."
-                )
+        temporal_value = self._align_stimulus_spatial_pattern(temporal_value, n_nodes)
 
         # Apply spatial weights and projection scale
         if self.weights is None:

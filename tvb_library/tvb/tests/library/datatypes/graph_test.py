@@ -70,3 +70,42 @@ class TestGraph(BaseTestCase):
         assert dt.connectivity is not None
         summary = dt.summary_info()
         assert summary['Graph type'] == 'ConnectivityMeasure'
+
+
+def test_analyzers_graph_get_components_sizes_and_deletions():
+    from tvb.analyzers.graph import (
+        get_components_sizes,
+        sequential_random_deletion,
+        sequential_targeted_deletion,
+    )
+
+    # Isolated node 0 + triangle {1, 2, 3}: largest component is 3, not first component (1)
+    A = numpy.array([
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.5],
+        [0.0, 2.0, 0.0, 1.0],
+        [0.0, 0.5, 1.0, 0.0],
+    ])
+    assert get_components_sizes(A) == 3
+    assert get_components_sizes(numpy.zeros((0, 0))) == 0
+
+    conn = connectivity.Connectivity(
+        weights=numpy.array([
+            [0.0, 0.1, 0.0, 0.0],
+            [0.1, 0.0, 1.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 0.0],
+        ]),
+        tract_lengths=numpy.ones((4, 4)) - numpy.eye(4),
+        region_labels=numpy.array(["R0", "R1", "R2", "R3"]),
+        centres=numpy.zeros((4, 3)),
+    )
+    conn.configure()
+
+    _, _, _, lc_rand = sequential_random_deletion(conn, [0, 1], 4)
+    numpy.testing.assert_array_equal(lc_rand, numpy.array([3.0, 2.0]))
+
+    _, _, _, _, lc_targ = sequential_targeted_deletion(conn, 4)
+    assert lc_targ.shape == (2, 3)
+    assert numpy.all(lc_targ >= 1.0)
+

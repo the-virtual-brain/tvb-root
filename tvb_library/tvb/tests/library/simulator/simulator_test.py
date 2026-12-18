@@ -34,6 +34,7 @@ schemes (region and surface based simulations).
 
 """
 
+import importlib.util
 import itertools
 import numpy
 import pytest
@@ -65,6 +66,7 @@ class Simulator(object):
         Initialise the structural information, coupling function, and monitors.
         
         """
+        pytest.importorskip("tvb_data")
 
         # Initialise some Monitors with period in physical time
         raw = monitors.Raw()
@@ -119,6 +121,7 @@ class Simulator(object):
         """
         self.method = method
 
+        pytest.importorskip("tvb_data")
         if default_connectivity:
             white_matter = Connectivity.from_file()
             region_mapping = RegionMapping.from_file(source_file="regionMapping_16k_76.txt")
@@ -231,6 +234,7 @@ class TestSimulator(BaseTestCase):
                               1.0 / numpy.finfo("single").max)
 
     def _config_connectivity(self, test_simulator):
+        pytest.importorskip("tvb_data")
         test_simulator.connectivity = Connectivity.from_file()
         test_simulator.connectivity.configure()
         test_simulator.connectivity.set_idelays(test_simulator.integrator.dt)
@@ -336,3 +340,65 @@ class TestSimulator(BaseTestCase):
         assert numpy.allclose(stimulus[test_simulator.sim.model.stvar, test_simulator.stim_nodes, :],
                               test_simulator.stim_value,
                               1.0 / numpy.finfo("single").max)
+
+    def test_surface_coloured_noise_eta_shape_and_execution(self):
+        conn = Connectivity(
+            weights=numpy.array([[0.0, 1.0], [1.0, 0.0]]),
+            tract_lengths=numpy.array([[0.0, 10.0], [10.0, 0.0]]),
+            centres=numpy.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]),
+            region_labels=numpy.array(["r0", "r1"]),
+        )
+        surf = CorticalSurface(
+            vertices=numpy.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+                                  [10.0, 0.0, 0.0], [11.0, 0.0, 0.0], [10.0, 1.0, 0.0]]),
+            triangles=numpy.array([[0, 1, 2], [3, 4, 5]]),
+        )
+        surf.configure()
+        rm = RegionMapping(
+            array_data=numpy.array([0, 0, 0, 1, 1, 1]),
+            connectivity=conn,
+            surface=surf,
+        )
+        ctx = Cortex(
+            region_mapping_data=rm,
+            local_connectivity=LocalConnectivity(surface=surf, cutoff=1.0),
+            coupling_strength=numpy.array([0.0]),
+        )
+        has_cpp = importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None
+        backends = ("python", "cpp") if has_cpp else ("python",)
+        results = {}
+        for backend in backends:
+            sim = simulator.Simulator(
+                connectivity=conn,
+                surface=ctx,
+                integrator=integrators.HeunStochastic(
+                    dt=0.5,
+                    noise=noise.Additive(
+                        ntau=5.0,
+                        nsig=numpy.array([0.01]),
+                        random_stream=numpy.random.RandomState(42),
+                    ),
+                ),
+                monitors=(monitors.Raw(),),
+                simulation_length=1.0,
+                backend=backend,
+            ).configure()
+            assert sim.number_of_nodes == 6
+            assert sim.integrator.noise._eta.shape == (
+                sim.model.nintvar,
+                sim.number_of_nodes,
+                sim.model.number_of_modes,
+            )
+            (times, data), = sim.run()
+            assert times.shape == (2,)
+            assert data.shape == (
+                2,
+                len(sim.model.variables_of_interest),
+                sim.number_of_nodes,
+                sim.model.number_of_modes,
+            )
+            assert numpy.all(numpy.isfinite(data))
+            results[backend] = data
+        if has_cpp:
+            assert numpy.allclose(results["python"], results["cpp"], atol=1e-5, rtol=1e-5)
+

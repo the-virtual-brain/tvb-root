@@ -78,3 +78,28 @@ class TestModeDecompositions(BaseTestCase):
         assert dt.prewhitening_matrix.shape == (n_comp, 10, 10, 10)
         assert dt.norm_source.shape == (10, 10, 10, 10)
         assert dt.component_time_series.shape == (10, 10, n_comp, 10)
+
+
+def test_analyzers_ica_does_not_mutate_input_timeseries():
+    from tvb.analyzers.ica import compute_ica_decomposition
+    from tvb.analyzers.ica_algorithm import fastica
+
+    rng = numpy.random.default_rng(0)
+    data = rng.standard_normal((100, 1, 3, 1)) + 50.0
+    orig = data.copy()
+    ts = time_series.TimeSeries(data=data, sample_period=1.0)
+    ic = compute_ica_decomposition(ts, n_components=2)
+    numpy.testing.assert_array_equal(ts.data, orig)
+    numpy.testing.assert_array_equal(ic.source.data, orig)
+
+    ts_ro = time_series.TimeSeries(data=orig.copy(), sample_period=1.0)
+    ts_ro.data.setflags(write=False)
+    ic_ro = compute_ica_decomposition(ts_ro, n_components=2)
+    assert ic_ro.component_time_series.shape == (100, 2, 1, 1)
+
+    int_x = rng.integers(0, 100, size=(80, 3))
+    int_orig = int_x.copy()
+    K, W, S = fastica(int_x, n_components=2, random_state=0)
+    numpy.testing.assert_array_equal(int_x, int_orig)
+    assert S.shape == (80, 2)
+

@@ -1,0 +1,59 @@
+# Doxygen configuration for the freestanding TVB C++17 SDK
+# Run from `tvb_library/cpp/`: `doxygen Doxyfile`
+
+PROJECT_NAME           = "TVB C++17 SDK"
+PROJECT_BRIEF          = "Freestanding C++17 Brain Simulation, Autodiff, Bifurcation, GPU Sweep, ML Tape & SBI Engine"
+OUTPUT_DIRECTORY       = build/doxygen
+HTML_OUTPUT            = html
+
+INPUT                  = README.md docs include/tvb
+IMAGE_PATH             = . docs
+USE_MDFILE_AS_MAINPAGE = README.md
+FILE_PATTERNS          = *.hpp *.md
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */tvb_vk_api.hpp \
+                         */tvb_*_msl.hpp \
+                         */tvb_*_spv.hpp \
+                         */tvb_isa_dispatch.hpp
+
+EXCLUDE_SYMBOLS        = detail *::detail *_detail *::*_detail ser_detail *::ser_detail \
+                         tvb::sweep_vk tvb::sweep_vk::* \
+                         tvb::dl_vk tvb::dl_vk::* \
+                         tvb::dl_metal tvb::dl_metal::* \
+                         tvb::sweep_metal tvb::sweep_metal::* \
+                         tvb::geodesic_internal tvb::geodesic_internal::* \
+                         *::detail::* *::*_detail::*
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = NO
+SORT_MEMBER_DOCS       = NO
+SORT_BRIEF_DOCS        = NO
+
+JAVADOC_AUTOBRIEF      = YES
+QT_AUTOBRIEF           = YES
+MARKDOWN_SUPPORT       = YES
+AUTOLINK_SUPPORT       = YES
+BUILTIN_STL_SUPPORT    = YES
+
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+PREDEFINED             = "TVB_NOINLINE=" "TVB_INLINE=" "TVB_HW_NOINLINE=" "TVB_HW_INLINE=static inline" "__attribute__(x)="
+SKIP_FUNCTION_MACROS   = YES
+
+GENERATE_HTML          = YES
+HTML_COLORSTYLE        = AUTO_LIGHT
+HTML_EXTRA_STYLESHEET  = docs/doxygen_custom.css
+GENERATE_TREEVIEW      = YES
+DISABLE_INDEX          = NO
+FULL_SIDEBAR           = NO
+SEARCHENGINE           = YES
+
+GENERATE_LATEX         = NO
+GENERATE_XML           = NO
+HAVE_DOT               = NO
+
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = NO

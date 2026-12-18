@@ -257,6 +257,14 @@ def resolve_target_cvar(model, cvar_spec):
     return np.array(indices, dtype=np.int_)
 
 
+def model_coupling_slot_count(model) -> int:
+    """Return the number of incoming coupling slots consumed by *model*."""
+    coupling_terms = getattr(model, "coupling_terms", None)
+    if coupling_terms:
+        return min(len(model.cvar), len(coupling_terms))
+    return len(model.cvar)
+
+
 def validate_target_cvar_indices(model, cvar_indices):
     """Validate that *cvar_indices* are valid incoming coupling-slot indices.
 
@@ -275,11 +283,7 @@ def validate_target_cvar_indices(model, cvar_indices):
         If any index is out of range.
     """
     cvar_indices = np.atleast_1d(np.asarray(cvar_indices))
-    coupling_terms = getattr(model, "coupling_terms", None)
-    if coupling_terms:
-        n_slots = min(len(model.cvar), len(coupling_terms))
-    else:
-        n_slots = len(model.cvar)
+    n_slots = model_coupling_slot_count(model)
     if np.any(cvar_indices < 0) or np.any(cvar_indices >= n_slots):
         invalid = cvar_indices[(cvar_indices < 0) | (cvar_indices >= n_slots)]
         raise ValueError(

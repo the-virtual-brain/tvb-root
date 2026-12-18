@@ -322,7 +322,7 @@ class BalloonModel(HasTraits):
 
         elif mode == NeuralInputTransformations.ABS_DIFF:
             ts = abs(numpy.diff(time_series.data, axis=0))
-            t_int = (time_series.time[1:] - time_series.time[0:-1]) / unit_factor  # (s)
+            t_int = time_series.time[1:] / unit_factor  # (s)
 
         elif mode == NeuralInputTransformations.SUM:
             ts = numpy.sum(time_series.data, axis=1)

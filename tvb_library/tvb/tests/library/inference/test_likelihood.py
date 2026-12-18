@@ -33,6 +33,8 @@ convergence diagnostics ``rhat`` / ``ess_bulk`` / ``ess_tail``.
 
 from __future__ import annotations
 
+import importlib.util
+
 import numpy as np
 import pytest
 from scipy import stats
@@ -41,6 +43,7 @@ from tvb.inference import BoxUniform, Gamma, ProductPrior
 from tvb.inference.likelihood import (
     GaussianObservationLikelihood,
     LogPosterior,
+    _per_parameter,
     adaptive_metropolis,
     aic,
     bic,
@@ -54,6 +57,8 @@ from tvb.inference.likelihood import (
 
 
 def _has_cpp_infer() -> bool:
+    if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is None:
+        return False
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -201,13 +206,15 @@ def test_ess_tail_constant_tail_cpp_numpy_symmetric_parity():
     # For I(x <= q05) to be constant all-0s is impossible since x <= q05 holds at min(x).
     # Verify upper-tail constant parity + all-constant returns NaN on both backends.
     e_py = ess_tail(x_upper, backend="numpy")
-    e_cpp = ess_tail(x_upper, backend="cpp")
     assert np.all(np.isfinite(e_py))
-    np.testing.assert_allclose(e_cpp, e_py, rtol=1e-10, atol=1e-10)
+    if _has_cpp_infer():
+        e_cpp = ess_tail(x_upper, backend="cpp")
+        np.testing.assert_allclose(e_cpp, e_py, rtol=1e-10, atol=1e-10)
 
     x_const = np.ones((4, 20, 2), dtype=np.float64)
     assert np.all(np.isnan(ess_tail(x_const, backend="numpy")))
-    assert np.all(np.isnan(ess_tail(x_const, backend="cpp")))
+    if _has_cpp_infer():
+        assert np.all(np.isnan(ess_tail(x_const, backend="cpp")))
 
 
 def test_mcmc_diagnostics_nonfinite_inf_returns_nan_numpy_cpp_parity():
@@ -224,3 +231,52 @@ def test_mcmc_diagnostics_nonfinite_inf_returns_nan_numpy_cpp_parity():
         if _has_cpp_infer():
             val_cpp = fn(chains, backend="cpp")
             assert np.all(np.isnan(val_cpp)), f"{fn.__name__}(cpp) returned {val_cpp}"
+
+
+def test_ess_short_chains_preserves_positive_pairs_cpp_numpy_parity():
+    """Short split chains (N=8 -> n=4, N=12 -> n=6) must not discard accepted Geyer IPS pairs."""
+    pos8 = np.arange(8, dtype=np.float64)[None, :, None] + np.arange(4, dtype=np.float64)[:, None, None] * 0.1
+    neg8 = np.tile([1.0, -1.0], 4)[None, :, None] + np.arange(4, dtype=np.float64)[:, None, None] * 0.1
+    pos12 = np.arange(12, dtype=np.float64)[None, :, None] + np.arange(4, dtype=np.float64)[:, None, None] * 0.05
+
+    e_pos8_np = ess_bulk(pos8, backend="numpy")
+    e_neg8_np = ess_bulk(neg8, backend="numpy")
+    e_pos12_np = ess_bulk(pos12, backend="numpy")
+
+    assert e_pos8_np[0] < 20.0
+    assert e_pos8_np[0] < e_neg8_np[0]
+    assert e_pos12_np[0] < 12.0
+
+    if _has_cpp_infer():
+        for arr in (pos8, neg8, pos12):
+            np.testing.assert_allclose(
+                ess_bulk(arr, backend="cpp"),
+                ess_bulk(arr, backend="numpy"),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+            np.testing.assert_allclose(
+                ess_tail(arr, backend="cpp"),
+                ess_tail(arr, backend="numpy"),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+
+
+def test_mcmc_diagnostics_reject_unknown_backend_and_empty_dims():
+    arr_ok = np.ones((2, 8, 2), dtype=np.float64)
+    for fn in (rhat, ess_bulk, ess_tail):
+        for bad_backend in ("jax", "", "invalid"):
+            with pytest.raises(ValueError, match="Unknown backend"):
+                fn(arr_ok, backend=bad_backend)
+
+    bad_shapes = [(4, 8, 0), (0, 8, 2), (4, 0, 2), (0, 8)]
+    backends = ["numpy"] + (["cpp"] if _has_cpp_infer() else [])
+    for shape in bad_shapes:
+        arr_bad = np.empty(shape, dtype=np.float64)
+        with pytest.raises(ValueError):
+            _per_parameter(arr_bad, lambda x: 0.0)
+        for backend in backends:
+            for fn in (rhat, ess_bulk, ess_tail):
+                with pytest.raises(ValueError):
+                    fn(arr_bad, backend=backend)

@@ -31,6 +31,7 @@
 
 import os
 import numpy
+import pytest
 from tvb.tests.library.base_testcase import BaseTestCase
 from tvb.datatypes import connectivity
 
@@ -71,6 +72,7 @@ class TestConnectivity(BaseTestCase):
         """
         Create a default connectivity and check that everything gets loaded
         """
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file()
         conn.configure()
         n = 76
@@ -115,6 +117,7 @@ class TestConnectivity(BaseTestCase):
         """
         Reload a connectivity and check that defaults changes accordingly.
         """
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file("connectivity_192.zip")
         n = 192
         assert conn.weights.shape == (n, n)
@@ -140,6 +143,7 @@ class TestConnectivity(BaseTestCase):
         """
         Reload a connectivity and check that defaults changes accordingly.
         """
+        pytest.importorskip("h5py")
         h5_full_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Edited_Connectivity.h5")
         conn = connectivity.Connectivity.from_file(h5_full_path)
         assert conn.weights.shape == (74, 74)
@@ -156,6 +160,7 @@ class TestConnectivity(BaseTestCase):
         assert conn.parent_connectivity is None
 
     def test_connectivity_bzip_in_zip(self):
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file("connectivity_68.zip")
         conn.configure()
         assert conn.weights.shape == (68, 68)
@@ -174,3 +179,16 @@ class TestConnectivity(BaseTestCase):
         assert conn.idelays is None
         assert conn.delays.shape == (68, 68)
         assert conn.number_of_regions == 68
+
+    def test_centres_spherical_unit_orientations(self):
+        numpy.random.seed(0)
+        for flat in (False, True):
+            conn = connectivity.Connectivity()
+            conn.centres_spherical(number_of_regions=6, max_radius=42.0, flat=flat)
+            assert conn.orientations.shape == (6, 3)
+            row_norms = numpy.linalg.norm(conn.orientations, axis=1)
+            numpy.testing.assert_allclose(row_norms, 1.0, rtol=1e-12, atol=1e-12)
+            centres_norms = numpy.linalg.norm(conn.centres, axis=1, keepdims=True)
+            numpy.testing.assert_allclose(
+                conn.orientations, conn.centres / centres_norms, rtol=1e-12, atol=1e-12
+            )

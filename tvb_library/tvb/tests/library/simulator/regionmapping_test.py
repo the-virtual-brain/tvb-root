@@ -31,6 +31,7 @@ Tests full region mapping when both surface and sub-cortical regions are present
 """
 
 import numpy
+import pytest
 
 from tvb.simulator.lab import *
 from tvb.tests.library.base_testcase import BaseTestCase
@@ -43,6 +44,7 @@ class TestRegionMapping(BaseTestCase):
         Initialize the structural information, coupling function, integrator, 
         monitors, surface and stimulation.
         """
+        pytest.importorskip("tvb_data")
         # Connectome
         con = connectivity.Connectivity.from_file("connectivity_192.zip")
         con.configure()

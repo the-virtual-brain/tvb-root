@@ -1440,3 +1440,40 @@ def test_prc_codim2_high_dim_custom_python_unconfigured_and_backward_orbits():
     assert np.allclose(prc_node_cpp.f, prc_node_py.f, atol=1e-6)
     # Python NeuralODE.dfun evaluates in float32, so h=1e-6 FD introduces ~0.5% jitter vs exact Dual<double>.
     assert np.allclose(prc_node_cpp.z_phase, prc_node_py.z_phase, rtol=1.5e-2, atol=5e-2)
+
+
+def test_compute_prc_closed_physical_orbit_near_unit_period():
+    """Closed [0, period] orbits near 1.0 must not be misclassified as half-open [0, 1) grids."""
+    a_val = 0.5
+    r_amp = math.sqrt(a_val)
+    for period, n_pts in ((0.98, 50), (0.99, 100)):
+        omega_val = 2.0 * math.pi / period
+        sh = models.SupHopf(a=np.array([a_val]), omega=np.array([omega_val]))
+
+        # Closed physical-time grid [0, period] with u[-1] == u[0]
+        t_phys_closed = np.linspace(0.0, period, n_pts)
+        theta_closed = omega_val * t_phys_closed
+        u_phys_closed = np.column_stack([r_amp * np.cos(theta_closed), r_amp * np.sin(theta_closed)])
+        prc_closed = compute_prc(sh, (t_phys_closed, u_phys_closed, period), n_grid=65)
+        u_exact = np.column_stack([r_amp * np.cos(prc_closed.phase), r_amp * np.sin(prc_closed.phase)])
+        z_exact = np.column_stack([-np.sin(prc_closed.phase) / r_amp, np.cos(prc_closed.phase) / r_amp])
+        assert prc_closed.invariant_error < 1e-6
+        np.testing.assert_allclose(prc_closed.u, u_exact, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(prc_closed.z_phase, z_exact, atol=1e-5, rtol=1e-5)
+
+        # Half-open physical-time grid [0, period) still closes properly
+        t_phys_open = np.linspace(0.0, period, n_pts, endpoint=False)
+        theta_open = omega_val * t_phys_open
+        u_phys_open = np.column_stack([r_amp * np.cos(theta_open), r_amp * np.sin(theta_open)])
+        prc_phys_open = compute_prc(sh, (t_phys_open, u_phys_open, period), n_grid=65)
+        assert prc_phys_open.invariant_error < 1e-6
+        np.testing.assert_allclose(prc_phys_open.z_phase, z_exact, atol=1e-5, rtol=1e-5)
+
+        # Genuine half-open normalized [0, 1) grid with u[-1] != u[0] still closes even if t_span == period
+        t_norm_open = np.linspace(0.0, 1.0, n_pts, endpoint=False)
+        theta_norm = 2.0 * math.pi * t_norm_open
+        u_norm_open = np.column_stack([r_amp * np.cos(theta_norm), r_amp * np.sin(theta_norm)])
+        prc_norm_open = compute_prc(sh, (t_norm_open, u_norm_open, period), n_grid=65)
+        assert prc_norm_open.invariant_error < 1e-6
+        np.testing.assert_allclose(prc_norm_open.z_phase, z_exact, atol=1e-5, rtol=1e-5)
+

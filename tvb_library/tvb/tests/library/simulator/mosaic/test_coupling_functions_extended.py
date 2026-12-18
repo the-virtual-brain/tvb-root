@@ -789,3 +789,138 @@ class TestCouplingEdgeCases:
         y = pre_sigmoid.pre(x, mode=0)
         expected = np.array([[0.0, 0.0, 0.0]])  # Q=0, tanh(-theta) ~ 0 for theta>0
         np.testing.assert_array_almost_equal(y, expected, decimal=5)
+
+
+def test_mosaic_coupling_broadcasting_matches_classic_and_cpp():
+    """Coupling parameters follow trailing-axis broadcasting without [:, None]."""
+    from tvb.simulator.coupling import Difference as ClassicDifference
+    from tvb.simulator.integrators import EulerDeterministic
+    from tvb.simulator.models.linear import Linear as LinearModel
+    from tvb.simulator.monitors import Raw
+    from tvb.simulator.mosaic import (
+        MosaicSimulator,
+        NetworkSet,
+        Subnetwork,
+        create_inter_projection,
+        create_intra_projection,
+        from_classic_coupling,
+    )
+
+    # 1. Per-node (n_nodes, 1) array converted from classic coupling via InterProjection.apply
+    a_vec = np.array([[0.1], [0.2], [0.3]])
+    w_shift = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+    sub = Subnetwork(
+        name="s",
+        model=LinearModel(),
+        scheme=EulerDeterministic(dt=1.0),
+        nnodes=3,
+        monitors=[Raw()],
+    )
+    proj = create_inter_projection(
+        sub,
+        sub,
+        source_cvar=0,
+        target_cvar=0,
+        weights=w_shift,
+        lengths=np.zeros((3, 3)),
+        cv=1.0,
+        dt=1.0,
+        coupling=from_classic_coupling(ClassicDifference(a=a_vec)),
+    )
+    proj.configure()
+    proj.configure_buffer(1, 3, 1)
+    state = np.array([1.0, 2.0, 5.0]).reshape(1, 3, 1)
+    proj.update_buffer(state, 0)
+    tgt = np.zeros((1, 3, 1))
+    proj.apply(tgt, 0, x_i=state)
+    np.testing.assert_allclose(tgt.ravel(), np.array([0.1, 0.6, -1.2]), rtol=1e-6, atol=1e-6)
+
+    # 2. Uniform post() (n_nodes, 1) and pre() (nnz, 1) arrays match CppBackend
+    ic = np.array([1.0, 2.0, 3.0]).reshape(1, 3, 1)
+    nnz = int(proj.weights.nnz)
+    for cvar_count, make_cfun in [
+        (1, lambda: Difference(a=np.full((3, 1), 0.4))),
+        (1, lambda: Kuramoto(a=np.full((3, 1), 0.4))),
+        (1, lambda: HyperbolicTangent(
+            a=np.full((nnz, 1), 0.4),
+            b=np.full((nnz, 1), 1.0),
+            midpoint=np.zeros((nnz, 1)),
+            sigma=np.ones((nnz, 1)),
+        )),
+        (2, lambda: SigmoidalJansenRit(
+            a=np.full((3, 1), 0.4),
+            cmin=np.zeros((nnz, 1)),
+            cmax=np.full((nnz, 1), 5.0),
+            midpoint=np.zeros((nnz, 1)),
+            r=np.full((nnz, 1), 0.5),
+            use_classic=1,
+        )),
+        (1, lambda: PreSigmoidal(
+            dynamic=False,
+            H=np.full((nnz, 1), 0.4),
+            Q=np.zeros((nnz, 1)),
+            G=np.ones((nnz, 1)),
+            P=np.ones((nnz, 1)),
+            theta=np.zeros((nnz, 1)),
+        )),
+    ]:
+        outputs = {}
+        for backend in ("python", "cpp"):
+            sn = Subnetwork(
+                name="s",
+                model=LinearModel(gamma=np.array([-0.1])),
+                scheme=EulerDeterministic(dt=1.0),
+                nnodes=3,
+            )
+            sc = np.array([0, 0]) if cvar_count == 2 else 0
+            p = create_intra_projection(
+                sn,
+                source_cvar=sc,
+                target_cvar=0,
+                weights=w_shift,
+                lengths=np.zeros((3, 3)),
+                cv=1.0,
+                dt=1.0,
+                coupling=make_cfun(),
+            )
+            sn.projections = [p]
+            sim = MosaicSimulator(
+                nets=NetworkSet(subnets=[sn]),
+                monitors=[Raw()],
+                simulation_length=3.0,
+                backend=backend,
+            )
+            sim.configure()
+            (_, out), = sim.run(initial_conditions=[ic])
+            outputs[backend] = out
+        np.testing.assert_allclose(outputs["python"], outputs["cpp"], rtol=1e-5, atol=1e-5)
+
+    # 3. Multi-cvar (2, 1, 1), (n_modes,), (1, 1, 1) collapsed-cvar, and 1D doctest shapes
+    a_cvar = np.array([[[0.5]], [[0.2]]])
+    x_two = np.ones((2, 3, 1))
+    assert Difference(a=a_cvar).post(x_two).shape == (2, 3, 1)
+    assert Kuramoto(a=a_cvar).post(x_two).shape == (2, 3, 1)
+    assert HyperbolicTangent(a=a_cvar).pre(x_two).shape == (2, 3, 1)
+    assert Difference().post(np.array([1.0, 2.0, 3.0])).shape == (3,)
+    x_modes = np.ones((1, 4, 3))
+    mode_vec = np.array([0.5, 1.0, 2.0])
+    assert Difference(a=mode_vec).post(x_modes).shape == (1, 4, 3)
+    assert Kuramoto(a=mode_vec).post(x_modes).shape == (1, 4, 3)
+    assert HyperbolicTangent(a=mode_vec).pre(x_modes).shape == (1, 4, 3)
+    assert PreSigmoidal(dynamic=False, H=mode_vec).pre(x_modes).shape == (1, 4, 3)
+    sjr_111 = SigmoidalJansenRit(
+        cmin=np.ones((1, 1, 1)),
+        cmax=np.full((1, 1, 1), 2.0),
+        midpoint=np.zeros((1, 1, 1)),
+        r=np.ones((1, 1, 1)),
+        use_classic=1,
+    )
+    assert sjr_111.pre(np.ones((2, 4, 1))).shape == (1, 4, 1)
+    pre_111 = PreSigmoidal(
+        dynamic=True,
+        H=np.ones((1, 1, 1)),
+        Q=np.zeros((1, 1, 1)),
+        G=np.ones((1, 1, 1)),
+        P=np.ones((1, 1, 1)),
+    )
+    assert pre_111.pre(np.ones((2, 4, 1))).shape == (1, 4, 1)

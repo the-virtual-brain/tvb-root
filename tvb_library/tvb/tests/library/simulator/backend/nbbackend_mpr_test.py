@@ -23,18 +23,22 @@
 # https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 #
 #
+import importlib.util
+import sys
+import types
 import pytest
 import numpy
 import numpy as np
 import scipy.sparse as ss
 
-pytest.importorskip("numba")
+_HAS_NUMBA = importlib.util.find_spec("numba") is not None
 
 from .backendtestbase import BaseTestSim
 from tvb.simulator.backend.nb_mpr import NbMPRBackend
 from tvb.simulator.lab import *
 
 
+@pytest.mark.skipif(not _HAS_NUMBA, reason="numba is not installed")
 class TestNbSim(BaseTestSim):
 
     #def get_run_sim_chunked(self, print_source=False):
@@ -453,3 +457,62 @@ class TestNbSim(BaseTestSim):
         (tvb_t, tvb_d), = sim.run(simulation_length=simulation_length)
 
         np.testing.assert_allclose(tvb_d, pdq_d, rtol=1e-4)
+
+
+def test_nb_mpr_tavg_chunked_partial_final_chunk(monkeypatch):
+    """_run_sim_tavg_chunked must truncate partial final chunks when nstep % chunksize != 0."""
+    if not _HAS_NUMBA:
+        monkeypatch.setitem(
+            sys.modules,
+            "numba",
+            types.SimpleNamespace(
+                njit=lambda fn=None, **kw: (lambda f: f) if fn is None else fn
+            ),
+        )
+
+    conn = connectivity.Connectivity(
+        weights=np.array([[0.0, 1.0], [1.0, 0.0]]),
+        tract_lengths=np.array([[0.0, 5.0], [5.0, 0.0]]),
+        centres=np.zeros((2, 3)),
+        region_labels=np.array(["a", "b"]),
+        speed=np.r_[2.0],
+    )
+    conn.configure()
+    ic = np.array([[[[0.5], [0.8]], [[-1.5], [-1.2]]]], dtype=np.float64)
+
+    def _make_sim():
+        return simulator.Simulator(
+            backend="python",
+            model=models.MontbrioPazoRoxin(eta=np.array([-5.0, -5.0])),
+            coupling=coupling.Linear(a=np.array([0.1])),
+            connectivity=connectivity.Connectivity(
+                weights=conn.weights.copy(),
+                tract_lengths=conn.tract_lengths.copy(),
+                centres=conn.centres.copy(),
+                region_labels=conn.region_labels.copy(),
+                speed=conn.speed.copy(),
+            ),
+            conduction_speed=2.0,
+            monitors=[monitors.TemporalAverage(period=1.0)],
+            integrator=integrators.HeunStochastic(
+                dt=0.01,
+                noise=noise.Additive(nsig=np.array([0.0, 0.0]), noise_seed=42),
+            ),
+            initial_conditions=ic.copy(),
+        ).configure()
+
+    # Case 1: multi-chunk with partial final chunk (nstep=300, chunksize=200)
+    (nb_t1, nb_d1), = NbMPRBackend().run_sim(
+        _make_sim(), nstep=300, chunksize=200, compatibility_mode=True
+    )
+    (tvb_t1, tvb_d1), = _make_sim().run(simulation_length=3.0)
+    np.testing.assert_allclose(nb_t1, tvb_t1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nb_d1, tvb_d1, rtol=1e-4, atol=1e-4)
+
+    # Case 2: single partial chunk (nstep=200 < chunksize=400, matching default chunksize=100000 behavior)
+    (nb_t2, nb_d2), = NbMPRBackend().run_sim(
+        _make_sim(), nstep=200, chunksize=400, compatibility_mode=True
+    )
+    (tvb_t2, tvb_d2), = _make_sim().run(simulation_length=2.0)
+    np.testing.assert_allclose(nb_t2, tvb_t2, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(nb_d2, tvb_d2, rtol=1e-4, atol=1e-4)

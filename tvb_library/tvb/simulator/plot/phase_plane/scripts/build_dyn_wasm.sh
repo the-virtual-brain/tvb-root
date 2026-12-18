@@ -5,10 +5,11 @@
 # engine (`tvb_dyn_core.wasm` + `tvb_dyn_core.mjs` + `wasm_manifest.json`).
 #
 # Usage:
-#   ./build_dyn_wasm.sh              # Generate fresh dfungen outputs, compile WASM & write wasm_manifest.json
-#   ./build_dyn_wasm.sh --check      # Verify wasm_manifest.json (no emcc required)
-#   ./build_dyn_wasm.sh --reuse-gen  # Opt-in: reuse existing tvb_library/_tvb_gen outputs
-#   ./build_dyn_wasm.sh --regen      # Explicit alias for default fresh dfungen generation
+#   ./build_dyn_wasm.sh                 # Generate fresh dfungen outputs, compile WASM & write wasm_manifest.json
+#   ./build_dyn_wasm.sh --check         # Verify wasm_manifest.json (no emcc required)
+#   ./build_dyn_wasm.sh --reuse-gen     # Opt-in: reuse existing _tvb_gen or build/*/_tvb_gen outputs
+#   ./build_dyn_wasm.sh --gen-dir PATH  # Opt-in: use pre-generated dfungen outputs from PATH
+#   ./build_dyn_wasm.sh --regen         # Explicit alias for default fresh dfungen generation
 
 set -euo pipefail
 
@@ -16,23 +17,41 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PHASE_PLANE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TVB_LIB_DIR="$(cd "$PHASE_PLANE_DIR/../../../.." && pwd)"
 CPP_DIR="$TVB_LIB_DIR/tvb/simulator/backend/cpp"
-AUTO_DIR="$CPP_DIR/third_party/auto2000"
+CPP_ENGINE_DIR="$TVB_LIB_DIR/cpp"
+AUTO_DIR="$CPP_ENGINE_DIR/third_party/auto2000"
 STATIC_DIR="$PHASE_PLANE_DIR/static"
 PYTHON_BIN="${PYTHON:-python3}"
 
 CHECK_ONLY=0
 REUSE_GEN=0
-for arg in "$@"; do
-  case "$arg" in
-    --check) CHECK_ONLY=1 ;;
-    --reuse-gen) REUSE_GEN=1 ;;
-    --regen) REUSE_GEN=0 ;;
+GEN_DIR_ARG=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --reuse-gen) REUSE_GEN=1; shift ;;
+    --regen) REUSE_GEN=0; GEN_DIR_ARG=""; shift ;;
+    --gen-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Missing path for --gen-dir" >&2
+        exit 2
+      fi
+      GEN_DIR_ARG="$2"
+      shift 2
+      ;;
+    --gen-dir=*)
+      GEN_DIR_ARG="${1#--gen-dir=}"
+      if [[ -z "$GEN_DIR_ARG" ]]; then
+        echo "Missing path for --gen-dir=" >&2
+        exit 2
+      fi
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--check] [--reuse-gen] [--regen]"
+      echo "Usage: $0 [--check] [--reuse-gen] [--regen] [--gen-dir PATH]"
       exit 0
       ;;
     *)
-      echo "Unknown argument: $arg" >&2
+      echo "Unknown argument: $1" >&2
       exit 2
       ;;
   esac
@@ -55,8 +74,14 @@ if [[ -n "${EMCC:-}" ]]; then
   if [[ -n "${EMXX:-}" ]]; then
     read -r -a EMXX_CMD <<< "$EMXX"
   else
-    EMXX_GUESS="${EMCC/emcc/em++}"
-    read -r -a EMXX_CMD <<< "$EMXX_GUESS"
+    EMXX_CMD=()
+    for tok in "${EMCC_CMD[@]}"; do
+      if [[ "$tok" == "emcc" || "$tok" == */emcc ]]; then
+        EMXX_CMD+=("${tok%emcc}em++")
+      else
+        EMXX_CMD+=("$tok")
+      fi
+    done
   fi
 elif command -v emcc >/dev/null 2>&1 && command -v em++ >/dev/null 2>&1; then
   EMCC_CMD=(emcc)
@@ -88,12 +113,29 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 # Generate fresh dfungen outputs into $BUILD_DIR/gen by default so we never
 # stamp a valid manifest onto stale _tvb_gen artifacts (--reuse-gen is opt-in)
 # ---------------------------------------------------------------------------
-GEN_DIR="$TVB_LIB_DIR/_tvb_gen"
-if [[ "$REUSE_GEN" -eq 1 ]] && \
-   [[ -s "$GEN_DIR/models_kernels_gen.hpp" ]] && \
-   [[ -s "$GEN_DIR/models_meta_gen.cpp" ]]; then
-  echo "Reusing existing dfungen outputs in $GEN_DIR (--reuse-gen)"
-else
+GEN_DIR=""
+if [[ -n "$GEN_DIR_ARG" ]]; then
+  if [[ -s "$GEN_DIR_ARG/models_kernels_gen.hpp" ]] && \
+     [[ -s "$GEN_DIR_ARG/models_meta_gen.cpp" ]]; then
+    GEN_DIR="$GEN_DIR_ARG"
+    echo "Using dfungen outputs from $GEN_DIR (--gen-dir)"
+  else
+    echo "ERROR: --gen-dir '$GEN_DIR_ARG' missing models_kernels_gen.hpp or models_meta_gen.cpp" >&2
+    exit 1
+  fi
+elif [[ "$REUSE_GEN" -eq 1 ]]; then
+  for cand in "$TVB_LIB_DIR/_tvb_gen" "$TVB_LIB_DIR"/build/*/_tvb_gen; do
+    if [[ -d "$cand" ]] && \
+       [[ -s "$cand/models_kernels_gen.hpp" ]] && \
+       [[ -s "$cand/models_meta_gen.cpp" ]]; then
+      GEN_DIR="$cand"
+      echo "Reusing existing dfungen outputs in $GEN_DIR (--reuse-gen)"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$GEN_DIR" ]]; then
   GEN_DIR="$BUILD_DIR/gen"
   mkdir -p "$GEN_DIR"
   echo "Generating fresh model kernels & metadata via dfungen.py..."
@@ -179,8 +221,7 @@ EXPORTED_FUNCTIONS_CSV="$(IFS=,; echo "${EXPORTED_FUNCTIONS[*]}")"
   -DTVB_HAVE_BUILTIN_GEN=1 \
   -DTVB_HAVE_GEN_KERNELS_HPP=1 \
   -I"$GEN_DIR" \
-  -I"$CPP_DIR" \
-  -I"$CPP_DIR/src" \
+  -I"$CPP_ENGINE_DIR/include" \
   -I"$AUTO_DIR/include" \
   -sMODULARIZE=1 \
   -sEXPORT_ES6=1 \
@@ -192,7 +233,8 @@ EXPORTED_FUNCTIONS_CSV="$(IFS=,; echo "${EXPORTED_FUNCTIONS[*]}")"
   -sEXPORTED_RUNTIME_METHODS=HEAPF64,HEAP32,UTF8ToString,stringToUTF8,lengthBytesUTF8 \
   "$OBJ_DIR"/*.o \
   "$GEN_DIR/models_meta_gen.cpp" \
-  "$CPP_DIR/src/tvb_dyn_wasm_bridge.cpp" \
+  "$CPP_ENGINE_DIR/src/expr_vm.cpp" \
+  "$CPP_ENGINE_DIR/src/tvb_dyn_wasm_bridge.cpp" \
   -o "$STATIC_DIR/tvb_dyn_core.mjs"
 
 echo "Generating wasm_manifest.json..."

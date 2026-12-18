@@ -44,6 +44,8 @@ import numpy as np
 import scipy.sparse as sp
 import tvb.basic.neotraits.api as t
 
+from .base_projection import _deepcopy_mosaic_hastraits
+
 
 def pool_surface_to_rois(
     state: np.ndarray,
@@ -207,6 +209,13 @@ class LocalConnectivityProjection(t.HasTraits):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._effective_matrix = None
+
+    def __deepcopy__(self, memodict=None):
+        """Deep-copy declarative traits and any cached configured effective matrix."""
+        copied = _deepcopy_mosaic_hastraits(self, memodict)
+        eff = getattr(self, "_effective_matrix", None)
+        copied._effective_matrix = eff.copy() if eff is not None else None
+        return copied
 
     def configure(self, n_nodes: int = None) -> "LocalConnectivityProjection":
         """Validate, pad, and scale the sparse local connectivity matrix.

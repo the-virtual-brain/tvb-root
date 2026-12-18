@@ -31,6 +31,7 @@ Base classes for backend tests.
 
 """
 
+import importlib.util
 import unittest
 import numpy as np
 
@@ -66,6 +67,8 @@ class BaseTestSim(unittest.TestCase):
 
     def _create_sim(self, integrator=None, inhom_mmpr=False, delays=False,
             run_sim=True):
+        if importlib.util.find_spec("tvb_data") is None:
+            raise unittest.SkipTest("tvb_data is not installed")
         mpr = MontbrioPazoRoxin()
         conn = Connectivity.from_file()
         if inhom_mmpr:
@@ -100,6 +103,8 @@ class BaseTestSim(unittest.TestCase):
 
     def _create_sim_kionex(self, integrator=None, delays=False, run_sim=True):
         """Create a KIonEx simulator with a physically valid initial condition."""
+        if importlib.util.find_spec("tvb_data") is None:
+            raise unittest.SkipTest("tvb_data is not installed")
         conn = Connectivity.from_file()
         conn.speed = np.r_[3.0 if delays else np.inf]
         if integrator is None:
@@ -147,6 +152,8 @@ class BaseTestCoupling(unittest.TestCase):
 
     def _prep_sim(self, coupling) -> Simulator:
         "Prepare simulator for testing a coupling function."
+        if importlib.util.find_spec("tvb_data") is None:
+            raise unittest.SkipTest("tvb_data is not installed")
         con = Connectivity.from_file()
         con.weights[:] = 1.0
         # con = Connectivity(
