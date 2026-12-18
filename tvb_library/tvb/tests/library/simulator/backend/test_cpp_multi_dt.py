@@ -2109,3 +2109,96 @@ def test_multi_dt_banded_welch_rerun_preserves_n_sweep_and_rng_mode():
         atol=1e-6,
     )
 
+
+def test_multi_dt_stft_tokens_uses_per_subnet_fs_retained_and_rerun():
+    """Secondary dt subnets must evaluate stft_tokens with per-subnet fs under retain_traces=True and False."""
+    from tvb.simulator import coupling
+    from tvb.simulator.backend.cpp import features as feat_mod
+
+    m_fast = models.Generic2dOscillator(tau=np.array([1.0]))
+    m_slow = models.Generic2dOscillator(tau=np.array([2.0]))
+    sn_f = Subnetwork(
+        name="fast",
+        model=m_fast,
+        nnodes=2,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+    )
+    sn_s = Subnetwork(
+        name="slow",
+        model=m_slow,
+        nnodes=2,
+        scheme=integrators.HeunDeterministic(dt=2.0),
+    )
+    W = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
+    ns = NetworkSet(
+        subnets=[sn_f, sn_s],
+        projections=[
+            InterProjection(
+                source=sn_f,
+                target=sn_s,
+                source_cvar="V",
+                target_cvar="V",
+                weights=W,
+                coupling=coupling.Linear(),
+            ),
+            InterProjection(
+                source=sn_s,
+                target=sn_f,
+                source_cvar="V",
+                target_cvar="V",
+                weights=W,
+                coupling=coupling.Linear(),
+            ),
+        ],
+    )
+    x0 = [
+        np.array([[[0.1], [0.2]], [[-0.1], [0.0]]], dtype=np.float32),
+        np.array([[[0.2], [0.1]], [[0.0], [0.1]]], dtype=np.float32),
+    ]
+    fp = {"stft_win_samples": 16, "stft_hop_samples": 8, "stft_f_max_hz": 0.15}
+    pgrid = {"slow.a": np.array([-2.0, -1.8], dtype=np.float32)}
+
+    r_t = ir_adapters.run_ir_sweep_result(
+        ns,
+        nstep=256,
+        param_grid=pgrid,
+        initial_states=x0,
+        features=["stft_tokens"],
+        feature_params=fp,
+        retain_traces=True,
+        device="cpu",
+    )
+    r_f = ir_adapters.run_ir_sweep_result(
+        ns,
+        nstep=256,
+        param_grid=pgrid,
+        initial_states=x0,
+        features=["stft_tokens"],
+        feature_params=fp,
+        retain_traces=False,
+        device="cpu",
+    )
+
+    assert r_t.online_features["fast"]["stft_tokens"].shape == (2, 31, 4)
+    assert r_t.online_features["slow"]["stft_tokens"].shape == (2, 7, 10)
+    assert r_f.online_features["slow"]["stft_tokens"].shape == (2, 7, 10)
+    for si in range(2):
+        ref_fast = dict(
+            feat_mod.compute_features(r_t.raw["fast"][si], ["stft_tokens"], fs=2.0, **fp)
+        )["stft_tokens"]
+        ref_slow = dict(
+            feat_mod.compute_features(r_t.raw["slow"][si], ["stft_tokens"], fs=0.5, **fp)
+        )["stft_tokens"]
+        np.testing.assert_allclose(
+            r_t.online_features["fast"]["stft_tokens"][si], ref_fast, rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            r_t.online_features["slow"]["stft_tokens"][si], ref_slow, rtol=1e-5, atol=1e-5
+        )
+    np.testing.assert_allclose(
+        r_f.online_features["slow"]["stft_tokens"],
+        r_t.online_features["slow"]["stft_tokens"],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+

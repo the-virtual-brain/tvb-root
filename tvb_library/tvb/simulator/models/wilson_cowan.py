@@ -57,6 +57,17 @@ def get_numba_dfun_wilson_cowan():
     return _numba_dfun
 
 
+def _wilson_cowan_sigmoid(x, a, b, c, shift):
+    """Evaluate the Wilson-Cowan (optionally zero-shifted) sigmoid element-wise."""
+    denom = 1.0 + numpy.exp(-a * (x - b))
+    shift_mask = numpy.asarray(shift, dtype=bool)
+    if not numpy.any(shift_mask):
+        return c / denom
+    base = 1.0 / denom
+    shifted = base - 1.0 / (1.0 + numpy.exp(-a * -b))
+    return c * numpy.where(shift_mask, shifted, base)
+
+
 class WilsonCowan(Model):
     r"""
     **References**:
@@ -445,14 +456,8 @@ class WilsonCowan(Model):
         x_e = self.alpha_e * (self.c_ee * E - self.c_ei * I + self.P  - self.theta_e +  c_0 + lc_0 + lc_1)
         x_i = self.alpha_i * (self.c_ie * E - self.c_ii * I + self.Q  - self.theta_i + lc_0 + lc_1)
 
-        if self.shift_sigmoid:
-            s_e = self.c_e * (1.0 / (1.0 + numpy.exp(-self.a_e * (x_e - self.b_e))) - 1.0
-                              / (1.0 + numpy.exp(-self.a_e * -self.b_e)))
-            s_i = self.c_i * (1.0 / (1.0 + numpy.exp(-self.a_i * (x_i - self.b_i))) - 1.0
-                              / (1.0 + numpy.exp(-self.a_i * -self.b_i)))
-        else:
-            s_e = self.c_e / (1.0 + numpy.exp(-self.a_e * (x_e - self.b_e)))
-            s_i = self.c_i / (1.0 + numpy.exp(-self.a_i * (x_i - self.b_i)))
+        s_e = _wilson_cowan_sigmoid(x_e, self.a_e, self.b_e, self.c_e, self.shift_sigmoid)
+        s_i = _wilson_cowan_sigmoid(x_i, self.a_i, self.b_i, self.c_i, self.shift_sigmoid)
 
         derivative[0] = (-E + (self.k_e - self.r_e * E) * s_e) / self.tau_e
         derivative[1] = (-I + (self.k_i - self.r_i * I) * s_i) / self.tau_i

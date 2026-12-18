@@ -537,6 +537,10 @@ def _ess_basic(x: np.ndarray) -> float:
     rho[0] = rho_even
     rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, 1]))) / var_plus
     rho[1] = rho_odd
+    # Track max_t explicitly so loops that exit via t < n - 3 (including n == 4)
+    # do not drop the initial or last accepted Geyer IPS pair.
+    max_t = 1 if rho_even + rho_odd > 0.0 else -1
+    rho_next_even = 1.0 if max_t < 0 else 0.0
     t = 1
     while t < n - 3 and rho_even + rho_odd > 0.0:
         rho_even = 1.0 - (mean_var - float(np.mean(acov[:, t + 1]))) / var_plus
@@ -544,10 +548,13 @@ def _ess_basic(x: np.ndarray) -> float:
         if rho_even + rho_odd >= 0.0:
             rho[t + 1] = rho_even
             rho[t + 2] = rho_odd
-        t += 2
-    max_t = t - 2
-    if rho_even > 0.0 and max_t + 1 < n:
-        rho[max_t + 1] = rho_even
+            max_t = t + 2
+            t += 2
+        else:
+            rho_next_even = rho_even
+            break
+    if rho_next_even > 0.0 and max_t + 1 < n:
+        rho[max_t + 1] = rho_next_even
     t = 1
     while t <= max_t - 2:
         if rho[t + 1] + rho[t + 2] > rho[t - 1] + rho[t]:

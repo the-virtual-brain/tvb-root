@@ -31,6 +31,7 @@ TVB Simulation-Based Inference.
 
 from __future__ import annotations
 
+import copy
 import math
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -1197,7 +1198,12 @@ class FeaturePipeline(ReprHTMLMixin):
                 if not isinstance(fn, str):
                     return -1
                 sp = ir.get_feature_spec(fn)
-                if sp is None or not sp.supports_pipeline or sp.canonical_name != fn:
+                if (
+                    sp is None
+                    or not sp.supports_pipeline
+                    or sp.canonical_name != fn
+                    or (fn == "moments" and int(self.order) > 4)
+                ):
                     return -1
                 fl = ir.resolve_feature_layout(
                     fn,
@@ -1237,6 +1243,17 @@ class FeaturePipeline(ReprHTMLMixin):
             total += d_f
         return int(total)
 
+    def _ensure_mc_cpp_supported(self) -> None:
+        """Raise NotImplementedError when the pipeline requires Python-only execution."""
+        if self.has_only_callables():
+            raise NotImplementedError(
+                "Custom Python callable features cannot run online in C++ MonteCarloSweepRunner."
+            )
+        if self._has_high_order_moments():
+            raise NotImplementedError(
+                "Feature 'moments' with order > 4 is Python-only and cannot run online in C++ MonteCarloSweepRunner."
+            )
+
     def compile_mc_specs(
         self,
         *,
@@ -1247,10 +1264,7 @@ class FeaturePipeline(ReprHTMLMixin):
         cpp = _get_cpp()
         if cpp is None:
             raise ImportError("C++ extension '_cpp.infer' is unavailable.")
-        if self.has_only_callables():
-            raise NotImplementedError(
-                "Custom Python callable features cannot run online in C++ MonteCarloSweepRunner."
-            )
+        self._ensure_mc_cpp_supported()
 
         specs = []
         offset = 0
@@ -1884,6 +1898,62 @@ def available_inference_params(
     )
 
 
+def _prepare_mosaic_mc_lowering(
+    net,
+    *,
+    monitors,
+    fallback_monitors,
+    n_steps: Optional[int],
+    eff_len: float,
+    profile,
+    ir,
+    ir_adapters,
+    validate_multi_dt,
+):
+    """Configure a Mosaic ``NetworkSet``, normalize monitor overrides, and lower to C++ IR."""
+    net.configure()
+    dt0 = validate_multi_dt(net)
+    eff_steps = (
+        int(n_steps)
+        if n_steps is not None
+        else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
+    )
+    eff_monitors = (
+        list(monitors)
+        if monitors is not None
+        else (list(fallback_monitors) if fallback_monitors else None)
+    )
+    subnet_monitors = {
+        sn.name: [rec.monitor for rec in sn.monitors]
+        for sn in net.subnets
+        if getattr(sn, "monitors", None)
+    } or None
+    if eff_monitors is not None and len(eff_monitors) == 0 and subnet_monitors is None:
+        eff_monitors = None
+    prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
+    net_spec, mon_specs = ir_adapters.lower_mosaic_network(
+        net,
+        monitors=eff_monitors,
+        subnet_monitors=subnet_monitors,
+        profile=prof,
+        nstep=eff_steps,
+        rng_mode="philox",
+    )
+    return dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs
+
+
+def _clone_monitors_preserving_gain(monitors: Sequence[Any]) -> List[Any]:
+    """Deep-copy monitors while preserving any explicit ``_gain`` matrix."""
+    cloned: List[Any] = []
+    for m_obj in monitors:
+        m_copy = copy.deepcopy(m_obj)
+        if getattr(m_obj, "_gain", None) is not None:
+            m_copy.gain = np.asarray(m_obj._gain).copy()
+            m_copy._gain_is_explicit = bool(getattr(m_obj, "_gain_is_explicit", True))
+        cloned.append(m_copy)
+    return cloned
+
+
 def compile_simulator_for_mc(
     simulator_or_net,
     param_names: Sequence[str],
@@ -1919,10 +1989,7 @@ def compile_simulator_for_mc(
 
     if feature_pipeline is None:
         feature_pipeline = FeaturePipeline(["mean", "std"])
-    if feature_pipeline.has_only_callables():
-        raise NotImplementedError(
-            "FeaturePipeline contains Python callables unsupported by C++ MonteCarloSweepRunner."
-        )
+    feature_pipeline._ensure_mc_cpp_supported()
 
     pnames = [str(p) for p in param_names]
     if not pnames:
@@ -1933,52 +2000,42 @@ def compile_simulator_for_mc(
         if sim.nets is None:
             raise ValueError("mosaic.Simulator.nets must be set.")
         net = sim.nets
-        net.configure()
-        dt0 = _validate_multi_dt(net)
-        eff_len = float(simulation_length) if simulation_length is not None else float(sim.simulation_length)
-        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
-        eff_monitors = list(monitors) if monitors is not None else (list(sim.monitors) if sim.monitors else None)
-        subnet_monitors = {
-            sn.name: [rec.monitor for rec in sn.monitors]
-            for sn in net.subnets
-            if getattr(sn, "monitors", None)
-        } or None
-        if eff_monitors is None and subnet_monitors is None:
-            eff_monitors = None
-        prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
-        net_spec, mon_specs = ir_adapters.lower_mosaic_network(
-            net,
-            monitors=eff_monitors,
-            subnet_monitors=subnet_monitors,
-            profile=prof,
-            nstep=eff_steps,
-            rng_mode="philox",
+        eff_len = (
+            float(simulation_length)
+            if simulation_length is not None
+            else float(sim.simulation_length)
+        )
+        dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs = (
+            _prepare_mosaic_mc_lowering(
+                net,
+                monitors=monitors,
+                fallback_monitors=sim.monitors,
+                n_steps=n_steps,
+                eff_len=eff_len,
+                profile=profile,
+                ir=ir,
+                ir_adapters=ir_adapters,
+                validate_multi_dt=_validate_multi_dt,
+            )
         )
         kind = "mosaic"
         init_states = None
         sim_gid = str(getattr(sim, "gid", "") or getattr(net, "gid", ""))
     elif _is_network_set(simulator_or_net):
         net = simulator_or_net
-        net.configure()
-        dt0 = _validate_multi_dt(net)
         eff_len = float(simulation_length) if simulation_length is not None else 0.0
-        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
-        eff_monitors = list(monitors) if monitors is not None else None
-        subnet_monitors = {
-            sn.name: [rec.monitor for rec in sn.monitors]
-            for sn in net.subnets
-            if getattr(sn, "monitors", None)
-        } or None
-        if eff_monitors is not None and len(eff_monitors) == 0 and subnet_monitors is None:
-            eff_monitors = None
-        prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
-        net_spec, mon_specs = ir_adapters.lower_mosaic_network(
-            net,
-            monitors=eff_monitors,
-            subnet_monitors=subnet_monitors,
-            profile=prof,
-            nstep=eff_steps,
-            rng_mode="philox",
+        dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs = (
+            _prepare_mosaic_mc_lowering(
+                net,
+                monitors=monitors,
+                fallback_monitors=None,
+                n_steps=n_steps,
+                eff_len=eff_len,
+                profile=profile,
+                ir=ir,
+                ir_adapters=ir_adapters,
+                validate_multi_dt=_validate_multi_dt,
+            )
         )
         kind = "mosaic"
         init_states = None
@@ -1987,8 +2044,13 @@ def compile_simulator_for_mc(
         sim = simulator_or_net
         if getattr(sim, "history", None) is None or getattr(sim, "current_state", None) is None:
             sim.configure()
-        dt0 = float(sim.integrator.dt)
-        eff_len = float(simulation_length) if simulation_length is not None else float(sim.simulation_length)
+        sim_eff = sim
+        if monitors is not None:
+            sim_eff = copy.copy(sim)
+            sim_eff.monitors = _clone_monitors_preserving_gain(monitors)
+            sim_eff._configure_monitors()
+        dt0 = float(sim_eff.integrator.dt)
+        eff_len = float(simulation_length) if simulation_length is not None else float(sim_eff.simulation_length)
         eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
         prof = (
             ir_adapters.resolve_classic_profile(profile)[0]
@@ -1996,14 +2058,14 @@ def compile_simulator_for_mc(
             else ir.ScientificProfile.UnifiedV2
         )
         ok, reasons = ir_adapters.check_classic_cpp_support(
-            sim, profile=prof, rng_mode="philox"
+            sim_eff, profile=prof, rng_mode="philox"
         )
         if not ok:
             raise NotImplementedError(
                 f"Classic Simulator is not supported by C++ IR: {'; '.join(reasons)}"
             )
         net_spec, mon_specs, eff_steps = ir_adapters.lower_classic_simulator(
-            sim,
+            sim_eff,
             simulation_length=eff_len if eff_len > 0.0 else None,
             n_steps=n_steps,
             profile=prof,
@@ -2020,9 +2082,9 @@ def compile_simulator_for_mc(
                 ms.obsnoise.init_eta = np.empty(0, dtype=np.float64)
         compiled_net = ir.compile_network(net_spec)
         mon_plan = ir.plan_monitors(compiled_net, mon_specs)
-        eff_cl_mons = list(sim.monitors or ())
+        eff_cl_mons = list(sim_eff.monitors or ())
         override_targets = _resolve_mc_override_targets(
-            sim,
+            sim_eff,
             net_spec,
             compiled_net,
             mon_specs,
@@ -2036,8 +2098,8 @@ def compile_simulator_for_mc(
             monitor_registry=mon_reg,
         )
         init_states = None
-        if getattr(sim, "current_state", None) is not None and np.all(np.isfinite(sim.current_state)):
-            init_states = [np.ascontiguousarray(sim.current_state, dtype=np.float32)]
+        if getattr(sim_eff, "current_state", None) is not None and np.all(np.isfinite(sim_eff.current_state)):
+            init_states = [np.ascontiguousarray(sim_eff.current_state, dtype=np.float32)]
         sim_cfg = {
             "kind": "classic",
             "dt": dt0,

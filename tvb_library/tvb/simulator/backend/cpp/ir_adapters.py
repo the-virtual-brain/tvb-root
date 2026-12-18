@@ -7701,6 +7701,9 @@ def _recompute_banded_welch_from_trace(
         "soft_peak_temp": float(fp.soft_peak_temp),
         "spatial_reduction": fp.spatial_reduction,
         "roi_indices": list(fp.roi_indices),
+        "stft_win_samples": int(fp.stft_win_samples),
+        "stft_hop_samples": int(fp.stft_hop_samples),
+        "stft_f_max_hz": float(fp.stft_f_max_hz),
     }
     if times_ms is not None:
         kw["times_ms"] = np.asarray(times_ms, dtype=np.float64)
@@ -8743,27 +8746,31 @@ def run_ir_sweep_result(
                 if "auc_trapz" in fdict:
                     fdict["auc_trapz"] = fdict["auc_trapz"] / ratio
                 welch_present = [k for k in fdict if k in _WELCH_FEATURES]
-                if welch_present:
+                stft_present = "stft_tokens" in fdict
+                if welch_present or stft_present:
                     recomp_needed: List[str] = []
-                    if not eff_fp.has_band:
-                        if "psd_raw" in fdict:
-                            fdict["psd_raw"] = fdict["psd_raw"] / ratio
-                        if "welch_psd" in fdict:
-                            if eff_fp.welch_log:
-                                recomp_needed.append("welch_psd")
-                            else:
-                                fdict["welch_psd"] = fdict["welch_psd"] / ratio
-                        if "spectral_centroid" in fdict:
-                            fdict["spectral_centroid"] = fdict["spectral_centroid"] * ratio
-                        if "soft_peak_freq" in fdict:
-                            recomp_needed.append("soft_peak_freq")
-                        if "spectrum_auc" in fdict:
-                            fdict["spectrum_auc"] = fdict["spectrum_auc"] / ratio
-                        _rescale_spectrum_stats_and_moments(
-                            fdict, ratio, bool(eff_fp.windows_ms)
-                        )
-                    else:
-                        recomp_needed = list(welch_present)
+                    if welch_present:
+                        if not eff_fp.has_band:
+                            if "psd_raw" in fdict:
+                                fdict["psd_raw"] = fdict["psd_raw"] / ratio
+                            if "welch_psd" in fdict:
+                                if eff_fp.welch_log:
+                                    recomp_needed.append("welch_psd")
+                                else:
+                                    fdict["welch_psd"] = fdict["welch_psd"] / ratio
+                            if "spectral_centroid" in fdict:
+                                fdict["spectral_centroid"] = fdict["spectral_centroid"] * ratio
+                            if "soft_peak_freq" in fdict:
+                                recomp_needed.append("soft_peak_freq")
+                            if "spectrum_auc" in fdict:
+                                fdict["spectrum_auc"] = fdict["spectrum_auc"] / ratio
+                            _rescale_spectrum_stats_and_moments(
+                                fdict, ratio, bool(eff_fp.windows_ms)
+                            )
+                        else:
+                            recomp_needed = list(welch_present)
+                    if stft_present:
+                        recomp_needed.append("stft_tokens")
 
                     if recomp_needed:
                         if eff_retain_traces and 0 <= fmi < len(mon_outputs):
@@ -8891,6 +8898,11 @@ def run_ir_sweep_result(
         device_used=dev_used,
         gpu_hybrid_feature_readback=bool(
             getattr(ir_res, "gpu_hybrid_feature_readback", False)
+        ),
+        online_feature_windows=(
+            [tuple(map(float, w)) for w in eff_fp.windows_ms]
+            if eff_fp.windows_ms
+            else None
         ),
     )
 

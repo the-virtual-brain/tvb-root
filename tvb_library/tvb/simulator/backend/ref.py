@@ -92,13 +92,15 @@ class RefBase:
 
         """
 
-        if type(array) == numpy.float64:
-            return 0.0 if array < 0.0 else 1.0
-        else:
-            ret = array.copy()
-            ret[array < 0.0] = 0.0
-            ret[array > 0.0] = 1.0
-            return ret
+        if numpy.isscalar(array):
+            if numpy.isnan(array):
+                return numpy.nan
+            return 1.0 if array > 0.0 else 0.0
+        arr = numpy.asarray(array)
+        ret = arr.copy()
+        ret[arr <= 0.0] = 0.0
+        ret[arr > 0.0] = 1.0
+        return ret
 
     @staticmethod
     def iround(x):

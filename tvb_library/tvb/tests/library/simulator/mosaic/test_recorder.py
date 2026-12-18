@@ -663,3 +663,35 @@ def test_mosaic_recorder_reconfigure_resets_stale_buffers():
 
     np.testing.assert_allclose(outputs["python"][0], outputs["cpp"][0], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(outputs["python"][1], outputs["cpp"][1], rtol=1e-4, atol=1e-4)
+
+
+def test_mosaic_recorder_allocates_by_effective_istep_period():
+    """Recorder.configure must size num_samples using effective istep * dt when configured."""
+    ic = np.array([[[0.1], [0.2]], [[-0.1], [-0.2]]], dtype=np.float64)
+
+    for dt, period, sim_len, expected_n in (
+        (0.4, 0.9765625, 4.8, 6),
+        (0.1, 0.25, 1.0, 5),
+    ):
+        results = {}
+        for backend in ("python", "numpy_ref"):
+            sn = Subnetwork(
+                name="ctx",
+                model=Generic2dOscillator(),
+                scheme=HeunDeterministic(dt=dt),
+                nnodes=2,
+            )
+            sn.add_monitor(TemporalAverage(period=period))
+            sim = Simulator(
+                nets=NetworkSet(subnets=[sn]),
+                simulation_length=sim_len,
+                backend=backend,
+            ).configure()
+            sim.run(initial_conditions=[ic.copy()])
+            t_out, y_out = sn.recorded[0]
+            assert t_out.shape == (expected_n,), f"{backend} expected {expected_n}, got {t_out.shape}"
+            assert y_out.shape == (expected_n, 1, 2, 1)
+            results[backend] = (t_out, y_out)
+
+        np.testing.assert_allclose(results["python"][0], results["numpy_ref"][0], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(results["python"][1], results["numpy_ref"][1], rtol=1e-5, atol=1e-5)

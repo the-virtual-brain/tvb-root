@@ -201,9 +201,10 @@ def _larter_breakspear_qv_and_deriv(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Evaluate LarterBreakspear local-coupling sigmoid ``QV(V)`` and ``dQV/dV``."""
     pnames = list(info.parm_names)
-    vt = p_arr[:, pnames.index("VT")]
-    d_v = p_arr[:, pnames.index("d_V")]
-    qv_max = p_arr[:, pnames.index("QV_max")]
+    p_view = p_arr if p_arr.ndim == 1 else p_arr.T
+    vt = p_view[pnames.index("VT")]
+    d_v = p_view[pnames.index("d_V")]
+    qv_max = p_view[pnames.index("QV_max")]
     arg = (v - vt) / d_v
     th = np.tanh(arg)
     qv = 0.5 * qv_max * (1.0 + th)

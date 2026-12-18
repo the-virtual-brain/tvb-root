@@ -636,7 +636,7 @@ class Projection(Monitor):
             self.rmap = surf.region_mapping
         else:
             # assume all cortical if no info
-            if conn.cortical.size == 0:
+            if conn.cortical is None or conn.cortical.size == 0:
                 conn.cortical = numpy.array([True] * conn.weights.shape[0])
             non_cortical_indices, = numpy.where(~conn.cortical)
             cortical_indices, = numpy.where(conn.cortical)
@@ -650,15 +650,13 @@ class Projection(Monitor):
 
         have_subcortical = len(non_cortical_indices) > 0
 
-        # determine source space for cortical sources
-        if using_cortical_surface:
-            sources = {'loc': surf.vertices, 'ori': surf.vertex_normals}
-        else:
-            sources = {'loc': conn.centres[conn.cortical], 'ori': conn.orientations[conn.cortical]}
-
         # compute analytic if not provided
         if not hasattr(self, 'projection'):
             self.log.debug('Precomputed projection not unavailable, using analytic approximation.')
+            if using_cortical_surface:
+                sources = {'loc': surf.vertices, 'ori': surf.vertex_normals}
+            else:
+                sources = {'loc': conn.centres[conn.cortical], 'ori': conn.orientations[conn.cortical]}
             self._gain = self.analytic(**sources)
 
         # reduce to region lead field if region sim
@@ -717,7 +715,7 @@ class Projection(Monitor):
 
         # attrs used for recording
         self._state = numpy.zeros((self.gain.shape[0], len(self.voi)))
-        self._period_in_steps = int(self.period / self.dt)
+        self._period_in_steps = max(1, int(self.period / self.dt))
         self._gain_configuration_done = True
         self.log.debug('State shape %s, period in steps %s', self._state.shape, self._period_in_steps)
 
@@ -1145,7 +1143,7 @@ class ProgressLogger(Monitor):
 
     def config_for_sim(self, simulator):
         self._dt = simulator.integrator.dt
-        self._istep = int(self.period / self._dt)
+        self._istep = max(1, ReferenceBackend.iround(self.period / self._dt))
 
     def record(self, step, state):
         try:

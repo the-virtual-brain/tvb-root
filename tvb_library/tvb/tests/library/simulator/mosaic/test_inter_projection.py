@@ -259,3 +259,74 @@ class TestInterProjection(
     # TODO: Add tests for InternalProjection if needed, likely requiring
     #       instantiation within a Subnetwork context to test its apply method.
     #       Also need tests for edge cases like zero weights, zero lengths, etc.
+
+
+def test_mosaic_cvar_collapsing_coupling_with_x_i_matches_cpp():
+    """BaseProjection.apply with x_i must support cvar-collapsing couplings (2->3) matching C++."""
+    from tvb.simulator import integrators, models, monitors
+    from tvb.simulator.mosaic import NetworkSet, Simulator as MosaicSimulator, Subnetwork
+    from tvb.simulator.mosaic.coupling import Coupling, Difference, PreSigmoidal, SigmoidalJansenRit
+
+    def _build_pair(cfun):
+        jr = models.JansenRit()
+        jr.configure()
+        ep = models.EpileptorRestingState()
+        ep.configure()
+        s_jr = Subnetwork(name="jr", model=jr, nnodes=2, scheme=integrators.EulerDeterministic(dt=0.1))
+        s_ep = Subnetwork(name="ep", model=ep, nnodes=2, scheme=integrators.EulerDeterministic(dt=0.1))
+        ip = InterProjection(
+            source=s_jr,
+            target=s_ep,
+            source_cvar=["y1", "y2"],
+            target_cvar=[0, 1, 2],
+            weights=np.ones((2, 2)),
+            cfun=cfun,
+        )
+        net = NetworkSet(subnets=[s_jr, s_ep], projections=[ip])
+        net.configure()
+        return net
+
+    ic_jr = np.array([0.1, 0.4, 0.2, 0.0, 0.0, 0.0], dtype=np.float64)[:, None, None] * np.ones((1, 2, 1))
+    ic_ep = np.zeros((8, 2, 1), dtype=np.float64)
+
+    for cfun in (SigmoidalJansenRit(), PreSigmoidal(dynamic=True)):
+        sim_py = MosaicSimulator(
+            nets=_build_pair(cfun),
+            monitors=[monitors.Raw()],
+            simulation_length=0.5,
+            backend="python",
+        )
+        sim_cpp = MosaicSimulator(
+            nets=_build_pair(cfun),
+            monitors=[monitors.Raw()],
+            simulation_length=0.5,
+            backend="cpp",
+        )
+        [(t_py, d_py)] = sim_py.run(initial_conditions=[ic_jr.copy(), ic_ep.copy()])
+        [(t_cpp, d_cpp)] = sim_cpp.run(initial_conditions=[ic_jr.copy(), ic_ep.copy()])
+        np.testing.assert_allclose(t_py, t_cpp, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(d_py, d_cpp, rtol=1e-5, atol=1e-5)
+
+    # Couplings that actually depend on target state x_i (Difference) must still reject 2->3.
+    net_diff = _build_pair(Difference())
+    xs_diff = net_diff.zero_states()
+    net_diff.init_projection_buffers(xs_diff)
+    with pytest.raises(ValueError, match="Cannot pass x_i"):
+        net_diff.step(1, xs_diff)
+
+    # Custom Coupling subclass overriding pre(x_j, x_i=None) must still receive x_i.
+    seen = []
+
+    class CustomDiff(Coupling):
+        def pre(self, x_j, x_i=None):
+            seen.append(x_i is not None)
+            return x_j if x_i is None else x_j - x_i
+
+    s0 = Subnetwork(name="s0", model=models.Linear(), nnodes=2, scheme=integrators.EulerDeterministic(dt=0.1))
+    s1 = Subnetwork(name="s1", model=models.Linear(), nnodes=2, scheme=integrators.EulerDeterministic(dt=0.1))
+    ip_c = InterProjection(source=s0, target=s1, source_cvar=[0], target_cvar=[0], weights=np.ones((2, 2)), cfun=CustomDiff())
+    net_c = NetworkSet(subnets=[s0, s1], projections=[ip_c]).configure()
+    xs_c = net_c.zero_states()
+    net_c.init_projection_buffers(xs_c)
+    net_c.step(1, xs_c)
+    assert seen == [True]

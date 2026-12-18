@@ -1355,6 +1355,14 @@ TEST(step1_numerics_attention_ensemble_and_diagnostics) {
     const auto r_bt = rhat(ch_bt.data(), 2, 8, 1);
     CHECK(std::isfinite(r_bt[0]));
 
+    // Short split chains (N=8 -> n=4) must keep initial positive pair (max_t=1), not collapse tau=0.
+    std::vector<double> ch_pos8(4u * 8u);
+    for (int c = 0; c < 4; ++c) {
+      for (int d = 0; d < 8; ++d) ch_pos8[static_cast<size_t>(c) * 8u + static_cast<size_t>(d)] = d + 0.1 * c;
+    }
+    const auto eb_pos8 = ess_bulk(ch_pos8.data(), 4, 8, 1);
+    CHECK(eb_pos8[0] < 20.0);
+
     // Zero posterior variance and zero prior std must clamp cleanly to 1e-12.
     std::vector<double> const_samps(5u, 2.0);
     double th_true = 2.0, pstd = 0.0;

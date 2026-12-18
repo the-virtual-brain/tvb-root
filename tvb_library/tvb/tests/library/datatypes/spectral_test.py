@@ -285,4 +285,73 @@ def test_analyzers_fft_non_multiple_segment_length_and_odd_nfft_frequency():
     assert spec_odd.frequency[peak_bin_odd] == pytest.approx(f_odd, rel=1e-12)
 
 
+def test_analyzers_coherence_mlab_multimode_multisvar():
+    import matplotlib.mlab as mlab
+    from matplotlib.pylab import detrend_linear
+    from tvb.analyzers.node_coherence import coherence_mlab
+
+    rng = numpy.random.default_rng(123)
+    nt, nsvar, nnode, nmode, nfft = 2048, 2, 2, 2, 256
+    t = numpy.arange(nt) / 1000.0
+    data = 0.2 * rng.standard_normal((nt, nsvar, nnode, nmode))
+    # Inject distinct coherent signals in (var=0, mode=0) vs (var=1, mode=1)
+    sig0 = numpy.sin(2.0 * numpy.pi * 40.0 * t)
+    sig1 = numpy.sin(2.0 * numpy.pi * 90.0 * t)
+    data[:, 0, 0, 0] += sig0
+    data[:, 0, 1, 0] += sig0
+    data[:, 1, 0, 1] += sig1
+    data[:, 1, 1, 1] += sig1
+    data_orig = data.copy()
+
+    coh, freq = coherence_mlab(data, sample_rate=1000.0, nfft=nfft)
+
+    assert coh.shape == (nfft // 2 + 1, nnode, nnode, nsvar, nmode)
+    assert freq.shape == (nfft // 2 + 1,)
+    assert numpy.all(numpy.isfinite(coh))
+    assert numpy.all((coh >= -1e-12) & (coh <= 1.0 + 1e-12))
+    for var in range(nsvar):
+        for mode in range(nmode):
+            for node in range(nnode):
+                numpy.testing.assert_allclose(coh[:, node, node, var, mode], 1.0, atol=1e-12)
+            x0 = data_orig[:, var, 0, mode] - data_orig[:, var, 0, mode].mean()
+            x1 = data_orig[:, var, 1, mode] - data_orig[:, var, 1, mode].mean()
+            ref_cxy, ref_freq = mlab.cohere(
+                x0, x1, NFFT=nfft, Fs=1000.0, detrend=detrend_linear, window=mlab.window_none
+            )
+            numpy.testing.assert_allclose(coh[1:, 0, 1, var, mode], ref_cxy[1:], rtol=1e-12, atol=1e-12)
+            numpy.testing.assert_allclose(freq, ref_freq, rtol=1e-12, atol=1e-12)
+    # Cross-coherence in (var=1, mode=1) peaks near 90 Hz, distinct from (var=0, mode=0) peak near 40 Hz
+    bin_40 = int(numpy.argmin(numpy.abs(freq - 40.0)))
+    bin_90 = int(numpy.argmin(numpy.abs(freq - 90.0)))
+    assert coh[bin_40, 0, 1, 0, 0] > 0.9
+    assert coh[bin_90, 0, 1, 1, 1] > 0.9
+    assert coh[bin_90, 0, 1, 0, 0] < 0.7
+    numpy.testing.assert_array_equal(data, data_orig)
+
+
+def test_wavelet_coefficients_frequency_property():
+    """WaveletCoefficients.frequency must work when frequencies is an NArray."""
+    from tvb.analyzers.wavelet import compute_continuous_wavelet_transform
+    from tvb.basic.neotraits.api import Range
+
+    rng = numpy.random.default_rng(7)
+    ts = time_series.TimeSeries(data=rng.standard_normal((64, 1, 2, 1)), sample_period=1.0)
+    freq_range = Range(lo=0.008, hi=0.06, step=0.004)
+    wc = compute_continuous_wavelet_transform(ts, freq_range, 1.0, 5.0, "energy", "morlet")
+    freq = wc.frequency
+    assert isinstance(freq, numpy.ndarray)
+    assert freq.shape == (wc.array_data.shape[0],)
+    numpy.testing.assert_allclose(freq, wc.frequencies, rtol=1e-12, atol=1e-12)
+    numpy.testing.assert_allclose(freq, numpy.asarray(list(freq_range.to_array())), rtol=1e-12, atol=1e-12)
+
+    direct = spectral.WaveletCoefficients(
+        source=ts,
+        mother="morlet",
+        sample_period=1.0,
+        frequencies=numpy.array([0.01, 0.02, 0.04]),
+        normalisation="energy",
+        q_ratio=5.0,
+        array_data=numpy.zeros((3, 64, 1, 2, 1), dtype=numpy.complex128),
+    )
+    numpy.testing.assert_allclose(direct.frequency, numpy.array([0.01, 0.02, 0.04]))
 

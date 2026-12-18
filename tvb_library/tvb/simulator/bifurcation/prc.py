@@ -252,17 +252,18 @@ def _looks_half_open_orbit(
     """Return True if *t_arr* stops just shy of *target_period* without closing."""
     if not (0.5 * target_period < t_span < target_period):
         return False
+    step_disp = float(np.median(np.linalg.norm(np.diff(u_arr, axis=0), axis=1)))
+    close_disp = float(np.linalg.norm(u_arr[-1] - u_arr[0]))
+    if close_disp <= 0.25 * step_disp:
+        return False
     diffs_t = np.diff(t_arr)
     dt_med = float(np.median(diffs_t))
     dt_max = float(np.max(diffs_t))
     gap = target_period - t_span
-    if abs(gap - dt_med) <= 0.5 * dt_med:
-        return True
-    if gap <= max(2.5 * dt_max, 0.03 * target_period):
-        step_disp = float(np.median(np.linalg.norm(np.diff(u_arr, axis=0), axis=1)))
-        close_disp = float(np.linalg.norm(u_arr[-1] - u_arr[0]))
-        return close_disp > 0.25 * step_disp
-    return False
+    return (
+        abs(gap - dt_med) <= 0.5 * dt_med
+        or gap <= max(2.5 * dt_max, 0.03 * target_period)
+    )
 
 
 def _normalize_orbit_time(

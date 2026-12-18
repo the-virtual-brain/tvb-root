@@ -1142,3 +1142,154 @@ class TestSimulator(BaseMosaicTest):
                 np.testing.assert_allclose(t_py, t_cpp, atol=1e-6)
                 assert y_py.shape == y_cpp.shape
                 np.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
+
+
+def test_mosaic_simulator_spatial_average_from_mask_and_local_monitor():
+    """mosaic.Simulator and Subnetwork.add_monitor must populate SpatialAverage.spatial_mean from mask/mapping."""
+    from tvb.simulator import integrators, models as sim_models, monitors
+
+    ic = np.array([[[1.0], [3.0], [10.0], [20.0]]], dtype=np.float64)
+    mask = np.array([0, 0, 1, 1])
+    expected_weights = np.array([[0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 0.5, 0.5]])
+
+    # 1. Global SpatialAverage with spatial_mask across auto / python / cpp / numpy_ref
+    for backend in ("auto", "python", "cpp", "numpy_ref"):
+        sn = Subnetwork(
+            name="ctx",
+            model=sim_models.Linear(gamma=np.array([0.0])),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=4,
+        )
+        nets = NetworkSet(subnets=[sn], projections=[])
+        sa = monitors.SpatialAverage(period=1.0, spatial_mask=mask.copy())
+        sim = Simulator(nets=nets, monitors=[sa], simulation_length=2.0, backend=backend)
+        [(t_out, y_out)] = sim.run(initial_conditions=[ic.copy()])
+        assert y_out.shape == (2, 1, 2, 1), f"{backend} bad shape {y_out.shape}"
+        np.testing.assert_allclose(sa.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(y_out[:, 0, :, 0], [[2.0, 15.0], [2.0, 15.0]], rtol=1e-5, atol=1e-5)
+
+    # 2. Single-subnet surface_region_mapping fallback when spatial_mask is omitted
+    sn_rm = Subnetwork(
+        name="ctx",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=4,
+        surface_region_mapping=mask.copy(),
+        n_rois=2,
+    )
+    sa_rm = monitors.SpatialAverage(period=1.0)
+    sim_rm = Simulator(nets=NetworkSet(subnets=[sn_rm], projections=[]), monitors=[sa_rm], simulation_length=2.0, backend="python")
+    [(_, y_rm)] = sim_rm.run(initial_conditions=[ic.copy()])
+    assert y_rm.shape == (2, 1, 2, 1)
+    np.testing.assert_allclose(y_rm[:, 0, :, 0], [[2.0, 15.0], [2.0, 15.0]], rtol=1e-12, atol=1e-12)
+
+    # 3. Local Subnetwork.add_monitor(SpatialAverage(spatial_mask=...)) on python & cpp
+    for backend in ("python", "cpp"):
+        sn_loc = Subnetwork(
+            name="ctx",
+            model=sim_models.Linear(gamma=np.array([0.0])),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=4,
+        )
+        sa_loc = monitors.SpatialAverage(period=1.0, spatial_mask=mask.copy())
+        sn_loc.add_monitor(sa_loc)
+        sim_loc = Simulator(
+            nets=NetworkSet(subnets=[sn_loc], projections=[]),
+            monitors=[],
+            simulation_length=2.0,
+            backend=backend,
+        )
+        sim_loc.run(initial_conditions=[ic.copy()])
+        _, y_loc = sn_loc.recorded[0]
+        assert y_loc.shape == (2, 1, 2, 1)
+        np.testing.assert_allclose(sa_loc.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(y_loc[:, 0, :, 0], [[2.0, 15.0], [2.0, 15.0]], rtol=1e-5, atol=1e-5)
+
+    # 4. Local Subnetwork.add_monitor(SpatialAverage()) falls back to surface_region_mapping
+    sn_loc_rm = Subnetwork(
+        name="ctx",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=4,
+        surface_region_mapping=mask.copy(),
+        n_rois=2,
+    )
+    sa_loc_rm = monitors.SpatialAverage(period=1.0)
+    sn_loc_rm.add_monitor(sa_loc_rm)
+    np.testing.assert_allclose(sa_loc_rm.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
+
+
+def test_mosaic_simulator_python_rerun_resets_recorders_and_monitors():
+    """Repeated Simulator.run() on backend='python' must reset local Recorders and monitor accumulators."""
+    from tvb.simulator import integrators, models as sim_models, monitors
+
+    # 1. Local Recorder re-run parity across python and cpp
+    for backend in ("python", "cpp"):
+        if backend == "cpp" and not _has_cpp_backend():
+            continue
+        sn = Subnetwork(
+            name="s0",
+            model=sim_models.Linear(gamma=np.array([-1.0])),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=2,
+        )
+        sn.add_monitor(monitors.TemporalAverage(period=1.0))
+        sim = Simulator(
+            nets=NetworkSet(subnets=[sn], projections=[]),
+            simulation_length=2.0,
+            backend=backend,
+        )
+        ic1 = [np.array([[[1.0], [2.0]]], dtype=np.float64)]
+        ic2 = [np.array([[[3.0], [4.0]]], dtype=np.float64)]
+        sim.run(initial_conditions=ic1)
+        t1, y1 = sn.recorded[0]
+        t1, y1 = t1.copy(), y1.copy()
+        sim.run(initial_conditions=ic2)
+        t2, y2 = sn.recorded[0]
+        assert y1.shape == (2, 1, 2, 1) and y2.shape == (2, 1, 2, 1)
+        np.testing.assert_allclose(t2, t1, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(y2[:, 0, 0, 0], 3.0 * y1[:, 0, 0, 0], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(y2[:, 0, 1, 0], 2.0 * y1[:, 0, 1, 0], rtol=1e-5, atol=1e-5)
+
+    # 2. Global Bold re-run must not leak run-1 _stock/_interim_stock into run-2
+    sn_bold = Subnetwork(
+        name="s0",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    )
+    sim_bold = Simulator(
+        nets=NetworkSet(subnets=[sn_bold], projections=[]),
+        monitors=[monitors.Bold(period=1000.0, hrf_length=5000.0)],
+        simulation_length=3000.0,
+        backend="python",
+    )
+    sim_bold.run(initial_conditions=[np.array([[[100.0], [100.0]]], dtype=np.float64)])
+    [(t_b2, y_b2)] = sim_bold.run(
+        initial_conditions=[np.array([[[0.0], [0.0]]], dtype=np.float64)]
+    )
+    assert t_b2.shape == (3,)
+    np.testing.assert_allclose(y_b2, -0.112, rtol=1e-12, atol=1e-12)
+
+    # 3. Mid-period TemporalAverage and Projection accumulators must reset across re-runs
+    sn_ta = Subnetwork(
+        name="s0",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    )
+    proj_mon = monitors.Projection(period=1.0, obsnoise=None)
+    proj_mon.gain = np.array([[1.0, 1.0]], dtype=np.float64)
+    sim_mid = Simulator(
+        nets=NetworkSet(subnets=[sn_ta], projections=[]),
+        monitors=[monitors.TemporalAverage(period=1.0), proj_mon],
+        simulation_length=1.5,  # 3 steps: ends mid-period after step 2 emits
+        backend="python",
+    )
+    sim_mid.run(initial_conditions=[np.array([[[50.0], [50.0]]], dtype=np.float64)])
+    [(_, y_ta2), (_, y_pr2)] = sim_mid.run(
+        initial_conditions=[np.array([[[0.0], [0.0]]], dtype=np.float64)]
+    )
+    np.testing.assert_allclose(y_ta2, 0.0, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(y_pr2, 0.0, rtol=0.0, atol=1e-12)
+

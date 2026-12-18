@@ -59,7 +59,11 @@ from tvb.inference.cde import (
     _to_cpp_train_config,
     estimator_from_bytes,
 )
-from tvb.inference.features_pipeline import FeaturePipeline, compile_simulator_for_mc
+from tvb.inference.features_pipeline import (
+    FeaturePipeline,
+    _clone_monitors_preserving_gain,
+    compile_simulator_for_mc,
+)
 from tvb.inference.priors import prior_from_dict
 
 __all__ = [
@@ -1755,7 +1759,7 @@ def _sample_prior_predictive_python(
                 else float(simulator_or_net.simulation_length)
             )
             eff_steps = int(n_steps) if n_steps is not None else int(math.ceil(eff_len / dt0))
-            eff_mons = list(simulator_or_net.monitors or ())
+            eff_mons = list(monitors) if monitors is not None else list(simulator_or_net.monitors or ())
         else:
             raise TypeError(
                 f"Unsupported simulator_or_net type: {type(simulator_or_net).__name__}."
@@ -1959,6 +1963,8 @@ def _sample_prior_predictive_python(
                 override_ok = True
                 if isinstance(simulator_or_net, ClassicSimulator):
                     sim_c = copy.deepcopy(simulator_or_net)
+                    if monitors is not None:
+                        sim_c.monitors = _clone_monitors_preserving_gain(monitors)
                     override_ok = _apply_classic_overrides(sim_c, param_names, sv_c[i])
                     if not override_ok:
                         val_c[i] = False
@@ -1975,13 +1981,7 @@ def _sample_prior_predictive_python(
                     )
                 else:
                     net_c = copy.deepcopy(base_net)
-                    mons_c = []
-                    for m_obj in (eff_mons or ()):
-                        m_copy = copy.deepcopy(m_obj)
-                        if getattr(m_obj, "_gain", None) is not None:
-                            m_copy.gain = np.asarray(m_obj._gain).copy()
-                            m_copy._gain_is_explicit = bool(getattr(m_obj, "_gain_is_explicit", True))
-                        mons_c.append(m_copy)
+                    mons_c = _clone_monitors_preserving_gain(eff_mons or ())
                     override_ok = _apply_mosaic_overrides(net_c, param_names, sv_c[i], monitors=mons_c)
                     if not override_ok:
                         val_c[i] = False

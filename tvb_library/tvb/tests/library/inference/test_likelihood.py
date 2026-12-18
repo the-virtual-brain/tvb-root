@@ -224,3 +224,33 @@ def test_mcmc_diagnostics_nonfinite_inf_returns_nan_numpy_cpp_parity():
         if _has_cpp_infer():
             val_cpp = fn(chains, backend="cpp")
             assert np.all(np.isnan(val_cpp)), f"{fn.__name__}(cpp) returned {val_cpp}"
+
+
+def test_ess_short_chains_preserves_positive_pairs_cpp_numpy_parity():
+    """Short split chains (N=8 -> n=4, N=12 -> n=6) must not discard accepted Geyer IPS pairs."""
+    pos8 = np.arange(8, dtype=np.float64)[None, :, None] + np.arange(4, dtype=np.float64)[:, None, None] * 0.1
+    neg8 = np.tile([1.0, -1.0], 4)[None, :, None] + np.arange(4, dtype=np.float64)[:, None, None] * 0.1
+    pos12 = np.arange(12, dtype=np.float64)[None, :, None] + np.arange(4, dtype=np.float64)[:, None, None] * 0.05
+
+    e_pos8_np = ess_bulk(pos8, backend="numpy")
+    e_neg8_np = ess_bulk(neg8, backend="numpy")
+    e_pos12_np = ess_bulk(pos12, backend="numpy")
+
+    assert e_pos8_np[0] < 20.0
+    assert e_pos8_np[0] < e_neg8_np[0]
+    assert e_pos12_np[0] < 12.0
+
+    if _has_cpp_infer():
+        for arr in (pos8, neg8, pos12):
+            np.testing.assert_allclose(
+                ess_bulk(arr, backend="cpp"),
+                ess_bulk(arr, backend="numpy"),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+            np.testing.assert_allclose(
+                ess_tail(arr, backend="cpp"),
+                ess_tail(arr, backend="numpy"),
+                rtol=1e-10,
+                atol=1e-10,
+            )

@@ -54,10 +54,46 @@ from tvb.simulator.monitors import (
     AfferentCoupling,
     AfferentCouplingTemporalAverage,
     Projection,
+    SpatialAverage,
 )
 
 from .recorder import Recorder
 from .stimulus import Stim
+
+
+def _configure_spatial_average_monitor(
+    monitor, n_nodes: int, surface_region_mapping=None
+) -> None:
+    """Populate ``SpatialAverage.spatial_mean`` from ``spatial_mask`` or region mapping."""
+    if not isinstance(monitor, SpatialAverage):
+        return
+    if getattr(monitor, "spatial_mean", None) is not None:
+        return
+    raw_mask = getattr(monitor, "spatial_mask", None)
+    if raw_mask is None:
+        raw_mask = surface_region_mapping
+    if raw_mask is None:
+        return
+    mask_arr = np.asarray(raw_mask)
+    mask = monitor._support_bool_mask(mask_arr) if mask_arr.dtype == bool else mask_arr
+    mask = np.asarray(mask, dtype=np.int64).ravel()
+    if mask.size == 0 or mask.size != n_nodes:
+        raise ValueError(
+            f"SpatialAverage spatial_mask length {mask.size} does not match "
+            f"number of nodes ({n_nodes})."
+        )
+    areas = np.unique(mask)
+    n_areas = int(areas.size)
+    if not np.all(areas == np.arange(n_areas)):
+        raise ValueError(
+            "SpatialAverage spatial_mask areas must be contiguous integers starting from 0."
+        )
+    spatial_sum = np.zeros((n_nodes, n_areas), dtype=np.float64)
+    spatial_sum[np.arange(n_nodes), mask] = 1.0
+    spatial_sum = spatial_sum.T
+    monitor.spatial_mean = np.ascontiguousarray(
+        spatial_sum / spatial_sum.sum(axis=1, keepdims=True), dtype=np.float64
+    )
 
 
 if not hasattr(Model, "to_pyrates"):
@@ -296,6 +332,12 @@ class Subnetwork(t.HasTraits):
         if simulation_length is not None:
             for stim in self.stimuli:
                 stim.configure(simulation_length)
+        for rec in self.monitors:
+            _configure_spatial_average_monitor(
+                rec.monitor,
+                self.nnodes,
+                surface_region_mapping=self.surface_region_mapping,
+            )
         return self
 
     def add_monitor(self, monitor: Monitor):
@@ -367,6 +409,13 @@ class Subnetwork(t.HasTraits):
                 num_vars,
                 self.nnodes,
                 self.model.number_of_modes,
+            )
+        elif isinstance(monitor, SpatialAverage):
+            rm = self.surface_region_mapping
+            if rm is None and self.local_connectivity is not None:
+                rm = self.local_connectivity.region_mapping
+            _configure_spatial_average_monitor(
+                monitor, self.nnodes, surface_region_mapping=rm
             )
         self.monitors.append(recorder)
 

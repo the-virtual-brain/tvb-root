@@ -211,9 +211,16 @@ class WaveletCoefficients(HasTraits):
     def frequency(self):
         """ Frequencies represented by the wavelet spectrogram."""
         if self._frequency is None:
-            self._frequency = numpy.arange(self.frequencies.lo,
-                                           self.frequencies.hi,
-                                           self.frequencies.step)
+            if hasattr(self.frequencies, "to_array"):
+                self._frequency = self.frequencies.to_array()
+            elif hasattr(self.frequencies, "lo"):
+                self._frequency = numpy.arange(
+                    self.frequencies.lo,
+                    self.frequencies.hi,
+                    self.frequencies.step,
+                )
+            elif self.frequencies is not None:
+                self._frequency = numpy.asarray(self.frequencies)
         return self._frequency
 
     def compute_amplitude(self):

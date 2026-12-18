@@ -131,10 +131,12 @@ class NpBackend(MakoUtilMix):
                 simulation_length = sim.simulation_length
             nstep = int(np.ceil(simulation_length/sim.integrator.dt))
 
-        buf = sim.history.buffer[...,0]
-        rbuf = np.concatenate((buf[0:1], buf[1:][::-1]), axis=0)
+        buf = sim.history.buffer[..., 0]
+        horizon = sim.connectivity.horizon
+        hist_order = (sim.current_step - np.arange(horizon)) % horizon
+        rbuf = buf[hist_order]
         state = np.transpose(rbuf, (1, 0, 2)).astype('f')
-        t = np.arange(1, nstep+1 ) * sim.integrator.dt 
+        t = np.arange(sim.current_step + 1, sim.current_step + nstep + 1) * sim.integrator.dt
 
         template = '<%include file="np-sim.py.mako"/>'
         content = dict(sim=sim, np=np, nstep=nstep)

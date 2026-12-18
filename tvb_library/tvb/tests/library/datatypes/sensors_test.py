@@ -107,3 +107,56 @@ class TestSensors(BaseTestCase):
         assert dt.number_of_sensors == 103
         assert dt.orientations is None
         assert dt.sensors_type == SensorTypesEnum.TYPE_INTERNAL.value
+
+    def test_sensors_to_surface_barycentric_triangle_bound(self):
+        """sensors_to_surface must require u + v <= 1 so mapped points lie inside a triangle."""
+        dt = sensors.SensorsEEG.from_file()
+        dt.configure()
+        surf = SkinAir.from_file()
+        surf.configure()
+        mapped = dt.sensors_to_surface(surf)
+
+        v0 = surf.vertices[surf.triangles[:, 0]]
+        v1 = surf.vertices[surf.triangles[:, 1]]
+        v2 = surf.vertices[surf.triangles[:, 2]]
+        e01, e02 = v0 - v1, v0 - v2
+        for k in range(dt.number_of_sensors):
+            cs = dt.locations[k] / numpy.linalg.norm(dt.locations[k])
+            mat = numpy.stack([numpy.broadcast_to(cs, e01.shape), e01, e02], axis=-1)
+            tuv = numpy.linalg.solve(mat, v0[..., None])[..., 0]
+            hits = numpy.where(
+                (tuv[:, 0] > 0)
+                & (tuv[:, 1] >= -1e-12)
+                & (tuv[:, 2] >= -1e-12)
+                & ((tuv[:, 1] + tuv[:, 2]) <= 1.0 + 1e-12)
+            )[0]
+            assert len(hits) >= 1, f"Sensor {k} has no ray-triangle intersection on SkinAir"
+            t_mapped = numpy.dot(mapped[k], cs)
+            assert numpy.min(numpy.abs(tuv[hits, 0] - t_mapped)) < 1e-9, (
+                f"Sensor {k} ({dt.labels[k]}) mapped off surface mesh: t={t_mapped}"
+            )
+
+        # Synthetic 2-triangle check sharing edge (0, 1): tri 0 (plane z=2) is only
+        # hit inside the parallelogram (u=v=0.75, u+v=1.5), whereas tri 1 (plane x+y+z=3)
+        # contains the ray strictly inside the triangle.
+        syn_surf = SkinAir()
+        syn_surf.vertices = numpy.array([
+            [1.0, 0.0, 2.0],
+            [0.0, 1.0, 2.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 1.0, 1.0],
+        ], dtype=float)
+        syn_surf.triangles = numpy.array([[2, 0, 1], [0, 1, 3]], dtype=int)
+        syn_surf.triangle_normals = numpy.tile([0.0, 0.0, 1.0], (2, 1))
+        syn_surf.vertex_normals = numpy.tile([0.0, 0.0, 1.0], (4, 1))
+        syn_surf.configure()
+
+        syn_dt = sensors.Sensors()
+        syn_dt.labels = numpy.array(["S0"])
+        syn_dt.locations = numpy.array([[0.75, 0.75, 2.0]], dtype=float)
+        syn_dt.configure()
+        syn_mapped = syn_dt.sensors_to_surface(syn_surf)
+        # Plane x+y+z=3 gives t = 3 / (0.75 + 0.75 + 2.0) * norm = (3 / 3.5) * [0.75, 0.75, 2.0]
+        expected_pt = (3.0 / 3.5) * numpy.array([0.75, 0.75, 2.0])
+        numpy.testing.assert_allclose(syn_mapped[0], expected_pt, rtol=1e-12, atol=1e-12)
+

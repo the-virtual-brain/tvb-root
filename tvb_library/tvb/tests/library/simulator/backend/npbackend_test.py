@@ -122,6 +122,51 @@ class TestNpSim(BaseTestSim):
         with self.assertRaises(NotImplementedError):
             self._test_mpr(integrator)
 
+    def test_delayed_nonconstant_initial_conditions_parity(self):
+        from tvb.simulator.models.infinite_theta import MontbrioPazoRoxin
+        from tvb.simulator.monitors import Raw
+        from tvb.simulator.simulator import Simulator
+
+        conn = Connectivity(
+            weights=np.array([[0.0, 1.0], [1.0, 0.0]]),
+            tract_lengths=np.array([[0.0, 0.5], [0.5, 0.0]]),
+            region_labels=np.array(["a", "b"]),
+            centres=np.zeros((2, 3)),
+            speed=np.array([1.0]),
+        )
+        conn.configure()
+        conn.set_idelays(0.1)
+        horizon = conn.horizon  # 6 steps (idelays=5)
+
+        for ic_len in (horizon, horizon + 2):
+            ic = np.arange(ic_len * 2 * 2, dtype=float).reshape(ic_len, 2, 2, 1) * 0.01
+
+            def _make_sim():
+                return Simulator(
+                    model=MontbrioPazoRoxin(),
+                    connectivity=Connectivity(
+                        weights=conn.weights.copy(),
+                        tract_lengths=conn.tract_lengths.copy(),
+                        region_labels=conn.region_labels.copy(),
+                        centres=conn.centres.copy(),
+                        speed=conn.speed.copy(),
+                    ),
+                    coupling=Linear(),
+                    integrator=HeunDeterministic(dt=0.1),
+                    monitors=(Raw(),),
+                    simulation_length=0.5,
+                    initial_conditions=ic.copy(),
+                    backend="python",
+                ).configure()
+
+            sim_ref = _make_sim()
+            sim_np = _make_sim()
+            ((t_ref, y_ref),) = sim_ref.run()
+            ((t_np, y_np),) = NpBackend().run_sim(sim_np)
+
+            np.testing.assert_allclose(y_np, y_ref[..., 0], rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(t_np, t_ref, rtol=1e-6, atol=1e-6)
+
 class TestNpCoupling(BaseTestCoupling):
 
     def _test_cfun(self, cfun):

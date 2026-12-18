@@ -40,6 +40,38 @@ import tvb.basic.neotraits.api as t
 from tvb.simulator.monitors import Monitor
 
 
+def _expected_num_samples(monitor: Monitor, simulation_length: float) -> int:
+    """Compute pre-allocated sample capacity from effective cadence when configured."""
+    from tvb.simulator.monitors import AfferentCouplingTemporalAverage, Raw
+
+    is_raw_point = isinstance(monitor, Raw) and not isinstance(
+        monitor, AfferentCouplingTemporalAverage
+    )
+    eff_dt = getattr(monitor, "dt", None)
+    if is_raw_point:
+        if eff_dt is None or eff_dt <= 0:
+            raise ValueError(
+                f"Recorder monitor {type(monitor).__name__} has no configured dt > 0."
+            )
+        return int(math.ceil(simulation_length / float(eff_dt)))
+
+    period = getattr(monitor, "period", None)
+    if period is None or period <= 0:
+        raise ValueError(
+            f"Recorder monitor {type(monitor).__name__} must have period > 0 "
+            f"(got {period!r})."
+        )
+    eff_step = getattr(monitor, "istep", None) or getattr(monitor, "_period_in_steps", None)
+    if eff_step is not None and eff_step > 0 and eff_dt is not None and eff_dt > 0:
+        eff_period = float(eff_step) * float(eff_dt)
+        max_steps = int(math.ceil(simulation_length / float(eff_dt)))
+        return max(
+            int(math.ceil(simulation_length / eff_period)),
+            max_steps // int(eff_step),
+        )
+    return int(math.ceil(simulation_length / float(period)))
+
+
 class Recorder(t.HasTraits):
     """In-memory accumulator for a TVB monitor during a mosaic simulation.
 
@@ -94,27 +126,7 @@ class Recorder(t.HasTraits):
         simulation_length : float
             Total simulation duration in milliseconds.
         """
-        # M-09: Raw / RawVoi / AfferentCoupling emit every dt regardless of period;
-        # periodic monitors must have period > 0 (never silently fall back to dt).
-        from tvb.simulator.monitors import AfferentCouplingTemporalAverage, Raw
-
-        is_raw_point = isinstance(self.monitor, Raw) and not isinstance(
-            self.monitor, AfferentCouplingTemporalAverage
-        )
-        if is_raw_point:
-            period = getattr(self.monitor, "dt", None)
-            if period is None or period <= 0:
-                raise ValueError(
-                    f"Recorder monitor {type(self.monitor).__name__} has no configured dt > 0."
-                )
-        else:
-            period = getattr(self.monitor, "period", None)
-            if period is None or period <= 0:
-                raise ValueError(
-                    f"Recorder monitor {type(self.monitor).__name__} must have period > 0 "
-                    f"(got {period!r})."
-                )
-        self.num_samples = int(math.ceil(simulation_length / float(period)))
+        self.num_samples = _expected_num_samples(self.monitor, simulation_length)
         self.times = None
         self.samples = None
         self._current_idx = 0

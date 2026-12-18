@@ -487,7 +487,14 @@ def _fd_logdet_jac_grad_2d(
         _, jm = bijector.forward_and_jac(um)
         sp, lp_p = np.linalg.slogdet(np.asarray(jp)[np.ix_(rel_idx, rel_idx)])
         sm, lp_m = np.linalg.slogdet(np.asarray(jm)[np.ix_(rel_idx, rel_idx)])
-        if sp <= 0.0 or sm <= 0.0 or not np.isfinite(lp_p) or not np.isfinite(lp_m):
+        if (
+            sp == 0.0
+            or sm == 0.0
+            or not np.isfinite(sp)
+            or not np.isfinite(sm)
+            or not np.isfinite(lp_p)
+            or not np.isfinite(lp_m)
+        ):
             return None
         glj[ii] = (lp_p - lp_m) / (2.0 * eps_fd)
     return glj
@@ -526,7 +533,7 @@ def _eval_custom_bijector_jac_2d(
 ) -> Optional[Tuple[float, Optional[np.ndarray], np.ndarray]]:
     sub_j = jac_arr[np.ix_(rel_idx, rel_idx)]
     sign, logdet = np.linalg.slogdet(sub_j)
-    if sign <= 0.0 or not np.isfinite(logdet):
+    if sign == 0.0 or not np.isfinite(sign) or not np.isfinite(logdet):
         return None
     if not need_grad_info:
         return float(logdet), None, sub_j

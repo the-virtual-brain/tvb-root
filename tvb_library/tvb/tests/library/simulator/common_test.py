@@ -73,3 +73,20 @@ class TestCommon(BaseTestCase):
             numpy.add.at(expected, map, source)
             RefBase._add_at(actual, map, source)
             assert numpy.allclose(expected, actual)
+
+    def test_common_heaviside_scalar_and_array_zero_and_dtypes(self):
+        # Docstring contract: returns 1 if argument > 0, 0 otherwise.
+        for scalar_zero in (0.0, 0, numpy.float64(0.0), numpy.float32(0.0), numpy.int64(0)):
+            assert common.heaviside(scalar_zero) == 0.0
+        for scalar_neg in (-1.5, -1, numpy.float64(-0.1), numpy.float32(-2.0)):
+            assert common.heaviside(scalar_neg) == 0.0
+        for scalar_pos in (1.5, 1, numpy.float64(0.1), numpy.float32(2.0)):
+            assert common.heaviside(scalar_pos) == 1.0
+        assert numpy.isnan(common.heaviside(numpy.nan))
+
+        x = numpy.array([-2.0, 0.0, 3.5], dtype=numpy.float64)
+        x_before = x.copy()
+        res = RefBase.heaviside(x)
+        numpy.testing.assert_array_equal(res, numpy.array([0.0, 0.0, 1.0]))
+        numpy.testing.assert_array_equal(x, x_before)
+        numpy.testing.assert_array_equal(RefBase.heaviside(numpy.array(0.0)), numpy.array(0.0))

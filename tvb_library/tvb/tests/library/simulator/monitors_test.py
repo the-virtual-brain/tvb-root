@@ -546,6 +546,149 @@ def test_monitors_meg_analytic_sarvas_and_shift_invariance():
     numpy.testing.assert_allclose(shifted, expected_gain, rtol=1e-12, atol=1e-15)
 
 
+def test_monitors_progress_logger_rounds_istep(caplog):
+    """ProgressLogger.config_for_sim must round period / dt via ReferenceBackend.iround (matching Monitor._config_dt)."""
+    import logging
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(2)
+    conn.configure()
+
+    # 1. Binary64 division 0.3 / 0.1 == 2.9999999999999996 must round to _istep == 3, not truncate to 2
+    pl = monitors.ProgressLogger(period=0.3)
+    sa = monitors.SubSample(period=0.3)
+    sim = simulator.Simulator(
+        connectivity=conn,
+        integrator=integrators.HeunDeterministic(dt=0.1),
+        monitors=(pl, sa),
+        simulation_length=0.7,
+        backend="python",
+    ).configure()
+    assert pl._istep == sa.istep == 3
+    with caplog.at_level(logging.INFO, logger=pl.log.name):
+        caplog.clear()
+        sim.run()
+    logged_steps = [
+        int(rec.getMessage().split()[1])
+        for rec in caplog.records
+        if rec.getMessage().startswith("step ")
+    ]
+    assert logged_steps == [1, 4, 7]
+
+    # 2. Default ProgressLogger (period=0.9765625) with dt=1.0 must give _istep == 1 (no ZeroDivisionError)
+    pl_def = monitors.ProgressLogger()
+    sim_def = simulator.Simulator(
+        connectivity=conn,
+        integrator=integrators.HeunDeterministic(dt=1.0),
+        monitors=(pl_def,),
+        simulation_length=2.0,
+        backend="python",
+    ).configure()
+    assert pl_def._istep == 1
+    sim_def.run()
+
+
+def test_monitors_projection_handles_missing_cortical_flag():
+    """Projection.config_for_sim must assume all cortical when connectivity.cortical is None."""
+    from tvb.datatypes import projections
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.configure()
+    assert conn.cortical is None
+
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [0.0, 2.0, 0.0]]),
+        labels=numpy.array(["E0", "E1"]),
+    )
+    rm = RegionMapping(array_data=numpy.arange(4), connectivity=conn)
+
+    # 1. Precomputed projection (with orientations also omitted)
+    conn_no_ori = connectivity.Connectivity(
+        weights=conn.weights.copy(),
+        tract_lengths=conn.tract_lengths.copy(),
+        centres=conn.centres.copy(),
+        region_labels=conn.region_labels.copy(),
+    )
+    conn_no_ori.configure()
+    assert conn_no_ori.cortical is None and conn_no_ori.orientations is None
+    proj = projections.ProjectionSurfaceEEG(projection_data=numpy.ones((2, 4)))
+    eeg_proj = monitors.EEG(
+        sensors=sens,
+        region_mapping=RegionMapping(array_data=numpy.arange(4), connectivity=conn_no_ori),
+        projection=proj,
+        obsnoise=None,
+        period=1.0,
+    )
+    sim_proj = simulator.Simulator(
+        connectivity=conn_no_ori,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg_proj,),
+        simulation_length=1.0,
+    ).configure()
+    assert eeg_proj.gain.shape == (2, 4)
+    numpy.testing.assert_array_equal(conn_no_ori.cortical, numpy.ones(4, dtype=bool))
+    (_, d_proj), = sim_proj.run()
+    assert d_proj.shape == (1, 1, 2, 1)
+
+    # 2. Analytic projection with surrogate connectivity (cortical=None, orientations present)
+    eeg_ana = monitors.EEG(sensors=sens, region_mapping=rm, obsnoise=None, period=1.0)
+    simulator.Simulator(
+        connectivity=conn,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg_ana,),
+        simulation_length=1.0,
+    ).configure()
+    assert eeg_ana.gain.shape == (2, 4)
+    assert numpy.all(numpy.isfinite(eeg_ana.gain))
+
+
+def test_monitors_projection_clamps_substep_period_to_one():
+    """Projection.config_for_sim must clamp _period_in_steps >= 1 when period < dt (e.g. default EEG at dt=1.0)."""
+    from tvb.datatypes import projections
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.cortical = numpy.ones(4, dtype=bool)
+    conn.configure()
+
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [0.0, 2.0, 0.0]]),
+        labels=numpy.array(["E0", "E1"]),
+    )
+    rm = RegionMapping(array_data=numpy.arange(4), connectivity=conn)
+    proj = projections.ProjectionSurfaceEEG(projection_data=numpy.ones((2, 4)))
+
+    def _run(backend_name):
+        numpy.random.seed(0)
+        eeg = monitors.EEG(
+            sensors=sens,
+            region_mapping=rm,
+            projection=proj,
+            obsnoise=None,
+        )
+        sim = simulator.Simulator(
+            connectivity=conn,
+            integrator=integrators.HeunDeterministic(dt=1.0),
+            monitors=(eeg,),
+            simulation_length=3.0,
+            backend=backend_name,
+        ).configure()
+        assert eeg._period_in_steps == 1
+        (t, d), = sim.run()
+        return t, d
+
+    t_py, d_py = _run("python")
+    t_cpp, d_cpp = _run("cpp")
+    numpy.testing.assert_allclose(t_py, numpy.array([0.5, 1.5, 2.5]), atol=1e-12)
+    numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
+    numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
+
+
+
 
 
 

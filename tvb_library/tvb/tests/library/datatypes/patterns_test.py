@@ -112,3 +112,56 @@ class TestPatterns(BaseTestCase):
         assert dt.spatial_pattern is None
         assert dt.volume is not None
         assert dt.focal_points_volume is not None
+
+    def test_spatiotemporalpattern_call_indexing_shapes_and_values(self):
+        st = patterns.SpatioTemporalPattern(
+            spatial=equations.Gaussian(),
+            temporal=equations.Gaussian(),
+        )
+        st.configure_space(numpy.arange(10, dtype=float).reshape(5, 2))
+        st.configure_time(numpy.arange(4, dtype=float))
+        full = st()
+        assert full.shape == (5, 4)
+
+        # Sequence / slice / mask spatial_indices with temporal_indices=None -> (M, T)
+        for s_idx in ([0, 2], slice(1, 4), numpy.array([True, False, True, False, False])):
+            expected = full[s_idx, :]
+            got = st(spatial_indices=s_idx)
+            assert got.shape == expected.shape
+            numpy.testing.assert_allclose(got, expected)
+
+        # Sequence spatial_indices + temporal_indices -> (M, K) submatrix even when M == K or M != K
+        for s_idx, t_idx in (([1, 2], [0, 3]), ([0, 2, 4], [1, 3]), (slice(1, 4), slice(0, 2))):
+            expected = full[numpy.ix_(s_idx, t_idx)] if not isinstance(s_idx, slice) else full[s_idx, t_idx]
+            got = st(temporal_indices=t_idx, spatial_indices=s_idx)
+            assert got.shape == expected.shape
+            numpy.testing.assert_allclose(got, expected)
+
+        # Scalar indices remain backward compatible: (N, 1), (1, T), and 0-d scalar
+        assert st(temporal_indices=1).shape == (5, 1)
+        numpy.testing.assert_allclose(st(temporal_indices=1), full[:, 1:2])
+        assert st(spatial_indices=2).shape == (1, 4)
+        numpy.testing.assert_allclose(st(spatial_indices=2), full[2:3, :])
+        val = st(temporal_indices=1, spatial_indices=2)
+        assert numpy.ndim(val) == 0
+        numpy.testing.assert_allclose(val, full[2, 1])
+
+        # Mixed scalar + sequence indices keep the 2D shape of the singleton axis
+        got_ts = st(temporal_indices=1, spatial_indices=[0, 2])
+        assert got_ts.shape == (2, 1)
+        numpy.testing.assert_allclose(got_ts, full[[0, 2], 1:2])
+        got_st = st(temporal_indices=[1, 3], spatial_indices=2)
+        assert got_st.shape == (1, 2)
+        numpy.testing.assert_allclose(got_st, full[2:3, [1, 3]])
+
+        # Edge case N_time == 1 with spatial_indices sequence must return (M, 1), not (1, M)
+        st1 = patterns.SpatioTemporalPattern(
+            spatial=equations.Gaussian(),
+            temporal=equations.Gaussian(),
+        )
+        st1.configure_space(numpy.arange(10, dtype=float).reshape(5, 2))
+        st1.configure_time(numpy.array([0.0]))
+        got_t1 = st1(spatial_indices=[0, 2, 4])
+        assert got_t1.shape == (3, 1)
+        numpy.testing.assert_allclose(got_t1, st1()[[0, 2, 4], :])
+

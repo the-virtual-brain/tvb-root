@@ -174,3 +174,16 @@ class TestConnectivity(BaseTestCase):
         assert conn.idelays is None
         assert conn.delays.shape == (68, 68)
         assert conn.number_of_regions == 68
+
+    def test_centres_spherical_unit_orientations(self):
+        numpy.random.seed(0)
+        for flat in (False, True):
+            conn = connectivity.Connectivity()
+            conn.centres_spherical(number_of_regions=6, max_radius=42.0, flat=flat)
+            assert conn.orientations.shape == (6, 3)
+            row_norms = numpy.linalg.norm(conn.orientations, axis=1)
+            numpy.testing.assert_allclose(row_norms, 1.0, rtol=1e-12, atol=1e-12)
+            centres_norms = numpy.linalg.norm(conn.centres, axis=1, keepdims=True)
+            numpy.testing.assert_allclose(
+                conn.orientations, conn.centres / centres_norms, rtol=1e-12, atol=1e-12
+            )

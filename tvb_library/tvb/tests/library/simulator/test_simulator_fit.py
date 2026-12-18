@@ -2303,3 +2303,69 @@ def test_fit_scipy_least_squares_voi_mode_broadcast_4d_weights():
     assert np.isclose(res2.history_loss[0], ev2_0.loss, rtol=1e-6, atol=1e-12)
 
 
+def test_fit_linearized_larter_breakspear_1d_params_with_local_coupling():
+    """network_jacobian and find_fixed_point must accept 1D uniform params for LarterBreakspear with local_coupling."""
+    from tvb.simulator import models as sim_models
+    from tvb.simulator.backend.cpp.ir_adapters import pack_model_params
+    from tvb.simulator.fit import find_fixed_point, network_jacobian
+
+    m_lb = sim_models.LarterBreakspear()
+    p2d = pack_model_params(m_lb, 3, dtype=np.float64)
+    p1d = p2d[0].copy()
+    x = np.array([[0.05, -0.1, 0.12], [0.1, 0.2, 0.15], [0.02, -0.05, 0.08]], dtype=np.float64)[:, :, None]
+    w = np.array([[0.0, 0.2, 0.1], [0.3, 0.0, 0.2], [0.1, 0.4, 0.0]], dtype=np.float64)
+    lc = np.array([[0.0, 0.5, 0.2], [0.5, 0.0, 0.3], [0.2, 0.3, 0.0]], dtype=np.float64)
+
+    a0_2d, ac_2d = network_jacobian("LarterBreakspear", x, p2d, w, local_coupling=lc)
+    a0_1d, ac_1d = network_jacobian("LarterBreakspear", x, p1d, w, local_coupling=lc)
+    np.testing.assert_allclose(a0_1d, a0_2d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ac_1d, ac_2d, rtol=1e-12, atol=1e-12)
+
+    xs_2d, ok_2d = find_fixed_point("LarterBreakspear", x, p2d, weights=w, local_coupling=lc)
+    xs_1d, ok_1d = find_fixed_point("LarterBreakspear", x, p1d, weights=w, local_coupling=lc)
+    assert ok_1d == ok_2d
+    np.testing.assert_allclose(xs_1d, xs_2d, rtol=1e-12, atol=1e-12)
+
+
+def test_fit_param_layout_accepts_array_initial_cv():
+    """FitParameter array-valued initial (e.g. Connectivity.speed) must match scalar initial for cv."""
+    from tvb.simulator import coupling, integrators, models as sim_models, monitors, simulator
+    from tvb.simulator.backend.cpp.ir_adapters import lower_classic_simulator
+    from tvb.simulator.fit.params import FitParameter, ParamLayout
+    from tvb.datatypes.connectivity import Connectivity
+
+    sim = simulator.Simulator(
+        model=sim_models.Generic2dOscillator(),
+        connectivity=Connectivity.from_file(),
+        coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.Raw(),),
+        simulation_length=10.0,
+    ).configure()
+    net_spec_probe, _, _ = lower_classic_simulator(sim)
+    proj_name = net_spec_probe.projections[0].name
+
+    for path in ("cv", f"{proj_name}.cv"):
+        ns_s, ms_s, _ = lower_classic_simulator(sim)
+        ns_a, ms_a, _ = lower_classic_simulator(sim)
+        lay_scalar = ParamLayout(
+            ns_s,
+            ms_s,
+            [FitParameter(path, initial=float(sim.connectivity.speed[0]), positive=True)],
+        )
+        lay_array = ParamLayout(
+            ns_a,
+            ms_a,
+            [FitParameter(path, initial=sim.connectivity.speed.copy(), positive=True)],
+        )
+        assert np.isclose(
+            float(lay_array.net_spec.projections[0].cv_min),
+            float(lay_scalar.net_spec.projections[0].cv_min),
+        )
+        np.testing.assert_allclose(lay_array.initial_z(), lay_scalar.initial_z())
+        np.testing.assert_allclose(
+            lay_array.unpack(lay_array.initial_z())["theta"],
+            lay_scalar.unpack(lay_scalar.initial_z())["theta"],
+        )
+
+

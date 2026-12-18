@@ -598,6 +598,65 @@ def test_models_epileptor_codim3_per_node_branch_and_modification():
         numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
 
 
+def test_models_epileptor_and_epileptor2d_per_node_modification():
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, monitors, simulator
+    from tvb.simulator.models.epileptor import Epileptor, Epileptor2D
+
+    n_nodes = 3
+    w = numpy.array([[0.0, 0.2, 0.1], [0.2, 0.0, 0.3], [0.1, 0.3, 0.0]])
+    d = numpy.array([[0.0, 4.0, 6.0], [4.0, 0.0, 5.0], [6.0, 5.0, 0.0]])
+    mod_nodes = numpy.array([True, False, True])
+
+    for cls in (Epileptor, Epileptor2D):
+        m_probe = cls()
+        m_probe.configure()
+        ic = numpy.broadcast_to(
+            numpy.linspace(-0.8, 0.4, m_probe.nvar)[None, :, None, None],
+            (4, m_probe.nvar, n_nodes, 1),
+        ).copy()
+
+        def _make_sim(backend):
+            conn = connectivity.Connectivity(
+                weights=w.copy(),
+                tract_lengths=d.copy(),
+                speed=numpy.array([4.0]),
+                region_labels=numpy.array(["r0", "r1", "r2"]),
+                centres=numpy.zeros((n_nodes, 3)),
+            )
+            return simulator.Simulator(
+                model=cls(modification=mod_nodes.copy()),
+                connectivity=conn,
+                coupling=coupling.Linear(a=numpy.array([0.05])),
+                integrator=integrators.HeunDeterministic(dt=0.05),
+                monitors=(monitors.Raw(),),
+                initial_conditions=ic.copy(),
+                simulation_length=0.25,
+                backend=backend,
+            ).configure()
+
+        sim_py = _make_sim("python")
+        sim_cpp = _make_sim("cpp")
+        [(t_py, y_py)] = sim_py.run()
+        [(t_cpp, y_cpp)] = sim_cpp.run()
+        numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
+        numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
+
+        sv = sim_py.current_state.copy()
+        c_in = numpy.full((len(m_probe.cvar), n_nodes, 1), 0.1)
+        deriv_vec = sim_py.model.dfun(sv, c_in)
+        for idx in range(n_nodes):
+            m_scalar = cls(modification=numpy.array([bool(mod_nodes[idx])]))
+            m_scalar.configure()
+            deriv_i = m_scalar.dfun(sv[:, idx : idx + 1, :], c_in[:, idx : idx + 1, :])
+            numpy.testing.assert_allclose(
+                deriv_vec[:, idx : idx + 1, :],
+                deriv_i,
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+
 def test_models_reduced_set_per_node_derived_parameters():
     from tvb.datatypes import connectivity
     from tvb.simulator import coupling, integrators, monitors, simulator
@@ -686,4 +745,88 @@ def test_models_reduced_set_per_node_derived_parameters():
         [(t, y)] = sim.run()
         assert y.shape == (4, len(model_inst.variables_of_interest), 4, 3)
         assert numpy.all(numpy.isfinite(y))
+
+
+def test_wilson_cowan_per_node_shift_sigmoid_parity():
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, monitors, simulator
+    from tvb.simulator.models.wilson_cowan import WilsonCowan
+
+    shift_nodes = numpy.array([True, False])
+    m_vec = WilsonCowan(shift_sigmoid=shift_nodes.reshape(-1, 1))
+    m_vec.configure()
+
+    sv = numpy.array([[[0.5], [0.5]], [[0.2], [0.2]]])
+    c_in = numpy.zeros((2, 2, 1))
+    deriv_vec = m_vec.dfun(sv, c_in)
+    for idx, flag in enumerate(shift_nodes):
+        m_scalar = WilsonCowan(shift_sigmoid=numpy.array([bool(flag)]))
+        m_scalar.configure()
+        deriv_i = m_scalar.dfun(sv[:, idx : idx + 1, :], c_in[:, idx : idx + 1, :])
+        numpy.testing.assert_allclose(
+            deriv_vec[:, idx : idx + 1, :],
+            deriv_i,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    w = numpy.array([[0.0, 0.2], [0.2, 0.0]])
+    d = numpy.array([[0.0, 4.0], [4.0, 0.0]])
+    ic = numpy.broadcast_to(
+        numpy.array([0.4, 0.2])[None, :, None, None], (4, 2, 2, 1)
+    ).copy()
+
+    def _make_sim(backend):
+        conn = connectivity.Connectivity(
+            weights=w.copy(),
+            tract_lengths=d.copy(),
+            speed=numpy.array([4.0]),
+            region_labels=numpy.array(["r0", "r1"]),
+            centres=numpy.zeros((2, 3)),
+        )
+        return simulator.Simulator(
+            model=WilsonCowan(shift_sigmoid=shift_nodes.copy()),
+            connectivity=conn,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=0.05),
+            monitors=(monitors.Raw(),),
+            initial_conditions=ic.copy(),
+            simulation_length=0.25,
+            backend=backend,
+        ).configure()
+
+    [(t_py, y_py)] = _make_sim("python").run()
+    [(t_cpp, y_cpp)] = _make_sim("cpp").run()
+    numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
+    numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
+
+
+def test_models_stationary_trajectory_3d_coupling():
+    m = models.Generic2dOscillator()
+    m.configure()
+    ic = numpy.array([[0.1], [-0.2]], dtype=numpy.float64)
+    ic_orig = ic.copy()
+    c_3d = numpy.array([[[0.0]], [[0.5]]], dtype=numpy.float64)
+
+    ts, ys = m.stationary_trajectory(
+        coupling=c_3d,
+        initial_conditions=ic,
+        n_step=10,
+        n_skip=2,
+        dt=0.05,
+    )
+    numpy.testing.assert_array_equal(ic, ic_orig)
+    assert ts.shape == (6,)
+    assert ys.shape == (2, 6, 2, 1, 1)
+    for idx in range(2):
+        ts_i, ys_i = m.stationary_trajectory(
+            coupling=c_3d[idx],
+            initial_conditions=ic_orig.copy(),
+            n_step=10,
+            n_skip=2,
+            dt=0.05,
+        )
+        numpy.testing.assert_allclose(ts, ts_i, rtol=0.0, atol=1e-12)
+        numpy.testing.assert_allclose(ys[idx], ys_i, rtol=0.0, atol=1e-12)
+    assert not numpy.allclose(ys[0], ys[1])
 

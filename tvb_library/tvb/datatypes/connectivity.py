@@ -563,8 +563,13 @@ class Connectivity(HasTraits):
         z = r * numpy.cos(phi)
 
         self.centres = numpy.array([x, y, z]).T
-        norm_xyz = numpy.sqrt(numpy.sum(self.centres ** 2, axis=0))
-        self.orientations = self.centres / norm_xyz[numpy.newaxis, :]
+        norm_xyz = numpy.sqrt(numpy.sum(self.centres ** 2, axis=1, keepdims=True))
+        self.orientations = numpy.divide(
+            self.centres,
+            norm_xyz,
+            out=numpy.zeros_like(self.centres),
+            where=norm_xyz > 0.0,
+        )
 
     def centres_toroidal(self, number_of_regions=4, max_radius=77., min_radius=13., mu=numpy.pi, kappa=numpy.pi / 6):
         """

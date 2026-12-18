@@ -140,52 +140,38 @@ class Integrator(HasTraits):
             self._bounded_integration_state_variable_indices = numpy.copy(self.bounded_state_variable_indices)
             self._integration_state_variable_boundaries = numpy.copy(self.state_variable_boundaries)
 
+    @staticmethod
+    def _remap_integration_sv_attr(integration_indices, sv_indices, sv_values):
+        mapped_indices = []
+        mapped_values = []
+        for sv_ind, sv_val in zip(sv_indices, sv_values):
+            if sv_ind in integration_indices:
+                mapped_indices.append(integration_indices.index(sv_ind))
+                mapped_values.append(sv_val)
+        if mapped_indices:
+            return numpy.array(mapped_indices, dtype=int), numpy.array(mapped_values)
+        return None, None
+
     def reconfigure_boundaries_and_clamping_for_integration_state_variables(self, model):
         integration_state_variable_indices = numpy.where(model.state_variable_mask)[0].tolist()
         if self.state_variable_boundaries is not None:
-            # If there are any state_variable_boundaries...
-            bounded_integration_state_variable_indices = []
-            integration_state_variable_boundaries = []
-            # ...for each one of the bounded state variable indices and boundary values...
-            for bound_sv_ind, bounds in zip(self._bounded_integration_state_variable_indices,
-                                            self.state_variable_boundaries):
-                # ...if the boundary indice corresponds to an integrated state variable...
-                if bound_sv_ind in integration_state_variable_indices:
-                    # ...add its integration state vector indice...
-                    bounded_integration_state_variable_indices.append(
-                        integration_state_variable_indices.index(bound_sv_ind))
-                    # ...and the corresponding boundaries
-                    integration_state_variable_boundaries.append(bounds)
-            if bounded_integration_state_variable_indices:
-                self._bounded_integration_state_variable_indices = \
-                    numpy.array(bounded_integration_state_variable_indices, dtype=int)
-                self._integration_state_variable_boundaries = \
-                    numpy.array(integration_state_variable_boundaries)
-            else:
-                self._bounded_integration_state_variable_indices = None
-                self._integration_state_variable_boundaries = None
+            (
+                self._bounded_integration_state_variable_indices,
+                self._integration_state_variable_boundaries,
+            ) = self._remap_integration_sv_attr(
+                integration_state_variable_indices,
+                self.bounded_state_variable_indices,
+                self.state_variable_boundaries,
+            )
         if self.clamped_state_variable_values is not None:
-            # If there are any clamped values...
-            clamped_integration_state_variable_indices = []
-            clamped_integration_state_variable_values = []
-            # ...for each one of the clamped state variable indices and clamped values...
-            for clamp_sv_ind, clampval in zip(self.clamped_state_variable_indices,
-                                              self.clamped_state_variable_values):
-                # ...if the clamped indice corresponds to an integrated state variable...
-                if clamp_sv_ind in integration_state_variable_indices:
-                    # ...add its integration state vector indice...
-                    clamped_integration_state_variable_indices.append(
-                        integration_state_variable_indices.index(clamp_sv_ind))
-                    # ...and the corresponding clamped value
-                    clamped_integration_state_variable_values.append(clampval)
-            if clamped_integration_state_variable_indices:
-                self._clamped_integration_state_variable_indices = \
-                    numpy.array(clamped_integration_state_variable_indices, dtype=int)
-                self._clamped_integration_state_variable_values = \
-                    numpy.array(clamped_integration_state_variable_values)
-            else:
-                self._clamped_integration_state_variable_indices = None
-                self._clamped_integration_state_variable_values = None
+            (
+                self._clamped_integration_state_variable_indices,
+                self._clamped_integration_state_variable_values,
+            ) = self._remap_integration_sv_attr(
+                integration_state_variable_indices,
+                self.clamped_state_variable_indices,
+                self.clamped_state_variable_values,
+            )
 
     def _bound_state(self, X, indices, boundaries):
         for sv_ind, sv_bounds in zip(indices, boundaries):
@@ -240,6 +226,8 @@ class Integrator(HasTraits):
         return X
 
     def integrate(self, X, model, coupling, local_coupling, stimulus):
+        if model.has_nonint_vars and numpy.ndim(stimulus) > 0 and numpy.shape(stimulus)[0] == model.nvar:
+            stimulus = stimulus[model.state_variable_mask]
         X[model.state_variable_mask] = self.scheme(X[model.state_variable_mask],
                                                    model.dfun, coupling, local_coupling, stimulus)
         return X

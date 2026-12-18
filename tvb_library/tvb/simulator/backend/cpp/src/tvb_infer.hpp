@@ -1749,6 +1749,10 @@ inline double ess_basic(const std::vector<double> &x, int m, int n) {
   rho[0] = rho_even;
   double rho_odd = 1.0 - (mean_var - acov_mean[1]) / var_plus;
   rho[1] = rho_odd;
+  // Track max_t explicitly so loops exiting via t < n - 3 (including n == 4)
+  // do not drop the initial or last accepted Geyer IPS pair.
+  int max_t = (rho_even + rho_odd > 0.0) ? 1 : -1;
+  double rho_next_even = (max_t < 0) ? 1.0 : 0.0;
   int t = 1;
   while (t < n - 3 && rho_even + rho_odd > 0.0) {
     rho_even =
@@ -1758,12 +1762,15 @@ inline double ess_basic(const std::vector<double> &x, int m, int n) {
     if (rho_even + rho_odd >= 0.0) {
       rho[static_cast<size_t>(t + 1)] = rho_even;
       rho[static_cast<size_t>(t + 2)] = rho_odd;
+      max_t = t + 2;
+      t += 2;
+    } else {
+      rho_next_even = rho_even;
+      break;
     }
-    t += 2;
   }
-  const int max_t = t - 2;
-  if (rho_even > 0.0 && max_t + 1 < n) {
-    rho[static_cast<size_t>(max_t + 1)] = rho_even;
+  if (rho_next_even > 0.0 && max_t + 1 < n) {
+    rho[static_cast<size_t>(max_t + 1)] = rho_next_even;
   }
   t = 1;
   while (t <= max_t - 2) {

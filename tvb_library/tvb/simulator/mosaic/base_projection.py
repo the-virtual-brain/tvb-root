@@ -73,7 +73,15 @@ from scipy import sparse as sp
 import tvb.basic.neotraits.api as t
 from tvb.basic.neotraits.ex import TraitFinalAttributeError
 
-from .coupling import Coupling, from_classic_coupling
+from .coupling import Coupling, PreSigmoidal, SigmoidalJansenRit, from_classic_coupling
+
+
+def _cfun_needs_target_state(cfun) -> bool:
+    """Return True when ``cfun.pre`` consumes the target-state ``x_i`` argument."""
+    pre_fn = getattr(type(cfun), "pre", None)
+    if pre_fn in (Coupling.pre, SigmoidalJansenRit.pre, PreSigmoidal.pre):
+        return False
+    return "x_i" in inspect.signature(cfun.pre).parameters
 
 
 def _coerce_csr_weights_and_lengths(weights, lengths=None):
@@ -728,43 +736,34 @@ class BaseProjection(t.HasTraits):
 
         # Apply pre-scaling coupling function per-edge before weighting
         if self.cfun is not None:
-            if x_i is not None:
-                if "x_i" in inspect.signature(self.cfun.pre).parameters:
-                    # Derive per-edge target state from x_i.
-                    # In CSR format, for entry ptr the target node (row) can be
-                    # recovered from indptr: row_indices[ptr] = row containing ptr.
-                    row_indices = np.repeat(
-                        np.arange(self.weights.shape[0]),
-                        np.diff(self.weights.indptr),
-                    )
-                    # x_i has shape (n_vars_tgt, n_nodes_tgt, n_modes_tgt).
-                    # Extract target state at the coupling variables for each
-                    # target node, giving per-edge x_i with shape
-                    # (n_tgt_cvar, nnz, n_modes_tgt).
-                    state_cvar = (self.target_cvar if target_state_cvar is None
-                                  else target_state_cvar)
-                    x_i_per_edge = x_i[state_cvar[:, np.newaxis], row_indices, :]
-                    # Handle shape mismatch between source and target cvar dims.
-                    # When cvar counts match, expand x_i_per_edge to align with
-                    # delayed_states along axis 0 for element-wise pre().
-                    n_sc = self.source_cvar.size
-                    n_tc = self.target_cvar.size
-                    if n_sc == n_tc:
-                        delayed_states = self.cfun.pre(delayed_states, x_i_per_edge)
-                    elif n_sc == 1 and n_tc > 1:
-                        # Broadcast single source cvar across multiple target cvars
-                        delayed_states = self.cfun.pre(delayed_states, x_i_per_edge)
-                    elif n_tc == 1 and n_sc > 1:
-                        # Broadcast single target cvar across multiple source cvars
-                        delayed_states = self.cfun.pre(delayed_states, x_i_per_edge)
-                    else:
-                        raise ValueError(
-                            f"Cannot pass x_i to pre(): source_cvar size ({n_sc}) "
-                            f"and target_cvar size ({n_tc}) are both > 1 and "
-                            f"unequal. The shape semantics are ambiguous."
-                        )
+            if x_i is not None and _cfun_needs_target_state(self.cfun):
+                # Derive per-edge target state from x_i.
+                # In CSR format, for entry ptr the target node (row) can be
+                # recovered from indptr: row_indices[ptr] = row containing ptr.
+                row_indices = np.repeat(
+                    np.arange(self.weights.shape[0]),
+                    np.diff(self.weights.indptr),
+                )
+                # x_i has shape (n_vars_tgt, n_nodes_tgt, n_modes_tgt).
+                # Extract target state at the coupling variables for each
+                # target node, giving per-edge x_i with shape
+                # (n_tgt_cvar, nnz, n_modes_tgt).
+                state_cvar = (self.target_cvar if target_state_cvar is None
+                              else target_state_cvar)
+                x_i_per_edge = x_i[state_cvar[:, np.newaxis], row_indices, :]
+                # Handle shape mismatch between source and target cvar dims.
+                # When cvar counts match, expand x_i_per_edge to align with
+                # delayed_states along axis 0 for element-wise pre().
+                n_sc = self.source_cvar.size
+                n_tc = self.target_cvar.size
+                if n_sc == n_tc or (n_sc == 1 and n_tc > 1) or (n_tc == 1 and n_sc > 1):
+                    delayed_states = self.cfun.pre(delayed_states, x_i_per_edge)
                 else:
-                    delayed_states = self.cfun.pre(delayed_states)
+                    raise ValueError(
+                        f"Cannot pass x_i to pre(): source_cvar size ({n_sc}) "
+                        f"and target_cvar size ({n_tc}) are both > 1 and "
+                        f"unequal. The shape semantics are ambiguous."
+                    )
             else:
                 delayed_states = self.cfun.pre(delayed_states)
 

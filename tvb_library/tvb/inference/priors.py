@@ -53,7 +53,7 @@ from tvb.basic.repr_html import (
 )
 
 import numpy as np
-from scipy import special, stats
+from scipy import special
 
 __all__ = [
     "BoxUniform",
@@ -67,6 +67,11 @@ __all__ = [
 
 _VALID_TRANSFORMS = ("identity", "exp", "softplus")
 _HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
+_TN_GL_X, _TN_GL_W = np.polynomial.legendre.leggauss(64)
+_TN_GL_U = 0.5 * (_TN_GL_X + 1.0)
+_TN_GL_WU = 0.5 * _TN_GL_W
+_TN_GL_U.setflags(write=False)
+_TN_GL_WU.setflags(write=False)
 
 
 def _get_cpp_infer():
@@ -319,6 +324,50 @@ def _truncnorm_far_tail_logpdf_1d(
             log_sub = math.log1p(-math.exp(log_term))
     out = -math.log(sigma) + diff_zb + math.log(-b) - math.log(mb) - log_sub
     return np.where(np.isfinite(diff_zb), out, -np.inf)
+
+
+def _gl_truncnorm_half_moments(s: float, w: float) -> Tuple[float, float, float]:
+    """Compute ``(E[t], std[t], Z)`` for ``g(t) = exp(-s*t - 0.5*t^2)`` on ``[0, w]``."""
+    if w <= 0.0 or not math.isfinite(s):
+        return 0.0, 0.0, 0.0
+    t_cut = 100.0 / (s + math.hypot(s, 10.0))
+    span_eff = min(w, t_cut) if math.isfinite(w) else t_cut
+    t = span_eff * _TN_GL_U
+    weights = _TN_GL_WU * np.exp(-s * t - 0.5 * t * t)
+    z0 = float(np.sum(weights))
+    u_bar = float(np.sum(weights * _TN_GL_U)) / z0
+    var_u = float(np.sum(weights * (_TN_GL_U - u_bar) ** 2)) / z0
+    return span_eff * u_bar, span_eff * math.sqrt(var_u), z0 * span_eff
+
+
+def _truncnorm_moments_1d(mu: float, sigma: float, low: float, high: float) -> Tuple[float, float]:
+    """Evaluate cancellation-free ``(mean, std)`` for 1D ``TruncatedNormal``."""
+    span = high - low
+    alpha = (low - mu) / sigma
+    beta = (high - mu) / sigma
+    if abs(alpha) < 1e-10 and abs(beta) < 1e-10:
+        return 0.5 * (low + high), span / math.sqrt(12.0)
+    w = span / sigma
+    if alpha > 0.0:
+        et, std_t, _ = _gl_truncnorm_half_moments(alpha, w)
+        return min(high, max(low, low + sigma * et)), min(0.5 * span, sigma * std_t)
+    if beta <= 0.0:
+        et, std_t, _ = _gl_truncnorm_half_moments(-beta, w)
+        return min(high, max(low, high - sigma * et)), min(0.5 * span, sigma * std_t)
+    et_l, std_l, z_l = _gl_truncnorm_half_moments(0.0, -alpha)
+    et_r, std_r, z_r = _gl_truncnorm_half_moments(0.0, beta)
+    z_tot = z_l + z_r
+    if z_tot <= 0.0 or not math.isfinite(z_tot):
+        return 0.5 * (low + high), span / math.sqrt(12.0)
+    w_l = z_l / z_tot
+    w_r = z_r / z_tot
+    mu_z = w_r * et_r - w_l * et_l
+    sw_l, sw_r = math.sqrt(w_l), math.sqrt(w_r)
+    std_z = math.hypot(
+        math.hypot(sw_l * std_l, sw_l * (-et_l - mu_z)),
+        math.hypot(sw_r * std_r, sw_r * (et_r - mu_z)),
+    )
+    return min(high, max(low, mu + sigma * mu_z)), min(0.5 * span, sigma * std_z)
 
 
 def _clamp_strict_open(x: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarray:
@@ -809,7 +858,17 @@ class Gamma(_PriorBase):
         return np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
-        return rng.gamma(self.shape, 1.0 / self.rate, size=(n, self.dim)).astype(np.float64)
+        finfo = np.finfo(np.float64)
+        small = self.shape < 1.0
+        shape_eff = np.where(small, self.shape + 1.0, self.shape)
+        g = rng.standard_gamma(shape_eff, size=(n, self.dim))
+        with np.errstate(over="ignore", under="ignore", divide="ignore"):
+            log_x = np.log(np.maximum(g, finfo.tiny)) - np.log(self.rate)
+            if np.any(small):
+                u = 1.0 - rng.random((n, self.dim))
+                log_x = np.where(small, log_x + np.log(u) / self.shape, log_x)
+            x = np.exp(np.clip(log_x, -708.3964185322641, 709.7827128933839))
+        return np.clip(x, finfo.tiny, finfo.max).astype(np.float64)
 
     def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         ok = self._in_support_2d_numpy(th2, strict=True)
@@ -1179,19 +1238,25 @@ class TruncatedNormal(_PriorBase):
         self._beta.setflags(write=False)
         self._log_norm_z.setflags(write=False)
 
+    def _moments(self) -> Tuple[np.ndarray, np.ndarray]:
+        means = np.empty(self.dim, dtype=np.float64)
+        stds = np.empty(self.dim, dtype=np.float64)
+        for j in range(self.dim):
+            means[j], stds[j] = _truncnorm_moments_1d(
+                float(self.mu[j]),
+                float(self.sigma[j]),
+                float(self.low[j]),
+                float(self.high[j]),
+            )
+        return means, stds
+
     @property
     def mean(self) -> np.ndarray:
-        return np.asarray(
-            stats.truncnorm.mean(self._alpha, self._beta, loc=self.mu, scale=self.sigma),
-            dtype=np.float64,
-        ).reshape(self.dim)
+        return self._moments()[0]
 
     @property
     def std(self) -> np.ndarray:
-        return np.asarray(
-            stats.truncnorm.std(self._alpha, self._beta, loc=self.mu, scale=self.sigma),
-            dtype=np.float64,
-        ).reshape(self.dim)
+        return self._moments()[1]
 
     def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
         if strict:

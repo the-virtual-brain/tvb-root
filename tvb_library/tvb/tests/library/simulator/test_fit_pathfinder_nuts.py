@@ -1229,3 +1229,98 @@ def test_hopf_fcd_synthetic_likelihood_laplace_vs_sbi():
     assert abs(float(np.mean(sbi_draws[:, 0])) - G_true) < 0.45
     assert abs(float(np.mean(sbi_draws[:, 1])) - a_true) < 0.06
 
+
+def test_custom_negative_det_2d_bijector_laplace_and_grad():
+    """Custom 2D Bijector with det(J) < 0 must yield finite log|det J|, FD-accurate grad, and work with StanLaplaceSampler."""
+    import scipy.sparse as sp
+    from tvb.simulator import integrators, monitors
+    from tvb.simulator.models import ModelsEnum
+    from tvb.simulator.mosaic import IntraProjection, NetworkSet, Subnetwork, coupling as mc
+    from tvb.simulator.fit import (
+        Bijector,
+        FitParameter,
+        FitProblem,
+        GaussianPrior,
+        StanLaplaceSampler,
+        TrajectoryTarget,
+    )
+    from tvb.simulator.fit.samplers import _PosteriorHandle
+
+    class NegDet2DBijector(Bijector):
+        # f(z0, z1) = [exp(z1), 2*z0 + 0.1*z0^3] -> det(J) = -exp(z1)*(2 + 0.3*z0^2) < 0 everywhere
+        def forward_and_jac(self, z):
+            z = np.asarray(z, dtype=np.float64)
+            z0, z1 = float(z[0]), float(z[1])
+            ez1 = float(np.exp(z1))
+            th = np.array([ez1, 2.0 * z0 + 0.1 * (z0 ** 3)], dtype=np.float64)
+            jac = np.array([[0.0, ez1], [2.0 + 0.3 * (z0 ** 2), 0.0]], dtype=np.float64)
+            return th, jac
+
+        def inverse(self, theta):
+            th = np.asarray(theta, dtype=np.float64)
+            c = float(th[1])
+            # Solve 0.1 * z0^3 + 2 * z0 = c via Newton iterations
+            z0 = c / 2.0
+            for _ in range(12):
+                z0 -= (0.1 * z0 ** 3 + 2.0 * z0 - c) / (0.3 * z0 ** 2 + 2.0)
+            return np.array([z0, np.log(max(float(th[0]), 1e-12))], dtype=np.float64)
+
+    m = ModelsEnum("ReducedWongWang").get_class()()
+    m.configure()
+    w = np.array([[0.0, 0.2], [0.2, 0.0]])
+    proj = IntraProjection(
+        weights=sp.csr_matrix(w),
+        lengths=sp.csr_matrix(w * 2.0),
+        cv=2.0,
+        dt=0.5,
+        cfun=mc.Linear(a=np.array([0.3])),
+        source_cvar=np.r_[0],
+        target_cvar=np.r_[0],
+    )
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+        projections=[proj],
+    ).configure()
+    net = NetworkSet(subnets=[sn]).configure()
+    mon = monitors.Raw(period=0.5)
+    y_obs = FitProblem(
+        net,
+        [TrajectoryTarget(monitor_idx=0, target_data=np.zeros((4, 1, 2, 1)))],
+        [FitParameter("ctx.I_o")],
+        monitors=[mon],
+        n_steps=4,
+    ).predict()[0][1]
+
+    fp = FitProblem(
+        net,
+        [TrajectoryTarget(monitor_idx=0, target_data=y_obs)],
+        [FitParameter("ctx.w", per_node=True, bijector=NegDet2DBijector(), initial=np.array([0.5, 0.6]))],
+        priors=[GaussianPrior("ctx.w", 0.5, 0.2)],
+        monitors=[mon],
+        n_steps=4,
+    )
+
+    handle = _PosteriorHandle(fp, z0=None, loss_scale=1.0)
+    bridge = handle.py_bridge
+    u0 = handle.u0.copy()
+    lp, grad = bridge.log_prob_and_grad(u0)
+    assert np.isfinite(lp)
+    assert np.all(np.isfinite(grad))
+    eps = 1e-5
+    fd_grad = np.zeros_like(u0)
+    for idx in range(len(u0)):
+        up, um = u0.copy(), u0.copy()
+        up[idx] += eps
+        um[idx] -= eps
+        fd_grad[idx] = (bridge.log_prob(up) - bridge.log_prob(um)) / (2.0 * eps)
+    np.testing.assert_allclose(grad, fd_grad, rtol=1e-4, atol=1e-5)
+
+    res = StanLaplaceSampler(num_draws=10, max_lbfgs_iters=5, seed=0).sample(fp)
+    assert res.theta.shape == (10, 2)
+    assert np.all(np.isfinite(res.theta))
+    assert np.all(np.isfinite(res.draws_params["ctx.w"]))
+
+

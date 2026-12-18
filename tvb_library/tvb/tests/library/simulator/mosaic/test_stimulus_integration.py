@@ -784,3 +784,74 @@ def test_mosaic_stimulus_time_grid_matches_ceil_step_count():
     np.testing.assert_allclose(x_py, x_cpp, rtol=1e-5, atol=1e-6)
 
 
+def test_mosaic_stimuli_surface_with_subcortical_rois_python_cpp_parity():
+    """Stim.get_coupling must zero-pad StimuliSurface for trailing subcortical ROIs (Python/C++ parity)."""
+    import scipy.sparse as sp
+    from tvb.datatypes import surfaces
+    from tvb.simulator.mosaic import LocalConnectivityProjection
+
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    tris = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+    surf = surfaces.CorticalSurface(vertices=verts, triangles=tris)
+    surf.configure()
+    surf.geodesic_distance = lambda foci, max_dist=None, matrix=False: np.linalg.norm(
+        verts - verts[foci[0]], axis=1
+    )
+
+    lcp = LocalConnectivityProjection(
+        matrix=sp.csr_matrix(np.zeros((4, 4))),
+        coupling_strength=np.array([0.0]),
+        n_vertices=4,
+        region_mapping=np.array([0, 0, 1, 1, 2, 3], dtype=int),
+        n_rois=4,
+    ).configure(n_nodes=6)
+
+    def run_case(backend, weights=None):
+        sn = Subnetwork(
+            name="cortex",
+            model=models.Generic2dOscillator(variables_of_interest=("V", "W")),
+            scheme=integrators.HeunDeterministic(dt=0.05),
+            nnodes=6,
+            local_connectivity=lcp,
+        ).configure()
+        pat = patterns.StimuliSurface(
+            surface=surf,
+            focal_points_triangles=np.array([0], dtype=np.int32),
+            spatial=equations.Gaussian(
+                parameters={"amp": 1.0, "sigma": 1.0, "midpoint": 0.0, "offset": 0.0}
+            ),
+            temporal=equations.Linear(parameters={"a": 0.0, "b": 1.0}),
+        )
+        sn.stimuli = [
+            Stim(
+                stimulus=pat,
+                target=sn,
+                target_cvar=np.array([0]),
+                projection_scale=1.0,
+                weights=weights,
+            )
+        ]
+        ns = NetworkSet(subnets=[sn], projections=[]).configure()
+        sim = Simulator(
+            nets=ns,
+            monitors=[monitors.Raw()],
+            simulation_length=0.2,
+            backend=backend,
+        ).configure()
+        return sim.run(initial_conditions=[np.zeros((2, 6, 1))])[0]
+
+    t_cpp, x_cpp = run_case("cpp")
+    t_py, x_py = run_case("python")
+    np.testing.assert_allclose(t_py, t_cpp, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(x_py, x_cpp, rtol=1e-5, atol=1e-6)
+
+    w_csr = 0.5 * sp.eye(6, format="csr")
+    t_cpp_w, x_cpp_w = run_case("cpp", weights=w_csr)
+    t_py_w, x_py_w = run_case("python", weights=w_csr)
+    np.testing.assert_allclose(t_py_w, t_cpp_w, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(x_py_w, x_cpp_w, rtol=1e-5, atol=1e-6)
+
+

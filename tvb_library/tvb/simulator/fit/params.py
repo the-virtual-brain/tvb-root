@@ -474,7 +474,11 @@ def _resolve_cv_min(fp: "FitParameter", cv0: float, default_cv_min: float) -> fl
         return float(fp.bounds[0])
     if isinstance(fp.bijector, (SigmoidBox, Softplus, SoftplusSigma)) and fp.bijector.lo > 0:
         return float(fp.bijector.lo)
-    cv_ref = float(fp.initial) if (fp.initial is not None and float(fp.initial) > 0) else cv0
+    cv_ref = cv0
+    if fp.initial is not None:
+        init_arr = np.asarray(fp.initial, dtype=np.float64).ravel()
+        if init_arr.size > 0 and float(init_arr[0]) > 0:
+            cv_ref = float(init_arr[0])
     return float(min(default_cv_min, 0.25 * min(cv0, cv_ref)))
 
 

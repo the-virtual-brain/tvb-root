@@ -385,7 +385,17 @@ class Simulator(HasTraits):
             # TODO stim_step != current step
             base_step = getattr(self, "_loop_start_step", None)
             stim_step = step - (base_step if base_step is not None else (self.current_step + 1))
-            stimulus[self.model.stvar, :, :] = self.stimulus(stim_step).reshape((1, -1, 1))
+            stim_vals = self.stimulus(stim_step).reshape((1, -1, 1))
+            if (
+                self.surface is not None
+                and isinstance(self.stimulus, patterns.StimuliSurface)
+                and stim_vals.shape[1] == self.surface.number_of_vertices
+                and stim_vals.shape[1] < self.number_of_nodes
+            ):
+                stimulus[self.model.stvar, : stim_vals.shape[1], :] = stim_vals
+                stimulus[self.model.stvar, stim_vals.shape[1] :, :] = 0.0
+            else:
+                stimulus[self.model.stvar, :, :] = stim_vals
 
     def _loop_update_history(self, step, state):
         """Update history."""
