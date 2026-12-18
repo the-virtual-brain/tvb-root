@@ -525,6 +525,7 @@ class TestProjectionConfigGainResolution(BaseTestCase):
 
     def test_region_sim_meg_192_full_vs_zero_based_vs_vertex_only_rmap(self):
         import pytest
+        pytest.importorskip("tvb_data")
 
         conn = connectivity.Connectivity.from_file('connectivity_192.zip')
         conn.configure()
