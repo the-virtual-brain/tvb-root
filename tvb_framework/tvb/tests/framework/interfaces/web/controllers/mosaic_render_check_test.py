@@ -272,12 +272,14 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             panel_html = self.mosaic_controller.configure_region_model()
 
             # and the panel again once every region carries a configuration, which is what makes the
-            # values applicable
+            # values applicable. It is submitted first: reopening the panel starts over from what Submit
+            # wrote, so an unsubmitted placement would not be on screen to count
             subnetwork, _, _, _ = self.mosaic_controller._region_model_state()
             cherrypy.request.method = "POST"
             self.mosaic_controller.apply_region_model(
                 dynamic_id=str(saved_dynamic.id),
                 node_indices=json.dumps([int(node) for node in subnetwork.node_indices]))
+            self.mosaic_controller.submit_region_model()
             cherrypy.request.method = "GET"
             complete_html = self.mosaic_controller.configure_region_model()
 

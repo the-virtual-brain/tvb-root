@@ -526,12 +526,15 @@ class MosaicSimulatorController(BurstBaseController):
 
         draft = self._prepare_dynamics_draft(subnetworks, mosaic_simulator.dt)
 
-        # a Model parameter has to broadcast onto the nodes of the Subnetwork it belongs to
+        # a Model parameter has to broadcast onto the nodes of the Subnetwork it belongs to, and a
+        # Subnetwork configured region by region needs one on every region it owns
         try:
             for subnetwork in subnetworks:
                 candidate = self.mosaic_simulator_service.copy_subnetworks([subnetwork])[0]
                 self.mosaic_simulator_service.store_dynamics([candidate], draft)
                 self.mosaic_simulator_service.validate_model_parameters(candidate)
+                self.mosaic_simulator_service.validate_region_configuration_covers_nodes(
+                    candidate, self._submitted_region_model().get(subnetwork.gid.hex))
         except MosaicSubnetworkException as excep:
             common.set_error_message(str(excep))
             form = MosaicSubnetworkDynamicsFragment()
@@ -1312,6 +1315,9 @@ class MosaicSimulatorController(BurstBaseController):
             self.mosaic_simulator_service.validate_recording_within(mosaic_simulator.monitors, simulation_length)
             self.mosaic_simulator_service.validate_monitors_for_layout(mosaic_simulator.subnetworks,
                                                                        mosaic_simulator.monitors)
+            for subnetwork in mosaic_simulator.subnetworks or []:
+                self.mosaic_simulator_service.validate_region_configuration_covers_nodes(
+                    subnetwork, self._submitted_region_model().get(subnetwork.gid.hex))
         except MosaicSubnetworkException as excep:
             return {'error': str(excep)}
         mosaic_simulator.simulation_length = simulation_length
@@ -1339,6 +1345,11 @@ class MosaicSimulatorController(BurstBaseController):
         Place saved Dynamics on the regions of the Subnetwork being configured, shown in the third
         column. Only that Subnetwork's own regions are listed: its Model applies to the nodes it owns, so
         a parameter value is needed for each of those and for no other.
+
+        The panel opens on what Submit last wrote: placements left behind without submitting them never
+        reached the Model, so they are dropped rather than shown again as if they had configured
+        something. Nothing but this button loads the panel - moving on through Next or Previous re-syncs
+        the third column, which is what closes it - so this cannot discard a placement being made.
         """
         try:
             rules = self._region_model_rules()
@@ -1423,6 +1434,10 @@ class MosaicSimulatorController(BurstBaseController):
             rules.error_message = str(excep)
             return rules.to_dict()
 
+        # what reached the Model is what reopening the panel shows, and what an unsubmitted placement
+        # made afterwards is discarded back to
+        self._store_submitted_region_model(subnetwork, assignment)
+
         rules = self._model_params_step_rules(subnetwork.dynamics)
         rules.info_message = "The Model parameters of '{}' now hold one value per region.".format(
             subnetwork.name)
@@ -1430,8 +1445,10 @@ class MosaicSimulatorController(BurstBaseController):
 
     # ---------------------------------------------------------------- Region Model helpers
 
-    def _region_model_state(self):
+    def _region_model_state(self, discard_unsubmitted=False):
         """
+        :param discard_unsubmitted: when True, throw away what was placed on the regions since Submit
+                                    last ran and start over from what it wrote
         :return: the draft Subnetwork being configured, the Dynamics that can be placed on it, what is
                  placed on its regions already, and the Connectivity region labels
         """
@@ -1446,7 +1463,11 @@ class MosaicSimulatorController(BurstBaseController):
         dynamics = self.mosaic_simulator_service.dynamics_for_model(
             dao.get_dynamics_for_user(self.context.logged_user.id), subnetwork.dynamics.model)
 
-        assignment = (self.context.region_model or {}).get(selected.gid.hex, {})
+        if discard_unsubmitted:
+            assignment = dict(self._submitted_region_model().get(selected.gid.hex, {}))
+            self._store_region_model(selected, assignment)
+        else:
+            assignment = (self.context.region_model or {}).get(selected.gid.hex, {})
         # a regrouping may have taken regions away from this Subnetwork since this was last edited
         assignment = self.mosaic_simulator_service.restrict_assignment(assignment, subnetwork.node_indices)
 
@@ -1457,8 +1478,19 @@ class MosaicSimulatorController(BurstBaseController):
         region_model[subnetwork.gid.hex] = assignment
         self.context.set_region_model(region_model)
 
+    def _submitted_region_model(self):
+        """
+        :return: what Submit last wrote onto each Subnetwork's Model, per Subnetwork gid
+        """
+        return self.context.submitted_region_model or {}
+
+    def _store_submitted_region_model(self, subnetwork, assignment):
+        submitted = dict(self._submitted_region_model())
+        submitted[subnetwork.gid.hex] = dict(assignment)
+        self.context.set_submitted_region_model(submitted)
+
     def _region_model_rules(self):
-        subnetwork, dynamics, assignment, region_labels = self._region_model_state()
+        subnetwork, dynamics, assignment, region_labels = self._region_model_state(discard_unsubmitted=True)
         dynamics_by_id = {dynamic.id: dynamic for dynamic in dynamics}
 
         rules = MosaicSimulatorFragmentRenderingRules(
