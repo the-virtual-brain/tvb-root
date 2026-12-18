@@ -55,6 +55,12 @@
 
 <script type="text/javascript">
     $(document).ready(function () {
-        restoreMosaicWizard('{{ last_form_url }}');
+        {% if reviewed_burst %}
+            showMosaicReview({{ reviewed_burst | tojson }}, '{{ last_form_url }}');
+        {% else %}
+            restoreMosaicWizard('{{ last_form_url }}');
+        {% endif %}
+        // simulations launched before the page was opened may still be running
+        scheduleMosaicHistoryUpdate();
     });
 </script>

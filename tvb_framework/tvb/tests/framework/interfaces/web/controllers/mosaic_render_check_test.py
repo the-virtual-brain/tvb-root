@@ -64,8 +64,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'MOSAIC_SUBNETWORKS.init(' in board_html
         assert 'mosaicSaveSubnetworks()' in board_html
 
-    def _first_subnetwork_id(self):
-        return self.mosaic_controller.context.mosaic_simulator.subnetworks[0].id
+    def _first_subnetwork_gid(self):
+        return self.mosaic_controller.context.mosaic_simulator.subnetworks[0].gid.hex
 
     def test_what_the_dynamics_endpoints_return(self):
         """
@@ -110,7 +110,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             cherrypy.request.method = "POST"
 
             # switching Subnetwork answers with the editor of the newly selected one
-            selected_html = self.mosaic_controller.select_subnetwork(subnetwork_id=self._first_subnetwork_id())
+            selected_html = self.mosaic_controller.select_subnetwork(subnetwork_gid=self._first_subnetwork_gid())
 
             # the editor as re-rendered after a class change
             cherrypy.request.method = "GET"
@@ -318,7 +318,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # nothing is stored until a Projection is added: the only one is the Subnetwork's own
             assert self.mosaic_controller.context.mosaic_simulator.projections == []
             (subnetwork,) = self.mosaic_controller.context.mosaic_simulator.subnetworks
-            key = '{0}:{0}'.format(subnetwork.id)
+            key = '{0}:{0}'.format(subnetwork.gid.hex)
 
             # the editor the step declares for the third column, answering a click on the Projection's
             # tab, and its answers to an edit
@@ -336,6 +336,11 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # the editor, and the step, with that Projection added, and removed again
             added_html = self.mosaic_controller.set_projection_included(projection_key=key, included='true')
             added_step_html = self.mosaic_controller.set_projections()
+            # an edit to it is pending until it is updated with it
+            pending_html = self.mosaic_controller.set_projection(projection_key=key, cv='3.0',
+                                                                 **dict(edit, scale='5.0'))
+            updated_html = self.mosaic_controller.update_projection(projection_key=key, cv='3.0',
+                                                                    **dict(edit, scale='5.0'))
             excluded_html = self.mosaic_controller.set_projection_included(projection_key=key, included='false')
             excluded_step_html = self.mosaic_controller.set_projections()
 
@@ -363,12 +368,31 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert '<th scope="col">Coupling</th>' not in added_step_html
         assert '<th scope="col">Speed</th>' not in added_step_html
         assert 'Kuramoto &times;' not in added_step_html and 'mm/ms' not in added_step_html
-        # and the editor checks it in the Intra picker, counts it, and offers to remove it
-        assert re.search(r'<option value="{}"[^>]*>✓ Subnetwork A</option>'.format(key), added_html)
+        # and the editor counts it, and offers to remove it; the Intra picker names it without a check mark
+        assert re.search(r'<option value="{}"[^>]*>Subnetwork A</option>'.format(key), added_html)
+        assert '✓' not in re.search(r'<select id="mosaic-intra-subnetwork".*?</select>', added_html, re.S).group(0)
         assert '1 of 1 added' in added_html
         assert "mosaicSetProjectionIncluded('{}', false)".format(key) in added_html
         assert 'Remove from the simulation' in added_html
         assert 'data-mosaic-changed="true"' in added_html
+        # and to update it: nothing is pending yet, so there is nothing to discard
+        assert "mosaicUpdateProjection('{}')".format(key) in added_html
+        assert 'data-mosaic-pending="false"' in added_html
+        assert 'Discard changes' not in added_html and 'mosaic-projection-pending' not in added_html
+
+        # an edit to an added Projection is pending: marked, the Update button highlighted, and a way to
+        # discard it; nothing reached the simulation, so the list on the step is not reloaded
+        assert 'data-mosaic-pending="true"' in pending_html
+        assert 'data-mosaic-changed="false"' in pending_html
+        assert 'changes not in the simulation yet' in pending_html
+        assert re.search(r'class="btn btn-primary btn-next"\s+tabindex="1" id="mosaic-projection-update"',
+                         pending_html)
+        assert "Discard changes" in pending_html
+        assert "mosaicSelectProjection('{}')".format(key) in pending_html
+        # updated, it is no longer pending, and the list on the step follows
+        assert 'data-mosaic-pending="false"' in updated_html
+        assert 'data-mosaic-changed="true"' in updated_html
+        assert 'Discard changes' not in updated_html
 
         # the editor, in the third column: a single Intra tab, its picker choosing the Subnetwork
         assert 'id="mosaic-projections-config"' in configure_html
@@ -415,7 +439,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'data-mosaic-applied="true"' in applied_html
         assert 'data-mosaic-changed="false"' in applied_html
         # the editor says which coupling function its parameters belong to, as it is not stored
-        assert '<input type="hidden" name="coupling_parameters_for"\n               value="Linear"/>' in applied_html
+        assert '<input type="hidden" name="coupling_parameters_for" value="Linear"/>' in applied_html
         assert 'data-mosaic-applied="false"' in refused_html
         assert 'data-mosaic-changed="false"' in refused_html
         assert 'The conduction speed has to be positive.' in refused_html
@@ -424,9 +448,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'value="Kuramoto"/>' in kuramoto_html
         assert 'name="b"' not in kuramoto_html
 
-        # removed again, it is no longer checked in the editor, and leaves the list on the step
+        # removed again, it is no longer counted in the editor, and leaves the list on the step
         assert '0 of 1 added' in excluded_html
-        assert '✓ Subnetwork A' not in excluded_html
         assert 'Add to the simulation' in excluded_html
         assert 'data-mosaic-changed="true"' in excluded_html
         assert '<table' not in excluded_step_html

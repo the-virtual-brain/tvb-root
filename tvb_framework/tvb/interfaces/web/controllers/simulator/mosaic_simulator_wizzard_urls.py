@@ -65,6 +65,7 @@ class MosaicSimulatorURLs(object):
     SELECT_PROJECTION_URL = '/burst/mosaic/select_projection'
     SELECT_INTER_PROJECTION_URL = '/burst/mosaic/select_inter_projection'
     SET_PROJECTION_INCLUDED_URL = '/burst/mosaic/set_projection_included'
+    UPDATE_PROJECTION_URL = '/burst/mosaic/update_projection'
     # the global configuration: what the simulation records, for how long, and what that produces
     SET_MONITORS_URL = '/burst/mosaic/set_monitors'
     # opens the Monitors step without submitting it, which is what moving on from the Projections does

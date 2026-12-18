@@ -27,7 +27,7 @@
 """
 Service holding the Subnetwork grouping logic used by the Mosaic Simulator UI.
 
-The Subnetworks are kept as :class:`MosaicSubnetworkViewModel` instances, storing a stable identifier, a
+The Subnetworks are kept as :class:`MosaicSubnetworkViewModel` instances, identified by their gid, with a
 name, the assigned Connectivity node indices and the configured dynamics (Model and Integrator). The
 mapping towards ``tvb.simulator.mosaic.Subnetwork`` is done in a later step of the Mosaic Simulator
 workflow.
@@ -39,25 +39,33 @@ import copy
 import json
 import keyword
 import re
+import uuid
+from datetime import datetime
+
 import numpy
 from scipy import sparse
 
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.basic.logger.builder import get_logger
+from tvb.config import MOSAIC_SIMULATOR_CLASS, MOSAIC_SIMULATOR_MODULE
 from tvb.core.entities.file.simulator.view_model import MosaicProjectionDelaysEnum, MosaicProjectionViewModel, \
     MosaicSubnetworkDynamics, MosaicSubnetworkViewModel, coupling_label
 from tvb.core.entities.load import load_entity_by_gid
+from tvb.core.entities.model.model_burst import BurstConfiguration
+from tvb.core.entities.storage import dao
 from tvb.core.neocom import h5
+from tvb.core.services.burst_service import BurstService
 from tvb.core.services.burst_config_serialization import SerializationManager
 from tvb.core.services.exceptions import ServicesBaseException
+from tvb.core.services.operation_service import OperationService
 from tvb.simulator.mosaic import NetworkSet
 from tvb.simulator.mosaic import Subnetwork as LibrarySubnetwork
-from tvb.simulator.coupling import Linear as ClassicLinear
 from tvb.simulator.mosaic import coupling as mosaic_coupling
 from tvb.simulator.mosaic.projection_utils import create_inter_projection, create_intra_projection, \
     extract_connectivity_subset
 from tvb.simulator.monitors import Projection, Raw, SpatialAverage
 from tvb.storage.h5.file.exceptions import FileStorageException
+from tvb.storage.storage_interface import StorageInterface
 
 
 class MosaicSubnetworkException(ServicesBaseException):
@@ -83,6 +91,8 @@ class MosaicSimulatorService(object):
 
     def __init__(self):
         self.logger = get_logger(self.__class__.__module__)
+        self.burst_service = BurstService()
+        self.operation_service = OperationService()
 
     # ---------------------------------------------------------------- Connectivity accessors
 
@@ -186,13 +196,14 @@ class MosaicSimulatorService(object):
         MosaicSubnetworkViewModel instances in place, so the draft edited on the board and the saved
         configuration must never share them, or editing the draft would also change what the wizard shows.
 
-        The identifier is carried over: it is what keeps the configured dynamics attached to the intended
-        Subnetwork across a copy. The dynamics are deep copied for the same reason the grouping is.
+        The gid is carried over: a copy is the same Subnetwork, and the gid is what keeps the configured
+        dynamics and Projections attached to it. The dynamics are deep copied for the same reason the
+        grouping is.
         """
         copies = []
         for subnetwork in subnetworks or []:
             copies.append(MosaicSubnetworkViewModel(
-                id=subnetwork.id, name=subnetwork.name, node_indices=list(subnetwork.node_indices),
+                gid=subnetwork.gid, name=subnetwork.name, node_indices=list(subnetwork.node_indices),
                 dynamics=copy.deepcopy(subnetwork.dynamics)))
         return copies
 
@@ -296,13 +307,14 @@ class MosaicSimulatorService(object):
                                'gid', 'create_date', 'random_stream')
 
     @staticmethod
-    def find_subnetwork(subnetworks, subnetwork_id):
+    def find_subnetwork(subnetworks, subnetwork_gid):
         """
-        :return: the Subnetwork carrying the given identifier
+        :param subnetwork_gid: the gid of the Subnetwork, as a hex string
+        :return: the Subnetwork carrying the given gid
         :raise MosaicSubnetworkException: when no Subnetwork carries it
         """
         for subnetwork in subnetworks or []:
-            if subnetwork.id == subnetwork_id:
+            if subnetwork.gid.hex == subnetwork_gid:
                 return subnetwork
         raise MosaicSubnetworkException("This Subnetwork is no longer part of the configuration.")
 
@@ -310,59 +322,59 @@ class MosaicSimulatorService(object):
     def prepare_dynamics_draft(cls, subnetworks, draft):
         """
         Build the dynamics draft for the given Subnetworks: the dynamics being edited, keyed by Subnetwork
-        identifier.
+        gid.
 
         Entries are seeded from the saved dynamics of every Subnetwork that has none in the draft yet, and
-        entries keyed by an identifier that no longer exists are dropped. That is what makes a Subnetwork
+        entries keyed by a gid that no longer exists are dropped. That is what makes a Subnetwork
         removal, or a regenerated grouping, discard its dynamics instead of reattaching them to whichever
         Subnetwork happens to sit on the same position.
 
-        :return: the draft, a dict of Subnetwork identifier to MosaicSubnetworkDynamics
+        :return: the draft, a dict of Subnetwork gid, as a hex string, to MosaicSubnetworkDynamics
         """
         draft = dict(draft or {})
-        known_ids = {subnetwork.id for subnetwork in subnetworks or []}
+        known_gids = {subnetwork.gid.hex for subnetwork in subnetworks or []}
 
-        for orphan_id in set(draft.keys()).difference(known_ids):
-            del draft[orphan_id]
+        for orphan_gid in set(draft.keys()).difference(known_gids):
+            del draft[orphan_gid]
 
         for subnetwork in subnetworks or []:
-            if subnetwork.id not in draft:
-                draft[subnetwork.id] = copy.deepcopy(subnetwork.dynamics)
+            if subnetwork.gid.hex not in draft:
+                draft[subnetwork.gid.hex] = copy.deepcopy(subnetwork.dynamics)
 
         return draft
 
     @classmethod
-    def apply_shared_dt(cls, dynamics_by_id, dt):
+    def apply_shared_dt(cls, dynamics_by_gid, dt):
         """
         Give every Integrator the shared step size. tvb.simulator.mosaic.Simulator refuses a NetworkSet
         whose Subnetworks disagree on dt, so it is applied uniformly here rather than being editable per
         Subnetwork.
         """
-        for dynamics in (dynamics_by_id or {}).values():
+        for dynamics in (dynamics_by_gid or {}).values():
             if dynamics.integrator is not None:
                 dynamics.integrator.dt = dt
-        return dynamics_by_id
+        return dynamics_by_gid
 
     @classmethod
-    def store_dynamics(cls, subnetworks, dynamics_by_id):
+    def store_dynamics(cls, subnetworks, dynamics_by_gid):
         """
         Write the dynamics currently being edited onto the given Subnetworks. This is the only place the
         saved dynamics change, which is what keeps the wizard summary showing the saved configuration
         rather than the one being edited.
         """
         for subnetwork in subnetworks or []:
-            dynamics = (dynamics_by_id or {}).get(subnetwork.id)
+            dynamics = (dynamics_by_gid or {}).get(subnetwork.gid.hex)
             if dynamics is not None:
                 subnetwork.dynamics = copy.deepcopy(dynamics)
         return subnetworks
 
     @classmethod
-    def same_dynamics(cls, subnetworks, dynamics_by_id):
+    def same_dynamics(cls, subnetworks, dynamics_by_gid):
         """
         :return: True when the dynamics being edited are the ones already saved on the given Subnetworks
         """
         for subnetwork in subnetworks or []:
-            dynamics = (dynamics_by_id or {}).get(subnetwork.id)
+            dynamics = (dynamics_by_gid or {}).get(subnetwork.gid.hex)
             if dynamics is None:
                 continue
             if cls.dynamics_signature(dynamics) != cls.dynamics_signature(subnetwork.dynamics):
@@ -566,7 +578,7 @@ class MosaicSimulatorService(object):
         sanitizing can collide where the display names do not ('Sub A' and 'Sub-A' both yield 'Sub_A'),
         so collisions are disambiguated here.
 
-        :return: a dict of Subnetwork identifier to the tvb_library name to use for it
+        :return: a dict of Subnetwork gid, as a hex string, to the tvb_library name to use for it
         """
         identifiers = {}
         used = set()
@@ -579,7 +591,7 @@ class MosaicSimulatorService(object):
                 unique = '{}_{}'.format(candidate, suffix)
                 suffix += 1
             used.add(unique)
-            identifiers[subnetwork.id] = unique
+            identifiers[subnetwork.gid.hex] = unique
 
         return identifiers
 
@@ -620,7 +632,7 @@ class MosaicSimulatorService(object):
             node_indices = numpy.array(sorted(subnetwork.node_indices), dtype=numpy.int_)
             built.append(LibrarySubnetwork(
                 # NetworkSet builds a namedtuple out of these, so they have to be identifiers
-                name=identifiers[subnetwork.id],
+                name=identifiers[subnetwork.gid.hex],
                 model=model,
                 scheme=scheme,
                 nnodes=len(node_indices),
@@ -660,7 +672,7 @@ class MosaicSimulatorService(object):
         """
         configurations, _ = cls.reconcile_projections(connectivity, subnetworks, copy.deepcopy(projections or []))
         built = cls.build_library_subnetworks(subnetworks, dt)
-        built_by_id = {subnetwork.id: subnet for subnetwork, subnet in zip(subnetworks, built)}
+        built_by_gid = {subnetwork.gid.hex: subnet for subnetwork, subnet in zip(subnetworks, built)}
 
         for subnet in built:
             subnet.projections = []
@@ -669,8 +681,8 @@ class MosaicSimulatorService(object):
         for configuration in configurations:
             if not configuration.included:
                 continue
-            source = built_by_id[configuration.source_id]
-            target = built_by_id[configuration.target_id]
+            source = built_by_gid[configuration.source_gid]
+            target = built_by_gid[configuration.target_gid]
             settings = dict(source_cvar=list(configuration.source_cvar),
                             target_cvar=list(configuration.target_cvar),
                             connectivity=connectivity, dt=dt, cv=configuration.cv, scale=configuration.scale,
@@ -724,12 +736,10 @@ class MosaicSimulatorService(object):
     @staticmethod
     def default_coupling():
         """
-        :return: the coupling function a new Projection gets: Linear, with the classic Simulator's
-                 defaults rather than the mosaic Linear's own, so a Mosaic simulation starts from the same
-                 coupling strength a classic one does
+        :return: the coupling function a new Projection gets: the mosaic Linear, with its own defaults,
+                 as every other mosaic coupling function starts from its own
         """
-        return mosaic_coupling.Linear(a=numpy.array(ClassicLinear.a.default, dtype=float),
-                                      b=numpy.array(ClassicLinear.b.default, dtype=float))
+        return mosaic_coupling.Linear()
 
     @staticmethod
     def default_speed(connectivity):
@@ -745,7 +755,7 @@ class MosaicSimulatorService(object):
     @staticmethod
     def projection_key(projection):
         """:return: what identifies a Projection on the page: its ordered pair of Subnetworks"""
-        return '{}:{}'.format(projection.source_id, projection.target_id)
+        return '{}:{}'.format(projection.source_gid, projection.target_gid)
 
     @classmethod
     def new_projection(cls, source, target, connectivity):
@@ -755,7 +765,7 @@ class MosaicSimulatorService(object):
         part of the simulation until the user adds it.
         """
         return MosaicProjectionViewModel(
-            source_id=source.id, target_id=target.id, included=False,
+            source_gid=source.gid.hex, target_gid=target.gid.hex, included=False,
             source_cvar=[cls.coupling_variable_names(source.dynamics.model)[0]],
             target_cvar=[cls.coupling_variable_names(target.dynamics.model)[0]],
             scale=1.0, cv=cls.default_speed(connectivity), coupling=cls.default_coupling())
@@ -784,12 +794,12 @@ class MosaicSimulatorService(object):
         :return: the configurations, in the order the Projections are listed and built, and the ones whose
                  coupling variables had to be reset
         """
-        existing = {(projection.source_id, projection.target_id): projection for projection in projections or []}
+        existing = {(projection.source_gid, projection.target_gid): projection for projection in projections or []}
         reconciled = []
         reset = []
 
         for source, target in cls.projection_pairs(connectivity, subnetworks):
-            projection = existing.get((source.id, target.id))
+            projection = existing.get((source.gid.hex, target.gid.hex))
             if projection is None:
                 reconciled.append(cls.new_projection(source, target, connectivity))
                 continue
@@ -816,6 +826,27 @@ class MosaicSimulatorService(object):
                  configuration keeps: the others are generated with the defaults whenever they are offered
         """
         return [projection for projection in projections or [] if projection.included]
+
+    @staticmethod
+    def same_projection(first, second):
+        """
+        :return: whether two configurations of the same Projection simulate alike: the same coupling
+                 variables, scale, delays, conduction speed, coupling function and coupling parameters
+        """
+        if (list(first.source_cvar or []) != list(second.source_cvar or [])
+                or list(first.target_cvar or []) != list(second.target_cvar or [])
+                or first.scale != second.scale or first.delays != second.delays or first.cv != second.cv
+                or type(first.coupling) is not type(second.coupling)):
+            return False
+        if first.coupling is None:
+            return True
+        for name in type(first.coupling).declarative_attrs:
+            if name.startswith('_') or name == 'gid':
+                continue
+            if not numpy.array_equal(numpy.asarray(getattr(first.coupling, name)),
+                                     numpy.asarray(getattr(second.coupling, name))):
+                return False
+        return True
 
     @classmethod
     def validate_projection(cls, projection):
@@ -847,13 +878,13 @@ class MosaicSimulatorService(object):
         The connection counts and delays come from the Connectivity block a Projection is sliced from,
         so they are there for an excluded Projection as well.
         """
-        by_id = {subnetwork.id: subnetwork for subnetwork in subnetworks or []}
+        by_gid = {subnetwork.gid.hex: subnetwork for subnetwork in subnetworks or []}
         reset_keys = {cls.projection_key(projection) for projection in reset or ()}
         rows = []
 
         for projection in projections or []:
-            source = by_id[projection.source_id]
-            target = by_id[projection.target_id]
+            source = by_gid[projection.source_gid]
+            target = by_gid[projection.target_gid]
             block = numpy.ix_(sorted(target.node_indices), sorted(source.node_indices))
             weights = numpy.asarray(connectivity.weights)[block]
             connected = weights != 0
@@ -1016,12 +1047,103 @@ class MosaicSimulatorService(object):
                     "record nothing. Shorten its sampling period or lengthen the simulation."
                     .format(cls.monitor_name(monitor), period, simulation_length))
 
+    @classmethod
+    def validate_monitors_for_layout(cls, subnetworks, monitors):
+        """
+        Refuse the Monitors mapping the nodes through a matrix in Connectivity order - Spatial average,
+        EEG, MEG and iEEG - when the output is not in Connectivity order, which is the case when the
+        Subnetworks watch different numbers of variables (see ``output_layout``).
+
+        :raise MosaicSubnetworkException: naming the Monitor and what to change
+        """
+        if cls.output_layout(subnetworks)['is_merged']:
+            return
+        for monitor in monitors or []:
+            if isinstance(monitor, (SpatialAverage, Projection)):
+                raise MosaicSubnetworkException(
+                    "The {} Monitor needs every Subnetwork to watch the same number of variables, so the "
+                    "output is in region order. Give every Subnetwork as many variables of interest, or "
+                    "choose another Monitor.".format(cls.monitor_name(monitor)))
+
     @staticmethod
     def monitor_name(monitor):
         """
         :return: the Monitor class name without the view model suffix, for a message or a summary
         """
         return type(monitor).__name__.replace('ViewModel', '')
+
+    # ---------------------------------------------------------------- Launch
+
+    @staticmethod
+    def get_mosaic_simulator_algorithm():
+        """:return: the Algorithm row of the MosaicSimulatorAdapter, which runs every Mosaic simulation"""
+        return dao.get_algorithm_by_module(MOSAIC_SIMULATOR_MODULE, MOSAIC_SIMULATOR_CLASS)
+
+    def prepare_simulation(self, user_id, project, simulation_name, mosaic_simulator):
+        """
+        Store what a Mosaic simulation is launched with: a BurstConfiguration carrying its name and status,
+        and the Operation running the MosaicSimulatorAdapter, linked to each other. The configuration is
+        copied under a new GID first, since the page keeps editing the session one and every launch has to
+        store its own.
+
+        Both are prepared here, before anything runs, so a Mosaic burst always points at its Operation;
+        when they can not be, the burst is removed again rather than left behind without one.
+
+        :return: the stored burst and the prepared Operation
+        :raises MosaicSubnetworkException: when the simulation could not be prepared
+        """
+        configuration = copy.deepcopy(mosaic_simulator)
+        configuration.gid = uuid.uuid4()
+
+        burst = BurstConfiguration(project.id, name=simulation_name)
+        burst.start_time = datetime.now()
+        burst = self.burst_service.store_burst(burst)
+        try:
+            operation = self.operation_service.prepare_operation(user_id, project,
+                                                                 self.get_mosaic_simulator_algorithm(),
+                                                                 view_model=configuration, burst_gid=burst.gid)
+            burst = self.burst_service.update_simulation_fields(burst, operation.id, configuration.gid)
+            self.burst_service.store_burst_configuration(burst)
+        except Exception as excep:
+            self.logger.exception(excep)
+            dao.remove_entity(BurstConfiguration, burst.id)
+            raise MosaicSubnetworkException("The Mosaic simulation could not be prepared: {}".format(excep))
+        return burst, operation
+
+    def async_launch_simulation(self, burst, operation):
+        """
+        Launch the prepared Operation. Meant to run on its own thread: the Operation then runs on its own,
+        and marks the burst finished, or failed, when it ends. A launch failing before it gets there marks
+        the burst failed here.
+        """
+        try:
+            OperationService().launch_operation(operation.id, True)
+        except Exception as excep:
+            self.logger.error(excep)
+            self.burst_service.mark_burst_finished(burst, error_message=str(excep))
+
+    def load_simulation(self, burst_id, project):
+        """
+        Load what a Mosaic simulation of the given project was launched with, from its Operation folder.
+
+        :return: the simulation's burst and its MosaicSimulatorAdapterModel
+        :raises MosaicSubnetworkException: when there is no such Mosaic simulation in the project, or its
+                                           configuration can not be read
+        """
+        burst = self.burst_service.load_burst_configuration(burst_id)
+        operation = dao.get_operation_by_id(burst.fk_simulation) \
+            if burst is not None and burst.fk_project == project.id and burst.fk_simulation is not None else None
+        algorithm = self.get_mosaic_simulator_algorithm()
+        if operation is None or algorithm is None or operation.fk_from_algo != algorithm.id:
+            raise MosaicSubnetworkException("This Mosaic simulation is no longer available.")
+
+        try:
+            storage_path = StorageInterface().get_project_folder(project.name, str(burst.fk_simulation))
+            mosaic_simulator = h5.load_view_model(burst.simulator_gid, storage_path)
+        except Exception as excep:
+            self.logger.exception(excep)
+            raise MosaicSubnetworkException("The configuration of this Mosaic simulation could not be read.")
+        return burst, mosaic_simulator
 
     # ---------------------------------------------------------------- Helpers
 

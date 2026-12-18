@@ -26,6 +26,7 @@
 
 import copy
 import json
+import threading
 
 import cherrypy
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
@@ -41,6 +42,8 @@ from tvb.adapters.forms.integrator_forms import get_form_for_integrator
 from tvb.adapters.forms.model_forms import get_form_for_model
 from tvb.adapters.forms.noise_forms import get_form_for_noise
 from tvb.adapters.forms.simulator_fragments import SimulatorIntegratorFragment, SimulatorModelFragment
+from tvb.adapters.simulator.mosaic_simulator_adapter import MosaicSimulatorAdapter
+from tvb.core.adapters.exceptions import LaunchException
 from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
     IntegratorStochasticViewModel, MultiplicativeNoiseViewModel, RawViewModel, coupling_label, \
     MosaicProjectionDelaysEnum
@@ -76,9 +79,8 @@ class MosaicSimulatorController(BurstBaseController):
         self.burst_service = BurstService()
         self.mosaic_simulator_service = MosaicSimulatorService()
 
-    @staticmethod
-    def get_available_mosaic_bursts(project_id):
-        return []
+    def get_available_mosaic_bursts(self, project_id):
+        return self.burst_service.get_available_mosaic_bursts(project_id)
 
     def _prepare_connectivity_form(self):
         self.context.set_mosaic_simulator()
@@ -113,6 +115,8 @@ class MosaicSimulatorController(BurstBaseController):
         template_specification['burst_list'] = self.get_available_mosaic_bursts(self.context.project.id)
         # the step the user was configuring, up to which the page brings the steps back after a reload
         template_specification['last_form_url'] = self._last_step_on_screen()
+        # a launched simulation being reviewed is shown read-only again after a reload
+        template_specification['reviewed_burst'] = self.context.reviewed_burst
         template_specification.update(**rendering_rules.to_dict())
 
         cherrypy.response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
@@ -146,6 +150,37 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_fragment('burst/mosaic_burst_history')
     def load_mosaic_history(self):
         return {'burst_list': self.get_available_mosaic_bursts(self.context.project.id)}
+
+    @expose_json
+    def load_mosaic_simulation(self, burst_id=None, **data):
+        """
+        Put the configuration a Mosaic simulation was launched with in place of the one being edited, so
+        the page can show it, read-only, step by step. New is what puts an editable configuration back.
+
+        :return: the step the page shows the configuration up to, and the simulation's name
+        """
+        try:
+            burst, mosaic_simulator = self.mosaic_simulator_service.load_simulation(int(burst_id),
+                                                                                    self.context.project)
+        except (TypeError, ValueError):
+            return {'error': "This Mosaic simulation is no longer available."}
+        except MosaicSubnetworkException as excep:
+            return {'error': str(excep)}
+
+        self.context.reset_mosaic_simulator()
+        self.context.set_mosaic_simulator(mosaic_simulator)
+        reviewed = {'id': burst.id, 'name': burst.name}
+        self.context.set_reviewed_burst(reviewed)
+        self.context.add_last_loaded_form_url_to_session(MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)
+        return dict(reviewed, last_form_url=MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL)
+
+    @expose_json
+    def get_mosaic_history_status(self, burst_ids='[]', **data):
+        """
+        The current status of the given Mosaic simulations, which the History column polls for while any
+        of them is running: one [id, status, is_group, message, running time] entry per simulation found.
+        """
+        return self.burst_service.update_history_status(json.loads(burst_ids))
 
     @expose_fragment('mosaic_simulator_fragment')
     def reset_mosaic_simulator_configuration(self):
@@ -320,18 +355,18 @@ class MosaicSimulatorController(BurstBaseController):
         return self._dynamics_step_rules(form, subnetworks, draft).to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
-    def select_subnetwork(self, subnetwork_id=None, **data):
+    def select_subnetwork(self, subnetwork_gid=None, **data):
         """
         Configure another Subnetwork: answers with its editor, every section editable at once. What was
         edited for the Subnetwork being left is kept, since the draft holds every Subnetwork at once.
         """
         try:
             _, _, subnetworks, _ = self._load_subnetworks_configuration()
-            self.mosaic_simulator_service.find_subnetwork(subnetworks, subnetwork_id)
+            self.mosaic_simulator_service.find_subnetwork(subnetworks, subnetwork_gid)
         except MosaicSubnetworkException as excep:
             return self._editor_error_rules(str(excep)).to_dict()
 
-        self.context.set_selected_subnetwork(subnetwork_id)
+        self.context.set_selected_subnetwork(subnetwork_gid)
         return self._selected_subnetwork_editor().to_dict()
 
     @expose_fragment('mosaic_simulator_fragment')
@@ -632,6 +667,7 @@ class MosaicSimulatorController(BurstBaseController):
             rules.coupling_parameters_for = (rules.coupling_form.coupling_class.__name__
                                              if rules.coupling_form is not None else '')
             rules.projection_applied = edit.get('applied', False)
+            rules.projection_pending = edit.get('pending', False)
             rules.projection_error = edit.get('error')
             # the "Add to the simulation" button would post the refused values on screen, so it is disabled
             rules.projection_refused = bool(rules.projection_error) or any(
@@ -677,14 +713,14 @@ class MosaicSimulatorController(BurstBaseController):
         It points at the selected IntraProjection or, while an InterProjection is selected, at the last
         IntraProjection opened - the first one before any was.
         """
-        names = {subnetwork.id: subnetwork.name for subnetwork in subnetworks}
+        names = {subnetwork.gid.hex: subnetwork.name for subnetwork in subnetworks}
         intra = [projection for projection in projections if projection.is_intra]
         rules.intra_added = len([projection for projection in intra if projection.included])
         if not intra:
             return
         keys = [self.mosaic_simulator_service.projection_key(projection) for projection in intra]
         rules.intra_projection = next((key for key in (rules.selected_projection, last_key) if key in keys), keys[0])
-        rules.intra_options = [{'key': key, 'name': names[projection.source_id], 'included': projection.included,
+        rules.intra_options = [{'key': key, 'name': names[projection.source_gid],
                                 'is_selected': key == rules.intra_projection}
                                for key, projection in zip(keys, intra)]
 
@@ -695,7 +731,7 @@ class MosaicSimulatorController(BurstBaseController):
         InterProjection or, while an IntraProjection is selected, at the last InterProjection opened -
         the first one before any was.
         """
-        names = {subnetwork.id: subnetwork.name for subnetwork in subnetworks}
+        names = {subnetwork.gid.hex: subnetwork.name for subnetwork in subnetworks}
         inter = [projection for projection in projections if not projection.is_intra]
         rules.inter_total = len(inter)
         rules.inter_added = len([projection for projection in inter if projection.included])
@@ -708,20 +744,20 @@ class MosaicSimulatorController(BurstBaseController):
 
         # Every Subnetwork is offered on both sides, so the pickers show every combination. A pair the
         # Connectivity holds no weight for has no InterProjection: it is listed, but can not be chosen.
-        sources = {projection.source_id for projection in inter}
-        rules.inter_sources = [{'id': subnetwork.id, 'name': subnetwork.name,
-                                'is_connected': subnetwork.id in sources,
-                                'is_selected': subnetwork.id == current.source_id} for subnetwork in subnetworks]
-        from_source = {projection.target_id: projection for projection in inter
-                       if projection.source_id == current.source_id}
-        rules.inter_targets = [{'id': subnetwork.id, 'name': names[subnetwork.id],
-                                'is_connected': subnetwork.id in from_source,
-                                'included': subnetwork.id in from_source and from_source[subnetwork.id].included,
-                                'is_selected': subnetwork.id == current.target_id}
-                               for subnetwork in subnetworks if subnetwork.id != current.source_id]
+        sources = {projection.source_gid for projection in inter}
+        rules.inter_sources = [{'gid': subnetwork.gid.hex, 'name': subnetwork.name,
+                                'is_connected': subnetwork.gid.hex in sources,
+                                'is_selected': subnetwork.gid.hex == current.source_gid}
+                               for subnetwork in subnetworks]
+        from_source = {projection.target_gid: projection for projection in inter
+                       if projection.source_gid == current.source_gid}
+        rules.inter_targets = [{'gid': subnetwork.gid.hex, 'name': names[subnetwork.gid.hex],
+                                'is_connected': subnetwork.gid.hex in from_source,
+                                'is_selected': subnetwork.gid.hex == current.target_gid}
+                               for subnetwork in subnetworks if subnetwork.gid.hex != current.source_gid]
 
     @expose_fragment('burst/mosaic_projections_editor')
-    def select_inter_projection(self, source_id=None, target_id=None, **data):
+    def select_inter_projection(self, source_gid=None, target_gid=None, **data):
         """
         Edit the InterProjection the Inter tab's pickers point at. A source without an InterProjection
         towards the chosen target - which is what changing the source alone leads to - opens that
@@ -733,8 +769,8 @@ class MosaicSimulatorController(BurstBaseController):
             return self._projections_editor_error(str(excep))
 
         from_source = [projection for projection in projections
-                       if not projection.is_intra and projection.source_id == source_id]
-        chosen = [projection for projection in from_source if projection.target_id == target_id]
+                       if not projection.is_intra and projection.source_gid == source_gid]
+        chosen = [projection for projection in from_source if projection.target_gid == target_gid]
         if chosen or from_source:
             self.context.set_selected_projection(
                 self.mosaic_simulator_service.projection_key((chosen or from_source)[0]))
@@ -788,33 +824,27 @@ class MosaicSimulatorController(BurstBaseController):
         self.context.set_selected_projection(projection_key)
 
         including = str(included).lower() in ('true', 'on', '1')
-        edit = None
         if including and 'cv' in data:
-            candidate, edit = self._edit_projection(connectivity, subnetworks, mosaic_simulator.dt, projections,
-                                                    index, data, included=True)
-            if not edit['applied']:
-                return self._projections_editor_rules(connectivity, subnetworks, projections, reset,
-                                                      edit).to_dict()
-            projections[index] = candidate
-        else:
-            projection.included = including
+            return self._store_projection_edit(mosaic_simulator, connectivity, subnetworks, projections, reset,
+                                               index, data)
 
+        projection.included = including
         self._store_added_projections(mosaic_simulator, projections)
-        return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit,
+        return self._projections_editor_rules(connectivity, subnetworks, projections, reset,
                                               changed=True).to_dict()
 
     @expose_fragment('burst/mosaic_projections_editor')
     def set_projection(self, projection_key=None, **data):
         """
-        Apply what was edited on one Projection, as soon as it was edited.
+        Check what was edited on one Projection, as soon as it was edited. Nothing is stored here.
 
-        The change is tried on a copy first: it is applied only when the form accepts it, the Projection
-        makes sense for the library, and the whole NetworkSet still builds with it. A refused one answers
-        with the editor showing the values as entered and the reasons, and leaves the configuration as it
-        was.
+        The change is tried on a copy: it is valid only when the form accepts it, the Projection makes
+        sense for the library and, for an added one, the whole NetworkSet still builds with it. A refused
+        one answers with the editor showing the values as entered and the reasons.
 
-        Only an added Projection is stored in the session. A change to one not added yet is checked and
-        answered with, but stays on screen, until the Projection is added with it.
+        A change to a Projection not added yet stays on screen until the Projection is added with it. A
+        change to an added one stays on screen too, marked as pending, until the user updates the
+        Projection with it (``update_projection``) or discards it by opening the Projection again.
         """
         try:
             mosaic_simulator, connectivity, subnetworks, projections, reset = self._projections_configuration()
@@ -826,22 +856,62 @@ class MosaicSimulatorController(BurstBaseController):
 
         candidate, edit = self._edit_projection(connectivity, subnetworks, mosaic_simulator.dt, projections,
                                                 index, data, included=projection.included)
-        stored = edit['applied'] and candidate.included
-        if edit['applied']:
+        if projection.included:
+            # the editor differs from what the simulation holds, unless the change was valid and changes nothing
+            edit['pending'] = not (edit['applied'] and
+                                   self.mosaic_simulator_service.same_projection(candidate, projection))
+        elif edit['applied']:
             projections[index] = candidate
-        if stored:
-            self._store_added_projections(mosaic_simulator, projections)
+        return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit).to_dict()
+
+    @expose_fragment('burst/mosaic_projections_editor')
+    def update_projection(self, projection_key=None, **data):
+        """
+        Update a Projection already added to the simulation with the settings its editor shows. They are
+        checked the way an edit is, and the stored Projection is replaced with them, or not changed at all:
+        a refused update answers with the editor showing the values as entered, still pending, and why.
+        Answers with the Projections editor.
+        """
+        try:
+            mosaic_simulator, connectivity, subnetworks, projections, reset = self._projections_configuration()
+            index, projection = self._find_projection(projections, projection_key)
+        except MosaicSubnetworkException as excep:
+            return self._projections_editor_error(str(excep))
+        self.context.set_selected_projection(projection_key)
+
+        if not projection.included or 'cv' not in data:
+            # nothing to update: a Projection not added is added with its own button, and an editor that
+            # posted no fields has no settings to update it with
+            return self._projections_editor_rules(connectivity, subnetworks, projections, reset).to_dict()
+        return self._store_projection_edit(mosaic_simulator, connectivity, subnetworks, projections, reset,
+                                           index, data)
+
+    def _store_projection_edit(self, mosaic_simulator, connectivity, subnetworks, projections, reset, index, data):
+        """
+        Store one Projection, part of the simulation, with the settings posted for it, when they are valid.
+        A refused one leaves the configuration as it was, and is shown as entered and pending.
+
+        :return: the Projections editor, answering a change of the configuration when one was stored
+        """
+        candidate, edit = self._edit_projection(connectivity, subnetworks, mosaic_simulator.dt, projections,
+                                                index, data, included=True)
+        if not edit['applied']:
+            edit['pending'] = projections[index].included
+            return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit).to_dict()
+        projections[index] = candidate
+        self._store_added_projections(mosaic_simulator, projections)
         return self._projections_editor_rules(connectivity, subnetworks, projections, reset, edit,
-                                              changed=stored).to_dict()
+                                              changed=True).to_dict()
 
     def _edit_projection(self, connectivity, subnetworks, dt, projections, index, data, included):
         """
         Try what was posted for one Projection on a copy of it, and change nothing.
 
         A coupling function other than the one the posted parameters belong to starts from its own
-        defaults - Linear from the classic Simulator's - since the parameters on screen belonged to the
-        previous one. The editor says which function they belong to, as the function of a Projection not
-        added yet is not stored anywhere else; without it, they belong to the Projection's own.
+        defaults, since the parameters on screen belonged to the previous one. The editor says which
+        function they belong to, as the function of a Projection not added yet, or of an edit only
+        checked, is not stored anywhere else; it says none when it showed no parameters, as after choosing
+        no coupling function. Only a post without that field at all reads them as the Projection's own.
 
         A field not posted keeps the Projection's own value: an editor rendered before the Delays choice
         existed does not post it, and a missing coupling function must not read as choosing none.
@@ -880,9 +950,10 @@ class MosaicSimulatorController(BurstBaseController):
                 candidate.coupling = None
                 coupling_form = None
             else:
-                parameters_for = data.get('coupling_parameters_for') or type(candidate.coupling).__name__
+                parameters_for = (data['coupling_parameters_for'] if 'coupling_parameters_for' in data
+                                  else type(candidate.coupling).__name__)
                 if type(candidate.coupling) is not coupling_class:
-                    candidate.coupling = self._new_coupling(coupling_class)
+                    candidate.coupling = coupling_class()
                 coupling_form = MosaicCouplingForm(coupling_class)
                 if parameters_for == coupling_class.__name__:
                     coupling_form.fill_from_post(data)
@@ -912,10 +983,6 @@ class MosaicSimulatorController(BurstBaseController):
             form.fill_from_projection(candidate)
         return candidate, {'form': form, 'coupling_form': coupling_form, 'applied': is_valid, 'error': error}
 
-    def _new_coupling(self, coupling_class):
-        default = self.mosaic_simulator_service.default_coupling()
-        return default if coupling_class is type(default) else coupling_class()
-
     @staticmethod
     def _fill_coupling(coupling_form, coupling):
         try:
@@ -926,11 +993,11 @@ class MosaicSimulatorController(BurstBaseController):
             return False
 
     def _projection_forms(self, subnetworks, projection):
-        by_id = {subnetwork.id: subnetwork for subnetwork in subnetworks}
+        by_gid = {subnetwork.gid.hex: subnetwork for subnetwork in subnetworks}
         source_names = self.mosaic_simulator_service.coupling_variable_names(
-            by_id[projection.source_id].dynamics.model)
+            by_gid[projection.source_gid].dynamics.model)
         target_names = self.mosaic_simulator_service.coupling_variable_names(
-            by_id[projection.target_id].dynamics.model)
+            by_gid[projection.target_gid].dynamics.model)
         return (MosaicProjectionForm(source_names, target_names),
                 MosaicCouplingForm(type(projection.coupling)) if projection.coupling is not None else None)
 
@@ -1028,8 +1095,17 @@ class MosaicSimulatorController(BurstBaseController):
                 return self._monitor_chain_step(mosaic_simulator, index, form)
 
             # filled onto a copy, which only replaces the stored Monitor once accepted: a refused value
-            # must not stay on the configuration the user steps away from
-            candidate = copy.deepcopy(monitor)
+            # must not stay on the configuration the user steps away from.
+            # A shallow copy: a deep one reads every attribute, and refuses a Monitor whose required
+            # ones are not set yet - an EEG, MEG or iEEG one before this very step picks its Projection
+            # and Sensors. The Monitor forms assign each value anew, so nothing filled reaches the
+            # stored Monitor. The Equation form, though, writes into the parameters dict of the kernel
+            # it is given, so the kernel gets a dict of its own (a deep copy would still share it:
+            # HasTraits does not deep copy dict attributes).
+            candidate = copy.copy(monitor)
+            if is_equation:
+                candidate.hrf_kernel = copy.copy(monitor.hrf_kernel)
+                candidate.hrf_kernel.parameters = dict(monitor.hrf_kernel.parameters)
             form.fill_trait(candidate.hrf_kernel if is_equation else candidate)
 
             try:
@@ -1195,6 +1271,10 @@ class MosaicSimulatorController(BurstBaseController):
         """
         The name this simulation is offered, numbered the way the classic Cockpit numbers its own.
         """
+        reviewed = self.context.reviewed_burst
+        if reviewed:
+            # the step shows what the reviewed simulation was launched as
+            return reviewed['name']
         name, _ = self.burst_service.prepare_simulation_name(
             BurstConfiguration(self.context.project.id), self.context.project.id)
         return name
@@ -1202,9 +1282,13 @@ class MosaicSimulatorController(BurstBaseController):
     @expose_json
     def launch_simulation(self, **data):
         """
-        Check the length and name asked on the last step. Storing and launching the Mosaic simulation is
-        not available yet, so a valid configuration is answered with that.
+        Check the length and name asked on the last step, then store the Mosaic simulation and launch it on
+        its own thread.
+
+        :return: the id of the simulation's burst, which the history and the Results tree are pointed at
         """
+        if self.context.reviewed_burst:
+            return {'error': "This configuration was already launched. Press New to configure another one."}
         try:
             mosaic_simulator, _, _, _ = self._load_subnetworks_configuration()
         except MosaicSubnetworkException as excep:
@@ -1226,12 +1310,26 @@ class MosaicSimulatorController(BurstBaseController):
             # the Monitors were checked
             self.mosaic_simulator_service.validate_sampling_periods(mosaic_simulator.monitors, mosaic_simulator.dt)
             self.mosaic_simulator_service.validate_recording_within(mosaic_simulator.monitors, simulation_length)
+            self.mosaic_simulator_service.validate_monitors_for_layout(mosaic_simulator.subnetworks,
+                                                                       mosaic_simulator.monitors)
         except MosaicSubnetworkException as excep:
             return {'error': str(excep)}
         mosaic_simulator.simulation_length = simulation_length
         self.context.set_mosaic_simulator(mosaic_simulator)
 
-        return {'error': 'Launching Mosaic simulations is not available yet.'}
+        try:
+            if not self.simulator_service.operation_service.fits_max_operation_size(
+                    MosaicSimulatorAdapter(), mosaic_simulator, self.context.project.id):
+                return {'error': self.MAX_SIZE_ERROR_MSG}
+            burst, operation = self.mosaic_simulator_service.prepare_simulation(
+                self.context.logged_user.id, self.context.project, form.simulation_name.value, mosaic_simulator)
+        except (LaunchException, MosaicSubnetworkException) as excep:
+            return {'error': str(excep)}
+
+        thread = threading.Thread(target=self.mosaic_simulator_service.async_launch_simulation,
+                                  kwargs={'burst': burst, 'operation': operation})
+        thread.start()
+        return {'id': burst.id}
 
     # ---------------------------------------------------------------- Region Model
 
@@ -1338,12 +1436,12 @@ class MosaicSimulatorController(BurstBaseController):
 
         # the panel edits the draft Model, so the existing Save Configuration is what commits it
         subnetwork = self.mosaic_simulator_service.copy_subnetworks([selected])[0]
-        subnetwork.dynamics = draft[selected.id]
+        subnetwork.dynamics = draft[selected.gid.hex]
 
         dynamics = self.mosaic_simulator_service.dynamics_for_model(
             dao.get_dynamics_for_user(self.context.logged_user.id), subnetwork.dynamics.model)
 
-        assignment = (self.context.region_model or {}).get(selected.id, {})
+        assignment = (self.context.region_model or {}).get(selected.gid.hex, {})
         # a regrouping may have taken regions away from this Subnetwork since this was last edited
         assignment = self.mosaic_simulator_service.restrict_assignment(assignment, subnetwork.node_indices)
 
@@ -1351,7 +1449,7 @@ class MosaicSimulatorController(BurstBaseController):
 
     def _store_region_model(self, subnetwork, assignment):
         region_model = dict(self.context.region_model or {})
-        region_model[subnetwork.id] = assignment
+        region_model[subnetwork.gid.hex] = assignment
         self.context.set_region_model(region_model)
 
     def _region_model_rules(self):
@@ -1406,7 +1504,7 @@ class MosaicSimulatorController(BurstBaseController):
         # the moment it is edited, on any Subnetwork's Integrator, so the saved Integrators get it too.
         # Leaving them behind would report a pending change that the user cannot save away.
         self.mosaic_simulator_service.apply_shared_dt(
-            {subnetwork.id: subnetwork.dynamics for subnetwork in subnetworks or []}, dt)
+            {subnetwork.gid.hex: subnetwork.dynamics for subnetwork in subnetworks or []}, dt)
         self.context.set_dynamics_draft(draft)
         return draft
 
@@ -1418,7 +1516,7 @@ class MosaicSimulatorController(BurstBaseController):
         try:
             return self.mosaic_simulator_service.find_subnetwork(subnetworks, self.context.selected_subnetwork)
         except MosaicSubnetworkException:
-            self.context.set_selected_subnetwork(subnetworks[0].id)
+            self.context.set_selected_subnetwork(subnetworks[0].gid.hex)
             return subnetworks[0]
 
     def _selected_dynamics(self):
@@ -1429,7 +1527,7 @@ class MosaicSimulatorController(BurstBaseController):
         mosaic_simulator, _, subnetworks, _ = self._load_subnetworks_configuration()
         draft = self._prepare_dynamics_draft(subnetworks, mosaic_simulator.dt)
         selected = self._selected_subnetwork(subnetworks)
-        return draft[selected.id], mosaic_simulator
+        return draft[selected.gid.hex], mosaic_simulator
 
     def _dynamics_step_rules(self, form, subnetworks, draft, error_message=None):
         rules = MosaicSimulatorFragmentRenderingRules(
@@ -1437,7 +1535,7 @@ class MosaicSimulatorController(BurstBaseController):
             is_dynamics_summary_fragment=True, fragment_title="Subnetwork dynamics", subnetworks=subnetworks,
             # No context_form_url: the Model and Integrator of each Subnetwork are configured in this
             # column, under this step, so the third column is handed back to the Results view here.
-            dynamics_by_id=draft, selected_subnetwork=self._selected_subnetwork(subnetworks).id,
+            dynamics_by_gid=draft, selected_subnetwork=self._selected_subnetwork(subnetworks).gid.hex,
             is_modified=not self.mosaic_simulator_service.same_dynamics(subnetworks, draft))
         rules.error_message = error_message
         rules.next_step_url = MosaicSimulatorURLs.SUBNETWORK_EDITOR_URL
@@ -1464,7 +1562,7 @@ class MosaicSimulatorController(BurstBaseController):
             return self._editor_error_rules(str(excep))
         draft = self._prepare_dynamics_draft(subnetworks, mosaic_simulator.dt)
         selected = self._selected_subnetwork(subnetworks)
-        return self._subnetwork_editor_rules(selected.name, draft[selected.id])
+        return self._subnetwork_editor_rules(selected.name, draft[selected.gid.hex])
 
     @staticmethod
     def _editor_error_rules(message):
