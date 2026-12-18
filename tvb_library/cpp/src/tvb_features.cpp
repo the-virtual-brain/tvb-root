@@ -2084,8 +2084,9 @@ void write_welch_feature_output(const std::string &name,
 
   if (name == "psd_raw") {
     for (size_t s = 0; s < ns_eff; ++s) {
-      std::memcpy(w_out + s * static_cast<size_t>(max_welch_nfreq),
-                  welch_res.psd.data() + s * static_cast<size_t>(nf),
+      const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
+      if (!check_psd_row_finite(p, nf)) continue;
+      std::memcpy(w_out + s * static_cast<size_t>(max_welch_nfreq), p,
                   static_cast<size_t>(nf) * sizeof(double));
     }
   } else if (name == "welch_psd" || name == "spectral_centroid" ||
@@ -2100,7 +2101,8 @@ void write_welch_feature_output(const std::string &name,
       double total = 0.0;
       for (int k = 0; k < nf; ++k) {
         const double fk = welch_res.freqs[static_cast<size_t>(k)];
-        if (!params.has_band || (fk >= params.lo && fk <= params.hi)) {
+        if (!params.has_band ||
+            (fk >= params.lo - 1e-12 && fk <= params.hi + 1e-12)) {
           total += p[k];
         }
       }
@@ -2611,6 +2613,12 @@ PipelineBatchResult extract_pipeline_batch(
           running_offset, "extract_pipeline_batch: feature_dim");
 
       if (bo.is_stft_tokens && !bo.has_windows) {
+        if (out.has_stft_token_shape &&
+            (out.stft_token_shape.first != bo.n_tokens ||
+             out.stft_token_shape.second != bo.d_tok)) {
+          throw std::invalid_argument(
+              "extract_pipeline_batch: mismatched stft_token_shape across entries");
+        }
         out.stft_token_shape = {bo.n_tokens, bo.d_tok};
         out.has_stft_token_shape = true;
       }

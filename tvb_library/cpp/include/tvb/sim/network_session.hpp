@@ -210,6 +210,7 @@ class NetworkSession {
   /// @param path Canonical `"subnet.param"` or `"proj.param"` path.
   /// @return Vector of length `1` (uniform/projection) or `n_nodes` (heterogeneous subnet param).
   /// @throws std::out_of_range If @p path is unknown.
+  /// @throws std::logic_error If the session has no compiled network (e.g. moved-from).
   std::vector<float> get_param(const std::string &path) const;
 
   /// @brief Update sparse weights for projection @p proj_idx in place (Span overload).
@@ -227,6 +228,7 @@ class NetworkSession {
 
   /// @brief Synchronize value-only parameter edits into the live runner without recompiling.
   /// @throws std::invalid_argument If derived-table recomputation or delay recomputation fails.
+  /// @throws std::logic_error If the session has no compiled network or runner (e.g. moved-from).
   void patch_live_runner_params();
   /// @brief Ensure compiled network, monitor plan, and runner reflect all pending edits.
   /// @throws std::invalid_argument If live patching or full recompilation fails.

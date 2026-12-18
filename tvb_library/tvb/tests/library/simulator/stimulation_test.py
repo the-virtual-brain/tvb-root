@@ -30,7 +30,10 @@ Tests stimulation when sub-cortical regions are present (in the connectivity mat
 .. moduleauthor:: Borana Dollomaja <borana.dollomaja@univ-amu.fr>
 """
 
+import importlib.util
+
 import numpy
+import pytest
 from tvb.simulator.lab import *
 from tvb.tests.library.base_testcase import BaseTestCase
 
@@ -67,6 +70,7 @@ class SetUpSimulator(object):
         """
         Initialize the structural information, coupling function, integrator, monitors, surface and stimulation.
         """
+        pytest.importorskip("tvb_data")
         # Connectome
         con = connectivity.Connectivity.from_file("connectivity_192.zip")
         con.configure()
@@ -149,8 +153,10 @@ def test_stimuli_surface_with_subcortical_regions_python_cpp_parity():
         )
 
     ic = numpy.zeros((2, 1, 6, 1), dtype=numpy.float64)
+    has_cpp = importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None
+    backends = ("python", "cpp", "auto") if has_cpp else ("python", "auto")
     outs = {}
-    for backend in ("python", "cpp", "auto"):
+    for backend in backends:
         sim = simulator.Simulator(
             connectivity=conn,
             surface=ctx,
@@ -169,7 +175,8 @@ def test_stimuli_surface_with_subcortical_regions_python_cpp_parity():
         numpy.testing.assert_allclose(y_out[:, 0, 4:, 0], 0.0, atol=1e-12)
         outs[backend] = (t_out, y_out)
 
-    numpy.testing.assert_allclose(outs["python"][0], outs["cpp"][0], rtol=1e-12, atol=1e-12)
-    numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
+    if has_cpp:
+        numpy.testing.assert_allclose(outs["python"][0], outs["cpp"][0], rtol=1e-12, atol=1e-12)
+        numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
     numpy.testing.assert_allclose(outs["auto"][1], outs["python"][1], rtol=1e-12, atol=1e-12)
 

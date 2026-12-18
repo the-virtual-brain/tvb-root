@@ -3189,6 +3189,38 @@ TEST(review_fixes_cde_infer_and_dl_nan_validation) {
   }
 }
 
+TEST(group2_dl_graph_negative_dims) {
+  using namespace tvb::ml::dl;
+  auto make_bad_tensor = [](std::vector<int64_t> shape) {
+    auto st = std::make_shared<DlTensor::State>();
+    st->off = 0u;
+    st->shape = std::move(shape);
+    st->size = 0u;
+    return DlTensor(std::move(st));
+  };
+
+  DlGraph g;
+  DlTensor bad_2d = make_bad_tensor({-2, 4});
+  DlTensor bad_obs = make_bad_tensor({-2, 2});
+  DlTensor bad_3d = make_bad_tensor({-2, 4, 4});
+  DlTensor bad_4d = make_bad_tensor({-1, 1, 4, 4});
+  DlTensor bad_w4d = make_bad_tensor({1, 1, 3, 3});
+  DlTensor bad_w2d = make_bad_tensor({4, 2});
+  DlTensor bad_gaze = make_bad_tensor({-1, 2});
+
+  CHECK_THROWS(g.hazard_nll(bad_2d, bad_obs), std::invalid_argument);
+  CHECK_THROWS(g.expected_rt(bad_2d), std::invalid_argument);
+  CHECK_THROWS(g.rl_lik(bad_2d, bad_obs), std::invalid_argument);
+  CHECK_THROWS(g.transpose(bad_2d), std::invalid_argument);
+  CHECK_THROWS(g.transpose(bad_4d), std::invalid_argument);
+  CHECK_THROWS(g.linear(bad_2d, bad_w2d), std::invalid_argument);
+  CHECK_THROWS(g.maxpool2d_2x2(bad_3d), std::invalid_argument);
+  CHECK_THROWS(g.maxpool2d_2x2(bad_4d), std::invalid_argument);
+  CHECK_THROWS(g.conv2d_3x3(bad_4d, bad_w4d), std::invalid_argument);
+  CHECK_THROWS(g.fovea_polar(bad_4d, bad_gaze, 2u, 2u, 1.0f, 1.0f),
+               std::invalid_argument);
+}
+
 }  // namespace
 
 int main() {

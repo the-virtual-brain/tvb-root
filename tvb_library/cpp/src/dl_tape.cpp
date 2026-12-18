@@ -70,6 +70,22 @@ inline uint32_t checked_u32(uint64_t n, const char *ctx) {
   return static_cast<uint32_t>(n);
 }
 
+inline uint32_t checked_pos_u32(int64_t dim, const char *ctx) {
+  if (dim <= 0) {
+    throw std::invalid_argument(
+        std::string("DlGraph: positive dimension required in ") + ctx);
+  }
+  return checked_u32(static_cast<uint64_t>(dim), ctx);
+}
+
+inline uint32_t checked_nonneg_u32(int64_t dim, const char *ctx) {
+  if (dim < 0) {
+    throw std::invalid_argument(
+        std::string("DlGraph: non-negative dimension required in ") + ctx);
+  }
+  return checked_u32(static_cast<uint64_t>(dim), ctx);
+}
+
 inline uint32_t gemm_total_words(uint32_t batch, uint32_t M, uint32_t N) {
   const uint64_t tm = (static_cast<uint64_t>(M) + 7ull) / 8ull;
   const uint64_t tn = (static_cast<uint64_t>(N) + 7ull) / 8ull;
@@ -2563,9 +2579,14 @@ DlTensor DlGraph::linear(const DlTensor &x, const DlTensor &W,
     throw std::invalid_argument(
         "DlGraph::linear: incompatible shapes for x and W");
   }
-  const uint32_t K = static_cast<uint32_t>(x.shape().back());
-  const uint32_t rows = static_cast<uint32_t>(x.size() / K);
-  const uint32_t N = static_cast<uint32_t>(W.shape()[1]);
+  for (int64_t d : x.shape()) {
+    if (d < 0) {
+      throw std::invalid_argument("DlGraph::linear: negative x dimension");
+    }
+  }
+  const uint32_t K = checked_pos_u32(x.shape().back(), "linear K");
+  const uint32_t rows = checked_u32(static_cast<uint64_t>(x.size() / K), "linear rows");
+  const uint32_t N = checked_pos_u32(W.shape()[1], "linear N");
   if (b.has_value() && b->size() != N) {
     throw std::invalid_argument("DlGraph::linear: bias size mismatch");
   }
@@ -2594,8 +2615,8 @@ DlTensor DlGraph::linear(const DlTensor &x, const DlTensor &W,
 DlTensor DlGraph::transpose(const DlTensor &x, const std::string &name) {
   const auto &sh = x.shape();
   if (sh.size() == 2u) {
-    const uint32_t d1 = static_cast<uint32_t>(sh[0]);
-    const uint32_t d2 = static_cast<uint32_t>(sh[1]);
+    const uint32_t d1 = checked_nonneg_u32(sh[0], "transpose d1");
+    const uint32_t d2 = checked_nonneg_u32(sh[1], "transpose d2");
     DlTensor y = tensor({sh[1], sh[0]}, name, x.rg());
     const uint32_t n = checked_u32(x.size(), "transpose");
     emit_(PID_TRANSPOSE, {x.off(), y.off(), 1u, d1, d2, 1u, 0u}, n);
@@ -2608,9 +2629,10 @@ DlTensor DlGraph::transpose(const DlTensor &x, const std::string &name) {
     return y;
   }
   if (sh.size() == 4u) {
-    return transpose(x, static_cast<uint32_t>(sh[0]),
-                     static_cast<uint32_t>(sh[1]), static_cast<uint32_t>(sh[2]),
-                     static_cast<uint32_t>(sh[3]), name);
+    return transpose(x, checked_nonneg_u32(sh[0], "transpose D0"),
+                     checked_nonneg_u32(sh[1], "transpose D1"),
+                     checked_nonneg_u32(sh[2], "transpose D2"),
+                     checked_nonneg_u32(sh[3], "transpose D3"), name);
   }
   throw std::invalid_argument(
       "transpose without explicit dims expects 2D or 4D tensor");
@@ -2921,12 +2943,12 @@ DlTensor DlGraph::conv2d_3x3(const DlTensor &x, const DlTensor &W,
     throw std::invalid_argument(
         "conv2d_3x3 requires stride > 0 and positive NCHW / C_out dims");
   }
-  const uint32_t B = static_cast<uint32_t>(x.shape()[0]);
-  const uint32_t C_in = static_cast<uint32_t>(x.shape()[1]);
-  const uint32_t H_in = static_cast<uint32_t>(x.shape()[2]);
-  const uint32_t W_in = static_cast<uint32_t>(x.shape()[3]);
-  const uint32_t C_out = static_cast<uint32_t>(W.shape()[0]);
-  if (static_cast<uint32_t>(W.shape()[1]) != C_in || W.shape()[2] != 3 ||
+  const uint32_t B = checked_pos_u32(x.shape()[0], "conv2d_3x3 B");
+  const uint32_t C_in = checked_pos_u32(x.shape()[1], "conv2d_3x3 C_in");
+  const uint32_t H_in = checked_pos_u32(x.shape()[2], "conv2d_3x3 H_in");
+  const uint32_t W_in = checked_pos_u32(x.shape()[3], "conv2d_3x3 W_in");
+  const uint32_t C_out = checked_pos_u32(W.shape()[0], "conv2d_3x3 C_out");
+  if (W.shape()[1] != x.shape()[1] || W.shape()[2] != 3 ||
       W.shape()[3] != 3) {
     throw std::invalid_argument("conv2d_3x3 weight shape mismatch");
   }
@@ -2984,16 +3006,17 @@ DlTensor DlGraph::maxpool2d_2x2(const DlTensor &x, const std::string &name) {
   uint32_t B_C = 0u, H_in = 0u, W_in = 0u;
   std::vector<int64_t> out_shape;
   if (x.shape().size() == 4u) {
-    const int64_t B = x.shape()[0], C = x.shape()[1];
-    H_in = static_cast<uint32_t>(x.shape()[2]);
-    W_in = static_cast<uint32_t>(x.shape()[3]);
+    const uint32_t B = checked_nonneg_u32(x.shape()[0], "maxpool2d_2x2 B");
+    const uint32_t C = checked_nonneg_u32(x.shape()[1], "maxpool2d_2x2 C");
+    H_in = checked_nonneg_u32(x.shape()[2], "maxpool2d_2x2 H_in");
+    W_in = checked_nonneg_u32(x.shape()[3], "maxpool2d_2x2 W_in");
     B_C = checked_u32(static_cast<uint64_t>(B) * C, "maxpool2d_2x2 B_C");
-    out_shape = {B, C, static_cast<int64_t>(H_in / 2u),
+    out_shape = {x.shape()[0], x.shape()[1], static_cast<int64_t>(H_in / 2u),
                  static_cast<int64_t>(W_in / 2u)};
   } else if (x.shape().size() == 3u) {
-    B_C = static_cast<uint32_t>(x.shape()[0]);
-    H_in = static_cast<uint32_t>(x.shape()[1]);
-    W_in = static_cast<uint32_t>(x.shape()[2]);
+    B_C = checked_nonneg_u32(x.shape()[0], "maxpool2d_2x2 B_C");
+    H_in = checked_nonneg_u32(x.shape()[1], "maxpool2d_2x2 H_in");
+    W_in = checked_nonneg_u32(x.shape()[2], "maxpool2d_2x2 W_in");
     out_shape = {x.shape()[0], static_cast<int64_t>(H_in / 2u),
                  static_cast<int64_t>(W_in / 2u)};
   } else {
@@ -3019,10 +3042,10 @@ DlTensor DlGraph::fovea_polar(const DlTensor &img, const DlTensor &gaze,
   if (img.shape().size() != 4u) {
     throw std::invalid_argument("fovea_polar expects 4D img");
   }
-  const uint32_t B = static_cast<uint32_t>(img.shape()[0]);
-  const uint32_t C = static_cast<uint32_t>(img.shape()[1]);
-  const uint32_t H_img = static_cast<uint32_t>(img.shape()[2]);
-  const uint32_t W_img = static_cast<uint32_t>(img.shape()[3]);
+  const uint32_t B = checked_nonneg_u32(img.shape()[0], "fovea_polar B");
+  const uint32_t C = checked_nonneg_u32(img.shape()[1], "fovea_polar C");
+  const uint32_t H_img = checked_nonneg_u32(img.shape()[2], "fovea_polar H_img");
+  const uint32_t W_img = checked_nonneg_u32(img.shape()[3], "fovea_polar W_img");
   if (gaze.shape().size() != 2u || gaze.shape()[0] != static_cast<int64_t>(B) ||
       gaze.shape()[1] != 2) {
     throw std::invalid_argument("fovea_polar expects gaze shape (B, 2)");
@@ -3105,8 +3128,8 @@ DlTensor DlGraph::hazard_nll(const DlTensor &z, const DlTensor &obs,
       obs.shape()[0] != z.shape()[0] || obs.shape()[1] != 2) {
     throw std::invalid_argument("hazard_nll shape mismatch");
   }
-  const uint32_t B = static_cast<uint32_t>(z.shape()[0]);
-  const uint32_t T_steps = static_cast<uint32_t>(z.shape()[1]);
+  const uint32_t B = checked_nonneg_u32(z.shape()[0], "hazard_nll B");
+  const uint32_t T_steps = checked_nonneg_u32(z.shape()[1], "hazard_nll T_steps");
   DlTensor y = tensor({static_cast<int64_t>(B)}, name, z.rg());
   emit_(PID_HAZARD_NLL,
         {0u, z.off(), obs.off(), y.off(), 0u, B, T_steps, fbits(scale)}, B);
@@ -3130,8 +3153,8 @@ DlTensor DlGraph::expected_rt(const DlTensor &z, float t0, float dt_rt,
   if (z.shape().size() != 2u) {
     throw std::invalid_argument("expected_rt expects 2D z");
   }
-  const uint32_t B = static_cast<uint32_t>(z.shape()[0]);
-  const uint32_t T_steps = static_cast<uint32_t>(z.shape()[1]);
+  const uint32_t B = checked_nonneg_u32(z.shape()[0], "expected_rt B");
+  const uint32_t T_steps = checked_nonneg_u32(z.shape()[1], "expected_rt T_steps");
   DlTensor y = tensor({static_cast<int64_t>(B)}, name, z.rg());
   emit_(PID_EXPECTED_RT,
         {0u, z.off(), y.off(), 0u, B, T_steps, fbits(t0), fbits(dt_rt)}, B);
@@ -3153,8 +3176,8 @@ DlTensor DlGraph::rl_lik(const DlTensor &logits, const DlTensor &act_adv,
       act_adv.shape()[0] != logits.shape()[0] || act_adv.shape()[1] != 2) {
     throw std::invalid_argument("rl_lik shape mismatch");
   }
-  const uint32_t B = static_cast<uint32_t>(logits.shape()[0]);
-  const uint32_t A = static_cast<uint32_t>(logits.shape()[1]);
+  const uint32_t B = checked_nonneg_u32(logits.shape()[0], "rl_lik B");
+  const uint32_t A = checked_nonneg_u32(logits.shape()[1], "rl_lik A");
   DlTensor y = tensor({static_cast<int64_t>(B)}, name, logits.rg());
   emit_(PID_RL_LIK,
         {0u, logits.off(), act_adv.off(), y.off(), 0u, B, A, fbits(ent_coef),

@@ -1479,6 +1479,8 @@ class CompiledCppSim:
         init_obs = _ir_adapters._compute_init_voi_obs(x_start_list[si], self._voi_specs[si], ms.mode_reduction, ms.voi_indices)
         if is_wide and d_np.ndim == 4:
             return np.broadcast_to(init_obs[..., 0:1], init_obs.shape[:2] + (d_np.shape[-1],))
+        if is_wide and d_np.ndim == 5:
+            return np.broadcast_to(init_obs[..., np.newaxis], init_obs.shape[:3] + (d_np.shape[-1],))
         return init_obs
 
     def _zoh_local_stream(
@@ -1808,12 +1810,13 @@ class CompiledCppSim:
         saved = {}
         if hasattr(runner, "has_terminal_error") and runner.has_terminal_error():
             return saved
+        cached_meta = getattr(self, "_cached_bold_mon_meta", {})
         for b_slot in bold_spec_slots:
             m_obj = bold_spec_monitors.get(b_slot)
             prev_ref = self._cached_bold_mon_refs.get(b_slot)
             if m_obj is not None and prev_ref is not None and prev_ref() is m_obj:
                 try:
-                    saved[b_slot] = runner.export_monitor_bold_state(b_slot)
+                    saved[b_slot] = (runner.export_monitor_bold_state(b_slot), cached_meta.get(b_slot))
                 except Exception:
                     pass
         return saved
@@ -1822,18 +1825,20 @@ class CompiledCppSim:
         saved = {}
         if self._cached_runner is None or (hasattr(self._cached_runner, "has_terminal_error") and self._cached_runner.has_terminal_error()):
             return saved
+        cached_meta = getattr(self, "_cached_bold_mon_meta", {})
         prev_by_mon = {}
         for prev_slot, prev_ref in self._cached_bold_mon_refs.items():
             pm = prev_ref()
             if pm is not None:
                 try:
-                    prev_by_mon[id(pm)] = (pm, self._cached_runner.export_monitor_bold_state(prev_slot))
+                    prev_by_mon[id(pm)] = (pm, self._cached_runner.export_monitor_bold_state(prev_slot), cached_meta.get(prev_slot))
                 except Exception:
                     pass
         for b_slot in bold_spec_slots:
             m_obj = bold_spec_monitors.get(b_slot)
             if m_obj is not None and id(m_obj) in prev_by_mon and prev_by_mon[id(m_obj)][0] is m_obj:
-                saved[b_slot] = prev_by_mon[id(m_obj)][1]
+                _, bst, prev_meta = prev_by_mon[id(m_obj)]
+                saved[b_slot] = (bst, prev_meta)
         return saved
 
     def _obtain_w1_runner(
@@ -1849,7 +1854,7 @@ class CompiledCppSim:
         return _cpp.ir.IrRunner(compiled_net, mon_plan), False, saved
 
     def _restore_w1_bold_stocks(self, runner, mon_plan, saved_bold_states: dict, bold_spec_monitors: dict) -> None:
-        for b_slot, bst in saved_bold_states.items():
+        for b_slot, (bst, prev_meta) in saved_bold_states.items():
             try:
                 cur_bst = runner.export_monitor_bold_state(b_slot)
                 same_shape = (
@@ -1858,7 +1863,6 @@ class CompiledCppSim:
                 )
                 if not same_shape:
                     continue
-                prev_meta = getattr(self, "_cached_bold_mon_meta", {}).get(b_slot)
                 new_meta = self._native_bold_meta_tuple(mon_plan.monitors[b_slot], bold_spec_monitors.get(b_slot))
                 if prev_meta is None or prev_meta == new_meta:
                     runner.set_monitor_bold_state(b_slot, bst.hrf_stock, bst.interim_stock, int(bst.m_step), int(bst.interim_count))
@@ -1921,19 +1925,36 @@ class CompiledCppSim:
         )
         return ir.plan_monitors(compiled_net, eff_specs)
 
+    def _prepare_w1_runner_state(
+        self, runner, mon_plan, plan_info: dict, initial_states: Optional[list],
+        resuming: bool, reused_runner: bool, saved_bold_states: dict, kwargs: dict,
+    ) -> list:
+        n_sn = len(self._subnet_names)
+        if resuming:
+            ckpt = kwargs.get("_resume_ckpt")
+            runner.restore(ckpt) if kwargs.get("_resume_mode") == "full" else runner.restore_neural(ckpt)
+            return [np.asarray(runner.state(si), dtype=np.float32).copy() for si in range(n_sn)]
+        x_start_list = self._normalize_initial_states_w1(initial_states)
+        if reused_runner:
+            runner.reset()
+        for si, x0 in enumerate(x_start_list):
+            runner.set_initial_state(si, x0)
+        self._restore_w1_bold_stocks(runner, mon_plan, saved_bold_states, plan_info.get("bold_spec_monitors") or {})
+        return x_start_list
+
     def _run_width1(
         self, *, compiled_net, mon_plan, plan_info: dict, monitor_sig: dict, nstep_i: int,
         initial_states: Optional[list], monitors: Optional[list], subnet_monitors: Optional[dict],
         return_snapshot: bool, step_offset: int, resuming: bool, rng_mode: str, seed: Optional[int],
         progress, kwargs: dict,
     ):
-        n_sn = len(self._subnet_names)
         proj_spec_monitors_w1 = plan_info.get("proj_spec_monitors") or {}
         has_proj_obs_w1 = any(
             getattr(pm, "obsnoise", None) is not None
             for pm in proj_spec_monitors_w1.values()
         )
         has_live_proj_obs_w1 = bool(seed is None and has_proj_obs_w1)
+        is_full_resume = resuming and kwargs.get("_resume_mode") == "full"
         cache_key = (
             int(compiled_net.network_hash),
             int(mon_plan.plan_hash),
@@ -1943,25 +1964,18 @@ class CompiledCppSim:
         )
         runner, reused_runner, saved_bold_states = self._obtain_w1_runner(
             compiled_net, mon_plan, plan_info, cache_key, resuming,
-            allow_reuse=(resuming or not has_live_proj_obs_w1),
+            allow_reuse=(is_full_resume or not has_live_proj_obs_w1),
         )
-        if resuming:
-            runner.restore(kwargs.get("_resume_ckpt")) if kwargs.get("_resume_mode") == "full" else runner.restore_neural(kwargs.get("_resume_ckpt"))
-            x_start_list = [np.asarray(runner.state(si), dtype=np.float32).copy() for si in range(n_sn)]
-        else:
-            x_start_list = self._normalize_initial_states_w1(initial_states)
-            if reused_runner:
-                runner.reset()
-            for si, x0 in enumerate(x_start_list):
-                runner.set_initial_state(si, x0)
-            self._restore_w1_bold_stocks(runner, mon_plan, saved_bold_states, plan_info.get("bold_spec_monitors") or {})
+        x_start_list = self._prepare_w1_runner_state(
+            runner, mon_plan, plan_info, initial_states, resuming, reused_runner, saved_bold_states, kwargs,
+        )
 
-        self._commit_w1_bold_cache_meta(runner, mon_plan, plan_info, cache_key, reused_runner)
         t_before_w1 = int(runner.t_abs)
         raw_streams = self._run_ir_runner(
             runner, compiled_net, nstep_i, rng_mode, resuming=resuming, x0_list=None,
             seed=seed, progress=progress, proj_spec_monitors=proj_spec_monitors_w1,
         )
+        self._commit_w1_bold_cache_meta(runner, mon_plan, plan_info, cache_key, reused_runner)
         self._last_runner = runner
         outputs, subnet_results = self._unpack_outputs(
             plan_info=plan_info, raw_streams=raw_streams, monitors=monitors,
@@ -2422,22 +2436,23 @@ class CompiledCppSim:
 
         lane_streams = []
         done_steps = int(nstep)
-        for lane, r in enumerate(runners):
-            t_before = int(r.t_abs)
-            step_target = int(nstep) if lane == 0 else done_steps
-            finalize_flag = (done_steps == int(nstep)) if lane > 0 else True
-            lane_streams.append(
-                self._advance_wide_lane(
-                    r, lane_cnets[lane], lane, step_target, nstep, finalize_flag, resuming,
-                    live_numpy_rng, saved_py_mt, saved_py_eta, cb_progress, rng_mode, seed, noise_seeds, progress,
-                )
-            )
-            if lane == 0:
-                done_steps = int(r.t_abs) - t_before
-
         r0 = runners[0]
-        if seed is None and noise_seeds is None:
-            self._sync_runner_back_to_py(r0, lane_cnets[0], rng_mode, proj_spec_monitors)
+        try:
+            for lane, r in enumerate(runners):
+                t_before = int(r.t_abs)
+                step_target = int(nstep) if lane == 0 else done_steps
+                finalize_flag = (done_steps == int(nstep)) if lane > 0 else True
+                lane_streams.append(
+                    self._advance_wide_lane(
+                        r, lane_cnets[lane], lane, step_target, nstep, finalize_flag, resuming,
+                        live_numpy_rng, saved_py_mt, saved_py_eta, cb_progress, rng_mode, seed, noise_seeds, progress,
+                    )
+                )
+                if lane == 0:
+                    done_steps = int(r.t_abs) - t_before
+        finally:
+            if seed is None and noise_seeds is None:
+                self._sync_runner_back_to_py(r0, lane_cnets[0], rng_mode, proj_spec_monitors)
         self._last_runner = r0
         wide_streams = self._gather_wide_lane_streams(lane_streams, self._width)
 
@@ -2612,7 +2627,7 @@ class CompiledCppSim:
         )
         if (has_requested_global or has_requested_local) and (plan_info["has_py_bold"] or plan_info["has_py_tavg"] or has_host_state):
             _validate_host_monitor_snapshot_compat(
-                monitors or [], snap_mon_states, self._n_voi_list, self._n_nodes_list, [int(self._width)] * len(self._n_modes_list),
+                monitors or [], snap_mon_states, self._n_voi_list, self._n_nodes_list, [int(nm) * int(self._width) for nm in self._n_modes_list],
                 py_global_indices=plan_info["py_global_indices"], n_cvar_list=self._n_cvar_list,
                 ctavg_modes_list=[int(self._n_modes_list[si]) * int(self._width) for si in range(len(self._n_modes_list))],
             )
@@ -3558,7 +3573,9 @@ class CppBackend:
         proj_registry = _build_projection_registry(network_set)
         if sweep_descriptor is None:
             if network_set.projections:
-                first_inter = next(e for e in proj_registry if e["is_inter"])
+                first_inter = next((e for e in proj_registry if e["is_inter"]), None)
+                if first_inter is None:
+                    raise ValueError("No inter-subnetwork projection found in projection registry.")
                 sweep_descriptor = [{"type": "cfun", "projection": first_inter["canonical"], "param_idx": 0}]
             else:
                 sweep_descriptor = []

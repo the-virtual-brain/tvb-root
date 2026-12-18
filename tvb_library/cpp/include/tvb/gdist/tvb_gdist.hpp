@@ -45,14 +45,14 @@
 
 #if defined(__has_include)
 #if __has_include(<geodesic/geodesic_mesh.hpp>)
+#define TVB_GDIST_USE_SYSTEM_GEODESIC 1
+#endif
+#endif
+#ifdef TVB_GDIST_USE_SYSTEM_GEODESIC
 #include <geodesic/geodesic_algorithm_exact.hpp>
 #include <geodesic/geodesic_constants.hpp>
 #include <geodesic/geodesic_mesh.hpp>
-#else
-#include "../../../third_party/geodesic/geodesic_algorithm_exact.hpp"
-#include "../../../third_party/geodesic/geodesic_constants.hpp"
-#include "../../../third_party/geodesic/geodesic_mesh.hpp"
-#endif
+#undef TVB_GDIST_USE_SYSTEM_GEODESIC
 #else
 #include "../../../third_party/geodesic/geodesic_algorithm_exact.hpp"
 #include "../../../third_party/geodesic/geodesic_constants.hpp"

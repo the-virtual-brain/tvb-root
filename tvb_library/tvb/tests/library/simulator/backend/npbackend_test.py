@@ -31,6 +31,9 @@ Tests for the NumPy backend.
 
 """
 
+import importlib.util
+import unittest
+
 import numpy as np
 
 from tvb.simulator.backend.np import NpBackend
@@ -235,6 +238,8 @@ class TestNpIntegrate(BaseTestIntegrate):
         return -state*cX**2/state.shape[1]
 
     def _eval_cg(self, integrator_, state, weights_):
+        if importlib.util.find_spec("tvb_data") is None:
+            raise unittest.SkipTest("tvb_data is not installed")
         class sim:
             integrator = integrator_
             connectivity = Connectivity.from_file()

@@ -400,7 +400,8 @@ elseif(NOT _tvb_cpp_has_parent)
   set(_tvb_cpp_default_gen "${CMAKE_CURRENT_SOURCE_DIR}/../generated")
   if(EXISTS "${_tvb_cpp_default_gen}/models_gen.cpp" AND
      EXISTS "${_tvb_cpp_default_gen}/models_meta_gen.cpp" AND
-     EXISTS "${_tvb_cpp_default_gen}/models_kernels_gen.hpp")
+     EXISTS "${_tvb_cpp_default_gen}/models_kernels_gen.hpp" AND
+     EXISTS "${_tvb_cpp_default_gen}/models_manifest.json")
     message(STATUS "TVB C++ SDK standalone build: auto-detected generated dfuns in ${_tvb_cpp_default_gen}")
     set(_tvb_cpp_gen_inc "${_tvb_cpp_default_gen}")
     set(_tvb_cpp_gen_srcs

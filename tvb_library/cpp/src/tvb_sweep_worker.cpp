@@ -1470,6 +1470,10 @@ class SweepWorkerState {
     float *out = (out_override != nullptr) ? out_override : sw.noise_buf.data();
     const bool coloured = (sn.noise.ntau > 0.0);
     const bool is_mul = (sn.noise.kind == NoiseKind::Multiplicative);
+    if (is_mul && x_cur == nullptr) {
+      throw std::invalid_argument(
+          "SweepWorkerState::generate_subnet_noise: multiplicative noise requires non-null state x_cur");
+    }
     const bool use_mt = (sw.eff_rng_kind == RngKind::NumPyMT19937);
 
     // Pure float32 fast path for white additive Philox4x32 noise (no per-lane nsig override).
@@ -1578,7 +1582,9 @@ class SweepWorkerState {
           }
 
           float *dst = out + flat_idx * static_cast<size_t>(W);
-          const float *xw = x_cur + flat_idx * static_cast<size_t>(W);
+          const float *xw =
+              (x_cur != nullptr) ? (x_cur + flat_idx * static_cast<size_t>(W))
+                                 : nullptr;
           double *eta_p =
               coloured ? (sw.ou_eta.data() + elem_idx * static_cast<size_t>(W))
                        : nullptr;
@@ -1923,6 +1929,10 @@ class SweepWorkerState {
     const float *nz0 = nullptr;
     const float *nz1 = nullptr;
     if (sw.noise_active) {
+      if (sn.noise.kind == NoiseKind::Multiplicative) {
+        throw std::invalid_argument(
+            "SweepWorkerState::run_subnet_heun_fused: multiplicative noise cannot use fused Heun path");
+      }
       generate_subnet_noise(s, nullptr, sw.subnet_step + 1u,
                             sw.noise_buf.data());
       nz0 = sw.noise_buf.data();

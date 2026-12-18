@@ -73,8 +73,8 @@ static constexpr int MOD_NEURAL_ODE = 13;  // Built-in small MLP Neural ODE
 #define XOFF(sv) (((size_t)(sv) * (size_t)n_node * (size_t)n_modes + (size_t)node * (size_t)n_modes + (size_t)mode) * (size_t)W)
 
 template <int W>
-TVB_NOINLINE static void clamp_mpr(float *x, int node, int mode, int n_node,
-                             int n_modes) {
+TVB_NOINLINE inline void clamp_mpr(float *x, int node, int mode, int n_node,
+                                    int n_modes) {
   float *r = x + XOFF(0);
   for (int i = 0; i < W; i++) {
     if (r[i] < 0.f) r[i] = 0.f;
@@ -106,7 +106,7 @@ TVB_NOINLINE static void clamp_mpr(float *x, int node, int mode, int n_node,
 /// @param lc Optional local-coupling channel buffer (or `nullptr`).
 /// @throws std::runtime_error If `model_id` is unknown or unhandled.
 template <int W>
-TVB_NOINLINE static void dfun_dispatch(
+TVB_NOINLINE inline void dfun_dispatch(
     int model_id, float *dx, const float *x, int node, int mode, int n_node,
     int n_modes, const float *c, const float *p, int n_parm, int n_cvar,
     tvb_generic_fn_t generic_fn = nullptr, const float *derived = nullptr,
@@ -162,8 +162,8 @@ TVB_NOINLINE static void dfun_dispatch(
 /// @param n_node Total number of nodes.
 /// @param n_modes Number of modes per node.
 template <int W>
-TVB_NOINLINE static void clamp_dispatch(int model_id, float *x, int node, int n_node,
-                                  int n_modes) {
+TVB_NOINLINE inline void clamp_dispatch(int model_id, float *x, int node, int n_node,
+                                         int n_modes) {
   (void)node;
   for (int j = 0; j < n_node; j++)
     for (int m = 0; m < n_modes; m++) {
@@ -180,3 +180,5 @@ TVB_NOINLINE static void clamp_dispatch(int model_id, float *x, int node, int n_
 
 #undef TVB_PI_F
 #undef TVB_INLINE
+#undef TVB_INLINE_HINT
+#undef TVB_NOINLINE

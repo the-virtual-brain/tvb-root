@@ -51,6 +51,7 @@ with ``rtol=1e-4, atol=1e-5`` via
 """
 
 import numpy as np
+import pytest
 from scipy import sparse as sp
 
 from tvb.datatypes.connectivity import Connectivity
@@ -92,6 +93,7 @@ class TestValidationTwoSubnetworks(ValidationTestBase):
 
     def _build_classic_sim(self, model):
         """Configure and run a classic simulator, return (t, y, init_state)."""
+        pytest.importorskip("tvb_data")
         conn = Connectivity.from_file()
         conn.configure()
         conn.tract_lengths[:] = 0.0

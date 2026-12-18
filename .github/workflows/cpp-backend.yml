@@ -62,7 +62,7 @@ jobs:
           LSAN_OPTIONS="suppressions=$PWD/build_ctest/lsan.supp" \
             ctest --test-dir build_ctest --output-on-failure
 
-      - name: Build and run pure-C++ IR unit tests (CTest + ThreadSanitizer)
+      - name: Build and run pure-C++ unit tests (CTest + ThreadSanitizer)
         run: |
           cmake -S tvb_library -B build_ctest_tsan \
             -DTVB_CPP_BUILD_EXTENSION=OFF \
@@ -71,7 +71,8 @@ jobs:
             -DTVB_CPP_LTO=OFF \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-          cmake --build build_ctest_tsan --target tvb_ir_unit_tests tvb_cde_unit_tests tvb_gdist_unit_tests tvb_workflow_unit_tests
+          cmake --build build_ctest_tsan --target tvb_unit_tests tvb_ir_unit_tests tvb_cde_unit_tests tvb_gdist_unit_tests tvb_workflow_unit_tests
+          ./build_ctest_tsan/tvb_unit_tests
           ./build_ctest_tsan/tvb_ir_unit_tests
           ./build_ctest_tsan/tvb_cde_unit_tests
           ./build_ctest_tsan/tvb_gdist_unit_tests

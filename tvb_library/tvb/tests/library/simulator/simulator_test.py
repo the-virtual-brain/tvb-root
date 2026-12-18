@@ -34,6 +34,7 @@ schemes (region and surface based simulations).
 
 """
 
+import importlib.util
 import itertools
 import numpy
 import pytest
@@ -65,6 +66,7 @@ class Simulator(object):
         Initialise the structural information, coupling function, and monitors.
         
         """
+        pytest.importorskip("tvb_data")
 
         # Initialise some Monitors with period in physical time
         raw = monitors.Raw()
@@ -119,6 +121,7 @@ class Simulator(object):
         """
         self.method = method
 
+        pytest.importorskip("tvb_data")
         if default_connectivity:
             white_matter = Connectivity.from_file()
             region_mapping = RegionMapping.from_file(source_file="regionMapping_16k_76.txt")
@@ -231,6 +234,7 @@ class TestSimulator(BaseTestCase):
                               1.0 / numpy.finfo("single").max)
 
     def _config_connectivity(self, test_simulator):
+        pytest.importorskip("tvb_data")
         test_simulator.connectivity = Connectivity.from_file()
         test_simulator.connectivity.configure()
         test_simulator.connectivity.set_idelays(test_simulator.integrator.dt)
@@ -360,8 +364,10 @@ class TestSimulator(BaseTestCase):
             local_connectivity=LocalConnectivity(surface=surf, cutoff=1.0),
             coupling_strength=numpy.array([0.0]),
         )
+        has_cpp = importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None
+        backends = ("python", "cpp") if has_cpp else ("python",)
         results = {}
-        for backend in ("python", "cpp"):
+        for backend in backends:
             sim = simulator.Simulator(
                 connectivity=conn,
                 surface=ctx,
@@ -393,5 +399,6 @@ class TestSimulator(BaseTestCase):
             )
             assert numpy.all(numpy.isfinite(data))
             results[backend] = data
-        assert numpy.allclose(results["python"], results["cpp"], atol=1e-5, rtol=1e-5)
+        if has_cpp:
+            assert numpy.allclose(results["python"], results["cpp"], atol=1e-5, rtol=1e-5)
 

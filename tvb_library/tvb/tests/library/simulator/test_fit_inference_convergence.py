@@ -23,7 +23,9 @@ from tvb.inference import (
     sample_prior_predictive,
 )
 from tvb.simulator import coupling, integrators, models, monitors, noise, simulator as classic_sim
-from tvb.simulator.backend.cpp import _cpp, features as feat_mod
+
+_cpp = pytest.importorskip("tvb.simulator.backend.cpp._cpp")
+from tvb.simulator.backend.cpp import features as feat_mod
 from tvb.simulator.backend.cpp.ir_adapters import lower_mosaic_network
 from tvb.simulator.backend.feature_schema import (
     DEFAULT_FC_SHRINKAGE,

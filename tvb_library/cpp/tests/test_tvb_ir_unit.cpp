@@ -43,6 +43,8 @@
 #include "tvb/fit/tvb_shooting_posterior.hpp"
 #include "tvb/sim/mosaic_builder.hpp"
 #include "tvb/sim/network_session.hpp"
+#include "tvb/sim/tvb_gpu_device.hpp"
+#include "tvb/sim/tvb_sweep_webgpu.hpp"
 #include "tvb/bifurcation/prc_engine.hpp"
 #include "tvb/bifurcation/phase_plane_engine.hpp"
 
@@ -12046,6 +12048,141 @@ TEST(review_fixes_extreme_cv_kahan_session_fc_and_aliases) {
       CHECK(std::isfinite(alias_res.features[i]));
       CHECK_NEAR(alias_res.features[i], canon_res.features[i], 1e-6);
     }
+  }
+}
+
+TEST(group2_session_gpu_ctx_pathfinder_and_heun_noise) {
+  using namespace tvb::ir;
+
+  // 1. NetworkSession move safety, moved-from guards, and live patch adj_cache_ reset.
+  {
+    MosaicBuilder mb;
+    mb.add_region_subnet("osc", "Generic2dOscillator", 2, 0.05,
+                         IntegratorKind::Heun);
+    mb.add_monitor_raw(0.05, {0});
+    NetworkSession s1(mb);
+    CHECK(s1.dirty_state() == SessionDirtyState::Clean);
+    CHECK(s1.compiled_network() != nullptr);
+
+    NetworkSession s2 = std::move(s1);
+    CHECK(s1.dirty_state() == SessionDirtyState::TopologyDirty);
+    CHECK(s1.compiled_network() == nullptr);
+    CHECK(s1.adjoint_workspace_reallocs() == 0u);
+    CHECK_THROWS(s1.get_param("osc.tau"), std::logic_error);
+    CHECK_THROWS(s1.snapshot(), std::logic_error);
+    CHECK_THROWS(s1.patch_live_runner_params(), std::logic_error);
+    CHECK_THROWS(s1.ensure_compiled(), std::invalid_argument);
+
+    // Move-assignment leaves moved-from s2 in TopologyDirty with null compiled_work_.
+    s1 = std::move(s2);
+    CHECK(s2.dirty_state() == SessionDirtyState::TopologyDirty);
+    CHECK(s2.compiled_network() == nullptr);
+    CHECK(s2.adjoint_workspace_reallocs() == 0u);
+    CHECK_THROWS(s2.get_param("osc.tau"), std::logic_error);
+    CHECK_THROWS(s2.snapshot(), std::logic_error);
+    CHECK_THROWS(s2.patch_live_runner_params(), std::logic_error);
+
+    // Live patch must reset adj_cache_ and adj_realloc_fn_.
+    s1.adjoint_cache_slot() = std::make_shared<int>(42);
+    s1.set_adjoint_realloc_fn([](const void *) -> uint64_t { return 7u; });
+    CHECK(s1.adjoint_workspace_reallocs() == 7u);
+    s1.set_param("osc.tau", 1.5f);
+    CHECK(s1.dirty_state() == SessionDirtyState::ValueOnlyDirty);
+    s1.ensure_compiled();
+    CHECK(s1.dirty_state() == SessionDirtyState::Clean);
+    CHECK(s1.adjoint_cache_slot() == nullptr);
+    CHECK(s1.adjoint_workspace_reallocs() == 0u);
+  }
+
+  // 2. GpuContext nested cache factory (no lock inversion) and extra_cache type check.
+  {
+    tvb::gpu::GpuContext ctx;
+    auto outer = ctx.get_or_create_extra_cache<int>("outer", [&]() {
+      auto inner = ctx.get_or_create_extra_cache<int>("inner", []() { return 99; });
+      return *inner + 1;
+    });
+    CHECK(outer != nullptr && *outer == 100);
+    CHECK_THROWS(
+        ctx.get_or_create_extra_cache<double>("outer", []() { return 1.0; }),
+        std::logic_error);
+
+    auto mcache = ctx.get_or_create_metal_cache([&]() {
+      auto vcache = ctx.get_or_create_vulkan_cache(
+          []() { return std::make_shared<int>(123); });
+      return std::make_shared<int>(*vcache + 1);
+    });
+    CHECK(mcache != nullptr && *mcache == 124);
+  }
+
+  // 3. HeunStochastic with multiplicative noise must not enter fused Heun with nullptr.
+  {
+    NetworkSpec spec;
+    SubnetSpec sn = make_subnet_spec_from_model(
+        "Generic2dOscillator", 2, 0.05, IntegratorKind::HeunStochastic, 1, "osc");
+    sn.noise.kind = NoiseKind::Multiplicative;
+    sn.noise.rng_kind = RngKind::Philox4x32;
+    sn.noise.nsig = {0.05f, 0.05f};
+    sn.noise.mul_equation.kind = EquationKind::Linear;
+    sn.noise.mul_equation.params = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    spec.subnets.push_back(sn);
+    auto net = compile_network(spec);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.period = 0.05;
+    ms.voi_indices = {0};
+    auto plan = plan_monitors(net, {ms});
+    SweepConfig cfg;
+    cfg.n_sweep = 2;
+    cfg.width = 4;
+    cfg.n_steps = 8;
+    cfg.retain_traces = true;
+    cfg.seed = 42u;
+    cfg.has_seed = true;
+    cfg.initial_states = {{0.5f, 0.6f, 0.1f, -0.1f}};
+    const auto res = SweepRunner(net, plan, cfg).run();
+    CHECK(res.n_completed == 2);
+    CHECK(!res.monitor_outputs.empty());
+    for (float v : res.monitor_outputs[0].data) {
+      CHECK(std::isfinite(v));
+    }
+  }
+
+  // 4. run_single_pathfinder propagates initialization n_gevals.
+  {
+    using namespace tvb::fit::bayes;
+    struct InitRejectModel final : public PosteriorModel {
+      mutable int init_rejects = 0;
+      int dim() const override { return 2; }
+      bool eval_log_prob(const double *u, double &lp_out) const override {
+        lp_out = -0.5 * (u[0] * u[0] + u[1] * u[1]);
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                  double *grad_out) const override {
+        if (init_rejects < 2) {
+          ++init_rejects;
+          return false;
+        }
+        lp_out = -0.5 * (u[0] * u[0] + u[1] * u[1]);
+        grad_out[0] = -u[0];
+        grad_out[1] = -u[1];
+        return true;
+      }
+    };
+    InitRejectModel model;
+    PathfinderConfig pcfg;
+    pcfg.num_paths = 1;
+    pcfg.num_draws = 50;
+    pcfg.num_psis_draws = 50;
+    pcfg.num_elbo_draws = 10;
+    pcfg.max_lbfgs_iters = 5;
+    pcfg.init_radius = 1.0;
+    pcfg.seed = 77u;
+    const PathfinderResult pres = run_pathfinder(model, pcfg);
+    CHECK(model.init_rejects == 2);
+    // 2 rejected init attempts + 1 accepted init point + L-BFGS evals >= 3.
+    CHECK(pres.n_grad_evals >= 3u);
   }
 }
 

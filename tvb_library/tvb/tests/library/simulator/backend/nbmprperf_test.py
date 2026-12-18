@@ -36,6 +36,7 @@ from tvb.simulator.backend.nb import NbBackend
 
 
 def make_sim(sim_len=1000.0):
+    pytest.importorskip("tvb_data")
     sim = simulator.Simulator(
         connectivity=connectivity.Connectivity.from_file(),
         model=models.MontbrioPazoRoxin(),

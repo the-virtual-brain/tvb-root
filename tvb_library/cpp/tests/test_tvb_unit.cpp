@@ -2634,6 +2634,121 @@ TEST(expr_program_eval_simd_throw_and_opcode_constant_parity) {
   CHECK_NEAR(dx_d.dot[0], 1.0, 1e-12);
 }
 
+TEST(group2_expr_vm_and_features_fixes) {
+  // 1. expr_vm: 0 * NaN (constant and runtime) must NOT fold to 0.0.
+  {
+    tvb::models::CustomExprModelSpec spec;
+    spec.name = "UnitTestMulZeroNan";
+    spec.svar_names = {"x", "y"};
+    spec.cvar_indices = {0};
+    spec.dfun_exprs = {"0.0 * sqrt(-1.0)", "0.0 * y"};
+    auto prog = tvb::models::ExprProgram::compile(spec);
+    double x[2] = {1.0, std::numeric_limits<double>::quiet_NaN()};
+    double dx[2] = {0.0, 0.0};
+    double c[1] = {0.0};
+    prog->eval_scalar<double>(&dx[0], x, 0, 0, 1, 1, c, nullptr, 0, nullptr);
+    CHECK(std::isnan(dx[0]));
+    CHECK(std::isnan(dx[1]));
+  }
+
+  // 2. expr_vm: n_lc_channels == 0 must override prog.n_lc() (not fall back to prog.n_lc()).
+  {
+    tvb::models::CustomExprModelSpec spec;
+    spec.name = "UnitTestLcZeroOverride";
+    spec.svar_names = {"x"};
+    spec.cvar_indices = {0};
+    spec.n_lc_channels = 1;
+    spec.lc_names = {"lc0"};
+    spec.dfun_exprs = {"-x + lc0"};
+    auto prog = tvb::models::ExprProgram::compile(spec);
+    CHECK(prog->n_lc() == 1);
+    const std::string wgsl_zero = prog->emit_wgsl_sweep_kernel(1, 1, 0, 0);
+    const std::string wgsl_auto = prog->emit_wgsl_sweep_kernel(1, 1, 0, -1);
+    CHECK(wgsl_zero.find("lc_base + 0u") == std::string::npos);
+    CHECK(wgsl_auto.find("lc_base + 0u") != std::string::npos);
+    const std::string msl_zero = prog->emit_msl_sweep_kernel(1, 1, 0, 0);
+    const std::string msl_auto = prog->emit_msl_sweep_kernel(1, 1, 0, -1);
+    CHECK(msl_zero.find("lc_base + 0u") == std::string::npos);
+    CHECK(msl_auto.find("lc_base + 0u") != std::string::npos);
+  }
+
+  // 3. spectrum_auc boundary tolerance (1e-12) and psd_raw non-finite row guard.
+  {
+    constexpr int N_t = 32;
+    std::vector<double> ts(2u * N_t, 0.0);
+    for (int t = 0; t < N_t; ++t) {
+      const double phase = 2.0 * 3.14159265358979323846 * 4.0 *
+                           static_cast<double>(t) / 32.0;
+      ts[static_cast<size_t>(t)] = std::sin(phase);
+      ts[static_cast<size_t>(N_t + t)] = std::sin(phase);
+    }
+
+    tvb::FeatureParams fp_exact;
+    fp_exact.fs = 32.0;
+    fp_exact.welch_nperseg = 32;
+    fp_exact.welch_noverlap = 0;
+    fp_exact.has_band = true;
+    fp_exact.lo = 4.0;
+    fp_exact.hi = 5.0;
+
+    tvb::FeatureParams fp_eps = fp_exact;
+    fp_eps.lo = 4.0 + 5e-13;
+    fp_eps.hi = 5.0 - 5e-13;
+
+    const auto out_exact = tvb::compute_batch_features_nd<double>(
+        ts.data(), 1, 2, 1, N_t, {"spectrum_auc"}, fp_exact);
+    const auto out_eps = tvb::compute_batch_features_nd<double>(
+        ts.data(), 1, 2, 1, N_t, {"spectrum_auc"}, fp_eps);
+    CHECK(out_exact.size() == 1u && out_eps.size() == 1u);
+    CHECK(out_exact[0].data.size() == 2u && out_eps[0].data.size() == 2u);
+    CHECK(out_exact[0].data[0] > 0.0);
+    CHECK_NEAR(out_eps[0].data[0], out_exact[0].data[0], 1e-12);
+    CHECK_NEAR(out_eps[0].data[1], out_exact[0].data[1], 1e-12);
+
+    // Non-finite sample in series 0 should yield NaN in psd_raw for series 0 only.
+    ts[3] = std::numeric_limits<double>::infinity();
+    const auto out_psd = tvb::compute_batch_features_nd<double>(
+        ts.data(), 1, 2, 1, N_t, {"psd_raw"}, fp_exact);
+    CHECK(out_psd.size() == 1u);
+    const int nf = out_psd[0].n_freq;
+    CHECK(nf > 0);
+    for (int k = 0; k < nf; ++k) {
+      CHECK(std::isnan(out_psd[0].data[static_cast<size_t>(k)]));
+      CHECK(std::isfinite(out_psd[0].data[static_cast<size_t>(nf + k)]));
+    }
+  }
+
+  // 4. extract_pipeline_batch rejects mismatched stft_token_shape across entries.
+  {
+    std::vector<float> buf0(64u, 0.1f);
+    std::vector<float> buf1(128u, 0.2f);
+    tvb::PipelineBatchEntry e0;
+    e0.data_f32 = buf0.data();
+    e0.n_sims = 1;
+    e0.n_time = 64;
+    e0.n_voi = 1;
+    e0.n_space = 1;
+    e0.n_modes = 1;
+    e0.params.fs = 64.0;
+    e0.params.stft_win_samples = 32;
+    e0.params.stft_hop_samples = 16;
+    e0.params.stft_f_max_hz = 16.0;
+    e0.feature_names = {"stft_tokens"};
+
+    tvb::PipelineBatchEntry e1 = e0;
+    e1.data_f32 = buf1.data();
+    e1.n_time = 128;
+
+    bool threw = false;
+    try {
+      (void)tvb::extract_pipeline_batch({e0, e1}, 1);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+}
+
 }  // namespace
 
 int main() {

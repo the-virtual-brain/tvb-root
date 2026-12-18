@@ -942,6 +942,7 @@ def test_connectivity_rich_html_heatmaps_and_read_only():
     assert "Empty" in empty_html
     assert set(empty_conn.__dict__.keys()) == set(empty_dict.keys())
 
+    pytest.importorskip("tvb_data")
     conn = Connectivity.from_file()
     conn_dict = dict(conn.__dict__)
     conn_html = conn._repr_html_()

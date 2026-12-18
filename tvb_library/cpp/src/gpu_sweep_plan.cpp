@@ -38,6 +38,20 @@
 
 namespace tvb::ir::gpu_sweep {
 
+namespace {
+
+inline uint32_t round_delay_steps_nearest(double raw_d) {
+  if (!std::isfinite(raw_d) || raw_d <= 0.0) return 0u;
+  const double fl = std::floor(raw_d);
+  const double frac = raw_d - fl;
+  const double rounded =
+      (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0)) ? (fl + 1.0)
+                                                                 : fl;
+  return static_cast<uint32_t>(rounded);
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // DL Tape & Feature Code / Equation Block Helpers
 // ---------------------------------------------------------------------------
@@ -1956,8 +1970,16 @@ void populate_projection_sim_arena(const CompiledNetwork &net,
       if (!p.lengths.empty() && cv_val > 0.0f && src.dt > 0.0) {
         const double dm = static_cast<double>(p.lengths[nz]) /
                           (static_cast<double>(cv_val) * src.dt);
-        d = static_cast<uint32_t>(std::max<double>(0.0, std::rint(dm)));
-        if (max_delay > 0u && d > max_delay) d = max_delay;
+        if (!std::isfinite(dm) || dm < 0.0 ||
+            dm >= static_cast<double>(kMaxHorizon)) {
+          throw std::invalid_argument(
+              "populate_sim_proj: computed delay out of supported range");
+        }
+        d = round_delay_steps_nearest(dm);
+        if (h_cap == 0u || d > max_delay) {
+          throw std::invalid_argument(
+              "populate_sim_proj: computed delay exceeds ring buffer max_delay");
+        }
       }
       sim_dst[pl.idelays_w_off + static_cast<uint32_t>(nz) * B_stride + b] = d;
     }

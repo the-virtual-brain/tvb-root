@@ -33,6 +33,8 @@ convergence diagnostics ``rhat`` / ``ess_bulk`` / ``ess_tail``.
 
 from __future__ import annotations
 
+import importlib.util
+
 import numpy as np
 import pytest
 from scipy import stats
@@ -41,6 +43,7 @@ from tvb.inference import BoxUniform, Gamma, ProductPrior
 from tvb.inference.likelihood import (
     GaussianObservationLikelihood,
     LogPosterior,
+    _per_parameter,
     adaptive_metropolis,
     aic,
     bic,
@@ -54,6 +57,8 @@ from tvb.inference.likelihood import (
 
 
 def _has_cpp_infer() -> bool:
+    if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is None:
+        return False
     try:
         from tvb.simulator.backend.cpp import _cpp
 
@@ -201,13 +206,15 @@ def test_ess_tail_constant_tail_cpp_numpy_symmetric_parity():
     # For I(x <= q05) to be constant all-0s is impossible since x <= q05 holds at min(x).
     # Verify upper-tail constant parity + all-constant returns NaN on both backends.
     e_py = ess_tail(x_upper, backend="numpy")
-    e_cpp = ess_tail(x_upper, backend="cpp")
     assert np.all(np.isfinite(e_py))
-    np.testing.assert_allclose(e_cpp, e_py, rtol=1e-10, atol=1e-10)
+    if _has_cpp_infer():
+        e_cpp = ess_tail(x_upper, backend="cpp")
+        np.testing.assert_allclose(e_cpp, e_py, rtol=1e-10, atol=1e-10)
 
     x_const = np.ones((4, 20, 2), dtype=np.float64)
     assert np.all(np.isnan(ess_tail(x_const, backend="numpy")))
-    assert np.all(np.isnan(ess_tail(x_const, backend="cpp")))
+    if _has_cpp_infer():
+        assert np.all(np.isnan(ess_tail(x_const, backend="cpp")))
 
 
 def test_mcmc_diagnostics_nonfinite_inf_returns_nan_numpy_cpp_parity():
@@ -254,3 +261,22 @@ def test_ess_short_chains_preserves_positive_pairs_cpp_numpy_parity():
                 rtol=1e-10,
                 atol=1e-10,
             )
+
+
+def test_mcmc_diagnostics_reject_unknown_backend_and_empty_dims():
+    arr_ok = np.ones((2, 8, 2), dtype=np.float64)
+    for fn in (rhat, ess_bulk, ess_tail):
+        for bad_backend in ("jax", "", "invalid"):
+            with pytest.raises(ValueError, match="Unknown backend"):
+                fn(arr_ok, backend=bad_backend)
+
+    bad_shapes = [(4, 8, 0), (0, 8, 2), (4, 0, 2), (0, 8)]
+    backends = ["numpy"] + (["cpp"] if _has_cpp_infer() else [])
+    for shape in bad_shapes:
+        arr_bad = np.empty(shape, dtype=np.float64)
+        with pytest.raises(ValueError):
+            _per_parameter(arr_bad, lambda x: 0.0)
+        for backend in backends:
+            for fn in (rhat, ess_bulk, ess_tail):
+                with pytest.raises(ValueError):
+                    fn(arr_bad, backend=backend)

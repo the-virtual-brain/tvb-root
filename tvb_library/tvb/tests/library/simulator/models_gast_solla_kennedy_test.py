@@ -53,6 +53,7 @@ verify.
 """
 
 import numpy
+import pytest
 
 from tvb.datatypes import connectivity
 from tvb.simulator import simulator, coupling, integrators, monitors, models
@@ -137,6 +138,7 @@ class TestGastSollaKennedy(BaseTestCase):
     def _build_sim(cls, model):
         """A trivial zero-delay connectivity with all regions identical and
         uncoupled (external coupling disabled), running the given model."""
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file()
         conn.tract_lengths[:] = 0.0
         conn.configure()

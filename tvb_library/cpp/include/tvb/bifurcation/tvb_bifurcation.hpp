@@ -49,14 +49,14 @@
 
 #if defined(__has_include)
 #if __has_include(<auto_c.h>)
+#define TVB_BIFURCATION_USE_SYSTEM_AUTO 1
+#endif
+#endif
+#ifdef TVB_BIFURCATION_USE_SYSTEM_AUTO
 #include <auto_f2c.h>
 #include <auto_c.h>
 #include <auto2000_runtime.h>
-#else
-#include "../../../third_party/auto2000/include/auto_f2c.h"
-#include "../../../third_party/auto2000/include/auto_c.h"
-#include "../../../third_party/auto2000/include/auto2000_runtime.h"
-#endif
+#undef TVB_BIFURCATION_USE_SYSTEM_AUTO
 #else
 #include "../../../third_party/auto2000/include/auto_f2c.h"
 #include "../../../third_party/auto2000/include/auto_c.h"

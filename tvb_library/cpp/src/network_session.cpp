@@ -223,8 +223,52 @@ NetworkSession::NetworkSession(const MosaicBuilder &builder,
                      std::move(ctx)) {}
 
 NetworkSession::~NetworkSession() = default;
-NetworkSession::NetworkSession(NetworkSession &&) noexcept = default;
-NetworkSession &NetworkSession::operator=(NetworkSession &&) noexcept = default;
+
+NetworkSession::NetworkSession(NetworkSession &&other) noexcept
+    : spec_(std::move(other.spec_)),
+      monitor_specs_(std::move(other.monitor_specs_)),
+      ctx_(std::move(other.ctx_)),
+      binding_table_(std::move(other.binding_table_)),
+      compiled_work_(std::move(other.compiled_work_)),
+      plan_(std::move(other.plan_)),
+      spec_to_compiled_proj_(std::move(other.spec_to_compiled_proj_)),
+      runner_(std::move(other.runner_)),
+      adj_cache_(std::move(other.adj_cache_)),
+      adj_realloc_fn_(other.adj_realloc_fn_),
+      dirty_(other.dirty_),
+      revision_(other.revision_),
+      compile_count_(other.compile_count_) {
+  other.adj_cache_.reset();
+  other.adj_realloc_fn_ = nullptr;
+  other.dirty_ = SessionDirtyState::TopologyDirty;
+  other.revision_ = 0u;
+  other.compile_count_ = 0u;
+}
+
+NetworkSession &NetworkSession::operator=(NetworkSession &&other) noexcept {
+  if (this != &other) {
+    spec_ = std::move(other.spec_);
+    monitor_specs_ = std::move(other.monitor_specs_);
+    ctx_ = std::move(other.ctx_);
+    binding_table_ = std::move(other.binding_table_);
+    compiled_work_ = std::move(other.compiled_work_);
+    plan_ = std::move(other.plan_);
+    spec_to_compiled_proj_ = std::move(other.spec_to_compiled_proj_);
+    runner_ = std::move(other.runner_);
+    adj_cache_ = std::move(other.adj_cache_);
+    adj_realloc_fn_ = other.adj_realloc_fn_;
+    dirty_ = other.dirty_;
+    revision_ = other.revision_;
+    compile_count_ = other.compile_count_;
+
+    other.adj_cache_.reset();
+    other.adj_realloc_fn_ = nullptr;
+    other.dirty_ = SessionDirtyState::TopologyDirty;
+    other.revision_ = 0u;
+    other.compile_count_ = 0u;
+  }
+  return *this;
+}
 
 void NetworkSession::escalate_dirty(SessionDirtyState next_state) noexcept {
   if (static_cast<int32_t>(next_state) > static_cast<int32_t>(dirty_)) {
@@ -481,6 +525,10 @@ void NetworkSession::set_param_vec(const std::string &path,
 }
 
 std::vector<float> NetworkSession::get_param(const std::string &path) const {
+  if (compiled_work_ == nullptr) {
+    throw std::logic_error(
+        "NetworkSession::get_param: session has no compiled network");
+  }
   const ParamSlotRef &slot = binding_table_.resolve(path);
   switch (slot.kind) {
     case ParamSlotRef::Kind::SubnetParam: {
@@ -550,6 +598,10 @@ void NetworkSession::update_projection_weights(
 }
 
 void NetworkSession::patch_live_runner_params() {
+  if (compiled_work_ == nullptr || runner_ == nullptr) {
+    throw std::logic_error(
+        "NetworkSession::patch_live_runner_params: session has no compiled network or runner");
+  }
   struct StagedSubnetPatch {
     size_t idx = 0;
     std::vector<float> params;
@@ -673,6 +725,8 @@ void NetworkSession::patch_live_runner_params() {
   for (CompiledSubnet &sn : compiled_work_->subnets) {
     sn.horizon = std::max(1, std::max(sn.max_idelay + 1, sn.min_horizon));
   }
+  adj_cache_.reset();
+  adj_realloc_fn_ = nullptr;
 }
 
 void NetworkSession::ensure_compiled() {
@@ -720,6 +774,10 @@ std::vector<DrainOutput> NetworkSession::run(int n_steps) {
 }
 
 IrCheckpoint NetworkSession::snapshot() const {
+  if (runner_ == nullptr || compiled_work_ == nullptr) {
+    throw std::logic_error(
+        "NetworkSession::snapshot: session has no compiled network or runner");
+  }
   if (dirty_ != SessionDirtyState::Clean) {
     throw std::logic_error(
         "NetworkSession::snapshot: uncompiled parameter/structural edits pending; call ensure_compiled() first");

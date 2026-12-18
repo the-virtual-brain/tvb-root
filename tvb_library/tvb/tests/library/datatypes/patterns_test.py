@@ -28,6 +28,7 @@
 """
 
 import numpy
+import pytest
 
 from tvb.datatypes.equations import DoubleGaussian, Gaussian, DiscreteEquation
 from tvb.datatypes.volumes import Volume
@@ -67,6 +68,7 @@ class TestPatterns(BaseTestCase):
         assert dt.time is None
 
     def test_stimuliregion(self):
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file()
         conn.configure()
         dt = patterns.StimuliRegion()
@@ -84,6 +86,7 @@ class TestPatterns(BaseTestCase):
         assert dt.time is None
 
     def test_stimulisurface(self):
+        pytest.importorskip("tvb_data")
         srf = surfaces.CorticalSurface.from_file()
         srf.configure()
         dt = patterns.StimuliSurface()

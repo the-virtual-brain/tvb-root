@@ -33,7 +33,10 @@ handling of projection matrices, etc.
 
 """
 
+import importlib.util
+
 import numpy
+import pytest
 from tvb.datatypes.surfaces import CorticalSurface
 from tvb.tests.library.base_testcase import BaseTestCase
 from tvb.datatypes import sensors
@@ -95,6 +98,7 @@ class TestMonitors(BaseTestCase):
         """
         This has to be verified.
         """
+        pytest.importorskip("tvb_data")
         monitor = monitors.iEEG()
         monitor.sensors = sensors.SensorsInternal.from_file()
         assert monitor.period == self.default_period
@@ -136,7 +140,7 @@ class TestProjectionMonitorsWithSubcorticalRegions(BaseTestCase):
     n_regions = 192
 
     def test_surface_sim_with_projections(self):
-
+        pytest.importorskip("tvb_data")
         # Setup Simulator obj
         oscillator = models.Generic2dOscillator()
         white_matter = connectivity.Connectivity.from_file('connectivity_%d.zip' % (self.n_regions,))
@@ -212,6 +216,7 @@ class TestAllAnalyticWithSubcortical(BaseTestCase):
     """Test correct gain matrix shape for all analytic with subcortical nodes."""
 
     def _build_test_sim(self):
+        pytest.importorskip("tvb_data")
         sim = simulator.Simulator(
             connectivity=connectivity.Connectivity.from_file('connectivity_192.zip'),
             monitors=(monitors.iEEG(
@@ -222,6 +227,7 @@ class TestAllAnalyticWithSubcortical(BaseTestCase):
         return sim
 
     def _build_test_sim_eeg(self):
+        pytest.importorskip("tvb_data")
         eeg_monitor = monitors.EEG()
         eeg_monitor.sensors = sensors.SensorsEEG.from_file()
         eeg_monitor.region_mapping = RegionMapping.from_file('regionMapping_16k_192.txt')
@@ -288,6 +294,7 @@ class TestSVEEG(BaseTestCase):
 
     def _build_test_sim_eeg(self):
         import numpy as np
+        pytest.importorskip("tvb_data")
 
         conn = connectivity.Connectivity.from_file()
         conn.speed = np.r_[70.0]
@@ -955,8 +962,10 @@ def test_monitors_afferent_coupling_tavg_default_period():
 
     dt = 2.0 ** -4
     sim_len = default_mon.period * 2.0
+    has_cpp = importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None
+    backends = ("python", "cpp") if has_cpp else ("python",)
     outs = {}
-    for backend in ("python", "cpp"):
+    for backend in backends:
         mon = monitors.AfferentCouplingTemporalAverage()
         sim = simulator.Simulator(
             model=models.Generic2dOscillator(),
@@ -975,8 +984,9 @@ def test_monitors_afferent_coupling_tavg_default_period():
         assert numpy.all(numpy.isfinite(d))
         outs[backend] = (t, d)
 
-    numpy.testing.assert_allclose(outs["python"][0], outs["cpp"][0], rtol=1e-9, atol=1e-9)
-    numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
+    if has_cpp:
+        numpy.testing.assert_allclose(outs["python"][0], outs["cpp"][0], rtol=1e-9, atol=1e-9)
+        numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
 
 
 def test_monitors_meg_analytic_sarvas_and_shift_invariance():
@@ -1177,8 +1187,9 @@ def test_monitors_projection_clamps_substep_period_to_one():
         return t, d
 
     t_py, d_py = _run("python")
-    t_cpp, d_cpp = _run("cpp")
     numpy.testing.assert_allclose(t_py, numpy.array([0.5, 1.5, 2.5]), atol=1e-12)
-    numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
-    numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
+    if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None:
+        t_cpp, d_cpp = _run("cpp")
+        numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
+        numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
 

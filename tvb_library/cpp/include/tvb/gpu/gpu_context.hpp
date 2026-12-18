@@ -33,7 +33,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <typeindex>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -92,7 +94,7 @@ class GpuContext {
     std::shared_ptr<ShaderArchive> old_archive;
     std::shared_ptr<void> old_metal;
     std::shared_ptr<void> old_vulkan;
-    std::unordered_map<std::string, std::shared_ptr<void>> old_extra;
+    std::unordered_map<std::string, ExtraCacheEntry> old_extra;
     {
       std::scoped_lock lk(archive_mu_, backend_mu_);
       old_archive = std::move(archive_);
@@ -108,7 +110,7 @@ class GpuContext {
   void reset_caches() {
     std::shared_ptr<void> old_metal;
     std::shared_ptr<void> old_vulkan;
-    std::unordered_map<std::string, std::shared_ptr<void>> old_extra;
+    std::unordered_map<std::string, ExtraCacheEntry> old_extra;
     {
       std::lock_guard<std::mutex> lk(backend_mu_);
       old_metal = std::move(metal_cache_);
@@ -123,11 +125,22 @@ class GpuContext {
   auto get_or_create_metal_cache(Factory &&factory)
       -> std::shared_ptr<typename std::invoke_result_t<Factory>::element_type> {
     using T = typename std::invoke_result_t<Factory>::element_type;
-    std::lock_guard<std::mutex> lk(backend_mu_);
-    if (metal_cache_ == nullptr) {
-      metal_cache_ = factory();
+    {
+      std::lock_guard<std::mutex> lk(backend_mu_);
+      if (metal_cache_ != nullptr) {
+        return std::static_pointer_cast<T>(metal_cache_);
+      }
     }
-    return std::static_pointer_cast<T>(metal_cache_);
+    std::shared_ptr<T> created = factory();
+    std::shared_ptr<T> winner;
+    {
+      std::lock_guard<std::mutex> lk(backend_mu_);
+      if (metal_cache_ == nullptr) {
+        metal_cache_ = created;
+      }
+      winner = std::static_pointer_cast<T>(metal_cache_);
+    }
+    return winner;
   }
 
   /// Lazily construct or retrieve the Vulkan backend cache bound to this context.
@@ -135,21 +148,41 @@ class GpuContext {
   auto get_or_create_vulkan_cache(Factory &&factory)
       -> std::shared_ptr<typename std::invoke_result_t<Factory>::element_type> {
     using T = typename std::invoke_result_t<Factory>::element_type;
-    std::lock_guard<std::mutex> lk(backend_mu_);
-    if (vulkan_cache_ == nullptr) {
-      vulkan_cache_ = factory();
+    {
+      std::lock_guard<std::mutex> lk(backend_mu_);
+      if (vulkan_cache_ != nullptr) {
+        return std::static_pointer_cast<T>(vulkan_cache_);
+      }
     }
-    return std::static_pointer_cast<T>(vulkan_cache_);
+    std::shared_ptr<T> created = factory();
+    std::shared_ptr<T> winner;
+    {
+      std::lock_guard<std::mutex> lk(backend_mu_);
+      if (vulkan_cache_ == nullptr) {
+        vulkan_cache_ = created;
+      }
+      winner = std::static_pointer_cast<T>(vulkan_cache_);
+    }
+    return winner;
   }
 
   /// Lazily construct or retrieve a typed extra cache entry keyed by `key`.
+  /// @throws std::logic_error If `key` is already bound to a different cached type `T`.
   template <typename T, typename Factory>
   std::shared_ptr<T> get_or_create_extra_cache(const std::string &key,
                                                Factory &&factory) {
-    std::lock_guard<std::mutex> lk(backend_mu_);
-    const auto it = extra_caches_.find(key);
-    if (it != extra_caches_.end()) {
-      return std::static_pointer_cast<T>(it->second);
+    const std::type_index req_type(typeid(T));
+    {
+      std::lock_guard<std::mutex> lk(backend_mu_);
+      const auto it = extra_caches_.find(key);
+      if (it != extra_caches_.end()) {
+        if (it->second.type != req_type) {
+          throw std::logic_error(
+              "GpuContext::get_or_create_extra_cache: type mismatch for key '" +
+              key + "'");
+        }
+        return std::static_pointer_cast<T>(it->second.ptr);
+      }
     }
     using RetT = std::decay_t<std::invoke_result_t<Factory>>;
     std::shared_ptr<T> created;
@@ -158,8 +191,23 @@ class GpuContext {
     } else {
       created = std::make_shared<T>(factory());
     }
-    extra_caches_.emplace(key, created);
-    return created;
+    std::shared_ptr<T> winner;
+    {
+      std::lock_guard<std::mutex> lk(backend_mu_);
+      const auto it = extra_caches_.find(key);
+      if (it != extra_caches_.end()) {
+        if (it->second.type != req_type) {
+          throw std::logic_error(
+              "GpuContext::get_or_create_extra_cache: type mismatch for key '" +
+              key + "'");
+        }
+        winner = std::static_pointer_cast<T>(it->second.ptr);
+      } else {
+        extra_caches_.emplace(key, ExtraCacheEntry{created, req_type});
+        winner = created;
+      }
+    }
+    return winner;
   }
 
   /// Lazily construct or retrieve arbitrary shared backend state keyed by `key`.
@@ -171,12 +219,17 @@ class GpuContext {
   }
 
  private:
+  struct ExtraCacheEntry {
+    std::shared_ptr<void> ptr;
+    std::type_index type = std::type_index(typeid(void));
+  };
+
   std::mutex archive_mu_;
   std::mutex backend_mu_;
   std::shared_ptr<ShaderArchive> archive_;
   std::shared_ptr<void> metal_cache_;
   std::shared_ptr<void> vulkan_cache_;
-  std::unordered_map<std::string, std::shared_ptr<void>> extra_caches_;
+  std::unordered_map<std::string, ExtraCacheEntry> extra_caches_;
 };
 
 /// @brief Return the TVB GPU IR ABI version number.

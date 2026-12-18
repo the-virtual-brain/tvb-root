@@ -179,6 +179,7 @@ inline bool webgpu_supports_network(const CompiledNetwork &net,
 #include <stdexcept>
 
 #include "tvb_gpu_device_types.hpp"
+#include "tvb_gpu_sweep_plan.hpp"
 
 namespace tvb::ir::webgpu {
 

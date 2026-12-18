@@ -161,6 +161,7 @@ class TestCouplingShape(BaseTestCase):
                     )
                     return state
 
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file()
         surf = cortex.Cortex.from_file()
         surf.region_mapping_data.connectivity = conn

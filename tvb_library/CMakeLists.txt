@@ -9,13 +9,18 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TVB_CPP_BUILD_EXTENSION "Build the _cpp C++ extension" ON)
 option(TVB_CPP_BUILD_TESTS "Build standalone pure-C++ unit tests via CTest" OFF)
-option(TVB_CPP_SANITIZERS "Enable ASan/UBSan on tvb_unit_tests" OFF)
+option(TVB_CPP_SANITIZERS "Enable ASan/UBSan across TVB C++ SDK targets and tests" OFF)
 set(TVB_CPP_LTO "AUTO" CACHE STRING
   "LTO mode for TVB C++ targets (AUTO|OFF|THIN|FULL)")
 set_property(CACHE TVB_CPP_LTO PROPERTY STRINGS AUTO OFF THIN FULL)
 option(TVB_INSTALL_CPP_SDK
   "Install freestanding TVB C++ SDK headers, static libraries, and CMake config"
   OFF)
+if(TVB_CPP_SANITIZERS AND TVB_INSTALL_CPP_SDK)
+  message(FATAL_ERROR
+    "TVB_CPP_SANITIZERS=ON cannot be combined with TVB_INSTALL_CPP_SDK=ON "
+    "(sanitizers instrument SDK archives for testing only).")
+endif()
 option(TVB_CPP_GENERATE_STUBS
   "Generate PEP 484 .pyi type stubs for _cpp using nanobind_add_stub"
   OFF)
@@ -117,9 +122,6 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   if(NOT DEFINED Python_SOABI AND NOT DEFINED SKBUILD_SOABI)
     set(Python_SOABI "cpython-313-wasm32-emscripten")
   endif()
-  if(NOT DEFINED Python_SOSABI AND NOT DEFINED SKBUILD_SOSABI)
-    set(Python_SOSABI "abi3")
-  endif()
   find_package(nanobind CONFIG REQUIRED)
 else()
   # Interpreter only: the version guard below must run before anything that
@@ -181,7 +183,7 @@ option(TVB_CPP_USE_PREGENERATED
   "Allow consuming bundled tvb_library/generated/ inside a live git checkout"
   OFF)
 set(TVB_CPP_PREGENERATED_DIR "" CACHE PATH
-  "Directory containing pre-generated models_gen.cpp, models_kernels_gen.hpp, models_meta_gen.cpp, and models_gen.json")
+  "Directory containing pre-generated models_gen.cpp, models_kernels_gen.hpp, models_meta_gen.cpp, models_gen.json, and models_manifest.json")
 
 # Validate a pre-generated dfungen directory (all 4 files present, non-empty,
 # and passing provenance/symbol checks). Sets ${out_valid} to ON/OFF and

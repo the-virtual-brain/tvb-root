@@ -483,7 +483,12 @@ def _assert_end_to_end_pipeline(net, prior, fp, sim_len, tmp_path, tag):
     th_eval = cal_bank.theta[:8]
     lp_orig = npe_orig.log_prob(th_eval, x_obs)
 
-    for ext in (".npz", ".h5"):
+    from tvb.basic import readers
+    from tvb.datatypes.inference import _try_neocom_h5
+
+    has_h5 = readers.H5PY_SUPPORT or all(x is not None for x in _try_neocom_h5(AmortizedPosterior))
+    exts = (".npz", ".h5") if has_h5 else (".npz",)
+    for ext in exts:
         fpath = tmp_path / f"posterior_{tag}{ext}"
         post_dt.save(fpath)
         loaded = AmortizedPosterior.from_file(fpath)

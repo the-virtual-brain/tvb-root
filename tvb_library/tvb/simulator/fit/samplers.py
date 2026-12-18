@@ -467,7 +467,6 @@ class _ForwardUState:
     total_lj: float = 0.0
     grad_lj_u: Optional[np.ndarray] = None
     stick_cache: List[Tuple[Any, int, int, np.ndarray]] = field(default_factory=list)
-    scalar_jacs: List[Tuple[List[int], List[int], np.ndarray]] = field(default_factory=list)
 
 
 def _fd_logdet_jac_grad_2d(
@@ -479,10 +478,11 @@ def _fd_logdet_jac_grad_2d(
     """Central finite-difference gradient of log|det J| for a custom 2D bijector."""
     glj = np.zeros(len(rel_idx), dtype=np.float64)
     for ii, r_i in enumerate(rel_idx):
+        h_step = eps_fd * max(1.0, abs(float(sl_u[r_i])))
         up = sl_u.copy()
         um = sl_u.copy()
-        up[r_i] += eps_fd
-        um[r_i] -= eps_fd
+        up[r_i] += h_step
+        um[r_i] -= h_step
         _, jp = bijector.forward_and_jac(up)
         _, jm = bijector.forward_and_jac(um)
         sp, lp_p = np.linalg.slogdet(np.asarray(jp)[np.ix_(rel_idx, rel_idx)])
@@ -496,7 +496,7 @@ def _fd_logdet_jac_grad_2d(
             or not np.isfinite(lp_m)
         ):
             return None
-        glj[ii] = (lp_p - lp_m) / (2.0 * eps_fd)
+        glj[ii] = (lp_p - lp_m) / (2.0 * h_step)
     return glj
 
 
@@ -509,17 +509,18 @@ def _fd_log_abs_jac_grad_1d(
     """Central finite-difference gradient of sum log|J_i| for a custom 1D bijector."""
     glj = np.zeros(len(rel_idx), dtype=np.float64)
     for ii, r_i in enumerate(rel_idx):
+        h_step = eps_fd * max(1.0, abs(float(sl_u[r_i])))
         up = sl_u.copy()
         um = sl_u.copy()
-        up[r_i] += eps_fd
-        um[r_i] -= eps_fd
+        up[r_i] += h_step
+        um[r_i] -= h_step
         _, jp = bijector.forward_and_jac(up)
         _, jm = bijector.forward_and_jac(um)
         jp_i = abs(float(np.asarray(jp).ravel()[r_i]))
         jm_i = abs(float(np.asarray(jm).ravel()[r_i]))
         if jp_i <= 0.0 or jm_i <= 0.0 or not np.isfinite(jp_i) or not np.isfinite(jm_i):
             return None
-        glj[ii] = (np.log(jp_i) - np.log(jm_i)) / (2.0 * eps_fd)
+        glj[ii] = (np.log(jp_i) - np.log(jm_i)) / (2.0 * h_step)
     return glj
 
 
@@ -530,17 +531,17 @@ def _eval_custom_bijector_jac_2d(
     rel_idx: List[int],
     *,
     need_grad_info: bool,
-) -> Optional[Tuple[float, Optional[np.ndarray], np.ndarray]]:
+) -> Optional[Tuple[float, Optional[np.ndarray]]]:
     sub_j = jac_arr[np.ix_(rel_idx, rel_idx)]
     sign, logdet = np.linalg.slogdet(sub_j)
     if sign == 0.0 or not np.isfinite(sign) or not np.isfinite(logdet):
         return None
     if not need_grad_info:
-        return float(logdet), None, sub_j
+        return float(logdet), None
     glj = _fd_logdet_jac_grad_2d(bijector, sl_u, rel_idx)
     if glj is None:
         return None
-    return float(logdet), glj, sub_j
+    return float(logdet), glj
 
 
 def _eval_custom_bijector_jac_1d(
@@ -550,17 +551,17 @@ def _eval_custom_bijector_jac_1d(
     rel_idx: List[int],
     *,
     need_grad_info: bool,
-) -> Optional[Tuple[float, Optional[np.ndarray], np.ndarray]]:
+) -> Optional[Tuple[float, Optional[np.ndarray]]]:
     jac_act = np.asarray(jac_arr, dtype=np.float64).ravel()[rel_idx]
     if np.any(np.abs(jac_act) <= 0.0) or not np.all(np.isfinite(jac_act)):
         return None
     lj_val = float(np.sum(np.log(np.abs(jac_act))))
     if not need_grad_info:
-        return lj_val, None, jac_act
+        return lj_val, None
     glj = _fd_log_abs_jac_grad_1d(bijector, sl_u, rel_idx)
     if glj is None:
         return None
-    return lj_val, glj, jac_act
+    return lj_val, glj
 
 
 def _apply_builtin_scalar_slot(
@@ -572,12 +573,12 @@ def _apply_builtin_scalar_slot(
     st: _ForwardUState,
 ) -> bool:
     specs = sl.bijector.to_cpp_spec(sl.z_stop - sl.z_start)
-    th_full, dth_dz = _fit.bijector_forward(sl_u, specs)
+    th_full, _ = _fit.bijector_forward(sl_u, specs)
     th_full_arr = np.asarray(th_full, dtype=np.float64)
     if not np.all(np.isfinite(th_full_arr[rel_idx])):
         return False
     st.theta[th_idx] = th_full_arr[rel_idx]
-    if not (st.need_jac or st.need_grad_info):
+    if not st.need_jac:
         return True
     active_specs = [specs[r] for r in rel_idx]
     lj_act, glj_act = _fit.bijector_log_abs_det_jac_and_grad(st.u_arr[u_idx], active_specs)
@@ -589,7 +590,6 @@ def _apply_builtin_scalar_slot(
         if not np.all(np.isfinite(glj_arr)):
             return False
         st.grad_lj_u[u_idx] = glj_arr
-        st.scalar_jacs.append((u_idx, th_idx, np.asarray(dth_dz, dtype=np.float64)[rel_idx]))
     return True
 
 
@@ -603,10 +603,10 @@ def _apply_custom_scalar_slot(
 ) -> bool:
     th_full, jac_full = sl.bijector.forward_and_jac(sl_u)
     th_arr = np.asarray(th_full, dtype=np.float64).ravel()
-    if not np.all(np.isfinite(th_arr)):
+    if not np.all(np.isfinite(th_arr[rel_idx])):
         return False
-    st.theta[sl.z_start : sl.z_stop] = th_arr
-    if not (st.need_jac or st.need_grad_info):
+    st.theta[th_idx] = th_arr[rel_idx]
+    if not st.need_jac:
         return True
     jac_arr = np.asarray(jac_full, dtype=np.float64)
     if jac_arr.ndim == 2:
@@ -619,11 +619,10 @@ def _apply_custom_scalar_slot(
         )
     if parsed is None:
         return False
-    lj_val, glj, sub_jac = parsed
+    lj_val, glj = parsed
     st.total_lj += lj_val
     if st.need_grad_info:
         st.grad_lj_u[u_idx] = glj
-        st.scalar_jacs.append((u_idx, th_idx, sub_jac))
     return True
 
 
@@ -641,17 +640,17 @@ def _apply_simplex_slot(sl: Any, u_start: int, k: int, st: _ForwardUState) -> bo
     if not np.all(np.isfinite(z_sl)) or np.min(z_sl) < -500.0:
         return False
     st.z_prob[sl.z_start : sl.z_stop] = z_sl
-    if not (st.need_jac or st.need_grad_info):
-        return True
-    lj_sp, glj_sp = _fit.stick_breaking_simplex_log_abs_det_jac_and_grad(u_blk)
-    if not np.isfinite(lj_sp):
-        return False
-    st.total_lj += float(lj_sp)
-    if st.need_grad_info:
-        glj_sp_arr = np.asarray(glj_sp, dtype=np.float64)
-        if not np.all(np.isfinite(glj_sp_arr)):
+    if st.need_jac:
+        lj_sp, glj_sp = _fit.stick_breaking_simplex_log_abs_det_jac_and_grad(u_blk)
+        if not np.isfinite(lj_sp):
             return False
-        st.grad_lj_u[u_start : u_start + k - 1] = glj_sp_arr
+        st.total_lj += float(lj_sp)
+        if st.need_grad_info:
+            glj_sp_arr = np.asarray(glj_sp, dtype=np.float64)
+            if not np.all(np.isfinite(glj_sp_arr)):
+                return False
+            st.grad_lj_u[u_start : u_start + k - 1] = glj_sp_arr
+    if st.need_grad_info:
         st.stick_cache.append((sl, u_start, k, np.asarray(z_stick, dtype=np.float64)))
     return True
 
@@ -659,10 +658,18 @@ def _apply_simplex_slot(sl: Any, u_start: int, k: int, st: _ForwardUState) -> bo
 class _PyLayoutPosteriorBridge:
     """Python posterior bridge matching CppFitPosterior parameterization & Jacobian."""
 
-    def __init__(self, problem: Any, z0: np.ndarray, *, loss_scale: float):
+    def __init__(
+        self,
+        problem: Any,
+        z0: np.ndarray,
+        *,
+        loss_scale: float,
+        include_bijector_log_jac: bool = True,
+    ):
         self.problem = problem
         self.layout = problem.layout
         self.loss_scale = float(loss_scale)
+        self.include_bijector_log_jac = bool(include_bijector_log_jac)
         self.theta_dim = int(problem.dim)
         self.param_dim = int(self.layout.dim)
         self.z0 = np.ascontiguousarray(z0, dtype=np.float64).ravel()
@@ -733,7 +740,6 @@ class _PyLayoutPosteriorBridge:
                 {
                     "grad_lj_u": st.grad_lj_u,
                     "stick_cache": st.stick_cache,
-                    "scalar_jacs": st.scalar_jacs,
                 }
             )
         return st.theta, float(st.total_lj), info
@@ -776,7 +782,9 @@ class _PyLayoutPosteriorBridge:
     def log_prob(self, u: np.ndarray) -> float:
         if not np.all(np.isfinite(u)):
             return -float("inf")
-        _, lj, info = self._u_to_theta_impl(u, need_grad_info=False)
+        _, lj, info = self._u_to_theta_impl(
+            u, need_grad_info=False, need_jac=self.include_bijector_log_jac
+        )
         if not np.isfinite(lj) or info is None:
             return -float("inf")
         ev = self.problem.evaluate(info["z_prob"], compute_grad=False)
@@ -803,7 +811,9 @@ class _PyLayoutPosteriorBridge:
         zero_g = np.zeros(self.active_dim, dtype=np.float64)
         if not np.all(np.isfinite(u)):
             return -float("inf"), zero_g
-        theta, lj, info = self._u_to_theta_impl(u, need_grad_info=True)
+        theta, lj, info = self._u_to_theta_impl(
+            u, need_grad_info=True, need_jac=self.include_bijector_log_jac
+        )
         if not np.isfinite(lj) or info is None:
             return -float("inf"), zero_g
 

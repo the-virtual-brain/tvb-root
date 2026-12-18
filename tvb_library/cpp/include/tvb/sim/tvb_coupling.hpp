@@ -11,6 +11,16 @@
 
 #include "../models/tvb_dfuns.hpp"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#ifndef TVB_NOINLINE
+#define TVB_NOINLINE
+#endif
+#else
+#ifndef TVB_NOINLINE
+#define TVB_NOINLINE __attribute__((noinline))
+#endif
+#endif
+
 namespace tvb {
 
 /// @addtogroup tvb_sim
@@ -21,7 +31,7 @@ namespace tvb {
 /// @param id Coupling kind (`0` Linear, `1` Scaling, `2` Sigmoidal, `3`/`6` Difference/SJR, `4` Kuramoto, else identity).
 /// @param cx Accumulated coupling vector of length `W` (modified in place).
 /// @param p Coupling parameter slice `(n_parm, W)`.
-template <int W> TVB_NOINLINE static void cfun_post(int id,
+template <int W> TVB_NOINLINE inline void cfun_post(int id,
                                               float *cx, const float *p) {
   switch (id) {
   case 0:  // Linear: a*gx + b
@@ -61,7 +71,7 @@ template <int W> TVB_NOINLINE static void cfun_post(int id,
 /// @param p Coupling parameter slice `(n_parm, W)`.
 /// @param xi Target-node instantaneous state `(W,)` for state-dependent pre-coupling.
 template <int W>
-TVB_NOINLINE static void cfun_pre(int id, float *v,
+TVB_NOINLINE inline void cfun_pre(int id, float *v,
                                                const float *p,
                                                const float *xi) {
   switch (id) {
@@ -120,3 +130,5 @@ TVB_NOINLINE static void cfun_pre(int id, float *v,
 /// @}
 
 }  // namespace tvb
+
+#undef TVB_NOINLINE

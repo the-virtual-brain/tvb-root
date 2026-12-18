@@ -1742,11 +1742,17 @@ def test_dfungen_pregeneration_emits_all_four_artifacts(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "emscripten", reason="requires a fresh subprocess")
 def test_public_delayed_monitored_run_without_legacy_backends():
-    pytest.importorskip("tvb.simulator.backend.cpp")
+    cpp_pkg = pytest.importorskip("tvb.simulator.backend.cpp")
+    pytest.importorskip("scipy")
+    tvb_root = str(Path(cpp_pkg.__file__).resolve().parents[4])
+    numpy_site_parent = str(Path(np.__file__).resolve().parents[1])
     script = textwrap.dedent(r'''
         import importlib.abc
         import json
         import sys
+
+        sys.path.insert(0, sys.argv[2])
+        sys.path.insert(0, sys.argv[1])
 
         blocked = []
         forbidden_prefixes = (
@@ -1841,8 +1847,8 @@ def test_public_delayed_monitored_run_without_legacy_backends():
                           "blocked_attempts": blocked}))
     ''')
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", script], capture_output=True, text=True,
-        check=False, timeout=120,
+        [sys.executable, "-I", "-c", script, tvb_root, numpy_site_parent],
+        capture_output=True, text=True, check=False, timeout=120,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     evidence = json.loads(completed.stdout.splitlines()[-1])

@@ -327,3 +327,24 @@ def test_priors_gamma_numpy_sampler_stays_in_open_support_and_handles_extreme_ra
     assert abs(float(draws.mean()) - float(g_stat.mean[0])) < 0.01
     assert np.isclose(float(draws.std()), float(g_stat.std[0]), rtol=0.05)
 
+
+def test_truncnorm_log_prob_2d_numpy_nonfinite_log_pdf_matches_cpp():
+    """Overflowing log_pdf with b_tail >= -37 must route elementwise to far-tail fallback cleanly."""
+    import warnings
+
+    tn = TruncatedNormal(0.0, 1.0, 20.0, 1e160)
+    xs = np.array([[20.0], [1e155], [1e161]], dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        lp_np = tn._log_prob_2d_numpy(xs)
+
+    assert np.isfinite(lp_np[0])
+    assert lp_np[1] == -np.inf
+    assert lp_np[2] == -np.inf
+
+    if _has_cpp_infer():
+        lp_cpp = tn.log_prob(xs)
+        np.testing.assert_allclose(lp_np[0], lp_cpp[0], rtol=1e-12, atol=1e-12)
+        assert lp_cpp[1] == -np.inf
+        assert lp_cpp[2] == -np.inf
+

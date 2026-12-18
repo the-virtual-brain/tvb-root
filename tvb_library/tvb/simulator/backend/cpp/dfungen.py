@@ -2513,7 +2513,12 @@ def _emit_model_kernel(name: str, model):
                              const_map=(body_const_map if not subst else None),
                              pos_log_ratio=pos_log_ratio)
             if sv in lc_post_add_dx:
-                code = f"({code} + {lc_post_add_dx[sv]})"
+                lc_code = translate(lc_post_add_dx[sv], known, ctx, helper_names,
+                                    allow_mode=is_combined, precision=precision,
+                                    helper_map=helper_map, name_subst=subst,
+                                    const_map=(body_const_map if not subst else None),
+                                    pos_log_ratio=pos_log_ratio)
+                code = f"({code} + {lc_code})"
             translated_dx.append((sv, code))
 
     lines = []
@@ -2645,7 +2650,15 @@ def _emit_model_kernel(name: str, model):
             base = f"(double)pk[{k} * Wn + i]"
         else:
             base = f"pk[{k} * Wn + i]"
-        rhs = f"({base} + {lc_delta})" if lc_delta else base
+        if lc_delta:
+            delta_code = translate(lc_delta, known, ctx, helper_names,
+                                   allow_mode=is_combined, precision=precision,
+                                   helper_map=helper_map,
+                                   const_map=base_const_map,
+                                   pos_log_ratio=pos_log_ratio)
+            rhs = f"({base} + {delta_code})"
+        else:
+            rhs = base
         lines.append(f"    [[maybe_unused]] const {T} {pname} = {rhs};")
 
     for cname, cval in constants.items():
@@ -2688,7 +2701,12 @@ def _emit_model_kernel(name: str, model):
                 f"    for (int jj = 0; jj < n_modes; ++jj) "
                 f"{cv} += {load_cast(f'carr[(size_t){ci} * (size_t)n_node * sw + nb - ((size_t)mode) * Wn + (size_t)jj * Wn + i]')};")
             if ci in lc_add_cvar:
-                lines.append(f"    {cv} += {lc_add_cvar[ci]};")
+                lc_c = translate(lc_add_cvar[ci], known, ctx, helper_names,
+                                 allow_mode=is_combined, precision=precision,
+                                 helper_map=helper_map,
+                                 const_map=base_const_map,
+                                 pos_log_ratio=pos_log_ratio)
+                lines.append(f"    {cv} += {lc_c};")
         # Derived matrix-op intermediates: sum over source modes using mat[jj][mode]
         for op_name, op_mat, op_svar in dm_ops:
             sv_idx = svars.index(op_svar)
@@ -2708,7 +2726,12 @@ def _emit_model_kernel(name: str, model):
             elem = f"carr[(size_t){ci} * (size_t)n_node * sw + nb + i]"
             rhs = load_cast(elem)
             if ci in lc_add_cvar:
-                rhs = f"({rhs} + {lc_add_cvar[ci]})"
+                lc_c = translate(lc_add_cvar[ci], known, ctx, helper_names,
+                                 allow_mode=is_combined, precision=precision,
+                                 helper_map=helper_map,
+                                 const_map=base_const_map,
+                                 pos_log_ratio=pos_log_ratio)
+                rhs = f"({rhs} + {lc_c})"
             lines.append(f"    [[maybe_unused]] const {T} {cv} = {rhs};")
 
     if not is_hopfield:
@@ -3766,6 +3789,11 @@ _WGSL_POW_FN = {
 }
 
 
+_WGSL_BRANCH_SENSITIVE_FNS = frozenset({
+    "sqrt", "log", "log10", "log1p", "asin", "arcsin", "acos", "arccos", "acosh", "pow",
+})
+
+
 class Expr2Wgsl(ast.NodeVisitor):
     """AST -> WGSL translator matching :class:`Expr2Cpp` for float/fp64/complex."""
 
@@ -3821,6 +3849,8 @@ class Expr2Wgsl(ast.NodeVisitor):
             return ("true" if v else "false", "b")
         if self.precision == "float":
             if isinstance(v, complex):
+                if v.imag != 0.0:
+                    raise DfunGenerationError(f"Expr2Wgsl: complex literal {v!r} unsupported in float precision")
                 return (_fmt_wgsl_float(v.real), "f")
             return (_fmt_wgsl_float(v), "f")
         if isinstance(v, complex):
@@ -3833,14 +3863,14 @@ class Expr2Wgsl(ast.NodeVisitor):
             return ("true", "b")
         if nid == "False":
             return ("false", "b")
-        if nid == "pi":
-            if self.precision == "float":
-                return ("v_pi", "f")
-            return ("v_pi", "d")
         if nid in self.subst:
             return self.subst[nid]
         if nid in self.env:
             return self.env[nid]
+        if nid == "pi":
+            if self.precision == "float":
+                return ("v_pi", "f")
+            return ("v_pi", "d")
         raise DfunGenerationError(f"Expr2Wgsl: unknown identifier {nid!r}")
 
     def visit_Attribute(self, node):
@@ -3956,13 +3986,13 @@ class Expr2Wgsl(ast.NodeVisitor):
             ):
                 if lhs[1] == "f":
                     return (f"sqrt({lhs[0]})", "f")
-                if lhs[1] == "d":
+                if lhs[1] == "d" and self.precision != "complex":
                     return (f"fp64_sqrt({lhs[0]})", "d")
-                return (f"c_sqrt({lhs[0]})", "c")
+                return (f"c_sqrt({self._to_type(lhs, 'c')})", "c")
             rhs = self.visit(node.right)
             if self.precision == "float":
                 return (f"tvb_pow_f({lhs[0]}, {self._to_type(rhs, 'f')})", "f")
-            if lhs[1] == "d" and rhs[1] != "c":
+            if (self.precision != "complex" or e_int is not None) and lhs[1] == "d" and rhs[1] != "c":
                 return (f"fp64_pow({lhs[0]}, {self._to_type(rhs, 'd')})", "d")
             lhs_c = self._to_type(lhs, "c")
             if rhs[1] != "c":
@@ -4151,8 +4181,11 @@ class Expr2Wgsl(ast.NodeVisitor):
                 raise DfunGenerationError(f"Expr2Wgsl: unsupported float function {fn_name!r}")
             args_s = ", ".join(self._to_type(a, "f") for a in args)
             return (f"{mapped}({args_s})", "f")
+        is_int_pow = fn_name == "pow" and len(node.args) == 2 and _const_int_exponent(node.args[1]) is not None
         if self.precision == "double" or (
-            all(a[1] != "c" for a in args) and fn_name not in ("real", "imag", "abs", "fabs")
+            all(a[1] != "c" for a in args)
+            and fn_name not in ("real", "imag", "abs", "fabs")
+            and (fn_name not in _WGSL_BRANCH_SENSITIVE_FNS or is_int_pow)
         ):
             mapped = _WGSL_FN_FP64.get(fn_name)
             if mapped is None:

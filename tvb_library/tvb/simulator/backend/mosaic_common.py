@@ -163,13 +163,17 @@ class SweepResult:
             "stft_f_max_hz", "spatial_reduction", "roi_indices",
         })
         custom_ext = _custom_ext_keys.intersection(params)
-        if (
-            "windows_ms" in custom_ext
-            and self.online_feature_windows is not None
-            and [tuple(map(float, w)) for w in params["windows_ms"]]
-            == [tuple(map(float, w)) for w in self.online_feature_windows]
-        ):
-            custom_ext = custom_ext - {"windows_ms"}
+        if "windows_ms" in custom_ext:
+            w_req = params.get("windows_ms")
+            if w_req is None:
+                if self.online_feature_windows is None:
+                    custom_ext = custom_ext - {"windows_ms"}
+            elif (
+                self.online_feature_windows is not None
+                and [tuple(map(float, w)) for w in w_req]
+                == [tuple(map(float, w)) for w in self.online_feature_windows]
+            ):
+                custom_ext = custom_ext - {"windows_ms"}
         has_custom_ext = bool(custom_ext)
         onl_src = None
         if (
@@ -193,7 +197,8 @@ class SweepResult:
                     remaining.append(k)
                     continue
                 val = self._extract_online_feature(
-                    k, arr, svar, has_win, order_req, _multi_comp_features
+                    k, arr, svar, has_win, order_req, _multi_comp_features,
+                    has_traces=has_traces,
                 )
                 if val is None:
                     remaining.append(k)
@@ -251,7 +256,7 @@ class SweepResult:
 
     @classmethod
     def _extract_online_feature(
-        cls, k, arr, svar, has_win, order_req, multi_comp_features
+        cls, k, arr, svar, has_win, order_req, multi_comp_features, has_traces=False
     ):
         category = "scalar"
         if k in multi_comp_features:
@@ -264,6 +269,8 @@ class SweepResult:
             if arr.ndim not in valid_ranks or arr.shape[comp_axis] != order_req + 1:
                 return None
         if k == "stft_tokens":
+            if has_traces and int(svar) != 0:
+                return None
             return np.moveaxis(arr, 1, 0) if (has_win and arr.ndim >= 4) else arr
         return cls._slice_online_layout(k, category, arr, svar, is_win)
 
@@ -709,15 +716,47 @@ def _validate_host_monitor_snapshot_compat(
                 )
 
 
-def _project_gain(gain: np.ndarray, data_sel: np.ndarray, is_wide: bool) -> np.ndarray:
+def _select_voi(arr: np.ndarray, m) -> np.ndarray:
+    """Slice axis 1 of ``arr`` by ``m.variables_of_interest`` when non-empty."""
+    voi_raw = getattr(m, "variables_of_interest", None)
+    if voi_raw is not None and np.asarray(voi_raw).size > 0:
+        return arr[:, np.asarray(voi_raw, dtype=np.intp).ravel(), ...]
+    return arr
+
+
+def _apply_eeg_reference(out: np.ndarray, monitor) -> np.ndarray:
+    """Subtract EEG reference signal from projected sensor data when configured."""
+    ref_vec = getattr(monitor, "_ref_vec", None) if monitor is not None else None
+    if ref_vec is None:
+        return out
+    from tvb.simulator.monitors import EEG
+
+    if not isinstance(monitor, EEG):
+        return out
+    ref_arr = np.asarray(ref_vec, dtype=out.dtype).ravel()
+    mask = getattr(monitor, "_ref_vec_mask", None)
+    ref_sub = out
+    if mask is not None:
+        mask_b = np.asarray(mask, dtype=bool)
+        if mask_b.shape == (out.shape[2],) and ref_arr.size == int(np.count_nonzero(mask_b)):
+            ref_sub = out[:, :, mask_b, :]
+    if ref_arr.size == ref_sub.shape[2]:
+        ref_val = np.einsum("i,tkiw->tkw", ref_arr, ref_sub)
+        return out - ref_val[:, :, np.newaxis, :]
+    return out
+
+
+def _project_gain(gain: np.ndarray, data_sel: np.ndarray, is_wide: bool, monitor=None) -> np.ndarray:
     """Apply 2D sensor gain to ``(T, V, S, ...)`` while preserving wide sweep lanes."""
     gain_arr = np.asarray(gain, dtype=data_sel.dtype)
     if not is_wide:
         data_2d = data_sel.sum(axis=-1)
-        return np.einsum("ij,tkj->tki", gain_arr, data_2d)[..., np.newaxis]
-    if data_sel.ndim == 5:
-        data_sel = data_sel.sum(axis=-2)
-    return np.einsum("ij,tkjw->tkiw", gain_arr, data_sel)
+        out = np.einsum("ij,tkj->tki", gain_arr, data_2d)[..., np.newaxis]
+    else:
+        if data_sel.ndim == 5:
+            data_sel = data_sel.sum(axis=-2)
+        out = np.einsum("ij,tkjw->tkiw", gain_arr, data_sel)
+    return _apply_eeg_reference(out, monitor)
 
 
 def _maybe_aggregate_to_period(times, data, monitor, dt: float, chunk_size: int):
@@ -831,12 +870,7 @@ def _apply_monitors(
             if isinstance(m, AfferentCoupling) and not isinstance(
                 m, AfferentCouplingTemporalAverage
             ):
-                voi_raw = getattr(m, "variables_of_interest", None)
-                if voi_raw is not None and np.asarray(voi_raw).size > 0:
-                    ctavg_sel = ctavg[:, np.asarray(voi_raw, dtype=np.intp).ravel(), ...]
-                else:
-                    ctavg_sel = ctavg
-                per_subnet.append((times, ctavg_sel))
+                per_subnet.append((times, _select_voi(ctavg, m)))
             elif isinstance(m, Projection):
                 if should_merge:
                     # In merged mode, each subnet has fewer nodes than the
@@ -859,13 +893,8 @@ def _apply_monitors(
                             else (times, data)
                         )
                         eff_cs = 1 if use_step1 else chunk_size
-                        voi_raw = getattr(m, "variables_of_interest", None)
-                        data_sel = (
-                            src_d[:, np.asarray(voi_raw, dtype=np.intp), :, :]
-                            if (voi_raw is not None and np.asarray(voi_raw).size > 0)
-                            else src_d
-                        )
-                        proj_times, proj_data = src_t, _project_gain(m.gain, data_sel, is_wide)
+                        data_sel = _select_voi(src_d, m)
+                        proj_times, proj_data = src_t, _project_gain(m.gain, data_sel, is_wide, monitor=m)
                     # Aggregate to exact complete monitor periods (M-04)
                     if eff_cs > 0 and getattr(m, 'period', None):
                         istep = max(1, int(round(float(m.period) / dt)))
@@ -877,9 +906,9 @@ def _apply_monitors(
             elif isinstance(m, GlobalAverage):
                 # In merged mode, defer averaging until after merge
                 if should_merge:
-                    per_subnet.append((times, data))
+                    per_subnet.append((times, _select_voi(data, m)))
                 else:
-                    ga_data = data.mean(axis=2, keepdims=True)
+                    ga_data = _select_voi(data, m).mean(axis=2, keepdims=True)
                     per_subnet.append(
                         _maybe_aggregate_to_period(times, ga_data, m, dt, chunk_size)
                     )
@@ -894,6 +923,16 @@ def _apply_monitors(
 
                 if bold_raw_outputs is not None:
                     _, data, _ = bold_raw_outputs[si]
+                orig_extra_shape = data.shape[3:]
+                if data.ndim == 5:
+                    data_4d = data.reshape(
+                        data.shape[0],
+                        data.shape[1],
+                        data.shape[2],
+                        data.shape[3] * data.shape[4],
+                    )
+                else:
+                    data_4d = data
                 state_key = ("bold", monitor_index, si)
                 runtime = bold_states.get(state_key) if bold_states is not None else None
                 from_snap = bool(runtime.get("from_snapshot", False)) if runtime is not None else False
@@ -908,7 +947,7 @@ def _apply_monitors(
                     # immutable HRF kernel signature, and stock shape.
                     prev_b = runtime["monitor"]
                     exp_voi = (
-                        np.arange(data.shape[1], dtype=int)
+                        np.arange(data_4d.shape[1], dtype=int)
                         if (m.variables_of_interest is None or m.variables_of_interest.size == 0)
                         else np.asarray(m.variables_of_interest, dtype=int).ravel()
                     )
@@ -924,7 +963,7 @@ def _apply_monitors(
                         and np.array_equal(prev_voi, exp_voi)
                         and prev_hrf_sig == cur_hrf_sig
                         and getattr(prev_b, "_stock", None) is not None
-                        and tuple(prev_b._stock.shape[1:]) == (len(exp_voi), data.shape[2], data.shape[3])
+                        and tuple(prev_b._stock.shape[1:]) == (len(exp_voi), data_4d.shape[2], data_4d.shape[3])
                     )
                     if not compat:
                         if from_snap:
@@ -939,14 +978,14 @@ def _apply_monitors(
                         bold.hrf_kernel.parameters = copy.deepcopy(bold.hrf_kernel.parameters)
                     bold._config_dt(dt)
                     if bold.variables_of_interest is None or bold.variables_of_interest.size == 0:
-                        bold.voi = np.arange(data.shape[1], dtype=int)
+                        bold.voi = np.arange(data_4d.shape[1], dtype=int)
                     else:
                         bold.voi = np.asarray(bold.variables_of_interest, dtype=int)
                     bold.compute_hrf()
                     bold._config_stock(
                         num_vars=len(bold.voi),
-                        num_nodes=data.shape[2],
-                        num_modes=data.shape[3],
+                        num_nodes=data_4d.shape[2],
+                        num_modes=data_4d.shape[3],
                     )
                     try:
                         m_ref = _weakref.ref(m)
@@ -972,37 +1011,47 @@ def _apply_monitors(
 
                 samples = [
                     sample
-                    for step, state in enumerate(data, start=runtime["step"] + 1)
+                    for step, state in enumerate(data_4d, start=runtime["step"] + 1)
                     if (sample := bold.sample(step, state)) is not None
                 ]
-                runtime["step"] += len(data)
+                runtime["step"] += len(data_4d)
                 if samples:
+                    out_d = np.stack([sample[1] for sample in samples])
+                    if data.ndim == 5:
+                        out_d = out_d.reshape(
+                            out_d.shape[0],
+                            len(bold.voi),
+                            data.shape[2],
+                            *orig_extra_shape,
+                        )
                     per_subnet.append((
                         np.asarray([sample[0] for sample in samples]),
-                        np.stack([sample[1] for sample in samples]),
+                        out_d,
                     ))
                 else:
                     per_subnet.append((
                         np.array([], dtype=np.float64),
                         np.empty(
-                            (0, len(bold.voi), data.shape[2], data.shape[3]),
+                            (0, len(bold.voi), data.shape[2], *orig_extra_shape),
                             dtype=np.float64,
                         ),
                     ))
             elif isinstance(m, SpatialAverage):
                 # In merged mode, spatial_mean covers all connectome nodes,
                 # so per-subnet kernel spatial is wrong. Use merged data instead.
-                if should_merge and hasattr(m, 'spatial_mean'):
-                    # Defer: store raw data, compute spatial after merge
-                    per_subnet.append((times, data))
+                data_sel = _select_voi(data, m)
+                spatial_mean = getattr(m, "spatial_mean", None)
+                if should_merge and spatial_mean is not None:
+                    # Defer: store VOI-selected raw data, compute spatial after merge
+                    per_subnet.append((times, data_sel))
                 else:
                     # Use kernel-precomputed if available
                     if si < len(spatial_per_sn) and spatial_per_sn[si].ndim == 4 and spatial_per_sn[si].shape[2] > 0:
                         sa_data = spatial_per_sn[si]
-                    elif hasattr(m, 'spatial_mean'):
-                        sa_data = np.einsum('ij,tkj...->tki...', m.spatial_mean, data)
+                    elif spatial_mean is not None:
+                        sa_data = np.einsum('ij,tkj...->tki...', spatial_mean, data_sel)
                     else:
-                        sa_data = data
+                        sa_data = data_sel
                     # Aggregate chunks to match monitor period
                     per_subnet.append(
                         _maybe_aggregate_to_period(times, sa_data, m, dt, chunk_size)
@@ -1011,6 +1060,7 @@ def _apply_monitors(
                 if kernel_streams and monitor_index in kernel_streams:
                     per_subnet.append(kernel_streams[monitor_index][si])
                     continue
+                data_sel = _select_voi(data, m)
                 period = float(m.period)
                 istep = max(1, int(round(period / dt)))
                 # Step-based selection (1-indexed) to match Python monitor semantics
@@ -1021,15 +1071,19 @@ def _apply_monitors(
                 )
                 mask = step_numbers % istep == 0
                 if np.any(mask):
-                    per_subnet.append((times[mask], data[mask]))
+                    per_subnet.append((times[mask], data_sel[mask]))
                 else:
                     per_subnet.append((
                         np.array([], dtype=times.dtype),
-                        np.empty((0,) + data.shape[1:], dtype=data.dtype),
+                        np.empty((0,) + data_sel.shape[1:], dtype=data_sel.dtype),
                     ))
             elif isinstance(m, TemporalAverage):
                 if temporal_raw_outputs is None:
-                    per_subnet.append((times, data))
+                    src_arr = ctavg if isinstance(m, AfferentCouplingTemporalAverage) else data
+                    sel = _select_voi(src_arr, m)
+                    per_subnet.append(
+                        _maybe_aggregate_to_period(times, sel, m, dt, chunk_size)
+                    )
                     continue
                 import weakref as _weakref
 
@@ -1146,7 +1200,7 @@ def _apply_monitors(
                 if kernel_streams and monitor_index in kernel_streams:
                     per_subnet.append(kernel_streams[monitor_index][si])
                     continue
-                per_subnet.append((times, data))
+                per_subnet.append((times, _select_voi(data, m)))
             else:
                 raise NotImplementedError(
                     f"Monitor {type(m).__name__} is not yet supported by the compiled mosaic backend. "
@@ -1170,7 +1224,7 @@ def _apply_monitors(
                     [_maybe_aggregate_to_period(times_m, avg_data, m, dt, chunk_size)]
                 )
                 continue
-            if isinstance(m, SpatialAverage) and hasattr(m, 'spatial_mean'):
+            if isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is not None:
                 # Merge raw data, then apply spatial_mean on the merged output
                 times_m, spatial_data = _merge_and_spatial_average(
                     results[mi], subnet_infos, m.spatial_mean
@@ -1196,10 +1250,8 @@ def _apply_monitors(
                 eff_cs_m = 1 if use_step1_m else chunk_size
                 merged = _merge_subnet_outputs(src_per_sn, subnet_infos)
                 times_m, data_m = merged[0]
-                voi_raw = getattr(m, "variables_of_interest", None)
-                if voi_raw is not None and np.asarray(voi_raw).size > 0:
-                    data_m = data_m[:, np.asarray(voi_raw, dtype=np.intp), :, :]
-                proj_data = _project_gain(m.gain, data_m, is_wide)
+                data_m = _select_voi(data_m, m)
+                proj_data = _project_gain(m.gain, data_m, is_wide, monitor=m)
                 if eff_cs_m > 0 and getattr(m, 'period', None):
                     istep = max(1, int(round(float(m.period) / dt)))
                     if eff_cs_m < istep or (use_step1_m and istep >= 1):

@@ -22,6 +22,10 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file expr_vm.cpp
+/// @brief Out-of-line ExprVm implementation: tokenizer, Pratt parser and
+///        bytecode compiler, ExprProgram scalar/SIMD evaluation helpers,
+///        structural hashing, and MSL/WGSL sweep-kernel emitters.
 #include "tvb/models/expr_vm.hpp"
 
 #include <cctype>
@@ -40,11 +44,18 @@ namespace tvb::models {
 
 namespace {
 
+/// Maximum recursive parser nesting depth permitted for a single expression.
 constexpr int kMaxParseDepth = 128;
+/// Maximum implicit `c_<i>` or `lc_<i>` slot index accepted when counts are inferred.
 constexpr int kMaxInferredIoSlots = 256;
+/// Double-precision approximation of mathematical constant pi.
 constexpr double kPiConst = 3.14159265358979323846;
+/// Double-precision approximation of Euler's number e.
 constexpr double kEConst = 2.71828182845904523536;
 
+/// @brief Check whether a string is a valid ASCII C-style identifier.
+/// @param s Candidate identifier string.
+/// @return `true` if @p s is non-empty, starts with `[A-Za-z_]`, and contains only `[A-Za-z0-9_]`.
 bool is_valid_ident(const std::string &s) {
   if (s.empty()) return false;
   const unsigned char c0 = static_cast<unsigned char>(s[0]);
@@ -56,6 +67,11 @@ bool is_valid_ident(const std::string &s) {
   return true;
 }
 
+/// @brief Parse a canonical indexed slot identifier such as `c_0` or `lc_12`.
+/// @param name Identifier text to inspect.
+/// @param prefix Required leading prefix (e.g., `"c_"` or `"lc_"`).
+/// @param idx_out Parsed non-negative integer suffix written on success.
+/// @return `true` if @p name matches `<prefix><nonnegative-int>` without leading zeros or overflow.
 bool parse_prefixed_index(const std::string &name, const char *prefix,
                           int &idx_out) {
   const size_t plen = std::strlen(prefix);
@@ -75,6 +91,9 @@ bool parse_prefixed_index(const std::string &name, const char *prefix,
   return true;
 }
 
+/// @brief Convert a `double` to its IEEE-754 bit pattern with `-0.0` canonicalized to `+0.0`.
+/// @param v Scalar constant value.
+/// @return 64-bit canonical representation suitable for deduplication map keys.
 uint64_t canonical_f64_bits(double v) {
   if (v == 0.0) v = 0.0;  // normalize -0.0 to +0.0
   uint64_t bits = 0;
@@ -82,6 +101,7 @@ uint64_t canonical_f64_bits(double v) {
   return bits;
 }
 
+/// Lexical token kinds produced by `tokenize()`.
 enum class TokKind {
   End,
   Number,
@@ -105,13 +125,24 @@ enum class TokKind {
   Comma,
 };
 
+/// Single lexical token carrying raw text, optional numeric value, and source offset.
 struct Token {
+  /// Token classification.
   TokKind kind = TokKind::End;
+  /// Exact substring slice (or synthetic empty string for `End`).
   std::string text;
+  /// Parsed finite IEEE-754 value when `kind == TokKind::Number`.
   double num_val = 0.0;
+  /// Zero-based byte offset in the input expression string.
   size_t pos = 0;
 };
 
+/// @brief Lex an expression string into tokens terminated by `TokKind::End`.
+/// @param expr Source expression text in Python-like infix syntax.
+/// @param ctx Diagnostic label identifying the expression being compiled.
+/// @return Sequence of lexical tokens ending with an `End` sentinel.
+/// @throws std::invalid_argument If a numeric literal is malformed/overflows or an unexpected character appears.
+/// @note Parses `"and"`, `"or"`, `"not"` as boolean operator tokens; `"if"`/`"else"` remain `Ident` tokens for `Parser::parse_ternary()`.
 std::vector<Token> tokenize(const std::string &expr, const std::string &ctx) {
   std::vector<Token> out;
   const size_t n = expr.size();
@@ -278,17 +309,29 @@ std::vector<Token> tokenize(const std::string &expr, const std::string &ctx) {
   return out;
 }
 
+/// Structural key used by `DagBuilder` to intern common subexpressions (CSE).
 struct NodeKey {
+  /// Node opcode.
   ExprProgram::Op op;
+  /// First operand node ID (or slot/constant index).
   uint32_t a;
+  /// Second operand node ID.
   uint32_t b;
+  /// Third operand node ID.
   uint32_t c;
+  /// @brief Compare two CSE keys for structural equality.
+  /// @param o Right-hand key to compare against.
+  /// @return `true` when opcode and all three operand IDs match.
   bool operator==(const NodeKey &o) const noexcept {
     return op == o.op && a == o.a && b == o.b && c == o.c;
   }
 };
 
+/// SplitMix-style hash functor for `NodeKey` in `DagBuilder::cse_map_`.
 struct NodeKeyHash {
+  /// @brief Hash a `NodeKey` to `size_t`.
+  /// @param k Node key to hash.
+  /// @return Mixed 64-bit hash truncated to `size_t`.
   size_t operator()(const NodeKey &k) const noexcept {
     uint64_t h = static_cast<uint64_t>(k.op);
     h = h * 11400714819323198485ULL ^ (static_cast<uint64_t>(k.a) + 0x9e3779b97f4a7c15ULL);
@@ -298,16 +341,27 @@ struct NodeKeyHash {
   }
 };
 
+/// Expression DAG builder performing constant folding, algebraic simplifications,
+/// commutative operand ordering, and common-subexpression elimination (CSE).
 class DagBuilder {
  public:
+  /// Directed acyclic graph node representing a scalar constant, input load, or operation.
   struct Node {
+    /// Operation code (`Op::Const` stores `const_idx` in @ref a and double value in @ref const_val).
     ExprProgram::Op op = ExprProgram::Op::Const;
+    /// Primary input index or operand DAG node ID.
     uint32_t a = 0;
+    /// Secondary operand DAG node ID.
     uint32_t b = 0;
+    /// Tertiary operand DAG node ID (`Where` / `Clip`).
     uint32_t c = 0;
+    /// Double-precision constant value when `op == Op::Const`.
     double const_val = 0.0;
   };
 
+  /// @brief Intern or create a constant DAG node (normalizing `-0.0` to `+0.0`).
+  /// @param val Constant scalar value.
+  /// @return DAG node ID for @p val.
   uint32_t make_const(double val) {
     const uint64_t bits = canonical_f64_bits(val);
     auto it = const_map_.find(bits);
@@ -323,10 +377,18 @@ class DagBuilder {
     return id;
   }
 
+  /// @brief Intern an input load node (`State`, `Cvar`, `Parm`, or `Lc`).
+  /// @param op Input load opcode.
+  /// @param idx Zero-based input slot index.
+  /// @return DAG node ID referencing the input slot.
   uint32_t make_input(ExprProgram::Op op, uint32_t idx) {
     return intern_raw(op, idx, 0, 0);
   }
 
+  /// @brief Emit or fold a unary operation node (eliminating double negation).
+  /// @param op Unary opcode.
+  /// @param a Operand DAG node ID.
+  /// @return Folded or interned DAG node ID.
   uint32_t emit_unary(ExprProgram::Op op, uint32_t a) {
     double va = 0.0;
     if (is_const(a, va)) {
@@ -341,6 +403,12 @@ class DagBuilder {
     return intern_raw(op, a, 0, 0);
   }
 
+  /// @brief Emit, algebraically simplify, or constant-fold a binary operation node.
+  /// @param op Binary opcode.
+  /// @param a Left-hand operand DAG node ID.
+  /// @param b Right-hand operand DAG node ID.
+  /// @return Folded, simplified, or canonicalized CSE DAG node ID.
+  /// @note Converts `Gt`/`Ge` into `Lt`/`Le` with swapped operands and orders commutative operands so `a <= b`.
   uint32_t emit_binary(ExprProgram::Op op, uint32_t a, uint32_t b) {
     double va = 0.0;
     double vb = 0.0;
@@ -364,7 +432,10 @@ class DagBuilder {
         if (a == b) return make_const(0.0);
         break;
       case ExprProgram::Op::Mul:
-        if ((ca && va == 0.0) || (cb && vb == 0.0)) return make_const(0.0);
+        if ((ca && va == 0.0 && cb && std::isfinite(vb)) ||
+            (cb && vb == 0.0 && ca && std::isfinite(va))) {
+          return make_const(0.0);
+        }
         if (cb && vb == 1.0) return a;
         if (ca && va == 1.0) return b;
         if (cb && vb == -1.0) return emit_unary(ExprProgram::Op::Neg, a);
@@ -402,6 +473,13 @@ class DagBuilder {
     return intern_raw(op, a, b, 0);
   }
 
+  /// @brief Emit or fold a ternary operation node (`Where` or `Clip`).
+  /// @param op Ternary opcode.
+  /// @param a First operand (`cond` for `Where`, `x` for `Clip`).
+  /// @param b Second operand (`true_val` for `Where`, `lo` for `Clip`).
+  /// @param c Third operand (`false_val` for `Where`, `hi` for `Clip`).
+  /// @return Simplified or interned DAG node ID.
+  /// @note Propagates NaN when folding constant `Clip` inputs and selects branches directly when `Where` condition is constant or arms match.
   uint32_t emit_ternary(ExprProgram::Op op, uint32_t a, uint32_t b,
                         uint32_t c) {
     if (op == ExprProgram::Op::Where) {
@@ -426,10 +504,18 @@ class DagBuilder {
     return intern_raw(op, a, b, c);
   }
 
+  /// @brief Access the ordered sequence of interned DAG nodes.
+  /// @return Const reference to the internal DAG node vector.
   const std::vector<Node> &nodes() const noexcept { return nodes_; }
+  /// @brief Access the deduplicated table of constant `double` values.
+  /// @return Const reference to the constant pool vector.
   const std::vector<double> &consts() const noexcept { return consts_; }
 
  private:
+  /// @brief Check whether DAG node @p id is a constant and retrieve its value.
+  /// @param id DAG node ID.
+  /// @param val Output constant value when @p id is `Op::Const`.
+  /// @return `true` if @p id is a constant node.
   bool is_const(uint32_t id, double &val) const noexcept {
     if (nodes_[id].op == ExprProgram::Op::Const) {
       val = nodes_[id].const_val;
@@ -438,6 +524,9 @@ class DagBuilder {
     return false;
   }
 
+  /// @brief Test whether binary opcode @p op is commutative for canonical CSE ordering.
+  /// @param op Opcode to classify.
+  /// @return `true` for commutative operations (`Add`, `Mul`, `Min`, `Max`, `Hypot`, `Eq`, `Ne`, `And`, `Or`).
   static bool is_commutative(ExprProgram::Op op) noexcept {
     switch (op) {
       case ExprProgram::Op::Add:
@@ -455,6 +544,11 @@ class DagBuilder {
     }
   }
 
+  /// @brief Evaluate a unary opcode on a compile-time constant operand.
+  /// @param op Unary opcode.
+  /// @param a Constant scalar input.
+  /// @param out Output scalar result.
+  /// @return `true` if @p op is supported for unary constant folding.
   static bool eval_const_unary(ExprProgram::Op op, double a, double &out) {
     switch (op) {
       case ExprProgram::Op::Neg:
@@ -546,6 +640,12 @@ class DagBuilder {
     }
   }
 
+  /// @brief Evaluate a binary opcode on compile-time constant operands.
+  /// @param op Binary opcode.
+  /// @param a Left constant scalar input.
+  /// @param b Right constant scalar input.
+  /// @param out Output scalar result.
+  /// @return `true` if @p op is supported for binary constant folding.
   static bool eval_const_binary(ExprProgram::Op op, double a, double b,
                                 double &out) {
     switch (op) {
@@ -615,6 +715,12 @@ class DagBuilder {
     }
   }
 
+  /// @brief Intern a DAG node by `(op, a, b, c)` without further simplification.
+  /// @param op Node opcode.
+  /// @param a First operand or index.
+  /// @param b Second operand or `0`.
+  /// @param c Third operand or `0`.
+  /// @return Existing or newly appended DAG node ID.
   uint32_t intern_raw(ExprProgram::Op op, uint32_t a, uint32_t b, uint32_t c) {
     const NodeKey key{op, a, b, c};
     auto it = cse_map_.find(key);
@@ -633,8 +739,18 @@ class DagBuilder {
   std::unordered_map<NodeKey, uint32_t, NodeKeyHash> cse_map_;
 };
 
+/// Recursive-descent / Pratt parser compiling token streams into `DagBuilder` nodes.
 class Parser {
  public:
+  /// @brief Construct a parser bound to a token stream, symbol table, and I/O range bounds.
+  /// @param tokens Token stream terminated by `TokKind::End`.
+  /// @param ctx Context label used in diagnostic error messages.
+  /// @param builder Target DAG builder receiving folded/interned nodes.
+  /// @param symtab Bound identifier table (`pi`, `e`, state, param, named cvar/lc, constants, intermediates).
+  /// @param explicit_n_cvar Explicit coupling count (`< 0` if inferred dynamically from `c_<i>`).
+  /// @param explicit_n_lc Explicit local-coupling channel count (`< 0` if inferred from `lc_<i>`).
+  /// @param inferred_n_cvar Running maximum inferred coupling count updated during parsing.
+  /// @param inferred_n_lc Running maximum inferred local-coupling channel count updated during parsing.
   Parser(const std::vector<Token> &tokens, const std::string &ctx,
          DagBuilder &builder,
          const std::unordered_map<std::string, uint32_t> &symtab,
@@ -649,6 +765,9 @@ class Parser {
         inferred_n_cvar_(inferred_n_cvar),
         inferred_n_lc_(inferred_n_lc) {}
 
+  /// @brief Parse the complete token stream into a single root DAG node.
+  /// @return Root DAG node ID of the compiled expression.
+  /// @throws std::invalid_argument If the expression is empty, malformed, or has trailing tokens.
   uint32_t parse() {
     if (peek().kind == TokKind::End) {
       throw std::invalid_argument("ExprProgram::compile (" + ctx_ +
@@ -664,12 +783,21 @@ class Parser {
   }
 
  private:
+  /// @brief Return the current lookahead token without advancing.
+  /// @return Current `Token` reference.
   const Token &peek() const noexcept { return tokens_[pos_]; }
+  /// @brief Return one token past the current cursor (clamped to EOF).
+  /// @return Next `Token` reference.
   const Token &peek_next() const noexcept {
     return tokens_[std::min(pos_ + 1, tokens_.size() - 1)];
   }
+  /// @brief Return the current token and advance the cursor by one.
+  /// @return Consumed `Token` reference.
   const Token &consume() noexcept { return tokens_[pos_++]; }
 
+  /// @brief Enforce the `kMaxParseDepth` recursion cap.
+  /// @param depth Current expression nesting depth.
+  /// @throws std::invalid_argument When @p depth exceeds `kMaxParseDepth`.
   void check_depth(int depth) const {
     if (depth > kMaxParseDepth) {
       throw std::invalid_argument(
@@ -679,6 +807,10 @@ class Parser {
     }
   }
 
+  /// @brief Parse Python-order conditional `a if cond else b`.
+  /// @param depth Current expression nesting depth.
+  /// @return Root DAG node ID for the conditional or inner `or` expression.
+  /// @throws std::invalid_argument If `if` is not matched with `else` or depth overflows.
   uint32_t parse_ternary(int depth) {
     check_depth(depth);
     const uint32_t true_val = parse_or(depth);
@@ -699,6 +831,9 @@ class Parser {
     return true_val;
   }
 
+  /// @brief Parse left-associative boolean disjunction (`or`, `||`, `|`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the disjunction expression.
   uint32_t parse_or(int depth) {
     check_depth(depth);
     uint32_t lhs = parse_and(depth);
@@ -710,6 +845,9 @@ class Parser {
     return lhs;
   }
 
+  /// @brief Parse left-associative boolean conjunction (`and`, `&&`, `&`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the conjunction expression.
   uint32_t parse_and(int depth) {
     check_depth(depth);
     uint32_t lhs = parse_not(depth);
@@ -721,6 +859,9 @@ class Parser {
     return lhs;
   }
 
+  /// @brief Parse prefix boolean negation (`not`, `!`, `~`), binding looser than comparisons.
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the negated or comparison expression.
   uint32_t parse_not(int depth) {
     check_depth(depth);
     if (peek().kind == TokKind::Not) {
@@ -730,6 +871,9 @@ class Parser {
     return parse_eq(depth);
   }
 
+  /// @brief Parse left-associative equality comparisons (`==`, `!=`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the equality expression.
   uint32_t parse_eq(int depth) {
     check_depth(depth);
     uint32_t lhs = parse_rel(depth);
@@ -743,6 +887,9 @@ class Parser {
     return lhs;
   }
 
+  /// @brief Parse left-associative ordering comparisons (`<`, `<=`, `>`, `>=`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the relational expression.
   uint32_t parse_rel(int depth) {
     check_depth(depth);
     uint32_t lhs = parse_add(depth);
@@ -759,6 +906,9 @@ class Parser {
     return lhs;
   }
 
+  /// @brief Parse left-associative addition and subtraction (`+`, `-`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the additive expression.
   uint32_t parse_add(int depth) {
     check_depth(depth);
     uint32_t lhs = parse_mul(depth);
@@ -772,6 +922,9 @@ class Parser {
     return lhs;
   }
 
+  /// @brief Parse left-associative multiplication and division (`*`, `/`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the multiplicative expression.
   uint32_t parse_mul(int depth) {
     check_depth(depth);
     uint32_t lhs = parse_unary(depth);
@@ -785,6 +938,9 @@ class Parser {
     return lhs;
   }
 
+  /// @brief Parse prefix unary arithmetic signs (`+x`, `-x`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the unary or power expression.
   uint32_t parse_unary(int depth) {
     check_depth(depth);
     if (peek().kind == TokKind::Plus) {
@@ -798,6 +954,9 @@ class Parser {
     return parse_power(depth);
   }
 
+  /// @brief Parse right-associative exponentiation (`**` / `^`).
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the power expression.
   uint32_t parse_power(int depth) {
     check_depth(depth);
     const uint32_t base = parse_primary(depth);
@@ -809,6 +968,10 @@ class Parser {
     return base;
   }
 
+  /// @brief Parse numeric literals, parenthesized subexpressions, calls, or symbol references.
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the primary expression.
+  /// @throws std::invalid_argument On empty `()`, mismatched `)`, or unexpected tokens.
   uint32_t parse_primary(int depth) {
     check_depth(depth);
     const Token &tok = peek();
@@ -844,6 +1007,10 @@ class Parser {
                                 "' at pos " + std::to_string(tok.pos));
   }
 
+  /// @brief Parse a built-in math/logic function call and validate its arity.
+  /// @param depth Current expression nesting depth.
+  /// @return DAG node ID for the matched unary, binary, or ternary opcode.
+  /// @throws std::invalid_argument On unknown function name, syntax error, or wrong arity.
   uint32_t parse_call(int depth) {
     check_depth(depth);
     const Token fn_tok = consume();
@@ -919,6 +1086,10 @@ class Parser {
                                 std::to_string(fn_tok.pos));
   }
 
+  /// @brief Resolve an identifier against `symtab_` or canonical `c_<i>` / `lc_<i>` slots.
+  /// @param tok Identifier token to resolve.
+  /// @return DAG node ID for the symbol or input slot.
+  /// @throws std::invalid_argument If the symbol is unknown or a slot index is out of bounds.
   uint32_t resolve_identifier(const Token &tok) {
     auto it = symtab_.find(tok.text);
     if (it != symtab_.end()) {
@@ -979,15 +1150,22 @@ class Parser {
   size_t pos_ = 0;
 };
 
+/// 64-bit FNV-1a streaming hasher for deterministic fingerprints and structural keys.
 class Fnv1a {
  public:
+  /// @brief Fold a little-endian 64-bit unsigned integer into the hash state.
+  /// @param v Unsigned 64-bit value to mix.
   void u64(uint64_t v) {
     for (int i = 0; i < 8; ++i) {
       h_ ^= static_cast<uint64_t>((v >> (i * 8)) & 0xFFu);
       h_ *= 1099511628211ULL;
     }
   }
+  /// @brief Fold a signed 64-bit integer into the hash state.
+  /// @param v Signed 64-bit integer to mix.
   void i64(int64_t v) { u64(static_cast<uint64_t>(v)); }
+  /// @brief Fold a canonicalized IEEE-754 double (`-0.0` -> `+0.0`, quiet NaN normalized).
+  /// @param v Floating-point scalar to mix.
   void f64(double v) {
     if (std::isnan(v)) {
       u64(0x7ff8000000000000ULL);
@@ -998,6 +1176,8 @@ class Fnv1a {
       u64(b);
     }
   }
+  /// @brief Fold a length-prefixed byte string into the hash state.
+  /// @param s String value to hash (prefixed with byte length to avoid ambiguity).
   void str(const std::string &s) {
     u64(static_cast<uint64_t>(s.size()));
     for (unsigned char ch : s) {
@@ -1005,6 +1185,8 @@ class Fnv1a {
       h_ *= 1099511628211ULL;
     }
   }
+  /// @brief Format the current 64-bit FNV-1a digest as 16 lowercase hex digits.
+  /// @return 16-character hexadecimal fingerprint string.
   std::string hex() const {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out(16, '0');
@@ -1016,6 +1198,8 @@ class Fnv1a {
     return out;
   }
 
+  /// @brief Apply a SplitMix64 finalizer to produce a well-dispersed 64-bit structural key.
+  /// @return Finalized 64-bit hash value.
   uint64_t finish_splitmix64() const noexcept {
     uint64_t z = h_;
     z ^= z >> 30;
@@ -1030,6 +1214,11 @@ class Fnv1a {
   uint64_t h_ = 14695981039346656037ULL;
 };
 
+/// @brief Compute a stable `"expr_vm:<hex>"` fingerprint across all `CustomExprModelSpec` fields.
+/// @param spec Validated custom model specification.
+/// @param eff_n_cvar Effective coupling variable count after slot inference.
+/// @param eff_n_lc Effective local-coupling channel count after slot inference.
+/// @return Prefixed hexadecimal fingerprint string uniquely identifying the model spec.
 std::string compute_spec_fingerprint(const CustomExprModelSpec &spec,
                                      int eff_n_cvar, int eff_n_lc) {
   Fnv1a h;
@@ -1104,6 +1293,9 @@ std::string compute_spec_fingerprint(const CustomExprModelSpec &spec,
 
 }  // namespace
 
+/// @brief Out-of-line implementation of `ExprProgram::compile()`.
+/// @note Schedules reachable constants first, parameters second, and remaining inputs/compute nodes topologically.
+///       Overflowing finite `double` constants saturate to +/-inf in `consts_f32_`.
 std::shared_ptr<const ExprProgram> ExprProgram::compile(
     const CustomExprModelSpec &spec) {
   if (spec.name.empty()) {
@@ -1561,6 +1753,12 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
 
 namespace {
 
+/// @brief Format a 32-bit float constant literal for WGSL or MSL shader emission.
+/// @param v Scalar float constant.
+/// @param is_msl Select Metal (`true`) vs WGSL (`false`) literal syntax.
+/// @param rz_arg Shader identifier supplying runtime zero (`"rz"`) for non-finite helper calls.
+/// @return Shader expression string formatted in `std::locale::classic()`.
+/// @note Emits `f32_nan(rz)`/`f32_pos_inf(rz)`/`f32_neg_inf(rz)` for non-finite values and preserves `-0.0`.
 std::string fmt_f32_lit(float v, bool is_msl, const char *rz_arg) {
   if (std::isnan(v)) {
     return std::string("f32_nan(") + rz_arg + ")";
@@ -1585,6 +1783,12 @@ std::string fmt_f32_lit(float v, bool is_msl, const char *rz_arg) {
   return s;
 }
 
+/// @brief Format a `double` constant as an emulated `fp64` hi/lo pair for WGSL or MSL.
+/// @param v Double-precision scalar constant.
+/// @param is_msl Select `metal::float2` (`true`) vs `vec2<f32>` (`false`).
+/// @param rz_arg Shader identifier supplying runtime zero (`"rz"`) for non-finite helper calls.
+/// @return Shader `fp64` constructor or non-finite helper expression string.
+/// @note Values exceeding `float::max()` saturate to `fp64_pos_inf`/`fp64_neg(fp64_pos_inf(...))`.
 std::string fmt_fp64_lit(double v, bool is_msl, const char *rz_arg) {
   if (std::isnan(v)) {
     return std::string("fp64_nan(") + rz_arg + ")";
@@ -1611,6 +1815,8 @@ std::string fmt_fp64_lit(double v, bool is_msl, const char *rz_arg) {
          fmt_f32_lit(lo, is_msl, rz_arg) + ")";
 }
 
+/// @brief Emit the shared WGSL sweep arena bindings, IEEE-754 f32 helpers, and `fp64` emulation preamble.
+/// @param os Destination output string stream.
 void emit_wgsl_preamble(std::ostringstream &os) {
   os << R"WGSL(// Auto-generated WGSL compute kernel from ExprProgram
 struct DirectoryUBO {
@@ -2310,6 +2516,8 @@ fn tvb_hypot_f(a: f32, b: f32, rz: u32) -> f32 { return fp64_to_float(fp64_hypot
 )WGSL";
 }
 
+/// @brief Emit the shared Metal 2.3 MSL sweep arena helpers, f32 helpers, and `fp64` emulation preamble.
+/// @param os Destination output string stream.
 void emit_msl_preamble(std::ostringstream &os) {
   os << R"MSL(// Auto-generated Metal 2.3 MSL compute kernel from ExprProgram
 // language: metal2.3
@@ -3011,6 +3219,18 @@ inline float tvb_hypot_f(float a, float b, uint rz) { return fp64_to_float(fp64_
 )MSL";
 }
 
+/// @brief Emit the right-hand side WGSL or MSL expression for a single `ExprProgram::Instr`.
+/// @param ins SSA instruction to translate.
+/// @param is_msl Emit Metal MSL (`true`) or WebGPU WGSL (`false`) syntax.
+/// @param use_ds64 Emit double-single `fp64` (`true`) or native `f32`/`float` (`false`) arithmetic.
+/// @param consts_f32 Program `float` constant table.
+/// @param consts_f64 Program `double` constant table.
+/// @param eff_n_svar Effective state-variable slot bound.
+/// @param eff_n_cvar Effective coupling-variable slot bound.
+/// @param eff_n_parm Effective parameter slot bound.
+/// @param eff_n_lc Effective local-coupling channel bound.
+/// @return Shader source expression evaluating @p ins in the target language and precision mode.
+/// @note Preserves IEEE-754 NaN propagation on `Min`/`Max`/`Clip` and safe `Pow`/`Fmod` helpers across WGSL and MSL.
 std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
                                 bool use_ds64,
                                 const std::vector<float> &consts_f32,
@@ -3279,13 +3499,21 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
   return zero_s;
 }
 
+/// @brief Generate a complete WGSL or Metal MSL sweep compute kernel for @p prog.
+/// @param prog Compiled expression program.
+/// @param is_msl Emit Metal MSL (`true`) or WebGPU WGSL (`false`).
+/// @param n_svar State variable count override (`<= 0` uses `prog.n_svar()`).
+/// @param n_cvar Coupling variable count override (`< 0` uses `prog.n_cvar()`).
+/// @param n_parm Parameter count override (`< 0` uses `prog.n_parm()`).
+/// @param n_lc_channels Local-coupling channel count override (`< 0` uses `prog.n_lc()`).
+/// @return Full compute shader source implementing dual `use_ds64` branches and non-finite flag tracking.
 std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
                                    int n_svar, int n_cvar, int n_parm,
                                    int n_lc_channels) {
   const int eff_n_svar = (n_svar > 0) ? n_svar : prog.n_svar();
   const int eff_n_cvar = (n_cvar >= 0) ? n_cvar : prog.n_cvar();
   const int eff_n_parm = (n_parm >= 0) ? n_parm : prog.n_parm();
-  const int eff_n_lc = (n_lc_channels > 0) ? n_lc_channels : prog.n_lc();
+  const int eff_n_lc = (n_lc_channels >= 0) ? n_lc_channels : prog.n_lc();
 
   std::ostringstream os;
   if (is_msl) {
@@ -3477,6 +3705,7 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
 
 }  // namespace
 
+/// @brief Out-of-line implementation dispatching WGSL sweep-kernel generation to `emit_sweep_kernel_impl()`.
 std::string ExprProgram::emit_wgsl_sweep_kernel(int n_svar, int n_cvar,
                                                 int n_parm,
                                                 int n_lc_channels) const {
@@ -3484,6 +3713,7 @@ std::string ExprProgram::emit_wgsl_sweep_kernel(int n_svar, int n_cvar,
                                 n_lc_channels);
 }
 
+/// @brief Out-of-line implementation dispatching Metal 2.3 MSL sweep-kernel generation to `emit_sweep_kernel_impl()`.
 std::string ExprProgram::emit_msl_sweep_kernel(int n_svar, int n_cvar,
                                                int n_parm,
                                                int n_lc_channels) const {

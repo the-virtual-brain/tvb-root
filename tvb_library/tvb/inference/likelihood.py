@@ -565,27 +565,49 @@ def _ess_basic(x: np.ndarray) -> float:
     return float(m * n / tau)
 
 
-def _per_parameter(chains: np.ndarray, fn: Callable[[np.ndarray], float]) -> np.ndarray:
+def _validate_chains(chains: np.ndarray) -> np.ndarray:
     c = np.asarray(chains, dtype=np.float64)
     if c.ndim == 2:
         c = c[..., None]
     elif c.ndim != 3:
         raise ValueError(f"chains must be 2D (C, N) or 3D (C, N, D), got {c.shape}.")
+    n_chains, n_draws, dim = c.shape
+    if n_chains < 1 or n_draws < 1 or dim <= 0:
+        raise ValueError(
+            f"chains must have n_chains >= 1, n_draws >= 1, and dim >= 1; got shape {c.shape}."
+        )
+    return c
+
+
+def _per_parameter(chains: np.ndarray, fn: Callable[[np.ndarray], float]) -> np.ndarray:
+    c = _validate_chains(chains)
     return np.asarray([fn(c[:, :, k]) for k in range(c.shape[2])], dtype=np.float64)
 
 
-def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
-    """Rank-normalized split R-hat [Vehtari et al. 2021] across ``(chains, draws, dim)``."""
-    b = str(backend or "auto").strip().lower()
+def _dispatch_diagnostic(
+    chains: np.ndarray,
+    backend: str,
+    cpp_method: str,
+    np_one_fn: Callable[[np.ndarray], float],
+) -> np.ndarray:
+    b = ("auto" if backend is None else str(backend)).strip().lower()
+    if b not in ("auto", "cpp", "numpy"):
+        raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'cpp', or 'numpy'.")
+    c = _validate_chains(chains)
     if b != "numpy":
         cpp_infer = _get_cpp_infer()
         if cpp_infer is not None:
             return np.asarray(
-                cpp_infer.rhat(np.ascontiguousarray(chains, dtype=np.float64)),
+                getattr(cpp_infer, cpp_method)(np.ascontiguousarray(c, dtype=np.float64)),
                 dtype=np.float64,
             )
         if b == "cpp":
             raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
+    return _per_parameter(c, np_one_fn)
+
+
+def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
+    """Rank-normalized split R-hat [Vehtari et al. 2021] across ``(chains, draws, dim)``."""
 
     def one(x: np.ndarray) -> float:
         if not np.all(np.isfinite(x)):
@@ -595,42 +617,22 @@ def rhat(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
         tail = _rhat_basic(_z_scale(_split_chains(folded)))
         return float(max(bulk, tail))
 
-    return _per_parameter(chains, one)
+    return _dispatch_diagnostic(chains, backend, "rhat", one)
 
 
 def ess_bulk(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
     """Bulk effective sample size from rank-normalized split chains."""
-    b = str(backend or "auto").strip().lower()
-    if b != "numpy":
-        cpp_infer = _get_cpp_infer()
-        if cpp_infer is not None:
-            return np.asarray(
-                cpp_infer.ess_bulk(np.ascontiguousarray(chains, dtype=np.float64)),
-                dtype=np.float64,
-            )
-        if b == "cpp":
-            raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
     def one(x: np.ndarray) -> float:
         if not np.all(np.isfinite(x)):
             return float("nan")
         return _ess_basic(_z_scale(_split_chains(x)))
 
-    return _per_parameter(chains, one)
+    return _dispatch_diagnostic(chains, backend, "ess_bulk", one)
 
 
 def ess_tail(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
     """Tail effective sample size (minimum of 5% and 95% quantile indicator ESS)."""
-    b = str(backend or "auto").strip().lower()
-    if b != "numpy":
-        cpp_infer = _get_cpp_infer()
-        if cpp_infer is not None:
-            return np.asarray(
-                cpp_infer.ess_tail(np.ascontiguousarray(chains, dtype=np.float64)),
-                dtype=np.float64,
-            )
-        if b == "cpp":
-            raise RuntimeError("Requested backend='cpp', but _cpp.infer is unavailable.")
 
     def one(x: np.ndarray) -> float:
         if not np.all(np.isfinite(x)):
@@ -646,4 +648,4 @@ def ess_tail(chains: np.ndarray, backend: str = "auto") -> np.ndarray:
             return e05
         return min(e05, e95)
 
-    return _per_parameter(chains, one)
+    return _dispatch_diagnostic(chains, backend, "ess_tail", one)

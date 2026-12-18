@@ -5136,3 +5136,126 @@ def test_compiled_cpp_sim_reused_projection_obsnoise_advances_state():
     np.testing.assert_allclose(yb1, ybr1, rtol=1e-7, atol=1e-7)
     np.testing.assert_allclose(yb2, ybr2, rtol=1e-7, atol=1e-7)
 
+
+def test_neural_resume_live_projection_obsnoise_and_bold_slot_shift():
+    """Verify neural resume constructs fresh runner for live Projection(obsnoise) and Bold slot shifts compare exact source metadata."""
+    from tvb.simulator.backend.cpp import CppBackend
+
+    def _build_ns():
+        m = models.Generic2dOscillator(variables_of_interest=("V",))
+        m.configure()
+        sn = Subnetwork(
+            name="p",
+            model=m,
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=3,
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure()
+
+    gain = np.array([[1.0, 0.0, 0.5], [0.0, 1.0, -0.5]], dtype=np.float64)
+    be = CppBackend()
+
+    # 1. Neural resume with live Projection(obsnoise) must NOT reuse stale _cached_runner RNG
+    obs_cached = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=11)
+    proj_cached = monitors.Projection(period=0.5, obsnoise=obs_cached)
+    proj_cached.gain = gain.copy()
+    cc = be.compile(_build_ns())
+    # Warm up _cached_runner with [proj_cached] so its RNG state advances
+    cc.run(10, monitors=[proj_cached], rng_mode="numpy")
+
+    # Take a snapshot with [Raw()] so resuming with [proj_fresh] enters "neural" mode
+    cc_snap = be.compile(_build_ns())
+    _, snap = cc_snap.run(10, monitors=[monitors.Raw()], return_snapshot=True, rng_mode="numpy")
+
+    obs_fresh = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=42)
+    proj_fresh = monitors.Projection(period=0.5, obsnoise=obs_fresh)
+    proj_fresh.gain = gain.copy()
+
+    obs_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=42)
+    proj_ref = monitors.Projection(period=0.5, obsnoise=obs_ref)
+    proj_ref.gain = gain.copy()
+
+    [[(_, y_res)]] = cc.resume(snap, 10, monitors=[proj_fresh], rng_mode="numpy")
+    cc_ref = be.compile(_build_ns())
+    [[(_, y_ref)]] = cc_ref.resume(snap, 10, monitors=[proj_ref], rng_mode="numpy")
+    np.testing.assert_allclose(y_res, y_ref, rtol=1e-7, atol=1e-7)
+
+    # 2. Bold slot shift must compare against source monitor's cached metadata, not new slot index
+    bold_a = monitors.Bold(
+        period=10.0,
+        hrf_length=40.0,
+        hrf_kernel=equations.Gamma(parameters={"tau": 5.0, "n": 2, "a": 1.0}),
+    )
+    cc_bold = be.compile(_build_ns())
+    # Run 1: bold_a at slot 1
+    cc_bold.run(20, monitors=[monitors.Raw(), bold_a])
+    # Mutate bold_a period and move it to slot 0
+    bold_a.period = 20.0
+    [[(t_shift, y_shift)]] = cc_bold.run(40, monitors=[bold_a])
+
+    bold_ref = monitors.Bold(
+        period=20.0,
+        hrf_length=40.0,
+        hrf_kernel=equations.Gamma(parameters={"tau": 5.0, "n": 2, "a": 1.0}),
+    )
+    [[(t_bref, y_bref)]] = be.compile(_build_ns()).run(40, monitors=[bold_ref])
+    np.testing.assert_allclose(t_shift, t_bref)
+    np.testing.assert_allclose(y_shift, y_bref, rtol=1e-7, atol=1e-7)
+
+
+def test_calc_entropy_extreme_finite_range_and_spectrum_auc_boundary():
+    """Verify calc_entropy handles extreme finite range overflow and _spectrum_auc_from_spec boundary tolerance."""
+    from tvb.simulator.backend.cpp import features as feat_mod
+
+    extreme = np.array([[-1e308], [0.0], [1e308], [-1e308], [1e308]], dtype=np.float64)
+    ent_py = feat_mod.calc_entropy(extreme)
+    assert np.all(np.isfinite(ent_py))
+    ent_batch = dict(feat_mod.compute_features(extreme[:, None, :], ["entropy"], fs=1.0))["entropy"]
+    np.testing.assert_allclose(ent_py, ent_batch.ravel(), rtol=1e-12, atol=1e-12)
+
+    freqs = np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float64)
+    psd = np.array([[1.0, 2.0, 4.0, 8.0]], dtype=np.float64)
+    auc_tol = feat_mod._spectrum_auc_from_spec(freqs, psd, lo=10.0 + 5e-13, hi=20.0 - 5e-13)
+    np.testing.assert_allclose(auc_tol, [6.0], rtol=1e-12, atol=1e-12)
+
+
+def test_dfungen_lc_cpp_expression_and_wgsl_complex_edge_cases():
+    """Verify dfungen translates lc_* expressions in C++ kernels and guards Expr2Wgsl complex/float edges."""
+    from tvb.simulator.backend.cpp import dfungen
+
+    wc = models.WilsonCowan()
+    wc.configure()
+    code_wc, *_ = dfungen._emit_model_kernel("WilsonCowan", wc)
+    assert "(lc_0 + lc_1)" in code_wc
+
+    g2d = models.Generic2dOscillator()
+    g2d.configure()
+    code_g2d, *_ = dfungen._emit_model_kernel("Generic2dOscillator", g2d)
+    assert "((d * tau) * lc_0)" in code_g2d
+
+    # Complex precision branch-sensitive functions must not bypass to fp64_*
+    env_d = {"x": ("vx", "d"), "y": ("vy", "d")}
+    for expr, expected_prefix in [
+        ("sqrt(x)", "c_sqrt("),
+        ("log(x)", "c_log("),
+        ("log10(x)", "c_log10("),
+        ("asin(x)", "c_asin("),
+        ("acos(x)", "c_acos("),
+        ("x ** 0.5", "c_sqrt("),
+        ("x ** 1.5", "c_pow_real("),
+        ("pow(x, 1.5)", "c_pow_real("),
+    ]:
+        res_s, res_t = dfungen._translate_wgsl(expr, env_d, precision="complex")
+        assert res_t == "c", (expr, res_s, res_t)
+        assert res_s.startswith(expected_prefix), (expr, res_s)
+
+    with pytest.raises(dfungen.DfunGenerationError):
+        dfungen._translate_wgsl("acosh(x)", env_d, precision="complex")
+
+    with pytest.raises(dfungen.DfunGenerationError):
+        dfungen._translate_wgsl("1.0 + 2.0j", {}, precision="float")
+
+    pi_shadow, pi_tag = dfungen._translate_wgsl("pi", {"pi": ("p_param", "f")}, precision="float")
+    assert (pi_shadow, pi_tag) == ("p_param", "f")
+
+

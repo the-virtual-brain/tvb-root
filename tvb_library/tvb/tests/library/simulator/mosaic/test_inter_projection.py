@@ -39,6 +39,8 @@ distinct source-cvar / target-cvar mapping topologies:
    projection then executes without error.
 """
 
+import importlib.util
+
 import numpy as np
 import pytest
 
@@ -289,6 +291,7 @@ def test_mosaic_cvar_collapsing_coupling_with_x_i_matches_cpp():
     ic_jr = np.array([0.1, 0.4, 0.2, 0.0, 0.0, 0.0], dtype=np.float64)[:, None, None] * np.ones((1, 2, 1))
     ic_ep = np.zeros((8, 2, 1), dtype=np.float64)
 
+    has_cpp = importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None
     for cfun in (SigmoidalJansenRit(), PreSigmoidal(dynamic=True)):
         sim_py = MosaicSimulator(
             nets=_build_pair(cfun),
@@ -296,16 +299,17 @@ def test_mosaic_cvar_collapsing_coupling_with_x_i_matches_cpp():
             simulation_length=0.5,
             backend="python",
         )
-        sim_cpp = MosaicSimulator(
-            nets=_build_pair(cfun),
-            monitors=[monitors.Raw()],
-            simulation_length=0.5,
-            backend="cpp",
-        )
         [(t_py, d_py)] = sim_py.run(initial_conditions=[ic_jr.copy(), ic_ep.copy()])
-        [(t_cpp, d_cpp)] = sim_cpp.run(initial_conditions=[ic_jr.copy(), ic_ep.copy()])
-        np.testing.assert_allclose(t_py, t_cpp, rtol=1e-6, atol=1e-6)
-        np.testing.assert_allclose(d_py, d_cpp, rtol=1e-5, atol=1e-5)
+        if has_cpp:
+            sim_cpp = MosaicSimulator(
+                nets=_build_pair(cfun),
+                monitors=[monitors.Raw()],
+                simulation_length=0.5,
+                backend="cpp",
+            )
+            [(t_cpp, d_cpp)] = sim_cpp.run(initial_conditions=[ic_jr.copy(), ic_ep.copy()])
+            np.testing.assert_allclose(t_py, t_cpp, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(d_py, d_cpp, rtol=1e-5, atol=1e-5)
 
     # Couplings that actually depend on target state x_i (Difference) must still reject 2->3.
     net_diff = _build_pair(Difference())

@@ -239,11 +239,14 @@ def _run_isa(force: str | None = None):
 
 
 def _orchestrate() -> None:
-    cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
-    cpu_has_avx2 = any(
-        line.startswith("flags") and " avx2 " in f" {line.split(':', 1)[1]} "
-        for line in cpuinfo.splitlines()
-    )
+    cpuinfo_path = Path("/proc/cpuinfo")
+    cpu_has_avx2 = False
+    if cpuinfo_path.is_file():
+        cpuinfo = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+        cpu_has_avx2 = any(
+            line.startswith("flags") and " avx2 " in f" {line.split(':', 1)[1]} "
+            for line in cpuinfo.splitlines()
+        )
     print(f"/proc/cpuinfo advertises avx2: {cpu_has_avx2}")
 
     default_isa, default_val, default_traj, default_mpr, default_zer = _run_isa(None)

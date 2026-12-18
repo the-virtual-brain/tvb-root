@@ -2544,6 +2544,7 @@ def test_eval_model_dfun_all_30_models():
 
 def test_import_and_simulate_without_numba():
     """Verify TVB imports cleanly and runs default C++ + Python NumPy simulations without numba."""
+    pytest.importorskip("tvb_data")
     code = r"""
 import importlib.abc
 import sys

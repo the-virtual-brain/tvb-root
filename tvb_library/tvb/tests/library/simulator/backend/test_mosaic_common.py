@@ -350,3 +350,121 @@ def test_apply_monitors_global_and_spatial_average_aggregate_subperiod_chunks():
     np.testing.assert_allclose(d_sa1.ravel(), [2.0, 7.0])
 
 
+def test_apply_monitors_eeg_ref_vec_bold_5d_tavg_fallback_and_voi_slicing():
+    """Cover host EEG ref subtraction, 5D wide Bold, TAvg/ACTAvg fallback, and VOI slicing."""
+    from tvb.datatypes import equations
+    from tvb.simulator.monitors import (
+        AfferentCouplingTemporalAverage, Bold, EEG, SpatialAverage,
+    )
+
+    dt = 0.2
+    times = np.arange(1, 5) * dt
+    # 2 VOIs, 2 nodes, 1 mode
+    data4 = np.arange(4 * 2 * 2 * 1, dtype=np.float32).reshape(4, 2, 2, 1)
+    ctavg4 = data4 + 100.0
+
+    # 1. Host EEG reference subtraction (non-wide and wide, with mask)
+    eeg = EEG(period=dt, obsnoise=None)
+    eeg._gain = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32)
+    eeg._ref_vec = np.array([0.25, 0.75], dtype=np.float64)
+    eeg._ref_vec_mask = np.array([True, True, False])
+    [[(t_eeg, d_eeg)]] = common._apply_monitors([(times, data4, ctavg4)], [eeg], dt=dt, is_wide=False)
+    raw_proj = np.einsum("ij,tkj->tki", eeg._gain, data4[..., 0])[..., np.newaxis]
+    ref_s = (0.25 * raw_proj[:, :, 0:1, :] + 0.75 * raw_proj[:, :, 1:2, :])
+    np.testing.assert_allclose(d_eeg, raw_proj - ref_s, rtol=1e-6, atol=1e-6)
+    assert d_eeg.dtype == np.float32
+
+    data4w = np.concatenate([data4, data4 + 1.0], axis=-1)  # W=2
+    [[(_, d_eeg_w)]] = common._apply_monitors([(times, data4w, data4w)], [eeg], dt=dt, is_wide=True)
+    raw_proj_w = np.einsum("ij,tkjw->tkiw", eeg._gain, data4w)
+    ref_w = (0.25 * raw_proj_w[:, :, 0:1, :] + 0.75 * raw_proj_w[:, :, 1:2, :])
+    np.testing.assert_allclose(d_eeg_w, raw_proj_w - ref_w, rtol=1e-6, atol=1e-6)
+
+    # 2. Host Bold on 5D wide data (T=4, V=1, S=2, M=2, W=3)
+    data5 = np.arange(4 * 1 * 2 * 2 * 3, dtype=np.float32).reshape(4, 1, 2, 2, 3)
+    bold_w = Bold(period=0.4, hrf_length=0.8, hrf_kernel=equations.Gamma(parameters={"tau": 0.2, "n": 2, "a": 1.0}))
+    [[(_, b5_out)]] = common._apply_monitors([(times, data5, data5)], [bold_w], dt=dt, is_wide=True)
+    assert b5_out.shape == (2, 1, 2, 2, 3)
+    for lane in range(3):
+        bold_ref = Bold(period=0.4, hrf_length=0.8, hrf_kernel=equations.Gamma(parameters={"tau": 0.2, "n": 2, "a": 1.0}))
+        [[(_, b_lane)]] = common._apply_monitors(
+            [(times, data5[..., lane], data5[..., lane])], [bold_ref], dt=dt, is_wide=False,
+        )
+        np.testing.assert_allclose(b5_out[..., lane], b_lane, rtol=1e-6, atol=1e-6)
+
+    # 3. TemporalAverage & AfferentCouplingTemporalAverage when temporal_raw_outputs is None
+    ta = TemporalAverage(period=0.4, variables_of_interest=np.array([1]))
+    acta = AfferentCouplingTemporalAverage(period=0.4, variables_of_interest=np.array([1]))
+    out_ta = common._apply_monitors(
+        [(times, data4, ctavg4)], [ta, acta], dt=dt, chunk_size=1, temporal_raw_outputs=None,
+    )
+    t_ta, d_ta = out_ta[0][0]
+    t_acta, d_acta = out_ta[1][0]
+    np.testing.assert_allclose(t_ta, [0.3, 0.7])
+    np.testing.assert_allclose(d_ta[:, 0, :, 0], [data4[:2, 1, :, 0].mean(axis=0), data4[2:4, 1, :, 0].mean(axis=0)])
+    np.testing.assert_allclose(t_acta, [0.3, 0.7])
+    np.testing.assert_allclose(d_acta[:, 0, :, 0], [ctavg4[:2, 1, :, 0].mean(axis=0), ctavg4[2:4, 1, :, 0].mean(axis=0)])
+
+    # 4. GlobalAverage, SpatialAverage (including spatial_mean=None), Raw, SubSample VOI slicing
+    ga_v = GlobalAverage(period=dt, variables_of_interest=np.array([1]))
+    sa_none = SpatialAverage(period=dt, variables_of_interest=np.array([1]))
+    sa_none.spatial_mean = None
+    sa_mat = SpatialAverage(period=dt, variables_of_interest=np.array([1]))
+    sa_mat.spatial_mean = np.array([[0.25, 0.75]], dtype=np.float32)
+    raw_v = Raw(variables_of_interest=np.array([1]))
+    sub_v = SubSample(period=0.4, variables_of_interest=np.array([1]))
+    out_voi = common._apply_monitors(
+        [(times, data4, ctavg4)], [ga_v, sa_none, sa_mat, raw_v, sub_v], dt=dt, chunk_size=1,
+    )
+    np.testing.assert_allclose(out_voi[0][0][1], data4[:, [1]].mean(axis=2, keepdims=True))
+    np.testing.assert_allclose(out_voi[1][0][1], data4[:, [1]])
+    np.testing.assert_allclose(out_voi[2][0][1], np.einsum("ij,tkj...->tki...", sa_mat.spatial_mean, data4[:, [1]]))
+    np.testing.assert_allclose(out_voi[3][0][1], data4[:, [1]])
+    np.testing.assert_allclose(out_voi[4][0][1], data4[[1, 3]][:, [1]])
+
+
+def test_sweep_result_features_windows_ms_none_and_stft_svar_fallback():
+    """Verify windows_ms=None guard and stft_tokens multi-VOI fallback when traces exist."""
+    times = np.arange(1, 33, dtype=np.float64) * 1.0
+    # (sweep=2, time=32, svar=2, node=2, lane=1)
+    tavg_arr = np.zeros((2, 32, 2, 2, 1), dtype=np.float32)
+    tavg_arr[:, :, 0, :, 0] = np.sin(0.2 * times)[None, :, None]
+    tavg_arr[:, :, 1, :, 0] = 5.0 * np.cos(0.4 * times)[None, :, None] + 2.0
+
+    sentinel_mean = np.full((2, 2, 2), 42.0, dtype=np.float64)
+    res_fast = common.SweepResult(
+        online_features={"sub": {"mean": sentinel_mean}},
+        online_feature_windows=None,
+    )
+    out_fast = res_fast.features(["mean"], svar=1, windows_ms=None)
+    np.testing.assert_array_equal(out_fast["mean"], sentinel_mean[:, 1, :])
+
+    res_win = common.SweepResult(
+        tavg={"sub": tavg_arr},
+        merged_tavg=tavg_arr,
+        times=times,
+        online_features={"sub": {"mean": np.zeros((2, 1, 2, 2), dtype=np.float64)}},
+        online_feature_windows=[(0.0, 16.0)],
+    )
+    out_unwin = res_win.features(["mean"], svar=1, fs=1000.0, windows_ms=None)
+    np.testing.assert_allclose(out_unwin["mean"], tavg_arr[:, :, 1, :, 0].mean(axis=1), rtol=1e-6, atol=1e-6)
+
+    fake_tok = np.full((2, 5, 4), -999.0, dtype=np.float64)
+    res_with_traces = common.SweepResult(
+        tavg={"sub": tavg_arr},
+        merged_tavg=tavg_arr,
+        times=times,
+        online_features={"sub": {"stft_tokens": fake_tok}},
+    )
+    f_s0 = res_with_traces.features(["stft_tokens"], svar=0, fs=1000.0)
+    np.testing.assert_array_equal(f_s0["stft_tokens"], fake_tok)
+    f_s1 = res_with_traces.features(
+        ["stft_tokens"], svar=1, fs=1000.0, stft_win_samples=8, stft_hop_samples=4, stft_f_max_hz=200.0,
+    )
+    assert not np.allclose(f_s1["stft_tokens"], -999.0)
+
+    res_no_traces = common.SweepResult(online_features={"sub": {"stft_tokens": fake_tok}})
+    f_nt_s1 = res_no_traces.features(["stft_tokens"], svar=1)
+    np.testing.assert_array_equal(f_nt_s1["stft_tokens"], fake_tok)
+
+

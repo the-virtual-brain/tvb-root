@@ -24,6 +24,8 @@
 /// @brief Neumaier compensated float32 summation primitives for state updates
 ///        and CSR coupling accumulation.
 
+#pragma once
+
 #ifndef TVB_CPP_COMPENSATED_MATH_HPP
 #define TVB_CPP_COMPENSATED_MATH_HPP
 

@@ -15,7 +15,6 @@ import gc
 import json
 import logging
 
-import h5py
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -986,6 +985,7 @@ def test_streaming_yield_parity_and_early_break_continuation():
 
 
 def test_classic_cpp_h5_write_reload_continue_round_trip(tmp_path):
+    h5py = pytest.importorskip("h5py")
     dt = 0.0625
     period = 8 * dt  # istep = 8
     n_part1 = 13     # mid-window (13 % 8 == 5)
@@ -2553,8 +2553,13 @@ def test_classic_slice_ownership_philox_rejection_and_info_log(caplog):
         integrator=integrators.EulerDeterministic(dt=0.1), monitors=(monitors.Raw(),),
         simulation_length=0.3, backend="auto", initial_conditions=np.ones((1, 1, 2, 1)),
     ).configure()
-    with caplog.at_level(logging.INFO, logger=sim_log.log.name):
-        sim_log.run(n_steps=2)
+    sim_log.log.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=sim_log.log.name):
+            caplog.clear()
+            sim_log.run(n_steps=2)
+    finally:
+        sim_log.log.removeHandler(caplog.handler)
     info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert any("cpp" in m and "float32" in m for m in info_msgs), info_msgs
 
@@ -2687,20 +2692,25 @@ def test_classic_zero_step_no_execution_log(caplog):
         def __call__(self, *args, **kwargs):
             return super().__call__(*args, **kwargs)
 
-    with caplog.at_level(logging.INFO, logger="tvb.simulator.simulator"):
-        caplog.clear()
-        _mk_classic(coupling.Linear()).run(n_steps=0)
-        list(_mk_classic(coupling.Linear())(n_steps=0))
-        _mk_classic(_FallbackCoup()).run(n_steps=0)
-        list(_mk_classic(_FallbackCoup())(n_steps=0))
-        zero_exec_logs = [
-            rec.getMessage() for rec in caplog.records if "Executing Simulator on" in rec.getMessage()
-        ]
-        assert not zero_exec_logs, f"Unexpected execution INFO logs for n_steps=0: {zero_exec_logs}"
+    sim_logger = logging.getLogger("tvb.simulator.simulator")
+    sim_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger="tvb.simulator.simulator"):
+            caplog.clear()
+            _mk_classic(coupling.Linear()).run(n_steps=0)
+            list(_mk_classic(coupling.Linear())(n_steps=0))
+            _mk_classic(_FallbackCoup()).run(n_steps=0)
+            list(_mk_classic(_FallbackCoup())(n_steps=0))
+            zero_exec_logs = [
+                rec.getMessage() for rec in caplog.records if "Executing Simulator on" in rec.getMessage()
+            ]
+            assert not zero_exec_logs, f"Unexpected execution INFO logs for n_steps=0: {zero_exec_logs}"
 
-        caplog.clear()
-        _mk_classic(coupling.Linear()).run(n_steps=1)
-        pos_exec_logs = [
-            rec.getMessage() for rec in caplog.records if "Executing Simulator on cpp backend" in rec.getMessage()
-        ]
-        assert len(pos_exec_logs) == 1
+            caplog.clear()
+            _mk_classic(coupling.Linear()).run(n_steps=1)
+            pos_exec_logs = [
+                rec.getMessage() for rec in caplog.records if "Executing Simulator on cpp backend" in rec.getMessage()
+            ]
+            assert len(pos_exec_logs) == 1
+    finally:
+        sim_logger.removeHandler(caplog.handler)

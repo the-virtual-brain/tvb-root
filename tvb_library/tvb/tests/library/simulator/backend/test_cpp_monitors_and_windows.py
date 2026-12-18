@@ -18,7 +18,6 @@ from copy import copy, deepcopy
 import json
 import pickle
 
-import h5py
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -3098,6 +3097,7 @@ def test_bold_and_bold_region_roi_continuation_and_h5_round_trip(tmp_path):
     np.testing.assert_allclose(y_roi_cpp, y_roi_py, rtol=3e-4, atol=2e-5)
 
     # 1c. HDF5 SimulationHistory write -> fresh reload -> continue with Bold.
+    h5py = pytest.importorskip("h5py")
     n_h5_1 = 20
     n_h5_2 = 20
     sim_a = _build_bold_sim(ic, "cpp")

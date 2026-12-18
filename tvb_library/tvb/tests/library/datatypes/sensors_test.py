@@ -28,6 +28,7 @@
 """
 
 import numpy
+import pytest
 from tvb.datatypes.sensors import SensorTypesEnum
 
 from tvb.tests.library.base_testcase import BaseTestCase
@@ -41,6 +42,7 @@ class TestSensors(BaseTestCase):
     """
 
     def test_sensors(self):
+        pytest.importorskip("tvb_data")
 
         dt = sensors.Sensors.from_file()
         dt.configure()
@@ -76,6 +78,7 @@ class TestSensors(BaseTestCase):
             pass
 
     def test_sensorseeg(self):
+        pytest.importorskip("tvb_data")
         dt = sensors.SensorsEEG.from_file()
         dt.configure()
         assert isinstance(dt, sensors.SensorsEEG)
@@ -87,6 +90,7 @@ class TestSensors(BaseTestCase):
         assert dt.sensors_type == SensorTypesEnum.TYPE_EEG.value
 
     def test_sensorsmeg(self):
+        pytest.importorskip("tvb_data")
         dt = sensors.SensorsMEG.from_file()
         dt.configure()
         assert isinstance(dt, sensors.SensorsMEG)
@@ -98,6 +102,7 @@ class TestSensors(BaseTestCase):
         assert dt.sensors_type == SensorTypesEnum.TYPE_MEG.value
 
     def test_sensorsinternal(self):
+        pytest.importorskip("tvb_data")
         dt = sensors.SensorsInternal.from_file()
         dt.configure()
         assert isinstance(dt, sensors.SensorsInternal)
@@ -110,6 +115,7 @@ class TestSensors(BaseTestCase):
 
     def test_sensors_to_surface_barycentric_triangle_bound(self):
         """sensors_to_surface must require u + v <= 1 so mapped points lie inside a triangle."""
+        pytest.importorskip("tvb_data")
         dt = sensors.SensorsEEG.from_file()
         dt.configure()
         surf = SkinAir.from_file()

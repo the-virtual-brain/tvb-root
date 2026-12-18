@@ -1290,17 +1290,28 @@ class TruncatedNormal(_PriorBase):
                 continue
             log_z = float(self._log_norm_z[j])
             b_tail = -alpha_j if alpha_j > 0.0 else beta_j
-            if b_tail < -37.0 or not math.isfinite(log_z):
+            if b_tail >= -37.0 and math.isfinite(log_z):
+                with np.errstate(over="ignore", invalid="ignore"):
+                    log_pdf = -_HALF_LOG_2PI - 0.5 * z ** 2
+                std_lp = -math.log(float(self.sigma[j])) + log_pdf - log_z
+                bad = ~np.isfinite(log_pdf)
+                if np.any(bad):
+                    tail_lp = _truncnorm_far_tail_logpdf_1d(
+                        z,
+                        float(self.sigma[j]),
+                        alpha_j,
+                        beta_j,
+                    )
+                    lp += np.where(bad, tail_lp, std_lp)
+                else:
+                    lp += std_lp
+            else:
                 lp += _truncnorm_far_tail_logpdf_1d(
                     z,
                     float(self.sigma[j]),
                     alpha_j,
                     beta_j,
                 )
-            else:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    log_pdf = -_HALF_LOG_2PI - 0.5 * z ** 2
-                lp += -math.log(float(self.sigma[j])) + log_pdf - log_z
         return np.where(ok, lp, -np.inf)
 
     def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:

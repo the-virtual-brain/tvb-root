@@ -962,6 +962,7 @@ def test_function_attribute():
 
 
 def test_deepcopy():
+    pytest.importorskip("tvb_data")
     con = connectivity.Connectivity.from_file("connectivity_192.zip")
     original = simulator.Simulator(
         connectivity=con,

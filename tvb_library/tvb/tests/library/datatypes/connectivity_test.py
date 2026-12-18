@@ -31,6 +31,7 @@
 
 import os
 import numpy
+import pytest
 from tvb.tests.library.base_testcase import BaseTestCase
 from tvb.datatypes import connectivity
 
@@ -71,6 +72,7 @@ class TestConnectivity(BaseTestCase):
         """
         Create a default connectivity and check that everything gets loaded
         """
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file()
         conn.configure()
         n = 76
@@ -115,6 +117,7 @@ class TestConnectivity(BaseTestCase):
         """
         Reload a connectivity and check that defaults changes accordingly.
         """
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file("connectivity_192.zip")
         n = 192
         assert conn.weights.shape == (n, n)
@@ -140,6 +143,7 @@ class TestConnectivity(BaseTestCase):
         """
         Reload a connectivity and check that defaults changes accordingly.
         """
+        pytest.importorskip("h5py")
         h5_full_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Edited_Connectivity.h5")
         conn = connectivity.Connectivity.from_file(h5_full_path)
         assert conn.weights.shape == (74, 74)
@@ -156,6 +160,7 @@ class TestConnectivity(BaseTestCase):
         assert conn.parent_connectivity is None
 
     def test_connectivity_bzip_in_zip(self):
+        pytest.importorskip("tvb_data")
         conn = connectivity.Connectivity.from_file("connectivity_68.zip")
         conn.configure()
         assert conn.weights.shape == (68, 68)

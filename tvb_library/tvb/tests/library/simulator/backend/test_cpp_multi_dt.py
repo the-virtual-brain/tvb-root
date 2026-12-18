@@ -2202,3 +2202,33 @@ def test_multi_dt_stft_tokens_uses_per_subnet_fs_retained_and_rerun():
         atol=1e-5,
     )
 
+
+def test_multi_dt_stft_token_shape_reflects_adjusted_subnet():
+    """Verify SweepResult.stft_token_shape derives from adjusted online_features for multi-dt."""
+    m_fast = LinearModel(gamma=np.array([-0.5]))
+    m_fast.configure()
+    m_slow = LinearModel(gamma=np.array([-0.25]))
+    m_slow.configure()
+    sn_fast = Subnetwork(name="fast", model=m_fast, scheme=HeunDeterministic(dt=0.5), nnodes=1).configure()
+    sn_slow = Subnetwork(name="slow", model=m_slow, scheme=HeunDeterministic(dt=2.0), nnodes=1).configure()
+    ns = NetworkSet(subnets=[sn_fast, sn_slow], projections=[]).configure()
+
+    res = ir_adapters.run_ir_sweep_result(
+        ns,
+        nstep=64,
+        param_grid={"slow.gamma": [-0.25, -0.5]},
+        width=1,
+        retain_traces=True,
+        features=["stft_tokens"],
+        feature_monitor_indices=[1],
+        feature_params={
+            "stft_win_samples": 4,
+            "stft_hop_samples": 2,
+            "stft_f_max_hz": 200.0,
+        },
+        device="cpu",
+    )
+    slow_tok = res.online_features["slow"]["stft_tokens"]
+    assert res.stft_token_shape == slow_tok.shape[-2:]
+
+

@@ -2552,6 +2552,20 @@ def _format_sweep_backend_label(ir_res, width: int, eff_threads: int) -> Tuple[s
     return f"cpp-ir(width={int(width)},threads={eff_threads})", dev_used
 
 
+def _resolve_sweep_stft_token_shape(
+    ir_res, online_features: Optional[Dict[str, Dict[str, np.ndarray]]], eff_fp: ir.FeatureParams
+) -> Optional[Tuple[int, int]]:
+    stft_sh = getattr(ir_res, "stft_token_shape", None)
+    fallback = (int(stft_sh[0]), int(stft_sh[1])) if stft_sh and stft_sh[1] > 0 else None
+    if eff_fp.windows_ms or not online_features:
+        return fallback
+    for fdict in online_features.values():
+        arr = fdict.get("stft_tokens")
+        if arr is not None and arr.ndim >= 2 and arr.shape[-1] > 0:
+            return (int(arr.shape[-2]), int(arr.shape[-1]))
+    return fallback
+
+
 def run_ir_sweep_result(
     network_set,
     nstep: Optional[int] = None,
@@ -2671,7 +2685,7 @@ def run_ir_sweep_result(
     )
 
     hnf = getattr(ir_res, "had_non_finite", None)
-    stft_sh = getattr(ir_res, "stft_token_shape", None)
+    stft_token_shape = _resolve_sweep_stft_token_shape(ir_res, online_features, eff_fp)
     backend_label, dev_used = _format_sweep_backend_label(ir_res, width, eff_threads)
 
     return UnifiedSweepResult(
@@ -2691,7 +2705,7 @@ def run_ir_sweep_result(
         bw_global=bw_global,
         bw_local=bw_local,
         had_non_finite=(np.asarray(hnf, dtype=bool) if hnf is not None else None),
-        stft_token_shape=(tuple(stft_sh) if stft_sh and stft_sh[1] > 0 else None),
+        stft_token_shape=stft_token_shape,
         device_used=dev_used,
         gpu_hybrid_feature_readback=bool(getattr(ir_res, "gpu_hybrid_feature_readback", False)),
         online_feature_windows=_extract_online_feature_windows(eff_fp),

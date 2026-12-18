@@ -73,6 +73,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (3, 3)
 
     def test_cortical_surface(self):
+        pytest.importorskip("tvb_data")
         dt = surfaces.CorticalSurface().from_file()
         dt.__setattr__('valid_for_simulations', True)
         assert isinstance(dt, surfaces.CorticalSurface)
@@ -153,6 +154,7 @@ class TestSurfaces(BaseTestCase):
         assert 3 == holes.size
 
     def test_skinair(self):
+        pytest.importorskip("tvb_data")
         dt = surfaces.SkinAir.from_file()
         assert isinstance(dt, surfaces.SkinAir)
         assert dt.vertices.shape == (4096, 3)
@@ -160,6 +162,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (8188, 3)
 
     def test_brainskull(self):
+        pytest.importorskip("tvb_data")
         dt = surfaces.BrainSkull.from_file()
         assert isinstance(dt, surfaces.BrainSkull)
         assert dt.vertices.shape == (4096, 3)
@@ -167,6 +170,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (8188, 3)
 
     def test_skullskin(self):
+        pytest.importorskip("tvb_data")
         dt = surfaces.SkullSkin.from_file()
         assert isinstance(dt, surfaces.SkullSkin)
         assert dt.vertices.shape == (4096, 3)
@@ -174,6 +178,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (8188, 3)
 
     def test_eegcap(self):
+        pytest.importorskip("tvb_data")
         dt = surfaces.EEGCap.from_file()
         assert isinstance(dt, surfaces.EEGCap)
         assert dt.vertices.shape == (1082, 3)
@@ -181,6 +186,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (2160, 3)
 
     def test_facesurface(self):
+        pytest.importorskip("tvb_data")
         dt = surfaces.FaceSurface.from_file()
         assert isinstance(dt, surfaces.FaceSurface)
         assert dt.vertices.shape == (8614, 3)
@@ -188,6 +194,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (17224, 3)
 
     def test_regionmapping(self):
+        pytest.importorskip("tvb_data")
         dt = RegionMapping.from_file()
         assert isinstance(dt, RegionMapping)
         assert dt.array_data.shape == (16384,)
@@ -198,6 +205,7 @@ class TestSurfaces(BaseTestCase):
 
     @pytest.mark.skipif(sys.maxsize <= 2147483647, reason="Cannot deal with local connectivity on a 32-bit machine.")
     def test_cortexdata(self):
+        pytest.importorskip("tvb_data")
         dt = Cortex.from_file(local_connectivity_file="local_connectivity_16384.mat")
         dt.region_mapping_data.connectivity = Connectivity.from_file()
         assert isinstance(dt, Cortex)
@@ -209,6 +217,7 @@ class TestSurfaces(BaseTestCase):
         assert dt.triangles.shape == (32760, 3)
 
     def test_cortex_reg_map_without_subcorticals(self):
+        pytest.importorskip("tvb_data")
         dt = Cortex.from_file()
         dt.region_mapping_data.connectivity = Connectivity.from_file()
         self.add_subcorticals_to_conn(dt.region_mapping_data.connectivity)
@@ -220,6 +229,7 @@ class TestSurfaces(BaseTestCase):
 
     @pytest.mark.skipif(sys.maxsize <= 2147483647, reason="Cannot deal with local connectivity on a 32-bit machine.")
     def test_init_conds(self):
+        pytest.importorskip("tvb_data")
         import numpy as np
         from tvb.datatypes.cortex import Cortex
         sim = Simulator()

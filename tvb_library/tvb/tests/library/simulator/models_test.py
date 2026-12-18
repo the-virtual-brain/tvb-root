@@ -30,6 +30,8 @@ Test for tvb.simulator.models module
 .. moduleauthor:: Paula Sanz Leon <paula@tvb.invalid>
 
 """
+import importlib.util
+
 import numpy
 from tvb.basic.neotraits.api import Final, List
 from tvb.simulator import models
@@ -576,26 +578,27 @@ def test_models_epileptor_codim3_per_node_branch_and_modification():
                 atol=1e-12,
             )
 
-        conn_cpp = connectivity.Connectivity(
-            weights=w.copy(),
-            tract_lengths=d.copy(),
-            speed=numpy.array([4.0]),
-            region_labels=numpy.array(["r0", "r1", "r2"]),
-            centres=numpy.zeros((n_nodes, 3)),
-        )
-        sim_cpp = simulator.Simulator(
-            model=cls(N=N_nodes.copy(), modification=mod_nodes.copy()),
-            connectivity=conn_cpp,
-            coupling=coupling.Linear(a=numpy.array([0.05])),
-            integrator=integrators.HeunDeterministic(dt=0.05),
-            monitors=(monitors.Raw(),),
-            initial_conditions=ic.copy(),
-            simulation_length=0.25,
-            backend="cpp",
-        ).configure()
-        [(t_cpp, y_cpp)] = sim_cpp.run()
-        numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-9, atol=1e-9)
-        numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
+        if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None:
+            conn_cpp = connectivity.Connectivity(
+                weights=w.copy(),
+                tract_lengths=d.copy(),
+                speed=numpy.array([4.0]),
+                region_labels=numpy.array(["r0", "r1", "r2"]),
+                centres=numpy.zeros((n_nodes, 3)),
+            )
+            sim_cpp = simulator.Simulator(
+                model=cls(N=N_nodes.copy(), modification=mod_nodes.copy()),
+                connectivity=conn_cpp,
+                coupling=coupling.Linear(a=numpy.array([0.05])),
+                integrator=integrators.HeunDeterministic(dt=0.05),
+                monitors=(monitors.Raw(),),
+                initial_conditions=ic.copy(),
+                simulation_length=0.25,
+                backend="cpp",
+            ).configure()
+            [(t_cpp, y_cpp)] = sim_cpp.run()
+            numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-9, atol=1e-9)
+            numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
 
 
 def test_models_epileptor_and_epileptor2d_per_node_modification():
@@ -636,11 +639,12 @@ def test_models_epileptor_and_epileptor2d_per_node_modification():
             ).configure()
 
         sim_py = _make_sim("python")
-        sim_cpp = _make_sim("cpp")
         [(t_py, y_py)] = sim_py.run()
-        [(t_cpp, y_cpp)] = sim_cpp.run()
-        numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
-        numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
+        if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None:
+            sim_cpp = _make_sim("cpp")
+            [(t_cpp, y_cpp)] = sim_cpp.run()
+            numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
+            numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-4, atol=1e-4)
 
         sv = sim_py.current_state.copy()
         c_in = numpy.full((len(m_probe.cvar), n_nodes, 1), 0.1)
@@ -796,9 +800,10 @@ def test_wilson_cowan_per_node_shift_sigmoid_parity():
         ).configure()
 
     [(t_py, y_py)] = _make_sim("python").run()
-    [(t_cpp, y_cpp)] = _make_sim("cpp").run()
-    numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
-    numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
+    if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None:
+        [(t_cpp, y_cpp)] = _make_sim("cpp").run()
+        numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
+        numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
 
 
 def test_models_stationary_trajectory_3d_coupling():

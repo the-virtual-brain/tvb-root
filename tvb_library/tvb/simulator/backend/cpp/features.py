@@ -313,11 +313,15 @@ def burstiness(c):
 @_safe
 def calc_entropy(c, bins=20):
     """Binned (discrete) Shannon entropy per series (any leading dims)."""
-    lo = np.nanmin(c, axis=-1, keepdims=True)
-    hi = np.nanmax(c, axis=-1, keepdims=True)
+    c_f = np.asarray(c, dtype=np.float64)
+    lo = np.nanmin(c_f, axis=-1, keepdims=True)
+    hi = np.nanmax(c_f, axis=-1, keepdims=True)
     rng = hi - lo
+    scale = np.where(np.isfinite(rng), 1.0, 0.5)
+    lo_eff = scale * lo
+    rng = np.where(np.isfinite(rng), rng, scale * hi - lo_eff)
     rng = np.where(rng == 0, 1.0, rng)
-    norm = np.clip(((c - lo) / rng * bins).astype(np.int64), 0, bins - 1)
+    norm = np.clip(((scale * c_f - lo_eff) / rng * bins).astype(np.int64), 0, bins - 1)
     flat = norm.reshape(-1, norm.shape[-1])
     H = np.array([_entropy_of_bins(flat[i]) for i in range(flat.shape[0])])
     return H.reshape(norm.shape[:-1])
@@ -419,7 +423,7 @@ def _spectrum_stats_from_spec(freqs, psd):
 def _spectrum_auc_from_spec(freqs, psd, lo=None, hi=None):
     psd_clean, bad = _sanitize_series(psd)
     if lo is not None and hi is not None:
-        m = (freqs >= lo) & (freqs <= hi)
+        m = (freqs >= lo - 1e-12) & (freqs <= hi + 1e-12)
         res = np.nansum(psd_clean[..., m], axis=-1)
     else:
         res = np.nansum(psd_clean, axis=-1)

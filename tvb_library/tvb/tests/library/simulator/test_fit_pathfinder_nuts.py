@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
+_cpp = pytest.importorskip("tvb.simulator.backend.cpp._cpp")
+
 from tvb.inference.priors import Gamma
 from tvb.simulator import integrators, monitors
 from tvb.simulator.fit import (

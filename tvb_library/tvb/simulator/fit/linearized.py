@@ -11,7 +11,7 @@ from scipy import optimize as sp_optimize
 from scipy import sparse as sp_sparse
 
 from tvb.basic.repr_html import ReprHTMLMixin, VisualBlock, format_value
-from ._ext import _cpp
+from ._ext import HAS_CPP, _cpp
 
 _ir = _cpp.ir
 
@@ -131,17 +131,45 @@ def _model_rs_kwargs(
     return kwargs
 
 
+_LC_KIND_MAP: Dict[Any, str] = {
+    "StateVar": "svar",
+    "StateDiff": "diff",
+    "LarterBreakspearQV": "lb_qv",
+    "svar": "svar",
+    "diff": "diff",
+    "lb_qv": "lb_qv",
+    0: "svar",
+    1: "diff",
+    2: "lb_qv",
+}
+
+
+def _lookup_ir_model_info(model_name: str) -> Optional[Any]:
+    if not HAS_CPP or not model_name:
+        return None
+    finder = getattr(_ir, "find_model_by_name", None)
+    return finder(model_name) if finder is not None else None
+
+
 def _resolve_cvar_indices(
     cvar_idx: Optional[Union[int, Sequence[int]]],
     model_or_name: Union[str, Any],
     n_svar: int,
     n_cvar: int,
+    info: Optional[Any] = None,
 ) -> List[int]:
     if cvar_idx is None:
         if not isinstance(model_or_name, str) and hasattr(model_or_name, "cvar"):
             out = [int(i) for i in np.atleast_1d(model_or_name.cvar).ravel()]
         else:
-            out = [0] if n_cvar > 0 else []
+            mi = info
+            if mi is None and isinstance(model_or_name, str):
+                mi = _lookup_ir_model_info(model_or_name)
+            cvar_meta = getattr(mi, "cvar_indices", None) if mi is not None else None
+            if cvar_meta is not None and len(cvar_meta) > 0:
+                out = [int(i) for i in cvar_meta]
+            else:
+                out = [0] if n_cvar > 0 else []
     elif isinstance(cvar_idx, (int, np.integer)):
         out = [int(cvar_idx)]
     elif isinstance(cvar_idx, (str, bytes)):
@@ -161,15 +189,37 @@ def _resolve_cvar_indices(
     return out
 
 
+def _map_lc_source_kind(raw_kind: Any) -> str:
+    key = raw_kind.name if hasattr(raw_kind, "name") else raw_kind
+    mapped = _LC_KIND_MAP.get(key)
+    if mapped is None and isinstance(raw_kind, str) and "." in raw_kind:
+        mapped = _LC_KIND_MAP.get(raw_kind.rsplit(".", 1)[-1])
+    if mapped is None:
+        raise ValueError(f"Unsupported local coupling source kind {raw_kind!r}")
+    return mapped
+
+
 def _resolve_local_coupling_sources(
     model_name: str,
     n_lc_channels: int,
     cvar_indices: Sequence[int],
     n_svar: int,
+    info: Optional[Any] = None,
 ) -> List[Tuple[str, int, int]]:
     """Return local-coupling source specs ``(kind, svar_a, svar_b)`` matching TVB / C++ IR."""
     if n_lc_channels <= 0:
         return []
+    mi = info if info is not None else _lookup_ir_model_info(model_name)
+    raw_sources = getattr(mi, "local_coupling_sources", None) if mi is not None else None
+    if raw_sources is not None and len(raw_sources) > 0:
+        sources: List[Tuple[str, int, int]] = []
+        for entry in list(raw_sources)[:n_lc_channels]:
+            if isinstance(entry, tuple) and len(entry) == 3:
+                raw_kind, sv_a, sv_b = entry
+            else:
+                raw_kind, sv_a, sv_b = entry.kind, entry.svar_a, entry.svar_b
+            sources.append((_map_lc_source_kind(raw_kind), int(sv_a), int(sv_b)))
+        return sources
     if model_name == "JansenRit":
         return [("diff", 1, 2)]
     if model_name == "ZetterbergJansen":
@@ -184,7 +234,7 @@ def _resolve_local_coupling_sources(
         return [("svar", 0, -1), ("svar", 1, -1)][:n_lc_channels]
     if model_name == "EpileptorRestingState":
         return [("svar", 0, -1), ("svar", 6, -1)][:n_lc_channels]
-    sources: List[Tuple[str, int, int]] = []
+    sources = []
     for q in range(n_lc_channels):
         if q < len(cvar_indices):
             sv = cvar_indices[q]
@@ -202,13 +252,21 @@ def _larter_breakspear_qv_and_deriv(
     """Evaluate LarterBreakspear local-coupling sigmoid ``QV(V)`` and ``dQV/dV``."""
     pnames = list(info.parm_names)
     p_view = p_arr if p_arr.ndim == 1 else p_arr.T
-    vt = p_view[pnames.index("VT")]
-    d_v = p_view[pnames.index("d_V")]
-    qv_max = p_view[pnames.index("QV_max")]
-    arg = (v - vt) / d_v
-    th = np.tanh(arg)
-    qv = 0.5 * qv_max * (1.0 + th)
-    dqv_dv = 0.5 * qv_max * (1.0 - th * th) / d_v
+    vt = np.asarray(p_view[pnames.index("VT")], dtype=np.float64)
+    d_v = np.asarray(p_view[pnames.index("d_V")], dtype=np.float64)
+    qv_max = np.asarray(p_view[pnames.index("QV_max")], dtype=np.float64)
+    v_arr = np.asarray(v, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        arg = np.where(
+            d_v != 0.0,
+            (v_arr - vt) / d_v,
+            np.where(v_arr == vt, 0.0, np.where(v_arr > vt, np.inf, -np.inf)),
+        )
+        th = np.tanh(arg)
+        qv = 0.5 * qv_max * (1.0 + th)
+        sech2 = 1.0 - th * th
+        valid = np.isfinite(arg) & (d_v != 0.0) & (sech2 != 0.0)
+        dqv_dv = np.where(valid, 0.5 * qv_max * sech2 / np.where(valid, d_v, 1.0), 0.0)
     return qv, dqv_dv
 
 
@@ -237,13 +295,17 @@ def _build_c_lc_arrays(
     n_lc = int(info.n_lc_channels)
     if lc_mat is not None and n_lc > 0:
         lc_sources = _resolve_local_coupling_sources(
-            str(info.name), n_lc, cvar_indices, n_svar
+            str(info.name), n_lc, cvar_indices, n_svar, info=info
         )
         lc_arr = np.zeros((n_lc, n_nodes, 1), dtype=np.float64)
         for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
             if kind == "diff":
                 src = x_cur[sv_a, :, 0] - x_cur[sv_b, :, 0]
-            elif kind == "lb_qv" and p_arr is not None:
+            elif kind == "lb_qv":
+                if p_arr is None:
+                    raise ValueError(
+                        "LarterBreakspear local coupling requires parameter array p_arr"
+                    )
                 src, _ = _larter_breakspear_qv_and_deriv(x_cur[sv_a, :, 0], info, p_arr)
             else:
                 src = x_cur[sv_a, :, 0]
@@ -294,10 +356,13 @@ def _prepare_lc_jacobian_meta(
     if j_lc is None or lc_mat is None:
         return [], None
     n_lc_active = min(int(n_lc_channels), int(j_lc.shape[3]))
-    mname = str(info.name) if info is not None else ""
-    lc_sources = _resolve_local_coupling_sources(mname, n_lc_active, cvar_indices, n_svar)
-    if any(k == "lb_qv" for k, _, _ in lc_sources) and info is not None and x_cur is not None and p_arr is not None:
-        _, lb_dqv_dv = _larter_breakspear_qv_and_deriv(x_cur[0, :, 0], info, p_arr)
+    mname_eff = str(info.name) if info is not None else ""
+    lc_sources = _resolve_local_coupling_sources(
+        mname_eff, n_lc_active, cvar_indices, n_svar, info=info
+    )
+    lb_sv_a = next((sv_a for k, sv_a, _ in lc_sources if k == "lb_qv"), None)
+    if lb_sv_a is not None and info is not None and x_cur is not None and p_arr is not None:
+        _, lb_dqv_dv = _larter_breakspear_qv_and_deriv(x_cur[lb_sv_a, :, 0], info, p_arr)
         return lc_sources, lb_dqv_dv
     return lc_sources, None
 
@@ -417,7 +482,7 @@ def find_fixed_point(
     )
     lc_mat = _dense_sq_matrix(local_coupling, n_nodes)
     cvar_indices = _resolve_cvar_indices(
-        cvar_idx, model_name, n_svar, int(info.n_cvar)
+        cvar_idx, model_name, n_svar, int(info.n_cvar), info=info
     )
     rs_kwargs = _model_rs_kwargs(model_name, mname_eff, p_arr, 1)
     dim = n_svar * n_nodes
@@ -578,7 +643,7 @@ def network_jacobian(
     w_mat = _dense_sq_matrix(weights, n_nodes)
     lc_mat = _dense_sq_matrix(local_coupling, n_nodes)
     cvar_indices = _resolve_cvar_indices(
-        cvar_idx, model_name, n_svar, int(info.n_cvar)
+        cvar_idx, model_name, n_svar, int(info.n_cvar), info=info
     )
     rs_kwargs = _model_rs_kwargs(model_name, mname_eff, p_arr, 1)
 
@@ -807,7 +872,7 @@ def warmstart_fc(
             f"x_guess n_svar={n_svar} != model {mname_eff!r} n_svar={int(info.n_svar)}"
         )
     cvar_indices = _resolve_cvar_indices(
-        cvar_idx, model_name, n_svar, int(info.n_cvar)
+        cvar_idx, model_name, n_svar, int(info.n_cvar), info=info
     )
     obs_svar_i = int(obs_svar)
     if obs_svar_i < 0 or obs_svar_i >= n_svar:

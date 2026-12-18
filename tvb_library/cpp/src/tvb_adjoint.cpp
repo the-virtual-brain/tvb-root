@@ -67,6 +67,93 @@ namespace tvb::ir {
 
 namespace ad_detail {
 
+inline uint64_t compute_proj_required_cap(
+    const std::vector<float> *lengths, float cv, double dt,
+    const std::vector<int32_t> &idelays, DelayInterp delay_interp,
+    bool recompute_nearest, uint64_t base_cap,
+    std::vector<int32_t> *out_idelays = nullptr) {
+  uint64_t req_cap = base_cap;
+  if (delay_interp == DelayInterp::Nearest) {
+    if (recompute_nearest && lengths != nullptr && !lengths->empty() &&
+        cv > 0.0f && dt > 0.0) {
+      if (out_idelays != nullptr) {
+        out_idelays->resize(lengths->size());
+      }
+      for (size_t nz = 0; nz < lengths->size(); ++nz) {
+        const float lv = (*lengths)[nz];
+        if (!std::isfinite(lv) || lv < 0.0f) {
+          throw std::invalid_argument(
+              "AdjointRunner: proj_length_overrides must be finite and >= 0");
+        }
+        const double raw_d = std::floor(
+            static_cast<double>(lv) / (static_cast<double>(cv) * dt) + 0.5);
+        if (!std::isfinite(raw_d) || raw_d < 0.0 ||
+            raw_d > static_cast<double>(1u << 26)) {
+          throw std::invalid_argument(
+              "AdjointRunner: projection delay out of supported range");
+        }
+        const uint64_t d = static_cast<uint64_t>(raw_d);
+        if (out_idelays != nullptr) {
+          (*out_idelays)[nz] = static_cast<int32_t>(d);
+        }
+        req_cap = std::max<uint64_t>(req_cap, d + 2ull);
+      }
+    } else if (!idelays.empty()) {
+      for (int32_t dv : idelays) {
+        if (dv > 0) {
+          req_cap =
+              std::max<uint64_t>(req_cap, static_cast<uint64_t>(dv) + 2ull);
+        }
+      }
+    }
+  } else if (lengths != nullptr && !lengths->empty() && cv > 0.0f && dt > 0.0) {
+    const uint64_t margin =
+        (delay_interp == DelayInterp::CubicHermite)
+            ? 2ull
+            : ((delay_interp == DelayInterp::Linear) ? 1ull : 0ull);
+    for (float lv : *lengths) {
+      if (!std::isfinite(lv) || lv < 0.0f) {
+        throw std::invalid_argument(
+            "AdjointRunner: proj_length_overrides must be finite and >= 0");
+      }
+      const double tau =
+          static_cast<double>(lv) / (static_cast<double>(cv) * dt);
+      if (!std::isfinite(tau) || tau < 0.0 ||
+          std::floor(tau) > static_cast<double>(1u << 26)) {
+        throw std::invalid_argument(
+            "AdjointRunner: DelayInterp tap exceeds supported range");
+      }
+      const uint64_t k_max = static_cast<uint64_t>(std::floor(tau)) + margin;
+      req_cap = std::max<uint64_t>(req_cap, k_max + 2ull);
+    }
+  }
+  return req_cap;
+}
+
+inline void ensure_uniform_subnet_params(const CompiledSubnet &sn,
+                                         const char *ctx) {
+  if (sn.n_parm <= 0 || sn.n_nodes <= 1) return;
+  if (sn.params.size() == static_cast<size_t>(sn.n_parm)) return;
+  const size_t expected =
+      static_cast<size_t>(sn.n_nodes) * static_cast<size_t>(sn.n_parm);
+  if (sn.params.size() < expected) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": unexpected subnet params size");
+  }
+  for (int j = 1; j < sn.n_nodes; ++j) {
+    const size_t row =
+        static_cast<size_t>(j) * static_cast<size_t>(sn.n_parm);
+    for (int k = 0; k < sn.n_parm; ++k) {
+      if (sn.params[row + static_cast<size_t>(k)] !=
+          sn.params[static_cast<size_t>(k)]) {
+        throw std::invalid_argument(
+            std::string(ctx) +
+            ": DerivedRecomputeSpec requires spatially uniform node parameters");
+      }
+    }
+  }
+}
+
 template <typename FnInt, typename FnUnmasked>
 inline void adjoint_for_int_ranges(const CompiledSubnet &sn, size_t n,
                                    size_t nm, FnInt &&fn_int,
@@ -390,73 +477,13 @@ AdjointMemoryEstimate AdjointRunner::estimate_memory_bytes(
             "AdjointRunner: ProjectionCv override requires projection lengths of size nnz");
       }
       const CompiledSubnet &src = net->subnets[static_cast<size_t>(pr.src_subnet)];
-      if (pr.delay_interp == DelayInterp::Nearest) {
-        if ((has_cv_ov[p] != 0u || has_len_ov[p] != 0u) &&
-            len_ptrs[p] != nullptr && !len_ptrs[p]->empty() &&
-            cvs[p] > 0.0f && src.dt > 0.0) {
-          uint64_t req_cap = h_caps[static_cast<size_t>(pr.src_subnet)];
-          for (float lv : *len_ptrs[p]) {
-            if (!std::isfinite(lv) || lv < 0.0f) {
-              throw std::invalid_argument(
-                  "AdjointRunner: proj_length_overrides must be finite and >= 0");
-            }
-            const double raw_d = std::floor(
-                static_cast<double>(lv) /
-                    (static_cast<double>(cvs[p]) * src.dt) +
-                0.5);
-            if (!std::isfinite(raw_d) || raw_d < 0.0 ||
-                raw_d > static_cast<double>(1u << 26)) {
-              throw std::invalid_argument(
-                  "AdjointRunner: projection delay out of supported range");
-            }
-            const uint64_t d = static_cast<uint64_t>(raw_d);
-            req_cap = std::max<uint64_t>(req_cap, d + 2ull);
-          }
-          if (req_cap > h_caps[static_cast<size_t>(pr.src_subnet)]) {
-            h_caps[static_cast<size_t>(pr.src_subnet)] =
-                detail::next_pow2_u32(req_cap);
-          }
-        } else if (!pr.idelays.empty()) {
-          uint64_t req_cap = h_caps[static_cast<size_t>(pr.src_subnet)];
-          for (int32_t dv : pr.idelays) {
-            if (dv > 0) {
-              req_cap = std::max<uint64_t>(
-                  req_cap, static_cast<uint64_t>(dv) + 2ull);
-            }
-          }
-          if (req_cap > h_caps[static_cast<size_t>(pr.src_subnet)]) {
-            h_caps[static_cast<size_t>(pr.src_subnet)] =
-                detail::next_pow2_u32(req_cap);
-          }
-        }
-      } else if (len_ptrs[p] != nullptr && !len_ptrs[p]->empty() &&
-                 cvs[p] > 0.0f && src.dt > 0.0) {
-        const uint64_t margin =
-            (pr.delay_interp == DelayInterp::CubicHermite)
-                ? 2ull
-                : ((pr.delay_interp == DelayInterp::Linear) ? 1ull : 0ull);
-        uint64_t req_cap = h_caps[static_cast<size_t>(pr.src_subnet)];
-        for (float lv : *len_ptrs[p]) {
-          if (!std::isfinite(lv) || lv < 0.0f) {
-            throw std::invalid_argument(
-                "AdjointRunner: proj_length_overrides must be finite and >= 0");
-          }
-          const double tau =
-              static_cast<double>(lv) /
-              (static_cast<double>(cvs[p]) * src.dt);
-          if (!std::isfinite(tau) || tau < 0.0 ||
-              std::floor(tau) > static_cast<double>(1u << 26)) {
-            throw std::invalid_argument(
-                "AdjointRunner: DelayInterp tap exceeds supported range");
-          }
-          const uint64_t k_max =
-              static_cast<uint64_t>(std::floor(tau)) + margin;
-          req_cap = std::max<uint64_t>(req_cap, k_max + 2ull);
-        }
-        if (req_cap > h_caps[static_cast<size_t>(pr.src_subnet)]) {
-          h_caps[static_cast<size_t>(pr.src_subnet)] =
-              detail::next_pow2_u32(req_cap);
-        }
+      const uint64_t req_cap = ad_detail::compute_proj_required_cap(
+          len_ptrs[p], cvs[p], src.dt, pr.idelays, pr.delay_interp,
+          (has_cv_ov[p] != 0u || has_len_ov[p] != 0u),
+          h_caps[static_cast<size_t>(pr.src_subnet)]);
+      if (req_cap > h_caps[static_cast<size_t>(pr.src_subnet)]) {
+        h_caps[static_cast<size_t>(pr.src_subnet)] =
+            detail::next_pow2_u32(req_cap);
       }
     }
     return compute_memory_estimate_with_hcaps(*net, *eff_plan, cfg, h_caps);
@@ -1281,60 +1308,15 @@ void AdjointRunner::apply_runtime_overrides() {
             "AdjointRunner: ProjectionCv override requires projection lengths of size nnz");
       }
       CompiledSubnet &src = work_net_.subnets[static_cast<size_t>(pr.src_subnet)];
-      if (!pr.lengths.empty() && pr.cv > 0.0f && src.dt > 0.0) {
-        const uint64_t margin =
-            (pr.delay_interp == DelayInterp::CubicHermite)
-                ? 2ull
-                : ((pr.delay_interp == DelayInterp::Linear) ? 1ull : 0ull);
-        uint64_t req_cap = src.H_cap;
-        if (pr.delay_interp == DelayInterp::Nearest) {
-          if (has_cv_override[p_idx] != 0u ||
-              has_length_override[p_idx] != 0u) {
-            pr.idelays.resize(pr.lengths.size());
-            for (size_t nz = 0; nz < pr.lengths.size(); ++nz) {
-              const double raw_d = std::floor(
-                  static_cast<double>(pr.lengths[nz]) /
-                      (static_cast<double>(pr.cv) * src.dt) +
-                  0.5);
-              if (!std::isfinite(raw_d) || raw_d < 0.0 ||
-                  raw_d > static_cast<double>(1u << 26)) {
-                throw std::invalid_argument(
-                    "AdjointRunner: projection delay out of supported range");
-              }
-              const int32_t d = static_cast<int32_t>(raw_d);
-              pr.idelays[nz] = d;
-              req_cap =
-                  std::max<uint64_t>(req_cap, static_cast<uint64_t>(d) + 2ull);
-            }
-          } else {
-            for (int32_t d : pr.idelays) {
-              if (d >= 0) {
-                req_cap = std::max<uint64_t>(req_cap,
-                                             static_cast<uint64_t>(d) + 2ull);
-              }
-            }
-          }
-        } else {
-          for (size_t nz = 0; nz < pr.lengths.size(); ++nz) {
-            const double tau =
-                static_cast<double>(pr.lengths[nz]) /
-                (static_cast<double>(pr.cv) * src.dt);
-            if (!std::isfinite(tau) || tau < 0.0 ||
-                std::floor(tau) > static_cast<double>(1u << 26)) {
-              throw std::invalid_argument(
-                  "AdjointRunner: DelayInterp tap exceeds supported range");
-            }
-            const uint64_t k_max =
-                static_cast<uint64_t>(std::floor(tau)) + margin;
-            req_cap = std::max<uint64_t>(req_cap, k_max + 2ull);
-          }
-        }
-        if (req_cap > src.H_cap) {
-          src.H_cap = detail::next_pow2_u32(req_cap);
-          if (req_cap > 0u && src.H_cap >= 2u) {
-            src.horizon = std::max<int32_t>(
-                src.horizon, static_cast<int32_t>(req_cap - 2ull));
-          }
+      const uint64_t req_cap = ad_detail::compute_proj_required_cap(
+          &pr.lengths, pr.cv, src.dt, pr.idelays, pr.delay_interp,
+          (has_cv_override[p_idx] != 0u || has_length_override[p_idx] != 0u),
+          src.H_cap, &pr.idelays);
+      if (req_cap > src.H_cap) {
+        src.H_cap = detail::next_pow2_u32(req_cap);
+        if (req_cap > 0u && src.H_cap >= 2u) {
+          src.horizon = std::max<int32_t>(
+              src.horizon, static_cast<int32_t>(req_cap - 2ull));
         }
       }
     }
@@ -1345,6 +1327,8 @@ void AdjointRunner::apply_runtime_overrides() {
       const DerivedRecomputeSpec &dr = *derived_specs_[s];
       CompiledSubnet &sn = work_net_.subnets[s];
       if (sn.model_name == "ReducedSetFitzHughNagumo" && dr.nu > 0 && dr.nv > 0) {
+        ad_detail::ensure_uniform_subnet_params(
+            sn, "AdjointRunner::apply_runtime_overrides");
         std::vector<double> p0(static_cast<size_t>(sn.n_parm));
         for (int k = 0; k < sn.n_parm; ++k) p0[k] = static_cast<double>(sn.params[k]);
         std::vector<double> drv_d(static_cast<size_t>(sn.derived_size));
@@ -1355,6 +1339,8 @@ void AdjointRunner::apply_runtime_overrides() {
           sn.derived_data[i] = static_cast<float>(drv_d[i]);
         }
       } else if (sn.model_name == "ReducedSetHindmarshRose" && dr.nu > 0 && dr.nv > 0) {
+        ad_detail::ensure_uniform_subnet_params(
+            sn, "AdjointRunner::apply_runtime_overrides");
         std::vector<double> p0(static_cast<size_t>(sn.n_parm));
         for (int k = 0; k < sn.n_parm; ++k) p0[k] = static_cast<double>(sn.params[k]);
         std::vector<double> drv_d(static_cast<size_t>(sn.derived_size));
@@ -3634,6 +3620,8 @@ void AdjointRunner::run_reverse_revolve(
 
       if (sn.model_name == "ReducedSetFitzHughNagumo" && dr.nu > 0 &&
           dr.nv > 0 && !grad_subnet_derived_[s].empty()) {
+        ad_detail::ensure_uniform_subnet_params(
+            sn, "AdjointRunner::run_adjoint");
         std::vector<D8> pd(static_cast<size_t>(sn.n_parm));
         for (int k = 0; k < sn.n_parm; ++k) {
           pd[k] = D8(static_cast<double>(sn.params[k]));
@@ -3651,6 +3639,8 @@ void AdjointRunner::run_reverse_revolve(
         }
       } else if (sn.model_name == "ReducedSetHindmarshRose" && dr.nu > 0 &&
                  dr.nv > 0 && !grad_subnet_derived_[s].empty()) {
+        ad_detail::ensure_uniform_subnet_params(
+            sn, "AdjointRunner::run_adjoint");
         std::vector<D8> pd(static_cast<size_t>(sn.n_parm));
         std::vector<D8> dd(static_cast<size_t>(sn.derived_size));
         for (int base = 0; base < sn.n_parm; base += 8) {

@@ -975,6 +975,57 @@ TEST(review_fixes_optim_adjoint_and_shooting) {
   }
 }
 
+TEST(group2_rsfhn_heterogeneous_override_rejected) {
+  using namespace tvb::ir;
+  const ModelInfo *rsfhn = ModelRegistry::instance().find_by_name(
+      "ReducedSetFitzHughNagumo");
+  CHECK(rsfhn != nullptr);
+  NetworkSpec ns;
+  SubnetSpec sn;
+  sn.name = "rs";
+  sn.model_name = "ReducedSetFitzHughNagumo";
+  sn.n_nodes = 2;
+  sn.n_modes = 3;
+  sn.dt = 0.05;
+  sn.integrator = IntegratorKind::Euler;
+  sn.params = rsfhn->default_params;
+  ns.subnets.push_back(std::move(sn));
+  auto net = compile_network(ns);
+
+  MonitorSpec ms;
+  ms.kind = MonitorKind::Raw;
+  ms.scope = MonitorScope::Global;
+  ms.subnet_idx = 0;
+  ms.period = 0.05;
+  auto plan = plan_monitors(net, {ms});
+
+  AdjointConfig cfg;
+  cfg.n_steps = 2;
+  cfg.segment_length = 2;
+  cfg.max_checkpoints = 2;
+  cfg.initial_states = {std::vector<float>(4u * 2u * 3u, 0.1f)};
+  DerivedRecomputeSpec dr;
+  dr.subnet_idx = 0;
+  dr.nu = 1500;
+  dr.nv = 1500;
+  cfg.derived_recompute = {dr};
+  SweepOverrideSpec ov;
+  ov.target = OverrideTarget::SubnetParam;
+  ov.index = 0;
+  ov.param_idx = 7;  // mu
+  ov.node_idx = 1;   // node 1 only -> heterogeneous
+  ov.values = {0.25f};
+  cfg.overrides = {ov};
+
+  bool threw = false;
+  try {
+    AdjointRunner ar(net, plan, cfg);
+  } catch (const std::invalid_argument &) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 }  // namespace
 
 int main() {

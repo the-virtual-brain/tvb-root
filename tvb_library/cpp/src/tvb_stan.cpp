@@ -905,6 +905,10 @@ inline bool build_taylor_approx(
   std::vector<double> sqrt_alpha(static_cast<size_t>(D));
   std::vector<double> inv_sqrt_alpha(static_cast<size_t>(D));
   for (int d = 0; d < D; ++d) {
+    if (!(alpha[static_cast<size_t>(d)] > 0.0) ||
+        !std::isfinite(alpha[static_cast<size_t>(d)])) {
+      return false;
+    }
     sqrt_alpha[static_cast<size_t>(d)] = std::sqrt(alpha[static_cast<size_t>(d)]);
     inv_sqrt_alpha[static_cast<size_t>(d)] = 1.0 / sqrt_alpha[static_cast<size_t>(d)];
   }
@@ -1261,9 +1265,11 @@ inline SinglePathOutput run_single_pathfinder(
   std::vector<double> xk(static_cast<size_t>(D));
   std::vector<double> gk(static_cast<size_t>(D));
   double lp0 = 0.0;
+  uint64_t n_gevals = 0u;
+  uint64_t n_lpevals = 0u;
   try {
     initialize_unconstrained(model, u_init_opt, cfg.init_radius, 100, rng,
-                             xk.data(), &lp0, gk.data());
+                             xk.data(), &lp0, gk.data(), &n_gevals);
   } catch (const InitializationError &) {
     return out;
   } catch (const std::domain_error &) {
@@ -1271,9 +1277,6 @@ inline SinglePathOutput run_single_pathfinder(
   }
   double fk = -lp0;
   for (int d = 0; d < D; ++d) gk[static_cast<size_t>(d)] = -gk[static_cast<size_t>(d)];
-
-  uint64_t n_gevals = 1u;
-  uint64_t n_lpevals = 0u;
   auto func = [&](const std::vector<double> &u, double &f_out,
                   std::vector<double> &g_out) -> int {
     check_cancel();

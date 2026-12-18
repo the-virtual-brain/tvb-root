@@ -2329,6 +2329,7 @@ def test_fit_linearized_larter_breakspear_1d_params_with_local_coupling():
 
 def test_fit_param_layout_accepts_array_initial_cv():
     """FitParameter array-valued initial (e.g. Connectivity.speed) must match scalar initial for cv."""
+    pytest.importorskip("tvb_data")
     from tvb.simulator import coupling, integrators, models as sim_models, monitors, simulator
     from tvb.simulator.backend.cpp.ir_adapters import lower_classic_simulator
     from tvb.simulator.fit.params import FitParameter, ParamLayout
@@ -2367,5 +2368,171 @@ def test_fit_param_layout_accepts_array_initial_cv():
             lay_array.unpack(lay_array.initial_z())["theta"],
             lay_scalar.unpack(lay_scalar.initial_z())["theta"],
         )
+
+
+def test_py_layout_posterior_bridge_frozen_custom_slot_no_log_jac_and_scaled_fd():
+    """Verify frozen custom scalar slots preserve theta0, include_bijector_log_jac=False, and large-|u| FD."""
+    from types import SimpleNamespace
+    from tvb.simulator.fit import Bijector
+    from tvb.simulator.fit.samplers import (
+        _PyLayoutPosteriorBridge,
+        _fd_log_abs_jac_grad_1d,
+        _fd_logdet_jac_grad_2d,
+    )
+
+    class Custom1DBij(Bijector):
+        # f(z) = 0.25 * z + 1e-4 * z^3 -> J = 0.25 + 3e-4 * z^2 (nonzero derivative even at huge |z|? Wait:
+        # at z = 1e10, f(z) ~ 1e26, log|J| = log(0.25 + 3e-4 * z^2), d/dz log|J| = 6e-4 * z / (0.25 + 3e-4 * z^2) ~ 2/z)
+        def forward_and_jac(self, z):
+            z_arr = np.asarray(z, dtype=np.float64)
+            th = 0.25 * z_arr + 1e-4 * (z_arr ** 3)
+            jac = 0.25 + 3e-4 * (z_arr ** 2)
+            return th, jac
+
+        def inverse(self, theta):
+            th_arr = np.asarray(theta, dtype=np.float64)
+            return 4.0 * th_arr
+
+    class Custom2DBij(Bijector):
+        # Diagonal-plus-skew 2D bijector with log-polynomial scale
+        def forward_and_jac(self, z):
+            z0, z1 = float(z[0]), float(z[1])
+            s0 = 1.0 + 1e-18 * (z0 ** 2)
+            s1 = 1.0 + 1e-18 * (z1 ** 2)
+            th = np.array([z0 + 1e-18 / 3.0 * (z0 ** 3), z1 + 1e-18 / 3.0 * (z1 ** 3)], dtype=np.float64)
+            jac = np.array([[s0, 0.0], [0.0, s1]], dtype=np.float64)
+            return th, jac
+
+        def inverse(self, theta):
+            return np.asarray(theta, dtype=np.float64)
+
+    # 1. Scaled FD at large |u| (1e10 where unscaled eps_fd=1e-6 underflows IEEE-754 float64 ULP)
+    u_big = np.array([1e10, 1e10], dtype=np.float64)
+    g1 = _fd_log_abs_jac_grad_1d(Custom1DBij(), u_big, [0, 1])
+    assert g1 is not None
+    expected_g1 = 6e-4 * u_big / (0.25 + 3e-4 * (u_big ** 2))
+    np.testing.assert_allclose(g1, expected_g1, rtol=1e-4, atol=1e-16)
+
+    g2 = _fd_logdet_jac_grad_2d(Custom2DBij(), u_big, [0, 1])
+    assert g2 is not None
+    expected_g2 = (2e-18 * u_big) / (1.0 + 1e-18 * (u_big ** 2))
+    np.testing.assert_allclose(g2, expected_g2, rtol=1e-4, atol=1e-16)
+
+    # 2. Frozen custom scalar slot preserves theta0 & include_bijector_log_jac=False skips lj/grad_lj_u
+    class _MockSlot:
+        def __init__(self, path, z_start, z_stop, bij):
+            self.spec = SimpleNamespace(path=path)
+            self.kind = "subnet_param"
+            self.bijector = bij
+            self.z_start = z_start
+            self.z_stop = z_stop
+            self.shape = (z_stop - z_start,)
+
+    class _MockLayout:
+        dim = 2
+        slots = [_MockSlot("ctx.w", 0, 2, Custom1DBij())]
+
+        def unpack(self, z):
+            # Intentionally return a distinct frozen value at index 0 to detect overwrite bugs
+            z_arr = np.asarray(z, dtype=np.float64)
+            return {"theta": np.array([42.0, float(Custom1DBij().forward_and_jac(z_arr)[0][1])], dtype=np.float64)}
+
+        def pullback_theta_grad(self, g_th, unpacked):
+            return np.asarray(g_th, dtype=np.float64)
+
+    class _MockProblem:
+        dim = 2
+        layout = _MockLayout()
+        _frozen_indices = {0}
+
+        def evaluate(self, z, compute_grad=False):
+            z_arr = np.asarray(z, dtype=np.float64)
+            # data_loss = 0.5 * z[1]^2, prior_loss = 0.0
+            return SimpleNamespace(
+                data_loss=0.5 * float(z_arr[1] ** 2),
+                prior_loss=0.0,
+                grad_z=np.array([0.0, float(z_arr[1])], dtype=np.float64) if compute_grad else None,
+            )
+
+    prob = _MockProblem()
+    z0 = np.array([0.5, 1.0], dtype=np.float64)
+    br_jac = _PyLayoutPosteriorBridge(prob, z0, loss_scale=1.0, include_bijector_log_jac=True)
+    br_nojac = _PyLayoutPosteriorBridge(prob, z0, loss_scale=1.0, include_bijector_log_jac=False)
+
+    u_probe = np.array([1.25], dtype=np.float64)
+    th_out = br_jac.u_to_theta(u_probe)
+    assert th_out[0] == pytest.approx(42.0, abs=0.0)
+    assert th_out[1] == pytest.approx(float(Custom1DBij().forward_and_jac([0.5, 1.25])[0][1]), rel=1e-12)
+
+    lp_j, g_j = br_jac.log_prob_and_grad(u_probe)
+    lp_nj, g_nj = br_nojac.log_prob_and_grad(u_probe)
+    expected_nojac_lp = -0.5 * (1.25 ** 2)
+    expected_lj = float(np.log(0.25 + 3e-4 * (1.25 ** 2)))
+    expected_glj = float((6e-4 * 1.25) / (0.25 + 3e-4 * (1.25 ** 2)))
+    assert br_nojac.log_prob(u_probe) == pytest.approx(expected_nojac_lp, rel=1e-12)
+    assert lp_nj == pytest.approx(expected_nojac_lp, rel=1e-12)
+    assert lp_j == pytest.approx(expected_nojac_lp + expected_lj, rel=1e-12)
+    np.testing.assert_allclose(g_nj, np.array([-1.25]), rtol=1e-12)
+    np.testing.assert_allclose(g_j, np.array([-1.25 + expected_glj]), rtol=1e-6)
+
+
+def test_linearized_larter_breakspear_qv_saturation_and_model_info_cvar():
+    """Verify _larter_breakspear_qv_and_deriv sech2==0/d_V==0 guards and ModelInfo cvar/lc resolution."""
+    import warnings
+    from types import SimpleNamespace
+    from tvb.simulator.fit.linearized import (
+        _build_c_lc_arrays,
+        _larter_breakspear_qv_and_deriv,
+        _resolve_cvar_indices,
+        _resolve_local_coupling_sources,
+    )
+
+    info_lb = _cpp.ir.find_model_by_name("LarterBreakspear")
+    pnames = list(info_lb.parm_names)
+    p_base = np.asarray(info_lb.default_params, dtype=np.float64).copy()
+    p_base[pnames.index("VT")] = 0.0
+    p_base[pnames.index("QV_max")] = 1.0
+
+    # Extreme saturation (sech2 == 0) + tiny d_V overflow + d_V == 0 must yield finite 0.0 derivative
+    v_sat = np.array([100.0, -100.0, 0.0], dtype=np.float64)
+    p_zero_dv = np.broadcast_to(p_base[None, :], (3, p_base.size)).copy()
+    p_zero_dv[0, pnames.index("d_V")] = 1e-320
+    p_zero_dv[1, pnames.index("d_V")] = 0.1
+    p_zero_dv[2, pnames.index("d_V")] = 0.0
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        qv, dqv = _larter_breakspear_qv_and_deriv(v_sat, info_lb, p_zero_dv)
+    assert np.all(np.isfinite(qv))
+    assert np.all(np.isfinite(dqv))
+    np.testing.assert_allclose(dqv, np.zeros(3, dtype=np.float64), atol=0.0)
+    assert qv[0] == pytest.approx(1.0)
+    assert qv[1] == pytest.approx(0.0)
+    assert qv[2] == pytest.approx(0.5)
+
+    # _resolve_cvar_indices prefers ModelInfo.cvar_indices for string model names (e.g. JansenRit [1,2], ZetterbergJansen [10])
+    assert _resolve_cvar_indices(None, "JansenRit", 6, 2) == [1, 2]
+    assert _resolve_cvar_indices(None, "ZetterbergJansen", 12, 1) == [10]
+    assert _resolve_cvar_indices(None, "Epileptor", 6, 2) == [0, 3]
+
+    # Mock ModelInfo is honored over static model_name chain
+    mock_info = SimpleNamespace(
+        name="CustomModel",
+        cvar_indices=[2, 4],
+        local_coupling_sources=[
+            SimpleNamespace(kind=_cpp.ir.LocalSourceKind.StateDiff, svar_a=2, svar_b=4),
+        ],
+    )
+    assert _resolve_cvar_indices(None, "CustomModel", 6, 2, info=mock_info) == [2, 4]
+    assert _resolve_local_coupling_sources("CustomModel", 1, [0], 6, info=mock_info) == [
+        ("diff", 2, 4)
+    ]
+
+    # _build_c_lc_arrays raises ValueError when LarterBreakspear local coupling lacks p_arr
+    x_lb = np.zeros((int(info_lb.n_svar), 2, 1), dtype=np.float64)
+    w_lb = np.zeros((2, 2), dtype=np.float64)
+    lc_lb = np.array([[0.0, 0.1], [0.1, 0.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="LarterBreakspear local coupling requires parameter array p_arr"):
+        _build_c_lc_arrays(x_lb, info_lb, w_lb, lc_lb, [0], 1.0, 1.0, 0.0, p_arr=None)
 
 
