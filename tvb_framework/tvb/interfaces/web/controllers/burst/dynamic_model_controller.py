@@ -317,7 +317,7 @@ class DynamicModelController(BurstBaseController):
                 self.logger.warning("Param %s doesn't have a domain specified" % param.name)
                 continue
 
-            default = DynamicModelController.safe_float(attr.default, param.name)
+            default = self.safe_float(attr.default, param.name)
 
             ret.append({
                 'name': param.name,
