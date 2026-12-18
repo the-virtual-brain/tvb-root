@@ -2284,6 +2284,56 @@ def _extract_model_param_default(model, pname: str) -> float:
     return float(arr[0]) if arr.size else 0.0
 
 
+_DERIVED_KIND_BY_MODEL = {
+    "ReducedSetFitzHughNagumo": 1,
+    "ReducedSetHindmarshRose": 2,
+}
+_CODIM3_ARC_KIND_BY_MODEL = {
+    "EpileptorCodim3": 1,
+    "EpileptorCodim3SlowMod": 2,
+}
+_SUBSTEP_POLICY_BY_MODEL = {
+    "MontbrioPazoRoxin": 1,
+    "KIonEx": 2,
+}
+
+
+def _extract_sv_ranges_meta(model, svar_names: list) -> tuple[list, list]:
+    sv_range = getattr(model, "state_variable_range", None) or {}
+    sv_range_lo = []
+    sv_range_hi = []
+    for sv in svar_names:
+        pair = sv_range.get(sv, (-1.0, 1.0))
+        has_pair = pair is not None and len(pair) >= 2
+        lo = float(pair[0]) if (has_pair and pair[0] is not None) else -1.0
+        hi = float(pair[1]) if (has_pair and pair[1] is not None) else 1.0
+        sv_range_lo.append(lo if math.isfinite(lo) else -1.0)
+        sv_range_hi.append(hi if math.isfinite(hi) else 1.0)
+    return sv_range_lo, sv_range_hi
+
+
+def _finite_bound_or_nan(val) -> float:
+    if val is None:
+        return math.nan
+    fv = float(val)
+    return fv if math.isfinite(fv) else math.nan
+
+
+def _extract_sv_bounds_meta(model, svar_names: list) -> tuple[list, list]:
+    sv_bounds = getattr(model, "state_variable_boundaries", None) or {}
+    sv_bound_lo = []
+    sv_bound_hi = []
+    for sv in svar_names:
+        pair = sv_bounds.get(sv, None)
+        if pair is not None and len(pair) >= 2:
+            sv_bound_lo.append(_finite_bound_or_nan(pair[0]))
+            sv_bound_hi.append(_finite_bound_or_nan(pair[1]))
+        else:
+            sv_bound_lo.append(math.nan)
+            sv_bound_hi.append(math.nan)
+    return sv_bound_lo, sv_bound_hi
+
+
 def _build_model_meta_entry(mid: int, name: str, model,
                             n_parm: int, n_cvar: int, n_svar: int,
                             parm_names: list, precision: str) -> dict:
@@ -2303,58 +2353,16 @@ def _build_model_meta_entry(mid: int, name: str, model,
         eff_n_cvar = max(eff_n_cvar, 2)
     kdf = kernel_def_fingerprint(model)
 
-    derived_kind = 0
-    if name == "ReducedSetFitzHughNagumo":
-        derived_kind = 1
-    elif name == "ReducedSetHindmarshRose":
-        derived_kind = 2
-
-    codim3_arc_kind = 0
-    if name == "EpileptorCodim3":
-        codim3_arc_kind = 1
-    elif name == "EpileptorCodim3SlowMod":
-        codim3_arc_kind = 2
-
-    substep_policy = 0
-    if name == "MontbrioPazoRoxin":
-        substep_policy = 1
-    elif name == "KIonEx":
-        substep_policy = 2
-
+    derived_kind = _DERIVED_KIND_BY_MODEL.get(name, 0)
+    codim3_arc_kind = _CODIM3_ARC_KIND_BY_MODEL.get(name, 0)
+    substep_policy = _SUBSTEP_POLICY_BY_MODEL.get(name, 0)
     uses_mode_coupling = 1 if derived_kind != 0 else 0
     default_compensated_f32 = 1 if name in _COMPENSATED_F32_MODELS else 0
 
     svar_names = [str(s) for s in model.state_variables]
     default_params = [_extract_model_param_default(model, p) for p in parm_names]
-
-    sv_range = getattr(model, "state_variable_range", None) or {}
-    sv_range_lo = []
-    sv_range_hi = []
-    for sv in svar_names:
-        pair = sv_range.get(sv, (-1.0, 1.0))
-        lo = float(pair[0]) if pair is not None and len(pair) >= 2 and pair[0] is not None else -1.0
-        hi = float(pair[1]) if pair is not None and len(pair) >= 2 and pair[1] is not None else 1.0
-        sv_range_lo.append(lo if math.isfinite(lo) else -1.0)
-        sv_range_hi.append(hi if math.isfinite(hi) else 1.0)
-
-    sv_bounds = getattr(model, "state_variable_boundaries", None) or {}
-    sv_bound_lo = []
-    sv_bound_hi = []
-    for sv in svar_names:
-        pair = sv_bounds.get(sv, None)
-        lo_v = math.nan
-        hi_v = math.nan
-        if pair is not None and len(pair) >= 2:
-            if pair[0] is not None:
-                fv = float(pair[0])
-                if math.isfinite(fv):
-                    lo_v = fv
-            if pair[1] is not None:
-                fv = float(pair[1])
-                if math.isfinite(fv):
-                    hi_v = fv
-        sv_bound_lo.append(lo_v)
-        sv_bound_hi.append(hi_v)
+    sv_range_lo, sv_range_hi = _extract_sv_ranges_meta(model, svar_names)
+    sv_bound_lo, sv_bound_hi = _extract_sv_bounds_meta(model, svar_names)
 
     nonint = set(getattr(model, "non_integrated_variables", None) or ())
     state_variable_mask = [0 if sv in nonint else 1 for sv in svar_names]
@@ -3251,6 +3259,105 @@ def _fmt_f32_lit(val: float) -> str:
     return s + "f"
 
 
+def _emit_str_meta_array(array_defs: list, arr_name: str, items: list) -> None:
+    if items:
+        vals = ", ".join(json.dumps(str(v)) for v in items)
+        array_defs.append(f"static const char *const {arr_name}[] = {{{vals}}};")
+    else:
+        array_defs.append(f"static const char *const {arr_name}[] = {{nullptr}};")
+
+
+def _emit_int_meta_array(array_defs: list, arr_name: str, items: list) -> None:
+    if items:
+        vals = ", ".join(str(int(v)) for v in items)
+        array_defs.append(f"static const int {arr_name}[] = {{{vals}}};")
+    else:
+        array_defs.append(f"static const int {arr_name}[] = {{-1}};")
+
+
+def _emit_sv_meta_arrays(array_defs: list, mid: int, m: dict) -> tuple:
+    rlo_arr = f"_tvb_meta_sv_range_lo_{mid}"
+    rhi_arr = f"_tvb_meta_sv_range_hi_{mid}"
+    blo_arr = f"_tvb_meta_sv_bound_lo_{mid}"
+    bhi_arr = f"_tvb_meta_sv_bound_hi_{mid}"
+    svm_arr = f"_tvb_meta_sv_mask_{mid}"
+    if not m["svar_names"]:
+        return ("nullptr", "nullptr", "nullptr", "nullptr", "nullptr")
+    array_defs.extend([
+        f"static const float {rlo_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_range_lo'])}}};",
+        f"static const float {rhi_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_range_hi'])}}};",
+        f"static const float {blo_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_bound_lo'])}}};",
+        f"static const float {bhi_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_bound_hi'])}}};",
+        f"static const uint8_t {svm_arr}[] = {{{', '.join(str(int(v)) for v in m['state_variable_mask'])}}};",
+    ])
+    return (rlo_arr, rhi_arr, blo_arr, bhi_arr, svm_arr)
+
+
+def _emit_lc_meta_arrays(array_defs: list, mid: int, lc_srcs: list) -> tuple:
+    lck_arr = f"_tvb_meta_lc_kind_{mid}"
+    lca_arr = f"_tvb_meta_lc_sva_{mid}"
+    lcb_arr = f"_tvb_meta_lc_svb_{mid}"
+    if not lc_srcs:
+        return ("nullptr", "nullptr", "nullptr")
+    array_defs.extend([
+        f"static const int {lck_arr}[] = {{{', '.join(str(int(t[0])) for t in lc_srcs)}}};",
+        f"static const int {lca_arr}[] = {{{', '.join(str(int(t[1])) for t in lc_srcs)}}};",
+        f"static const int {lcb_arr}[] = {{{', '.join(str(int(t[2])) for t in lc_srcs)}}};",
+    ])
+    return (lck_arr, lca_arr, lcb_arr)
+
+
+def _emit_model_meta_row(mid: int, name: str, m: dict, array_defs: list) -> str:
+    p_arr = f"_tvb_meta_parm_names_{mid}"
+    _emit_str_meta_array(array_defs, p_arr, m["parm_names"])
+
+    s_arr = f"_tvb_meta_svar_names_{mid}"
+    _emit_str_meta_array(array_defs, s_arr, m["svar_names"])
+
+    c_arr = f"_tvb_meta_cvar_idx_{mid}"
+    c_idx = m["cvar_indices"]
+    _emit_int_meta_array(array_defs, c_arr, c_idx)
+
+    st_arr = f"_tvb_meta_stvar_idx_{mid}"
+    st_idx = m["stvar_indices"]
+    _emit_int_meta_array(array_defs, st_arr, st_idx)
+
+    dp_arr = f"_tvb_meta_default_params_{mid}"
+    if m["default_params"]:
+        dp_vals = ", ".join(_fmt_f32_lit(v) for v in m["default_params"])
+        array_defs.append(f"static const float {dp_arr}[] = {{{dp_vals}}};")
+    else:
+        dp_arr = "nullptr"
+
+    rlo_arr, rhi_arr, blo_arr, bhi_arr, svm_arr = _emit_sv_meta_arrays(array_defs, mid, m)
+
+    dpm_arr = f"_tvb_meta_disc_parm_mask_{mid}"
+    if m["discrete_param_mask"]:
+        array_defs.append(f"static const uint8_t {dpm_arr}[] = {{{', '.join(str(int(v)) for v in m['discrete_param_mask'])}}};")
+    else:
+        dpm_arr = "nullptr"
+
+    lc_srcs = m["lc_sources"]
+    lck_arr, lca_arr, lcb_arr = _emit_lc_meta_arrays(array_defs, mid, lc_srcs)
+
+    return "  {%d, %s, %d, %d, %d, %d, %s, %s, %s, %d, %s, %d, %d, %d, %s, %s, %d, %d, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s}," % (
+        mid, json.dumps(name), m["n_svar"], m["n_cvar"],
+        m["n_parm"], m["n_modes"], p_arr, s_arr,
+        c_arr, len(c_idx), st_arr, len(st_idx),
+        m["derived_size"], m["n_lc_channels"],
+        json.dumps(str(m["signature"])),
+        json.dumps(str(m["kernel_def_fingerprint"])),
+        int(m["derived_kind"]),
+        int(m["codim3_arc_kind"]),
+        int(m["substep_policy"]),
+        int(m["default_compensated_f32"]),
+        int(m["uses_mode_coupling"]),
+        dp_arr, rlo_arr, rhi_arr, blo_arr, bhi_arr,
+        svm_arr, dpm_arr,
+        len(lc_srcs), lck_arr, lca_arr, lcb_arr,
+    )
+
+
 def emit_meta_cpp(models: dict = None, start_id: int = _FIRST_MODEL_ID,
                   strict: bool = False, only_supported: bool = False):
     """Emit ``models_meta_gen.cpp`` (Layer 0 metadata table compiled once).
@@ -3270,94 +3377,7 @@ def emit_meta_cpp(models: dict = None, start_id: int = _FIRST_MODEL_ID,
         only_supported=only_supported)
 
     array_defs = []
-    rows = []
-    for mid, name, _safe_name, _kernel_code, m in records:
-        p_arr = f"_tvb_meta_parm_names_{mid}"
-        if m["parm_names"]:
-            p_vals = ", ".join(json.dumps(str(p)) for p in m["parm_names"])
-            array_defs.append(f"static const char *const {p_arr}[] = {{{p_vals}}};")
-        else:
-            array_defs.append(f"static const char *const {p_arr}[] = {{nullptr}};")
-
-        s_arr = f"_tvb_meta_svar_names_{mid}"
-        if m["svar_names"]:
-            s_vals = ", ".join(json.dumps(str(s)) for s in m["svar_names"])
-            array_defs.append(f"static const char *const {s_arr}[] = {{{s_vals}}};")
-        else:
-            array_defs.append(f"static const char *const {s_arr}[] = {{nullptr}};")
-
-        c_arr = f"_tvb_meta_cvar_idx_{mid}"
-        c_idx = m["cvar_indices"]
-        if c_idx:
-            c_vals = ", ".join(str(int(v)) for v in c_idx)
-            array_defs.append(f"static const int {c_arr}[] = {{{c_vals}}};")
-        else:
-            array_defs.append(f"static const int {c_arr}[] = {{-1}};")
-
-        st_arr = f"_tvb_meta_stvar_idx_{mid}"
-        st_idx = m["stvar_indices"]
-        if st_idx:
-            st_vals = ", ".join(str(int(v)) for v in st_idx)
-            array_defs.append(f"static const int {st_arr}[] = {{{st_vals}}};")
-        else:
-            array_defs.append(f"static const int {st_arr}[] = {{-1}};")
-
-        dp_arr = f"_tvb_meta_default_params_{mid}"
-        if m["default_params"]:
-            dp_vals = ", ".join(_fmt_f32_lit(v) for v in m["default_params"])
-            array_defs.append(f"static const float {dp_arr}[] = {{{dp_vals}}};")
-        else:
-            dp_arr = "nullptr"
-
-        rlo_arr = f"_tvb_meta_sv_range_lo_{mid}"
-        rhi_arr = f"_tvb_meta_sv_range_hi_{mid}"
-        blo_arr = f"_tvb_meta_sv_bound_lo_{mid}"
-        bhi_arr = f"_tvb_meta_sv_bound_hi_{mid}"
-        svm_arr = f"_tvb_meta_sv_mask_{mid}"
-        if m["svar_names"]:
-            array_defs.append(f"static const float {rlo_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_range_lo'])}}};")
-            array_defs.append(f"static const float {rhi_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_range_hi'])}}};")
-            array_defs.append(f"static const float {blo_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_bound_lo'])}}};")
-            array_defs.append(f"static const float {bhi_arr}[] = {{{', '.join(_fmt_f32_lit(v) for v in m['sv_bound_hi'])}}};")
-            array_defs.append(f"static const uint8_t {svm_arr}[] = {{{', '.join(str(int(v)) for v in m['state_variable_mask'])}}};")
-        else:
-            rlo_arr = rhi_arr = blo_arr = bhi_arr = svm_arr = "nullptr"
-
-        dpm_arr = f"_tvb_meta_disc_parm_mask_{mid}"
-        if m["discrete_param_mask"]:
-            array_defs.append(f"static const uint8_t {dpm_arr}[] = {{{', '.join(str(int(v)) for v in m['discrete_param_mask'])}}};")
-        else:
-            dpm_arr = "nullptr"
-
-        lc_srcs = m["lc_sources"]
-        lck_arr = f"_tvb_meta_lc_kind_{mid}"
-        lca_arr = f"_tvb_meta_lc_sva_{mid}"
-        lcb_arr = f"_tvb_meta_lc_svb_{mid}"
-        if lc_srcs:
-            array_defs.append(f"static const int {lck_arr}[] = {{{', '.join(str(int(t[0])) for t in lc_srcs)}}};")
-            array_defs.append(f"static const int {lca_arr}[] = {{{', '.join(str(int(t[1])) for t in lc_srcs)}}};")
-            array_defs.append(f"static const int {lcb_arr}[] = {{{', '.join(str(int(t[2])) for t in lc_srcs)}}};")
-        else:
-            lck_arr = lca_arr = lcb_arr = "nullptr"
-
-        rows.append(
-            "  {%d, %s, %d, %d, %d, %d, %s, %s, %s, %d, %s, %d, %d, %d, %s, %s, %d, %d, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s}," % (
-                mid, json.dumps(name), m["n_svar"], m["n_cvar"],
-                m["n_parm"], m["n_modes"], p_arr, s_arr,
-                c_arr, len(c_idx), st_arr, len(st_idx),
-                m["derived_size"], m["n_lc_channels"],
-                json.dumps(str(m["signature"])),
-                json.dumps(str(m["kernel_def_fingerprint"])),
-                int(m["derived_kind"]),
-                int(m["codim3_arc_kind"]),
-                int(m["substep_policy"]),
-                int(m["default_compensated_f32"]),
-                int(m["uses_mode_coupling"]),
-                dp_arr, rlo_arr, rhi_arr, blo_arr, bhi_arr,
-                svm_arr, dpm_arr,
-                len(lc_srcs), lck_arr, lca_arr, lcb_arr,
-            )
-        )
+    rows = [_emit_model_meta_row(mid, name, m, array_defs) for mid, name, _safe_name, _kernel_code, m in records]
 
     if not rows:
         rows.append(
@@ -5351,6 +5371,21 @@ def _compare_derived_matrices(
     return diffs
 
 
+def _diff_single_catalog_entry(e_ent: dict, a_ent: dict) -> list:
+    bad_keys = []
+    for k in sorted(set(e_ent) | set(a_ent)):
+        if k == "derived_matrices":
+            dm_diffs = _compare_derived_matrices(
+                e_ent.get("derived_matrices", {}),
+                a_ent.get("derived_matrices", {}),
+            )
+            if dm_diffs:
+                bad_keys.append(f"derived_matrices ({'; '.join(dm_diffs)})")
+        elif e_ent.get(k) != a_ent.get(k):
+            bad_keys.append(k)
+    return bad_keys
+
+
 def _compare_catalog_entries(expected_models: list, actual_models: list) -> list:
     """Compare catalog model lists entry-by-entry and report differences."""
     exp_map = {e["name"]: e for e in expected_models}
@@ -5363,17 +5398,7 @@ def _compare_catalog_entries(expected_models: list, actual_models: list) -> list
     for name in sorted(set(exp_map) & set(act_map)):
         e_ent, a_ent = exp_map[name], act_map[name]
         if e_ent != a_ent:
-            bad_keys = []
-            for k in sorted(set(e_ent) | set(a_ent)):
-                if k == "derived_matrices":
-                    dm_diffs = _compare_derived_matrices(
-                        e_ent.get("derived_matrices", {}),
-                        a_ent.get("derived_matrices", {}),
-                    )
-                    if dm_diffs:
-                        bad_keys.append(f"derived_matrices ({'; '.join(dm_diffs)})")
-                elif e_ent.get(k) != a_ent.get(k):
-                    bad_keys.append(k)
+            bad_keys = _diff_single_catalog_entry(e_ent, a_ent)
             if bad_keys:
                 diffs.append(f"{name}: differing fields {bad_keys}")
     return diffs
@@ -5494,12 +5519,12 @@ def _enter_hermetic_env() -> dict:
         sys.path.insert(0, tvb_lib_root)
     pre_keys = set(sys.modules.keys())
     saved_mods = {k: sys.modules[k] for k in _HERMETIC_SHIM_KEYS if k in sys.modules}
-    for mname in list(sys.modules):
+    for mname in sys.modules:
         if mname == "tvb.simulator.models" or mname.startswith("tvb.simulator.models."):
             saved_mods[mname] = sys.modules[mname]
     pre_attrs = {
         mname: dict(vars(mobj))
-        for mname, mobj in list(sys.modules.items())
+        for mname, mobj in sys.modules.items()
         if (mname == "tvb" or mname.startswith("tvb.")) and mobj is not None
     }
     _install_build_shims(force=True)
@@ -5527,9 +5552,8 @@ def _setattr_quiet(obj, attr: str, val) -> None:
 
 
 def _restore_one_pkg(pmod, orig_dict: dict) -> None:
-    for attr in list(vars(pmod).keys()):
-        if attr not in orig_dict:
-            _delattr_quiet(pmod, attr)
+    for attr in [a for a in vars(pmod) if a not in orig_dict]:
+        _delattr_quiet(pmod, attr)
     for attr, val in orig_dict.items():
         if vars(pmod).get(attr) is not val:
             _setattr_quiet(pmod, attr, val)
@@ -5545,9 +5569,12 @@ def _restore_pkg_attrs(pre_attrs: dict) -> None:
 
 def _restore_model_modules(saved_mods: dict) -> None:
     """Restore pre-existing tvb.simulator.models* module entries."""
-    for mname in list(sys.modules):
-        if (mname == "tvb.simulator.models" or mname.startswith("tvb.simulator.models.")) and mname not in saved_mods:
-            sys.modules.pop(mname, None)
+    for mname in [
+        m
+        for m in sys.modules
+        if (m == "tvb.simulator.models" or m.startswith("tvb.simulator.models.")) and m not in saved_mods
+    ]:
+        sys.modules.pop(mname, None)
     for mname, mobj in saved_mods.items():
         if mname == "tvb.simulator.models" or mname.startswith("tvb.simulator.models."):
             sys.modules[mname] = mobj
@@ -5561,9 +5588,12 @@ def _exit_hermetic_env(state: dict) -> None:
             sys.modules[k] = saved_mods[k]
         else:
             sys.modules.pop(k, None)
-    for mname in list(sys.modules):
-        if mname not in state["pre_keys"] and (mname == "tvb" or mname.startswith("tvb.")):
-            sys.modules.pop(mname, None)
+    for mname in [
+        m
+        for m in sys.modules
+        if m not in state["pre_keys"] and (m == "tvb" or m.startswith("tvb."))
+    ]:
+        sys.modules.pop(mname, None)
     _restore_model_modules(saved_mods)
     _restore_pkg_attrs(state["pre_attrs"])
     sys.meta_path[:] = state["meta_path"]

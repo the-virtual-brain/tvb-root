@@ -69,7 +69,8 @@ _SPV_CASE_RE = re.compile(
     r"case\s+(\d+)u\s*:\s*return\s+SpvSpan\{\s*(\w+)\s*,\s*(\d+)u\s*\};"
 )
 _MSL_START_RE = re.compile(
-    r'const\s+char\s+(k(?:Sweep|Dl)Pid_(\d+)_Msl)\[\]\s*=\s*R"([A-Za-z0-9_]*)\('
+    r'const\s+char\s+(k(?:Sweep|Dl)Pid_(\d+)_Msl)\[\]\s*=\s*R"(\w*)\(',
+    re.ASCII,
 )
 _MSL_CASE_RE = re.compile(
     r'case\s+(\d+)u\s*:\s*return\s+MslShaderSpan\{\s*(\w+)\s*,\s*"([^"]+)"\s*\};'

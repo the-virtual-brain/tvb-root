@@ -123,7 +123,7 @@ _CMP_SYMBOLS = {
     ast.NotEq: "!=",
 }
 
-_INDEXED_IDENT_RE = re.compile(r"^(c|lc)_(0|[1-9][0-9]*)$")
+_INDEXED_IDENT_RE = re.compile(r"^(c|lc)_(0|[1-9]\d*)$", re.ASCII)
 _LOG2_E_INV = 0.6931471805599453
 
 
@@ -472,7 +472,6 @@ def _validate_against_builtin(model, existing) -> None:
     """Validate parameter packing and dfun fingerprint against a built-in ModelInfo."""
     from . import _backend_models
 
-    name = type(model).__name__
     if existing.is_handwritten:
         return
     meta_view = {
@@ -509,7 +508,7 @@ def _extract_coupling_meta(model, n_svar: int) -> Tuple[List[str], List[int], Li
 
 def _parse_helpers(model) -> dict:
     helpers = {}
-    for hname, hargs, hexpr in list(getattr(model, "dfun_helpers", None) or ()):
+    for hname, hargs, hexpr in (getattr(model, "dfun_helpers", None) or ()):
         arg_list = [a.strip() for a in str(hargs).split(",") if a.strip()]
         helpers[str(hname)] = (arg_list, str(hexpr))
     return helpers

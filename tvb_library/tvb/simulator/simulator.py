@@ -851,6 +851,16 @@ class Simulator(HasTraits):
         "Initialize history instance; cf. from_simulator for more information."
         self.history = SparseHistory.from_simulator(self, initial_conditions)
 
+    def _expand_surface_nsig(self) -> None:
+        n_reg = self.connectivity.number_of_regions
+        nsig_arr = self.integrator.noise.nsig
+        if nsig_arr.size == n_reg:
+            self.integrator.noise.nsig = nsig_arr[self.surface.region_mapping]
+        elif nsig_arr.size == self.model.nvar * n_reg:
+            self.integrator.noise.nsig = nsig_arr[self.model.state_variable_mask][:, self.surface.region_mapping]
+        elif nsig_arr.size == self.model.nintvar * n_reg:
+            self.integrator.noise.nsig = nsig_arr[:, self.surface.region_mapping]
+
     def _configure_integrator_noise(self):
         """
         This enables having noise to be state variable specific and/or to enter
@@ -882,31 +892,24 @@ class Simulator(HasTraits):
             self.integrator.noise.configure_white(self.integrator.dt, good_nsig_shape)
 
         if self.surface is not None:
-            if self.integrator.noise.nsig.size == self.connectivity.number_of_regions:
-                self.integrator.noise.nsig = self.integrator.noise.nsig[self.surface.region_mapping]
-            elif self.integrator.noise.nsig.size == self.model.nvar * self.connectivity.number_of_regions:
-                self.integrator.noise.nsig = \
-                    self.integrator.noise.nsig[self.model.state_variable_mask][:, self.surface.region_mapping]
-            elif self.integrator.noise.nsig.size == self.model.nintvar * self.connectivity.number_of_regions:
-                self.integrator.noise.nsig = self.integrator.noise.nsig[:, self.surface.region_mapping]
+            self._expand_surface_nsig()
 
         nsig = self.integrator.noise.nsig
         self.log.debug("Given noise shape is %s", nsig.shape)
         if nsig.shape in (good_nsig_shape, (1,)):
             return
-        elif nsig.shape == (self.model.nvar,):
-            nsig = nsig[self.model.state_variable_mask].reshape((self.model.nintvar, 1, 1))
-        elif nsig.shape == (self.model.nintvar,):
-            nsig = nsig.reshape((self.model.nintvar, 1, 1))
-        elif nsig.shape == (self.number_of_nodes,):
-            nsig = nsig.reshape((1, self.number_of_nodes, 1))
-        elif nsig.shape == (self.model.nvar, self.number_of_nodes):
-            nsig = nsig[self.model.state_variable_mask].reshape((self.model.nintvar, self.number_of_nodes, 1))
-        elif nsig.shape == (self.model.nintvar, self.number_of_nodes):
-            nsig = nsig.reshape((self.model.nintvar, self.number_of_nodes, 1))
+        shape_transforms = {
+            (self.model.nvar,): lambda a: a[self.model.state_variable_mask].reshape((self.model.nintvar, 1, 1)),
+            (self.model.nintvar,): lambda a: a.reshape((self.model.nintvar, 1, 1)),
+            (self.number_of_nodes,): lambda a: a.reshape((1, self.number_of_nodes, 1)),
+            (self.model.nvar, self.number_of_nodes): lambda a: a[self.model.state_variable_mask].reshape((self.model.nintvar, self.number_of_nodes, 1)),
+            (self.model.nintvar, self.number_of_nodes): lambda a: a.reshape((self.model.nintvar, self.number_of_nodes, 1)),
+        }
+        transform = shape_transforms.get(nsig.shape)
+        if transform is not None:
+            nsig = transform(nsig)
         else:
-            msg = "Bad Simulator.integrator.noise.nsig shape: %s"
-            self.log.error(msg % str(nsig.shape))
+            self.log.error("Bad Simulator.integrator.noise.nsig shape: %s" % str(nsig.shape))
 
         self.log.debug("Corrected noise shape is %s", nsig.shape)
         self.integrator.noise.nsig = nsig

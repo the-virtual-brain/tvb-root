@@ -23,6 +23,7 @@ RCA_RELEASE_URL = (
 )
 
 _ANON_CPP_SIG_RE = re.compile(r"([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)+)\s*\(")
+_ANONYMOUS_FUNC = "<anonymous>"
 
 
 def _metric_sum(node: dict[str, Any], key: str) -> float:
@@ -44,7 +45,7 @@ def _resolve_anon_cpp_name(file_name: str, start_line: int) -> str:
             return match.group(1)
     except OSError:
         pass
-    return "<anonymous>"
+    return _ANONYMOUS_FUNC
 
 
 def _resolve_func_name(
@@ -58,8 +59,8 @@ def _resolve_func_name(
     if not name and not is_python and line_no > 0:
         name = _resolve_anon_cpp_name(file_name, line_no)
     if not name:
-        return "<anonymous>"
-    if not is_python and parent_class and "::" not in name and name != "<anonymous>":
+        return _ANONYMOUS_FUNC
+    if not is_python and parent_class and "::" not in name and name != _ANONYMOUS_FUNC:
         return f"{parent_class}::{name}"
     return name
 
@@ -323,6 +324,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip invoking rust-code-analysis-cli and summarize existing JSON in --json-dir.",
     )
+    parser.add_argument(
+        "--fail-on-exceed",
+        action="store_true",
+        help="Exit with status 1 if any function exceeds the complexity threshold.",
+    )
     return parser.parse_args(argv)
 
 
@@ -354,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             with target_path.open("a", encoding="utf-8") as fh:  # NOSONAR(S8707) Trusted build CLI intentionally allows caller-selected paths.
                 fh.write(summary)
 
-    return 0
+    return 1 if (args.fail_on_exceed and findings) else 0
 
 
 if __name__ == "__main__":

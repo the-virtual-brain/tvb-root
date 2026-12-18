@@ -1620,8 +1620,9 @@ def test_reduced_set_dynamic_n_modes_1_2_3_5():
         params=np.array(fhn_info.default_params, dtype=np.float32),
         derived_data=np.zeros(45, dtype=np.float32),
     )
+    net_bad = ir.NetworkSpec(subnets=[sn_bad], projections=[])
     with pytest.raises(ValueError):
-        ir.compile_network(ir.NetworkSpec(subnets=[sn_bad], projections=[]))
+        ir.compile_network(net_bad)
 
 
 def test_hopfield_dynamic_classic_simulator_and_mixed_rejection():

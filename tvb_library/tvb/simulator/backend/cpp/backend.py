@@ -2233,7 +2233,12 @@ class CompiledCppSim:
     ) -> tuple:
         ir = _cpp.ir
         if self._has_stochastic and rng_mode == "philox":
-            l_seed = int(np.asarray(noise_seeds).ravel()[lane]) if noise_seeds is not None else (int(seed) if seed is not None else base_seed)
+            if noise_seeds is not None:
+                l_seed = int(np.asarray(noise_seeds).ravel()[lane])
+            elif seed is not None:
+                l_seed = int(seed)
+            else:
+                l_seed = base_seed
             _, l_cnet = self._get_compiled_net(rng_mode=rng_mode, total_steps=step_offset + nstep, seed_override=l_seed)
         else:
             l_cnet = compiled_net
@@ -2470,7 +2475,12 @@ class CompiledCppSim:
         if not isinstance(snapshot, dict):
             raise ValueError("snapshot must be a dict returned by run(..., return_snapshot=True)")
         snap_rng = snapshot.get("rng_mode")
-        eff_rng = rng_mode if rng_mode is not None else (str(snap_rng) if snap_rng is not None else "numpy")
+        if rng_mode is not None:
+            eff_rng = rng_mode
+        elif snap_rng is not None:
+            eff_rng = str(snap_rng)
+        else:
+            eff_rng = "numpy"
         if eff_rng not in ("numpy", "philox"):
             raise ValueError(f"Unsupported rng_mode {eff_rng!r}; expected 'numpy' or 'philox'.")
         if snap_rng is not None and str(snap_rng) != str(eff_rng):
@@ -3158,8 +3168,11 @@ class CppBackend:
         from . import features as _feat_mod
 
         arr = np.asarray(raw_trace)
-        arr_4d = arr[..., 0] if arr.ndim == 5 else (arr if arr.ndim == 4 else None)
-        if arr_4d is None:
+        if arr.ndim == 5:
+            arr_4d = arr[..., 0]
+        elif arr.ndim == 4:
+            arr_4d = arr
+        else:
             return
         n_sw, _n_t, n_voi, _n_space = arr_4d.shape
         if n_sw == 0 or n_voi == 0:
@@ -3261,7 +3274,10 @@ class CppBackend:
         eff_threads = self._resolve_sweep_v2_threads(n_workers)
         dt_samp = self._resolve_sweep_v2_sampling_dt(monitor, dt0, cs, monitor_period, eff_bold_period)
         want_ctavg = bool(want_traces) and monitor in ("tavg", "raw", "subsample")
-        fmis = None if want_ctavg else (primary_mon_indices if (str_feats and primary_mon_indices) else None)
+        if want_ctavg or not (str_feats and primary_mon_indices):
+            fmis = None
+        else:
+            fmis = primary_mon_indices
 
         res = _ir_adapters.run_ir_sweep_result(
             network_set, int(nstep), params, monitors=pass_monitors, subnet_monitors=pass_subnet_monitors,

@@ -695,11 +695,12 @@ def _pool_gain_by_rmap(mon, gain_arr: np.ndarray, expected_n: Optional[int]) -> 
 def _adjust_projection_gain_v2(
     mon, gain_arr: np.ndarray, scope: ir.MonitorScope, subnet_hint, total_global_nodes: Optional[int]
 ) -> np.ndarray:
-    expected_n = (
-        int(subnet_hint.nnodes)
-        if (scope == ir.MonitorScope.Local and subnet_hint is not None)
-        else (int(total_global_nodes) if total_global_nodes is not None else None)
-    )
+    if scope == ir.MonitorScope.Local and subnet_hint is not None:
+        expected_n = int(subnet_hint.nnodes)
+    elif total_global_nodes is not None:
+        expected_n = int(total_global_nodes)
+    else:
+        expected_n = None
     gain_arr, did_rmap_pool = _pool_gain_by_rmap(mon, gain_arr, expected_n)
     if scope == ir.MonitorScope.Local and subnet_hint is not None:
         nn_local = int(subnet_hint.nnodes)

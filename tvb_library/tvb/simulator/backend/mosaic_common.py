@@ -254,19 +254,25 @@ class SweepResult:
             sub = np.squeeze(sub, axis=mode_axis)
         return np.moveaxis(sub, *move_axes) if move_axes else sub
 
+    @staticmethod
+    def _online_feature_category(k, multi_comp_features) -> str:
+        if k in multi_comp_features:
+            return "multi"
+        return "psd" if k == "psd_raw" else "scalar"
+
+    @staticmethod
+    def _valid_moments_feature_shape(arr, is_win: bool, order_req: int) -> bool:
+        comp_axis, valid_ranks = (2, (5, 6)) if is_win else (1, (4, 5))
+        return arr.ndim in valid_ranks and arr.shape[comp_axis] == order_req + 1
+
     @classmethod
     def _extract_online_feature(
         cls, k, arr, svar, has_win, order_req, multi_comp_features, has_traces=False
     ):
-        category = "scalar"
-        if k in multi_comp_features:
-            category = "multi"
-        elif k == "psd_raw":
-            category = "psd"
+        category = cls._online_feature_category(k, multi_comp_features)
         is_win = bool(has_win) or arr.ndim == (6 if category != "scalar" else 5)
         if k in ("moments", "spectrum_moments"):
-            comp_axis, valid_ranks = (2, (5, 6)) if is_win else (1, (4, 5))
-            if arr.ndim not in valid_ranks or arr.shape[comp_axis] != order_req + 1:
+            if not cls._valid_moments_feature_shape(arr, is_win, order_req):
                 return None
         if k == "stft_tokens":
             if has_traces and int(svar) != 0:

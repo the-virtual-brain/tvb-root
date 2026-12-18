@@ -83,7 +83,7 @@ def _make_suphopf_network(a_val: float = 0.25, cv: float = 2.0):
     return NetworkSet(subnets=[sn]), sn
 
 
-def test_python_phase_plane_bifurcation_and_prc():
+def test_python_phase_plane_bifurcation_and_prc(monkeypatch):
     """Verify bifurcation continuation & C++-backed adjoint PRC on SupHopf."""
     model = SupHopf(a=np.array([-0.4]), omega=np.array([1.0]))
     branch = continue_equilibria(
@@ -114,15 +114,13 @@ def test_python_phase_plane_bifurcation_and_prc():
     bad_orbit = 3.0 * orbit
     with pytest.warns(RuntimeWarning, match="C\\+\\+ adjoint PRC unavailable|falling back"):
         # Mock a C++ RuntimeError to deterministically exercise fallback path
-        orig = _prc_mod.bif_ext.compute_adjoint_prc
-        try:
-            def _raise(*_a, **_kw):
-                raise RuntimeError("synthetic divergence")
-            _prc_mod.bif_ext.compute_adjoint_prc = _raise
+        def _raise(*_a, **_kw):
+            raise RuntimeError("synthetic divergence")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_prc_mod.bif_ext, "compute_adjoint_prc", _raise)
             fb_prc = compute_prc(model_osc, (t_norm, orbit, 2.0 * np.pi), n_grid=n_grid)
-            np.testing.assert_allclose(fb_prc.z_phase[:, 0], -np.sin(fb_prc.phase) / r0, atol=5e-4)
-        finally:
-            _prc_mod.bif_ext.compute_adjoint_prc = orig
+        np.testing.assert_allclose(fb_prc.z_phase[:, 0], -np.sin(fb_prc.phase) / r0, atol=5e-4)
     assert bad_orbit.shape == orbit.shape
 
 

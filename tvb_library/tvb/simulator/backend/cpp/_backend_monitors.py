@@ -40,18 +40,18 @@ _REGIONAL_PROJECTION_MONITORS = (EEG, MEG, iEEG)
 _RECORDER_SLOT_BASE = 10000
 
 # Scalars shared by all regions; lower region-specific parameters here once supported.
-_BALLOON_WINDKESSEL_NOMINAL_FALLBACK = dict(
-    signal_decay_s=0.65,
-    flow_feedback_s2=0.41,
-    transit_time_s=0.98,
-    grubb_exponent=0.32,
-    resting_extraction=0.4,
-    intravascular_ratio=0.5,
-    frequency_offset_hz=40.3,
-    relaxation_rate_per_s=25.0,
-    echo_time_s=0.04,
-    resting_blood_volume=0.04,
-)
+_BALLOON_WINDKESSEL_NOMINAL_FALLBACK = {
+    "signal_decay_s": 0.65,
+    "flow_feedback_s2": 0.41,
+    "transit_time_s": 0.98,
+    "grubb_exponent": 0.32,
+    "resting_extraction": 0.4,
+    "intravascular_ratio": 0.5,
+    "frequency_offset_hz": 40.3,
+    "relaxation_rate_per_s": 25.0,
+    "echo_time_s": 0.04,
+    "resting_blood_volume": 0.04,
+}
 _bw_nominal_getter = getattr(_cpp, "balloon_windkessel_nominal_params", None)
 _BALLOON_WINDKESSEL_NOMINAL = (
     dict(_bw_nominal_getter())

@@ -81,6 +81,9 @@ from ._ir_lowering_monitors import (
     ir,
 )
 
+_TVB_EQUATIONS_MOD_PREFIX = "tvb.datatypes.equations"
+_TVB_MODELS_MOD_PREFIX = "tvb.simulator.models."
+
 _IR_CFUN_PARAM_ATTRS = dict(_CFUN_PARAM_ATTRS)
 _IR_CFUN_PARAM_ATTRS["PreSigmoidal"] = (
     list(_CFUN_PARAM_ATTRS["PreSigmoidal"]) + [("globalT", 5)]
@@ -345,7 +348,7 @@ def _check_classic_stimulus_hooks(stim) -> Optional[str]:
     if t_eq is not None:
         eq_cls = type(t_eq)
         if (
-            not eq_cls.__module__.startswith("tvb.datatypes.equations")
+            not eq_cls.__module__.startswith(_TVB_EQUATIONS_MOD_PREFIX)
             or getattr(eq_cls, "evaluate", None) is not tvb_equations.Equation.evaluate
             or "evaluate" in vars(t_eq)
         ):
@@ -2005,8 +2008,8 @@ def _check_noise_mul_equation(noise, label: str, reasons: List[str], ir_mod) -> 
         reasons.append(f"HRFKernelEquation {type(eq).__name__} cannot be used as pointwise Multiplicative {label}.b equation")
         return
     eq_cls = type(eq)
-    if not eq_cls.__module__.startswith("tvb.datatypes.equations"):
-        stock_eq = next((b for b in eq_cls.__mro__[1:] if b.__module__.startswith("tvb.datatypes.equations")), None)
+    if not eq_cls.__module__.startswith(_TVB_EQUATIONS_MOD_PREFIX):
+        stock_eq = next((b for b in eq_cls.__mro__[1:] if b.__module__.startswith(_TVB_EQUATIONS_MOD_PREFIX)), None)
         if stock_eq is None or getattr(eq_cls, "evaluate", None) is not getattr(stock_eq, "evaluate", None) or "evaluate" in vars(eq):
             reasons.append(f"Unsupported custom Multiplicative {label}.b equation {eq_cls.__name__}")
             return
@@ -2213,12 +2216,12 @@ def _collect_model_overrides(model, cls, stock_base, ref_base) -> List[str]:
 def _check_model_subclass_registration(model, cls, cls_name: str, _ir, reasons: List[str]):
     from tvb.simulator import models as tvb_models
     from tvb.simulator.models import base as tvb_model_base
-    stock_base = next((b for b in cls.__mro__[1:] if b.__module__.startswith("tvb.simulator.models.")), None)
+    stock_base = next((b for b in cls.__mro__[1:] if b.__module__.startswith(_TVB_MODELS_MOD_PREFIX)), None)
     ref_base = stock_base if stock_base is not None else tvb_model_base.Model
     overridden = _collect_model_overrides(model, cls, stock_base, ref_base)
     info_lookup = _neural_ode_model_info(model) if _is_neural_ode_model(model) else _ir.find_model_by_name(cls_name)
     stock_cls = getattr(tvb_models, cls_name, None)
-    shadows_stock = isinstance(stock_cls, type) and stock_cls is not cls and stock_cls.__module__.startswith("tvb.simulator.models.")
+    shadows_stock = isinstance(stock_cls, type) and stock_cls is not cls and stock_cls.__module__.startswith(_TVB_MODELS_MOD_PREFIX)
     if info_lookup is None:
         msg = (
             f"Custom model subclass {cls_name} overrides {', '.join(overridden)} and is not registered in TVB C++ ModelRegistry"
@@ -2258,14 +2261,14 @@ def _check_model_hooks_and_lookup(model, _ir, reasons: List[str]):
         rejected = True
     if rejected:
         return None
-    if cls.__module__.startswith("tvb.simulator.models."):
+    if cls.__module__.startswith(_TVB_MODELS_MOD_PREFIX):
         inst_ov = [n for n, flag in (("dfun", _has_custom_instance_dfun(model, cls)), ("observe", _has_custom_instance_observe(model))) if flag]
         if inst_ov:
             reasons.append(f"Model {cls_name} has instance-level override of {', '.join(inst_ov)}")
             return None
         try:
             return _lookup_model_info(model)
-        except (KeyError, ValueError, RuntimeError, NotImplementedError) as exc:
+        except (KeyError, ValueError, RuntimeError) as exc:
             reasons.append(str(exc))
             return None
     return _check_model_subclass_registration(model, cls, cls_name, _ir, reasons)
@@ -2501,7 +2504,7 @@ def _check_model_params_and_derived(model, cls_name: str, model_info, model_n_mo
             reasons.append(f"Model {cls_name} derived_data size ({packed_derived.size}) != expected ({expected_derived}) for number_of_modes={model_n_modes}")
         elif not np.all(np.isfinite(packed_derived)):
             reasons.append(f"Model {cls_name} derived_data contains non-finite values")
-    except (KeyError, ValueError, RuntimeError, AttributeError, NotImplementedError) as exc:
+    except (KeyError, ValueError, RuntimeError, AttributeError) as exc:
         reasons.append(f"Failed to pack derived data for {cls_name}: {exc}")
 
 
@@ -2559,7 +2562,7 @@ def _check_integrator_hooks_and_schedule(integ, integ_cls, integ_base, resolved_
 
 
 def _check_integrator_support(
-    sim, model, model_info, model_n_svar: Optional[int], n_nodes_hint: Optional[int],
+    sim, model, model_n_svar: Optional[int], n_nodes_hint: Optional[int],
     model_n_modes: int, resolved_schedule, rng_mode: str, _ir, reasons: List[str],
 ) -> Optional[float]:
     from tvb.simulator import integrators as tvb_integ
@@ -2845,8 +2848,8 @@ def _check_bold_hrf_kernel(mon, m_name: str, _ir, reasons: List[str]) -> None:
     if isinstance(hrf_eq, _ir.EquationSpec):
         return
     eq_cls = type(hrf_eq)
-    if not eq_cls.__module__.startswith("tvb.datatypes.equations"):
-        stock_eq = next((b for b in eq_cls.__mro__[1:] if b.__module__.startswith("tvb.datatypes.equations")), None)
+    if not eq_cls.__module__.startswith(_TVB_EQUATIONS_MOD_PREFIX):
+        stock_eq = next((b for b in eq_cls.__mro__[1:] if b.__module__.startswith(_TVB_EQUATIONS_MOD_PREFIX)), None)
         if stock_eq is None or getattr(eq_cls, "evaluate", None) is not getattr(stock_eq, "evaluate", None) or "evaluate" in vars(hrf_eq):
             reasons.append(f"Monitor {m_name} uses custom hrf_kernel {eq_cls.__name__}")
     try:
@@ -2997,7 +3000,12 @@ def _check_tavg_stock_shape(mon, m_base, m_name: str, m_istep, m_vois: List[int]
     if m_istep is None or int(m_istep) < 1 or n_nodes_hint is None:
         return
     is_aff_t = m_base is tvb_mon.AfferentCouplingTemporalAverage
-    exp_v = len(m_vois) if m_vois else (len(model_cvars) if (is_aff_t and model_cvars is not None) else n_model_vois)
+    if m_vois:
+        exp_v = len(m_vois)
+    elif is_aff_t and model_cvars is not None:
+        exp_v = len(model_cvars)
+    else:
+        exp_v = n_model_vois
     if exp_v is not None:
         exp_shape = (int(m_istep), int(exp_v), int(n_nodes_hint), int(model_n_modes))
         if tuple(np.asarray(st_buf).shape) != exp_shape:
@@ -3026,7 +3034,12 @@ def _check_monitors_support(
 ):
     from tvb.simulator import monitors as tvb_mon
     raw_mons = getattr(sim, "monitors", None)
-    mons_seq = () if raw_mons is None else (raw_mons if isinstance(raw_mons, _AbcSequence) else (raw_mons,))
+    if raw_mons is None:
+        mons_seq = ()
+    elif isinstance(raw_mons, _AbcSequence):
+        mons_seq = raw_mons
+    else:
+        mons_seq = (raw_mons,)
     supported_monitors = (
         tvb_mon.Raw, tvb_mon.SubSample, tvb_mon.TemporalAverage, tvb_mon.GlobalAverage,
         tvb_mon.SpatialAverage, tvb_mon.AfferentCoupling, tvb_mon.AfferentCouplingTemporalAverage,
@@ -3183,7 +3196,7 @@ def check_classic_cpp_support(
         sim, hist, conn, resolved_profile, n_nodes_hint, _ir, reasons
     )
     dt_val = _check_integrator_support(
-        sim, getattr(sim, "model", None), model_info, model_n_svar, n_nodes_hint,
+        sim, getattr(sim, "model", None), model_n_svar, n_nodes_hint,
         model_n_modes, resolved_schedule, rng_mode, _ir, reasons,
     )
     _check_coupling_support(sim, conn, model_info, model_cvars, model_n_modes, resolved_profile, _ir, reasons)

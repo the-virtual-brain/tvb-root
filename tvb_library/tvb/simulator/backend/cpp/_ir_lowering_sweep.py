@@ -81,14 +81,12 @@ def _normalize_sweep_feature_dict(
     out: Dict[str, np.ndarray] = {}
     for fname, raw in fdict.items():
         arr = np.asarray(raw, dtype=np.float64)
-        if fname == "stft_tokens":
-            pass
-        elif fname == "psd_raw":
+        if fname == "psd_raw":
             if arr.ndim == 6 and arr.shape[4] == 1:
                 arr = arr[:, :, :, :, 0, :]
             elif arr.ndim == 5 and arr.shape[3] == 1:
                 arr = arr[:, :, :, 0, :]
-        elif arr.ndim in (4, 5, 6) and arr.shape[-1] == 1:
+        elif fname != "stft_tokens" and arr.ndim in (4, 5, 6) and arr.shape[-1] == 1:
             arr = arr[..., 0]
         out[str(fname)] = arr
     return out
@@ -1777,12 +1775,17 @@ def _apply_mosaic_legacy_sweep_lowering(
     eff_rng_mode: str, same_dt: bool, master_clock_local: bool, master_grid_zoh: bool,
     auto_per_subnet_monitors: bool, flush_partial_tail: bool, auto_ctavg_mon_ids: set,
 ):
-    kw = dict(
-        prof_enum=prof_enum, dt0=dt0, eff_rng_mode=eff_rng_mode, same_dt=same_dt,
-        master_clock_local=master_clock_local, master_grid_zoh=master_grid_zoh,
-        auto_per_subnet_monitors=auto_per_subnet_monitors, flush_partial_tail=flush_partial_tail,
-        auto_ctavg_mon_ids=auto_ctavg_mon_ids,
-    )
+    kw = {
+        "prof_enum": prof_enum,
+        "dt0": dt0,
+        "eff_rng_mode": eff_rng_mode,
+        "same_dt": same_dt,
+        "master_clock_local": master_clock_local,
+        "master_grid_zoh": master_grid_zoh,
+        "auto_per_subnet_monitors": auto_per_subnet_monitors,
+        "flush_partial_tail": flush_partial_tail,
+        "auto_ctavg_mon_ids": auto_ctavg_mon_ids,
+    }
     if eff_monitors is not None:
         default_sn_hint = subnets_in[0] if len(subnets_in) == 1 else None
         eff_monitors = [
@@ -1998,7 +2001,9 @@ def _mon_local_istep(mon_obj, sn_dt_val: float) -> int:
 
 
 def _zoh_cat(mon_obj, is_ac_flag: bool) -> str:
-    return "ctavg" if is_ac_flag else ("raw" if _is_raw_mon(mon_obj) else "tavg")
+    if is_ac_flag:
+        return "ctavg"
+    return "raw" if _is_raw_mon(mon_obj) else "tavg"
 
 
 def _mon_emit_cadence_and_cat(mon_c, is_local_c: bool, si_c: int, is_ac_c: bool, subnets_in, dt0: float):
@@ -2531,7 +2536,12 @@ def _prepare_sweep_feature_config(
         feature_monitor_indices, features, feature_monitor_idx, is_default_auto_raw,
         subnets_in, tagged_mons, prefer_raw_feature_monitor,
     )
-    used_fmis_planned = eff_fmis if eff_fmis is not None else ([int(feature_monitor_idx)] if features else [])
+    if eff_fmis is not None:
+        used_fmis_planned = eff_fmis
+    elif features:
+        used_fmis_planned = [int(feature_monitor_idx)]
+    else:
+        used_fmis_planned = []
     mon_dt_samps = {
         fmi: _mon_dt_samp(tagged_mons[fmi][0], tagged_mons[fmi][1], tagged_mons[fmi][2], subnets_in, dt0)
         for fmi in used_fmis_planned if 0 <= fmi < len(tagged_mons)

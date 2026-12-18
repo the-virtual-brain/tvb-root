@@ -17,6 +17,12 @@ from .result import FitResult
 _cpp_fit = _cpp.fit
 
 
+def _weight_axis_slice(axis_len: int, idx: Optional[int]):
+    if idx is None:
+        return slice(None)
+    return 0 if axis_len == 1 else int(idx)
+
+
 def _resolve_init_z(
     problem: Any, z0: Optional[Union[np.ndarray, Mapping[str, Any]]]
 ) -> np.ndarray:
@@ -606,16 +612,8 @@ class ScipyOptimizer(ReprHTMLMixin):
                                 and w_arr.shape[1] in (full_y.shape[1], 1)
                                 and w_arr.shape[3] in (full_y.shape[3], 1)
                             ):
-                                wv_sl = (
-                                    (0 if w_arr.shape[1] == 1 else int(tgt.voi))
-                                    if tgt.voi is not None
-                                    else slice(None)
-                                )
-                                wm_sl = (
-                                    (0 if w_arr.shape[3] == 1 else int(tgt.mode))
-                                    if tgt.mode is not None
-                                    else slice(None)
-                                )
+                                wv_sl = _weight_axis_slice(w_arr.shape[1], tgt.voi)
+                                wm_sl = _weight_axis_slice(w_arr.shape[3], tgt.mode)
                                 w_eff = w_arr[:, wv_sl, :, wm_sl]
                     else:
                         sim_y = full_y

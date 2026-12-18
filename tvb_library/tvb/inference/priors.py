@@ -1285,7 +1285,7 @@ class TruncatedNormal(_PriorBase):
             z = (th2[:, j] - self.mu[j]) / self.sigma[j]
             alpha_j = float(self._alpha[j])
             beta_j = float(self._beta[j])
-            if not (alpha_j < beta_j):
+            if alpha_j >= beta_j or math.isnan(alpha_j) or math.isnan(beta_j):
                 lp += -math.log(float(self.high[j] - self.low[j]))
                 continue
             log_z = float(self._log_norm_z[j])

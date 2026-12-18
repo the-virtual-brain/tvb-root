@@ -1358,6 +1358,38 @@ class FeaturePipeline(ReprHTMLMixin):
                 return int(s)
         return None
 
+    @staticmethod
+    def _entry_from_registry_index(
+        idx: int, monitor_registry: Optional[list]
+    ) -> Tuple[int, Optional[str], Optional[str]]:
+        if monitor_registry and 0 <= idx < len(monitor_registry):
+            entry = monitor_registry[idx]
+            return idx, entry.get("canonical"), entry.get("raw_name")
+        return idx, None, None
+
+    @classmethod
+    def _resolve_named_monitor_with_registry(
+        cls,
+        mkey: Any,
+        monitor_registry: list,
+        *,
+        strict: bool,
+    ) -> Optional[Tuple[int, Optional[str], Optional[str]]]:
+        from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
+
+        found = _lookup_monitor_entry(monitor_registry, str(mkey))
+        if found is not None:
+            return int(found["index"]), found.get("canonical"), found.get("raw_name")
+        parsed_idx = cls._parse_int_monitor_key(mkey)
+        if parsed_idx is not None:
+            return cls._entry_from_registry_index(parsed_idx, monitor_registry)
+        if strict:
+            raise ValueError(
+                f"Unknown monitor {mkey!r} in FeaturePipeline; "
+                f"available: {[e['canonical'] for e in monitor_registry]}."
+            )
+        return None
+
     @classmethod
     def _resolve_entry_monitor(
         cls,
@@ -1369,39 +1401,13 @@ class FeaturePipeline(ReprHTMLMixin):
     ) -> Optional[Tuple[int, Optional[str], Optional[str]]]:
         """Resolve a pipeline entry monitor key to ``(index, canonical_name, raw_name)``."""
         if mkey is None:
-            mi = 0
-            if monitor_registry:
-                return mi, monitor_registry[0].get("canonical"), monitor_registry[0].get("raw_name")
-            return mi, None, None
-
+            return cls._entry_from_registry_index(0, monitor_registry)
         if isinstance(mkey, (int, np.integer)) and not isinstance(mkey, bool):
-            mi = int(mkey)
-            if monitor_registry and 0 <= mi < len(monitor_registry):
-                return mi, monitor_registry[mi].get("canonical"), monitor_registry[mi].get("raw_name")
-            return mi, None, None
-
+            return cls._entry_from_registry_index(int(mkey), monitor_registry)
         if monitor_registry is not None:
-            from tvb.simulator.backend.mosaic_common import _lookup_monitor_entry
-
-            found = _lookup_monitor_entry(monitor_registry, str(mkey))
-            if found is not None:
-                return int(found["index"]), found.get("canonical"), found.get("raw_name")
-            parsed_idx = cls._parse_int_monitor_key(mkey)
-            if parsed_idx is not None:
-                if 0 <= parsed_idx < len(monitor_registry):
-                    return (
-                        parsed_idx,
-                        monitor_registry[parsed_idx].get("canonical"),
-                        monitor_registry[parsed_idx].get("raw_name"),
-                    )
-                return parsed_idx, None, None
-            if strict:
-                raise ValueError(
-                    f"Unknown monitor {mkey!r} in FeaturePipeline; "
-                    f"available: {[e['canonical'] for e in monitor_registry]}."
-                )
-            return None
-
+            return cls._resolve_named_monitor_with_registry(
+                mkey, monitor_registry, strict=strict
+            )
         parsed_idx = cls._parse_int_monitor_key(mkey)
         if parsed_idx is not None:
             return parsed_idx, None, None
@@ -1913,16 +1919,18 @@ def _prepare_mosaic_mc_lowering(
     """Configure a Mosaic ``NetworkSet``, normalize monitor overrides, and lower to C++ IR."""
     net.configure()
     dt0 = validate_multi_dt(net)
-    eff_steps = (
-        int(n_steps)
-        if n_steps is not None
-        else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
-    )
-    eff_monitors = (
-        list(monitors)
-        if monitors is not None
-        else (list(fallback_monitors) if fallback_monitors else None)
-    )
+    if n_steps is not None:
+        eff_steps = int(n_steps)
+    elif eff_len > 0.0:
+        eff_steps = int(math.ceil(eff_len / dt0))
+    else:
+        eff_steps = 0
+    if monitors is not None:
+        eff_monitors = list(monitors)
+    elif fallback_monitors:
+        eff_monitors = list(fallback_monitors)
+    else:
+        eff_monitors = None
     subnet_monitors = {
         sn.name: [rec.monitor for rec in sn.monitors]
         for sn in net.subnets

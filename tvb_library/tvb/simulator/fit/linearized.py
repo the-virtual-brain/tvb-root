@@ -199,6 +199,30 @@ def _map_lc_source_kind(raw_kind: Any) -> str:
     return mapped
 
 
+_KNOWN_MODEL_LC_SOURCES: Dict[str, Tuple[Tuple[str, int, int], ...]] = {
+    "JansenRit": (("diff", 1, 2),),
+    "ZetterbergJansen": (("svar", 10, -1),),
+    "LarterBreakspear": (("lb_qv", 0, -1),),
+    "WilsonCowan": (("svar", 0, -1), ("svar", 1, -1)),
+    "ZerlautAdaptationFirstOrder": (("svar", 0, -1), ("svar", 1, -1)),
+    "ZerlautAdaptationSecondOrder": (("svar", 0, -1), ("svar", 1, -1)),
+    "EpileptorRestingState": (("svar", 0, -1), ("svar", 6, -1)),
+}
+
+
+def _unpack_info_lc_sources(
+    raw_sources: Any, n_lc_channels: int
+) -> List[Tuple[str, int, int]]:
+    sources: List[Tuple[str, int, int]] = []
+    for entry in list(raw_sources)[:n_lc_channels]:
+        if isinstance(entry, tuple) and len(entry) == 3:
+            raw_kind, sv_a, sv_b = entry
+        else:
+            raw_kind, sv_a, sv_b = entry.kind, entry.svar_a, entry.svar_b
+        sources.append((_map_lc_source_kind(raw_kind), int(sv_a), int(sv_b)))
+    return sources
+
+
 def _resolve_local_coupling_sources(
     model_name: str,
     n_lc_channels: int,
@@ -212,36 +236,16 @@ def _resolve_local_coupling_sources(
     mi = info if info is not None else _lookup_ir_model_info(model_name)
     raw_sources = getattr(mi, "local_coupling_sources", None) if mi is not None else None
     if raw_sources is not None and len(raw_sources) > 0:
-        sources: List[Tuple[str, int, int]] = []
-        for entry in list(raw_sources)[:n_lc_channels]:
-            if isinstance(entry, tuple) and len(entry) == 3:
-                raw_kind, sv_a, sv_b = entry
-            else:
-                raw_kind, sv_a, sv_b = entry.kind, entry.svar_a, entry.svar_b
-            sources.append((_map_lc_source_kind(raw_kind), int(sv_a), int(sv_b)))
-        return sources
-    if model_name == "JansenRit":
-        return [("diff", 1, 2)]
-    if model_name == "ZetterbergJansen":
-        return [("svar", 10, -1)]
-    if model_name == "LarterBreakspear":
-        return [("lb_qv", 0, -1)]
-    if model_name in (
-        "WilsonCowan",
-        "ZerlautAdaptationFirstOrder",
-        "ZerlautAdaptationSecondOrder",
-    ):
-        return [("svar", 0, -1), ("svar", 1, -1)][:n_lc_channels]
-    if model_name == "EpileptorRestingState":
-        return [("svar", 0, -1), ("svar", 6, -1)][:n_lc_channels]
-    sources = []
+        return _unpack_info_lc_sources(raw_sources, n_lc_channels)
+    preset = _KNOWN_MODEL_LC_SOURCES.get(model_name)
+    if preset is not None:
+        return list(preset[:n_lc_channels])
+    sources: List[Tuple[str, int, int]] = []
     for q in range(n_lc_channels):
         if q < len(cvar_indices):
             sv = cvar_indices[q]
-        elif q < n_svar:
-            sv = q
         else:
-            sv = 0
+            sv = q if q < n_svar else 0
         sources.append(("svar", int(sv), -1))
     return sources
 
@@ -271,6 +275,26 @@ def _larter_breakspear_qv_and_deriv(
     return qv, dqv_dv
 
 
+def _eval_lc_channel_source(
+    kind: str,
+    sv_a: int,
+    sv_b: int,
+    x_cur: np.ndarray,
+    info: Any,
+    p_arr: Optional[np.ndarray],
+) -> np.ndarray:
+    if kind == "diff":
+        return x_cur[sv_a, :, 0] - x_cur[sv_b, :, 0]
+    if kind == "lb_qv":
+        if p_arr is None:
+            raise ValueError(
+                "LarterBreakspear local coupling requires parameter array p_arr"
+            )
+        src, _ = _larter_breakspear_qv_and_deriv(x_cur[sv_a, :, 0], info, p_arr)
+        return src
+    return x_cur[sv_a, :, 0]
+
+
 def _build_c_lc_arrays(
     x_cur: np.ndarray,
     info: Any,
@@ -284,9 +308,8 @@ def _build_c_lc_arrays(
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     n_svar, n_nodes = int(x_cur.shape[0]), int(x_cur.shape[1])
     n_cvar = int(info.n_cvar)
-    if n_cvar == 0:
-        c_arr = None
-    else:
+    c_arr = None
+    if n_cvar > 0:
         c_arr = np.zeros((n_cvar, n_nodes, 1), dtype=np.float64)
         for q, sv_q in enumerate(cvar_indices):
             c_arr[q, :, 0] = coupling_scale * (
@@ -300,16 +323,7 @@ def _build_c_lc_arrays(
         )
         lc_arr = np.zeros((n_lc, n_nodes, 1), dtype=np.float64)
         for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
-            if kind == "diff":
-                src = x_cur[sv_a, :, 0] - x_cur[sv_b, :, 0]
-            elif kind == "lb_qv":
-                if p_arr is None:
-                    raise ValueError(
-                        "LarterBreakspear local coupling requires parameter array p_arr"
-                    )
-                src, _ = _larter_breakspear_qv_and_deriv(x_cur[sv_a, :, 0], info, p_arr)
-            else:
-                src = x_cur[sv_a, :, 0]
+            src = _eval_lc_channel_source(kind, sv_a, sv_b, x_cur, info, p_arr)
             lc_arr[q, :, 0] = lc_mat @ src
     return c_arr, lc_arr
 

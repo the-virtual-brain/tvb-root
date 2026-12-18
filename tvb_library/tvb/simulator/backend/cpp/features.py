@@ -1329,7 +1329,9 @@ def _eval_ext_block(k: str, blk, t_w, opts: dict):
         return _eval_auc_trapz_block(blk, opts["fs"])
     if k in ("n_peaks", "first_peak_time", "mean_ibi"):
         npk, fpk, ibi = _peak_metrics_block(blk, t_w, opts["peak_thr"], opts["peak_dist"])
-        return npk if k == "n_peaks" else (fpk if k == "first_peak_time" else ibi)
+        if k == "n_peaks":
+            return npk
+        return fpk if k == "first_peak_time" else ibi
     if k in ("fc_tril", "fc_fisher_z", "fc_summary", "fc_sc_corr", "fc_eigenspectrum"):
         return _eval_fc_block(k, blk, opts)
     if k in ("fcd_summary", "kuramoto_sync"):

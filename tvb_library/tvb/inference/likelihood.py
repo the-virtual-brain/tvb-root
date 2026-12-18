@@ -516,6 +516,38 @@ def _rhat_basic(x: np.ndarray) -> float:
     return math.sqrt((between / within + n - 1.0) / n)
 
 
+def _accumulate_geyer_ips_rho(
+    acov: np.ndarray, mean_var: float, var_plus: float, n: int
+) -> Tuple[np.ndarray, int]:
+    """Compute monotone Geyer initial positive sequence autocorrelations up to ``max_t``."""
+    rho = np.zeros(n, dtype=np.float64)
+    rho_even = 1.0
+    rho[0] = rho_even
+    rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, 1]))) / var_plus
+    rho[1] = rho_odd
+    # Track max_t explicitly so loops that exit via t < n - 3 (including n == 4)
+    # do not drop the initial or last accepted Geyer IPS pair.
+    max_t = 1 if rho_even + rho_odd > 0.0 else -1
+    rho_next_even = 1.0 if max_t < 0 else 0.0
+    t = 1
+    while t < n - 3 and rho_even + rho_odd > 0.0:
+        rho_even = 1.0 - (mean_var - float(np.mean(acov[:, t + 1]))) / var_plus
+        rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, t + 2]))) / var_plus
+        if rho_even + rho_odd < 0.0:
+            rho_next_even = rho_even
+            break
+        rho[t + 1] = rho_even
+        rho[t + 2] = rho_odd
+        max_t = t + 2
+        t += 2
+    if rho_next_even > 0.0 and max_t + 1 < n:
+        rho[max_t + 1] = rho_next_even
+    for t_idx in range(1, max_t - 1, 2):
+        if rho[t_idx + 1] + rho[t_idx + 2] > rho[t_idx - 1] + rho[t_idx]:
+            rho[t_idx + 1] = rho[t_idx + 2] = 0.5 * (rho[t_idx - 1] + rho[t_idx])
+    return rho, max_t
+
+
 def _ess_basic(x: np.ndarray) -> float:
     arr = np.asarray(x, dtype=np.float64)
     m, n = arr.shape
@@ -532,34 +564,7 @@ def _ess_basic(x: np.ndarray) -> float:
     if var_plus <= 0.0:
         return float("nan")
 
-    rho = np.zeros(n, dtype=np.float64)
-    rho_even = 1.0
-    rho[0] = rho_even
-    rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, 1]))) / var_plus
-    rho[1] = rho_odd
-    # Track max_t explicitly so loops that exit via t < n - 3 (including n == 4)
-    # do not drop the initial or last accepted Geyer IPS pair.
-    max_t = 1 if rho_even + rho_odd > 0.0 else -1
-    rho_next_even = 1.0 if max_t < 0 else 0.0
-    t = 1
-    while t < n - 3 and rho_even + rho_odd > 0.0:
-        rho_even = 1.0 - (mean_var - float(np.mean(acov[:, t + 1]))) / var_plus
-        rho_odd = 1.0 - (mean_var - float(np.mean(acov[:, t + 2]))) / var_plus
-        if rho_even + rho_odd >= 0.0:
-            rho[t + 1] = rho_even
-            rho[t + 2] = rho_odd
-            max_t = t + 2
-            t += 2
-        else:
-            rho_next_even = rho_even
-            break
-    if rho_next_even > 0.0 and max_t + 1 < n:
-        rho[max_t + 1] = rho_next_even
-    t = 1
-    while t <= max_t - 2:
-        if rho[t + 1] + rho[t + 2] > rho[t - 1] + rho[t]:
-            rho[t + 1] = rho[t + 2] = 0.5 * (rho[t - 1] + rho[t])
-        t += 2
+    rho, max_t = _accumulate_geyer_ips_rho(acov, mean_var, var_plus, n)
     tau = -1.0 + 2.0 * float(np.sum(rho[: max_t + 1])) + float(np.sum(rho[max_t + 1 : max_t + 2]))
     tau = max(tau, 1.0 / math.log10(m * n))
     return float(m * n / tau)

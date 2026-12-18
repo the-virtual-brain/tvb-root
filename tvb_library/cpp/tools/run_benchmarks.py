@@ -162,6 +162,51 @@ def _build_ir_network(model, info, n_nodes: int, dt: float, indptr, indices, w_n
     return spec, [mon]
 
 
+def _w1_bench_steps(fixed_steps: int | None, n_nodes: int) -> int:
+    if fixed_steps is not None:
+        return fixed_steps
+    if n_nodes <= 68:
+        return 10000
+    return 2000 if n_nodes == 400 else 500
+
+
+def _bench_w1_single_case(
+    ir, model_name: str, base_m, base_info, expr_m, expr_info, n_nodes: int, n_steps: int, dt: float
+) -> dict:
+    indptr, indices, w_nz, l_nz = _make_connectome(n_nodes)
+    x0 = _make_ic(base_m, n_nodes)
+    net_b, mon_b = _build_ir_network(base_m, base_info, n_nodes, dt, indptr, indices, w_nz, l_nz, 10.0 * dt)
+    net_e, mon_e = _build_ir_network(expr_m, expr_info, n_nodes, dt, indptr, indices, w_nz, l_nz, 10.0 * dt)
+    sess_b = ir.NetworkSession(net_b, mon_b)
+    sess_e = ir.NetworkSession(net_e, mon_e)
+    repeats = 5 if n_nodes <= 68 else 3
+    warmup = 1
+
+    def run_s(s, _x0=x0, _steps=n_steps):
+        s.reset()
+        s.set_initial_state(0, _x0)
+        return s.run(_steps)
+
+    ms_b, out_b = _time_fn(lambda _s=sess_b, _fn=run_s: _fn(_s), warmup=warmup, repeats=repeats)
+    ms_e, out_e = _time_fn(lambda _s=sess_e, _fn=run_s: _fn(_s), warmup=warmup, repeats=repeats)
+    arr_b = np.asarray(out_b[0][1])
+    arr_e = np.asarray(out_e[0][1])
+    assert np.all(np.isfinite(arr_b)) and np.all(np.isfinite(arr_e))
+    max_diff = float(np.max(np.abs(arr_b - arr_e)))
+    ns_tot = n_nodes * n_steps
+    return {
+        "model": model_name,
+        "n_nodes": n_nodes,
+        "n_steps": n_steps,
+        "hard_ms": ms_b,
+        "expr_ms": ms_e,
+        "ratio": ms_e / ms_b,
+        "hard_mns": ns_tot / (ms_b * 1e-3) / 1e6,
+        "expr_mns": ns_tot / (ms_e * 1e-3) / 1e6,
+        "max_diff": max_diff,
+    }
+
+
 def bench_w1_node_simd() -> list[dict]:
     from tvb.simulator import models as tvb_models
     from tvb.simulator.backend.cpp import _cpp, expr_compiler
@@ -184,39 +229,12 @@ def bench_w1_node_simd() -> list[dict]:
             base_info = ir.find_model_by_name(base_cls.__name__)
             expr_info = expr_compiler.ensure_custom_expr_model(expr_m)
             for n_nodes in node_list:
-                n_steps = fixed_steps if fixed_steps is not None else (10000 if n_nodes <= 68 else (2000 if n_nodes == 400 else 500))
-                indptr, indices, w_nz, l_nz = _make_connectome(n_nodes)
-                x0 = _make_ic(base_m, n_nodes)
-                net_b, mon_b = _build_ir_network(base_m, base_info, n_nodes, dt, indptr, indices, w_nz, l_nz, 10.0 * dt)
-                net_e, mon_e = _build_ir_network(expr_m, expr_info, n_nodes, dt, indptr, indices, w_nz, l_nz, 10.0 * dt)
-                sess_b = ir.NetworkSession(net_b, mon_b)
-                sess_e = ir.NetworkSession(net_e, mon_e)
-                repeats = 5 if n_nodes <= 68 else 3
-                warmup = 1
-
-                def run_s(s, _x0=x0, _steps=n_steps):
-                    s.reset()
-                    s.set_initial_state(0, _x0)
-                    return s.run(_steps)
-
-                ms_b, out_b = _time_fn(lambda: run_s(sess_b), warmup=warmup, repeats=repeats)
-                ms_e, out_e = _time_fn(lambda: run_s(sess_e), warmup=warmup, repeats=repeats)
-                arr_b = np.asarray(out_b[0][1])
-                arr_e = np.asarray(out_e[0][1])
-                assert np.all(np.isfinite(arr_b)) and np.all(np.isfinite(arr_e))
-                max_diff = float(np.max(np.abs(arr_b - arr_e)))
-                ns_tot = n_nodes * n_steps
-                rows.append({
-                    "model": base_cls.__name__,
-                    "n_nodes": n_nodes,
-                    "n_steps": n_steps,
-                    "hard_ms": ms_b,
-                    "expr_ms": ms_e,
-                    "ratio": ms_e / ms_b,
-                    "hard_mns": ns_tot / (ms_b * 1e-3) / 1e6,
-                    "expr_mns": ns_tot / (ms_e * 1e-3) / 1e6,
-                    "max_diff": max_diff,
-                })
+                n_steps = _w1_bench_steps(fixed_steps, n_nodes)
+                rows.append(
+                    _bench_w1_single_case(
+                        ir, base_cls.__name__, base_m, base_info, expr_m, expr_info, n_nodes, n_steps, dt
+                    )
+                )
     finally:
         expr_compiler.clear_custom_expr_cache()
     return rows
@@ -249,8 +267,8 @@ def bench_adjoint() -> list[dict]:
             acfg.initial_states = [x0.tolist()]
             fcot = [np.ones_like(x0).tolist()]
 
-            ms_b, res_b = _time_fn(lambda: sess_b.adjoint_grad(acfg, fcot, []), warmup=1, repeats=5)
-            ms_e, res_e = _time_fn(lambda: sess_e.adjoint_grad(acfg, fcot, []), warmup=1, repeats=5)
+            ms_b, res_b = _time_fn(lambda _s=sess_b, _c=acfg, _f=fcot: _s.adjoint_grad(_c, _f, []), warmup=1, repeats=5)
+            ms_e, res_e = _time_fn(lambda _s=sess_e, _c=acfg, _f=fcot: _s.adjoint_grad(_c, _f, []), warmup=1, repeats=5)
             gb = np.asarray(res_b.grad_subnet_params[0])
             ge = np.asarray(res_e.grad_subnet_params[0])
             assert np.all(np.isfinite(gb)) and np.all(np.isfinite(ge))
@@ -266,6 +284,78 @@ def bench_adjoint() -> list[dict]:
     return rows
 
 
+def _sweep_bench_steps(is_kionex: bool, n_sweep: int) -> int:
+    if is_kionex:
+        if n_sweep == 256:
+            return 400
+        return 200 if n_sweep == 1024 else 100
+    return 1000 if n_sweep <= 1024 else 500
+
+
+def _bench_single_sweep_size(
+    ir, model_name: str, cnet_b, mplan_b, cnet_e, mplan_e, x0, lo: float, hi: float,
+    n_nodes: int, n_sweep: int, n_steps: int, gpu_dev: str | None, gpu_label: str,
+) -> dict:
+    print(f"  sweep {model_name} K={n_sweep} steps={n_steps}...", flush=True)
+    vals = np.linspace(lo, hi, n_sweep, dtype=np.float32).tolist()
+    ov = ir.SweepOverrideSpec(target=ir.OverrideTarget.SubnetParam, index=0, param_idx=0, node_idx=-1, values=vals)
+    total_ns = n_sweep * n_nodes * n_steps
+    entry = {"model": model_name, "n_sweep": n_sweep, "n_steps": n_steps}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sr_cb = ir.SweepRunner(
+            cnet_b, mplan_b,
+            ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
+                           feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
+                           overrides=[ov], initial_states=[x0.tolist()], device="cpu", device_explicit=True),
+        )
+        sr_ce = ir.SweepRunner(
+            cnet_e, mplan_e,
+            ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
+                           feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
+                           overrides=[ov], initial_states=[x0.tolist()], device="cpu", device_explicit=True),
+        )
+        ms_cb, _ = _time_fn(lambda _sr=sr_cb: (_sr.reset(), _sr.run())[1], warmup=1, repeats=3)
+        ms_ce, _ = _time_fn(lambda _sr=sr_ce: (_sr.reset(), _sr.run())[1], warmup=1, repeats=3)
+    entry["cpu_hard_ms"] = ms_cb
+    entry["cpu_expr_ms"] = ms_ce
+    entry["cpu_hard_mns"] = total_ns / (ms_cb * 1e-3) / 1e6
+    entry["cpu_expr_mns"] = total_ns / (ms_ce * 1e-3) / 1e6
+
+    if gpu_dev is not None:
+        sr_gb = ir.SweepRunner(
+            cnet_b, mplan_b,
+            ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
+                           feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
+                           overrides=[ov], initial_states=[x0.tolist()], device=gpu_dev, device_explicit=True),
+        )
+        sr_ge = ir.SweepRunner(
+            cnet_e, mplan_e,
+            ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
+                           feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
+                           overrides=[ov], initial_states=[x0.tolist()], device=gpu_dev, device_explicit=True),
+        )
+        t0 = time.perf_counter(); sr_gb.run(); cold_gb = (time.perf_counter() - t0) * 1e3
+        t0 = time.perf_counter(); sr_ge.run(); cold_ge = (time.perf_counter() - t0) * 1e3
+        ms_gb, res_gb = _time_fn(lambda _sr=sr_gb: (_sr.reset(), _sr.run())[1], warmup=1, repeats=3)
+        ms_ge, res_ge = _time_fn(lambda _sr=sr_ge: (_sr.reset(), _sr.run())[1], warmup=1, repeats=3)
+        gpu_diff = float(np.max(np.abs(np.asarray(res_gb.features["mean"]) - np.asarray(res_ge.features["mean"]))))
+        assert math.isfinite(gpu_diff), f"Non-finite GPU sweep diff on {gpu_dev}: {gpu_diff}"
+        entry.update({
+            "gpu_dev": gpu_dev,
+            "gpu_label": gpu_label,
+            "gpu_hard_ms": ms_gb,
+            "gpu_expr_ms": ms_ge,
+            "gpu_hard_cold_ms": cold_gb,
+            "gpu_expr_cold_ms": cold_ge,
+            "gpu_hard_mns": total_ns / (ms_gb * 1e-3) / 1e6,
+            "gpu_expr_mns": total_ns / (ms_ge * 1e-3) / 1e6,
+            "gpu_diff": gpu_diff,
+        })
+    return entry
+
+
 def bench_sweeps() -> list[dict]:
     from tvb.simulator import models as tvb_models
     from tvb.simulator.backend.cpp import _cpp, expr_compiler
@@ -278,7 +368,7 @@ def bench_sweeps() -> list[dict]:
     else:
         gpu_dev, gpu_label = None, "GPU"
     rows: list[dict] = []
-    n_nodes, n_steps, dt = 68, 1000, 0.05
+    n_nodes, dt = 68, 0.05
     indptr, indices, w_nz, l_nz = _make_connectome(n_nodes)
     expr_compiler.clear_custom_expr_cache()
     try:
@@ -299,68 +389,13 @@ def bench_sweeps() -> list[dict]:
             lo, hi = (0.9 * p0, 1.1 * p0) if abs(p0) > 0.0 else (-0.2, 0.2)
 
             for n_sweep in (256, 1024, 4096):
-                if base_cls is tvb_models.KIonEx:
-                    n_steps = 400 if n_sweep == 256 else (200 if n_sweep == 1024 else 100)
-                else:
-                    n_steps = 1000 if n_sweep <= 1024 else 500
-                print(f"  sweep {base_cls.__name__} K={n_sweep} steps={n_steps}...", flush=True)
-                vals = np.linspace(lo, hi, n_sweep, dtype=np.float32).tolist()
-                ov = ir.SweepOverrideSpec(target=ir.OverrideTarget.SubnetParam, index=0, param_idx=0, node_idx=-1, values=vals)
-                total_ns = n_sweep * n_nodes * n_steps
-                entry = {"model": base_cls.__name__, "n_sweep": n_sweep, "n_steps": n_steps}
-
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    sr_cb = ir.SweepRunner(
-                        cnet_b, mplan_b,
-                        ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
-                                       feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
-                                       overrides=[ov], initial_states=[x0.tolist()], device="cpu", device_explicit=True),
+                n_steps = _sweep_bench_steps(base_cls is tvb_models.KIonEx, n_sweep)
+                rows.append(
+                    _bench_single_sweep_size(
+                        ir, base_cls.__name__, cnet_b, mplan_b, cnet_e, mplan_e,
+                        x0, lo, hi, n_nodes, n_sweep, n_steps, gpu_dev, gpu_label,
                     )
-                    sr_ce = ir.SweepRunner(
-                        cnet_e, mplan_e,
-                        ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
-                                       feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
-                                       overrides=[ov], initial_states=[x0.tolist()], device="cpu", device_explicit=True),
-                    )
-                    ms_cb, _ = _time_fn(lambda: (sr_cb.reset(), sr_cb.run())[1], warmup=1, repeats=3)
-                    ms_ce, _ = _time_fn(lambda: (sr_ce.reset(), sr_ce.run())[1], warmup=1, repeats=3)
-                entry["cpu_hard_ms"] = ms_cb
-                entry["cpu_expr_ms"] = ms_ce
-                entry["cpu_hard_mns"] = total_ns / (ms_cb * 1e-3) / 1e6
-                entry["cpu_expr_mns"] = total_ns / (ms_ce * 1e-3) / 1e6
-
-                if gpu_dev is not None:
-                    sr_gb = ir.SweepRunner(
-                        cnet_b, mplan_b,
-                        ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
-                                       feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
-                                       overrides=[ov], initial_states=[x0.tolist()], device=gpu_dev, device_explicit=True),
-                    )
-                    sr_ge = ir.SweepRunner(
-                        cnet_e, mplan_e,
-                        ir.SweepConfig(n_sweep=n_sweep, width=8, n_steps=n_steps, retain_traces=False,
-                                       feature_names=["mean", "std"], feature_params=ir.FeatureParams(),
-                                       overrides=[ov], initial_states=[x0.tolist()], device=gpu_dev, device_explicit=True),
-                    )
-                    t0 = time.perf_counter(); sr_gb.run(); cold_gb = (time.perf_counter() - t0) * 1e3
-                    t0 = time.perf_counter(); sr_ge.run(); cold_ge = (time.perf_counter() - t0) * 1e3
-                    ms_gb, res_gb = _time_fn(lambda: (sr_gb.reset(), sr_gb.run())[1], warmup=1, repeats=3)
-                    ms_ge, res_ge = _time_fn(lambda: (sr_ge.reset(), sr_ge.run())[1], warmup=1, repeats=3)
-                    gpu_diff = float(np.max(np.abs(np.asarray(res_gb.features["mean"]) - np.asarray(res_ge.features["mean"]))))
-                    assert math.isfinite(gpu_diff), f"Non-finite GPU sweep diff on {gpu_dev}: {gpu_diff}"
-                    entry.update({
-                        "gpu_dev": gpu_dev,
-                        "gpu_label": gpu_label,
-                        "gpu_hard_ms": ms_gb,
-                        "gpu_expr_ms": ms_ge,
-                        "gpu_hard_cold_ms": cold_gb,
-                        "gpu_expr_cold_ms": cold_ge,
-                        "gpu_hard_mns": total_ns / (ms_gb * 1e-3) / 1e6,
-                        "gpu_expr_mns": total_ns / (ms_ge * 1e-3) / 1e6,
-                        "gpu_diff": gpu_diff,
-                    })
-                rows.append(entry)
+                )
     finally:
         expr_compiler.clear_custom_expr_cache()
     return rows
@@ -555,7 +590,7 @@ def render_markdown(w1_rows, adj_rows, sw_rows, ml_rows, eng_rows, isa: str, dev
         f"- **Host**: `{platform.machine()}` / `{platform.system()} {platform.release()}` ({os.cpu_count()} logical cores)",
         f"- **Active CPU ISA**: `{isa}`",
         f"- **Sweep Devices**: {', '.join(f'`{d}`' for d in devs)}",
-        f"- **Connectome Setup**: `68`-node sparse delayed network (~35% density for `N<=68`, bounded degree for `N>=400`), `Heun`, `dt = 0.05`.",
+        "- **Connectome Setup**: `68`-node sparse delayed network (~35% density for `N<=68`, bounded degree for `N>=400`), `Heun`, `dt = 0.05`.",
         "",
         "## 1. ExprVm W=1 Node-Axis SIMD vs. Hardcoded C++ (`NetworkSession::run`)",
         "",
