@@ -5328,6 +5328,29 @@ def _diff_summary_lines(label: str, expected_text: str, actual_text: str) -> lis
     return [f"{label}: byte-level mismatch ({len(expected_text)} vs {len(actual_text)} chars)\n{preview}"]
 
 
+def _compare_derived_matrices(
+    exp_dm: dict, act_dm: dict, rtol: float = 1e-12, atol: float = 1e-14
+) -> list:
+    """Compare derived_matrices dicts numerically within BLAS/LAPACK ULP tolerance."""
+    exp_dm = exp_dm or {}
+    act_dm = act_dm or {}
+    if set(exp_dm) != set(act_dm):
+        missing = sorted(set(act_dm) - set(exp_dm))
+        extra = sorted(set(exp_dm) - set(act_dm))
+        return [f"derived_matrices keys mismatch: missing={missing}, extra={extra}"]
+    diffs = []
+    for k in sorted(exp_dm):
+        exp_arr = np.asarray(exp_dm[k], dtype=np.float64)
+        act_arr = np.asarray(act_dm[k], dtype=np.float64)
+        if exp_arr.shape != act_arr.shape:
+            diffs.append(f"derived_matrices[{k!r}] shape {exp_arr.shape} != {act_arr.shape}")
+            continue
+        if not np.allclose(exp_arr, act_arr, rtol=rtol, atol=atol, equal_nan=False):
+            max_abs = float(np.max(np.abs(exp_arr - act_arr))) if exp_arr.size else 0.0
+            diffs.append(f"derived_matrices[{k!r}] max_abs_diff={max_abs:.3e}")
+    return diffs
+
+
 def _compare_catalog_entries(expected_models: list, actual_models: list) -> list:
     """Compare catalog model lists entry-by-entry and report differences."""
     exp_map = {e["name"]: e for e in expected_models}
@@ -5340,8 +5363,19 @@ def _compare_catalog_entries(expected_models: list, actual_models: list) -> list
     for name in sorted(set(exp_map) & set(act_map)):
         e_ent, a_ent = exp_map[name], act_map[name]
         if e_ent != a_ent:
-            bad_keys = [k for k in sorted(set(e_ent) | set(a_ent)) if e_ent.get(k) != a_ent.get(k)]
-            diffs.append(f"{name}: differing fields {bad_keys}")
+            bad_keys = []
+            for k in sorted(set(e_ent) | set(a_ent)):
+                if k == "derived_matrices":
+                    dm_diffs = _compare_derived_matrices(
+                        e_ent.get("derived_matrices", {}),
+                        a_ent.get("derived_matrices", {}),
+                    )
+                    if dm_diffs:
+                        bad_keys.append(f"derived_matrices ({'; '.join(dm_diffs)})")
+                elif e_ent.get(k) != a_ent.get(k):
+                    bad_keys.append(k)
+            if bad_keys:
+                diffs.append(f"{name}: differing fields {bad_keys}")
     return diffs
 
 
@@ -5354,6 +5388,20 @@ def _verify_catalog_against_live(catalog_path: Path, entry_name: str, hermetic: 
         live_entries, live_models = _collect_live_catalog_and_models()
         cat_models = _load_catalog_models(expected_catalog, only_supported=True)
         diffs = _compare_catalog_entries(expected_catalog.get("models", []), live_entries)
+        # Align numerically verified derived_matrices to the catalog values so
+        # exact emission comparison ignores cross-platform LAPACK ULP rounding.
+        exp_by_name = {e["name"]: e for e in expected_catalog.get("models", [])}
+        act_by_name = {e["name"]: e for e in live_entries}
+        for name, model in live_models.items():
+            e_ent = exp_by_name.get(name)
+            a_ent = act_by_name.get(name)
+            if e_ent is None or a_ent is None:
+                continue
+            exp_dm = e_ent.get("derived_matrices", {})
+            act_dm = a_ent.get("derived_matrices", {})
+            if exp_dm and not _compare_derived_matrices(exp_dm, act_dm):
+                for dn, mat in exp_dm.items():
+                    setattr(model, str(dn), np.asarray(mat, dtype=np.float64))
         live_src, _ = emit_sources(models=live_models, strict=True, entry_name=entry_name, only_supported=True)
         cat_src, _ = emit_sources(models=cat_models, strict=True, entry_name=entry_name, only_supported=True)
         diffs.extend(_diff_summary_lines("models_gen.cpp", cat_src, live_src))

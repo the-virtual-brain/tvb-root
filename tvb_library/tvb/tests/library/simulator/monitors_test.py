@@ -1068,6 +1068,8 @@ def test_monitors_progress_logger_rounds_istep(caplog):
         backend="python",
     ).configure()
     assert pl._istep == sa.istep == 3
+    prev_propagate = pl.log.propagate
+    pl.log.propagate = False
     pl.log.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.INFO, logger=pl.log.name):
@@ -1075,6 +1077,7 @@ def test_monitors_progress_logger_rounds_istep(caplog):
             sim.run()
     finally:
         pl.log.removeHandler(caplog.handler)
+        pl.log.propagate = prev_propagate
     logged_steps = [
         int(rec.getMessage().split()[1])
         for rec in caplog.records

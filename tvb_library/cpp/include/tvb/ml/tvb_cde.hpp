@@ -51,7 +51,7 @@ enum class PermuteKind : uint32_t {
   None = 2,         ///< Identity ordering.
 };
 
-/// @brief Self-attention kernel variant used by @ref AttnEncoder and @ref AttnMafEstimator.
+/// @brief Self-attention kernel variant used by @ref tvb::cde::AttnEncoder and @ref tvb::cde::AttnMafEstimator.
 enum class AttnType : uint32_t {
   Softmax = 0,  ///< Standard scaled dot-product softmax attention.
   Linear = 1,   ///< Kernelized linear attention (`elu(x) + 1`).

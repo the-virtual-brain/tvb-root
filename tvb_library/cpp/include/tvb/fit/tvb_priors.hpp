@@ -36,7 +36,7 @@ namespace infer {
 /// @addtogroup tvb_fit
 /// @{
 
-/// @brief Marginal prior distribution family supported by @ref PriorSpec1D.
+/// @brief Marginal prior distribution family supported by @ref tvb::infer::PriorSpec1D.
 enum class PriorKind : uint32_t {
   BoxUniform = 0,       ///< Uniform distribution on `(low, high)`.
   Gamma = 1,            ///< Gamma(shape=param_a, rate=param_b) on `(0, inf)`.

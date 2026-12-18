@@ -2553,6 +2553,8 @@ def test_classic_slice_ownership_philox_rejection_and_info_log(caplog):
         integrator=integrators.EulerDeterministic(dt=0.1), monitors=(monitors.Raw(),),
         simulation_length=0.3, backend="auto", initial_conditions=np.ones((1, 1, 2, 1)),
     ).configure()
+    prev_propagate = sim_log.log.propagate
+    sim_log.log.propagate = False
     sim_log.log.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.INFO, logger=sim_log.log.name):
@@ -2560,6 +2562,7 @@ def test_classic_slice_ownership_philox_rejection_and_info_log(caplog):
             sim_log.run(n_steps=2)
     finally:
         sim_log.log.removeHandler(caplog.handler)
+        sim_log.log.propagate = prev_propagate
     info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert any("cpp" in m and "float32" in m for m in info_msgs), info_msgs
 
@@ -2693,6 +2696,8 @@ def test_classic_zero_step_no_execution_log(caplog):
             return super().__call__(*args, **kwargs)
 
     sim_logger = logging.getLogger("tvb.simulator.simulator")
+    prev_propagate = sim_logger.propagate
+    sim_logger.propagate = False
     sim_logger.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.INFO, logger="tvb.simulator.simulator"):
@@ -2714,3 +2719,4 @@ def test_classic_zero_step_no_execution_log(caplog):
             assert len(pos_exec_logs) == 1
     finally:
         sim_logger.removeHandler(caplog.handler)
+        sim_logger.propagate = prev_propagate

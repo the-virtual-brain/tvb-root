@@ -52,7 +52,7 @@ struct State {
   double deoxy = 1.0;
 };
 
-/// @brief Status returned by @ref advance_10ms without mutating caller state on error.
+/// @brief Status returned by @ref tvb::balloon_windkessel::advance_10ms without mutating caller state on error.
 enum class AdvanceResult {
   ok,             ///< Step succeeded; @p state and @p bold_sum updated.
   invalid_input,  ///< Non-finite or out-of-domain initial state, parameters, or substeps.

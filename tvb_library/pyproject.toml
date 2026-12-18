@@ -227,7 +227,8 @@ exclude = [
     "_tvb_gen/**",
     "**/__pycache__",
     "**/__pycache__/**",
-    "*.py[cod]",
+    # Exclude bytecode only (NOT `*.py[cod]`): `.pyd` is the Windows C++ extension suffix.
+    "*.py[co]",
     "**/build",
     "**/build/**",
     "**/CMakeCache.txt",

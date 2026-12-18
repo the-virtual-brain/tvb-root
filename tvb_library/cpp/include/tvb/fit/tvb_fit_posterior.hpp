@@ -33,7 +33,7 @@ namespace tvb::fit::bayes {
 /// @addtogroup tvb_fit
 /// @{
 
-/// @brief Target component kind mapped by a @ref CppFitSlotSpec parameter block.
+/// @brief Target component kind mapped by a @ref tvb::fit::bayes::CppFitSlotSpec parameter block.
 enum class CppFitSlotKind : int {
   SubnetParam = 0,               ///< Subnetwork model parameter (global, node, or regional).
   Codim3Arc = 1,                 ///< 6-parameter codimension-3 model arc.
@@ -84,7 +84,7 @@ struct CppFitSlotSpec {
   std::vector<double> base_values;
 };
 
-/// @brief Prior penalty family supported by @ref CppFitPriorSpec.
+/// @brief Prior penalty family supported by @ref tvb::fit::bayes::CppFitPriorSpec.
 enum class CppFitPriorKind : int {
   Gaussian = 0,             ///< Independent Gaussian prior.
   Laplace = 1,              ///< Smoothed Laplace prior.
