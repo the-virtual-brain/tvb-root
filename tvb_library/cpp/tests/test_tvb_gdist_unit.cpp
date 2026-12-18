@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "tvb/core/thread_pool.hpp"
 #include "tvb/gdist/tvb_gdist.hpp"
 
 namespace {
@@ -437,6 +438,12 @@ TEST_CASE(multicore_bitwise_determinism) {
   const auto csc8 = tvb::gdist::local_gdist_matrix_csc(mesh, 0.75, 8);
   CHECK(csc_equal(csc1, csc4));
   CHECK(csc_equal(csc1, csc8));
+
+  // Exercise ThreadPool capping / nested invocation where unscheduled worker slots remain empty
+  tvb::core::ThreadPool::global_default().parallel_for(2, 2, [&](int64_t) {
+    const auto csc_nested = tvb::gdist::local_gdist_matrix_csc(mesh, 0.75, 8);
+    CHECK(csc_equal(csc1, csc_nested));
+  });
 
   const std::vector<int32_t> foci = {0, 12, 35, 60, 88, 120};
   const auto cols1 = tvb::gdist::compute_gdist_columns(

@@ -513,6 +513,9 @@ inline CscMatrixData local_gdist_matrix_csc(const GeodesicMesh& mesh,
 
   for (int w = 0; w < n_workers; ++w) {
     const WorkerOutput& wo = workers[static_cast<size_t>(w)];
+    if (wo.col_counts.empty()) {
+      continue;
+    }
     for (size_t c = 0; c < n_verts; ++c) {
       total_col_counts[c] = detail::checked_add_size(
           total_col_counts[c], wo.col_counts[c], "local_gdist_matrix_csc");
