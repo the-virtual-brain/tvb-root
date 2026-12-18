@@ -1,0 +1,43 @@
+{#- ============================================================================ -#}
+{#- The Projections added to the simulation, listed on the wizard step. Read     -#}
+{#- only: they are set up and added in the third column, and show up here once   -#}
+{#- they are, the way the Subnetworks do once they are grouped on the board.     -#}
+{#- ============================================================================ -#}
+{% set included_rows = renderer.projection_rows | selectattr('included') | list %}
+
+{#- outlined like the Subnetwork editor's block, so it reads apart from the steps around it -#}
+<div class="mosaic-projections-list">
+
+{% if included_rows %}
+    <table class="mosaic-subnetworks-summary mosaic-projections-summary">
+        <tr>
+            <th scope="col">Kind</th>
+            <th scope="col">From</th>
+            <th scope="col">To</th>
+            <th scope="col">Coupling variables</th>
+            <th scope="col">Delays</th>
+        </tr>
+        {% for row in included_rows %}
+            <tr class="mosaic-projection-row is-{{ row.kind | lower }}">
+                <th scope="row"><span class="mosaic-projection-kind is-{{ row.kind | lower }}">{{ row.kind }}</span></th>
+                <td>{{ row.source }}</td>
+                <td>{{ row.target }}</td>
+                <td class="mosaic-summary-count">
+                    {{ row.source_cvar | join(', ') }} &rarr; {{ row.target_cvar | join(', ') }}
+                    {% if row.was_reset %}
+                        <span class="mosaic-projection-reset"
+                              title="A Model changed, and no longer has the coupling variables chosen before">reset to the defaults</span>
+                    {% endif %}
+                </td>
+                {#- whether the Projection takes its delays from the Connectivity tract lengths -#}
+                <td class="mosaic-projection-delays">{{ 'Yes' if row.has_delays else 'No' }}</td>
+            </tr>
+        {% endfor %}
+    </table>
+{% else %}
+    <p class="mosaic-projections-note mosaic-projections-warning">
+        No Projection is added yet: every Subnetwork is simulated on its own, and none of its regions are
+        coupled. Add Projections in the right column.
+    </p>
+{% endif %}
+</div>

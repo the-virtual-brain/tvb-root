@@ -222,6 +222,16 @@ class TestForms(BaseTestCase):
         assert array_field.data is None, "Empty data was not set correctly on ArrayField!"
         assert array_field.value == ''
 
+    def test_array_field_invalid(self):
+        int_attr = NArray(label='Dummy Int', default=0)
+        array_field = ArrayField(int_attr, self.name)
+
+        post_data = {'dummy_name': '[abc]'}
+        array_field.fill_from_post(post_data)
+        assert array_field.validate() is False, "Validation should have failed on ArrayField!"
+        assert str(array_field.errors[0]) == "Expected a number or a list of numbers, e.g. 1.0 or [1.0, 2.0]"
+        assert array_field.value == '[abc]'
+
     def test_select_field_required(self):
         str_attr = Attr(field_type=str, default='2', label='Dummy Bool', choices=('1', '2', '3'))
         select_field = SelectField(str_attr, self.name)
