@@ -25,7 +25,7 @@
 #
 
 """
-Tests for the MosaicSimulatorAdapter: from the Mosaic Simulator configuration to stored TimeSeries.
+Tests for the MosaicSimulatorAdapter: from the Mosaic Simulator configuration to stored results.
 
 .. moduleauthor:: TVB Team
 """
@@ -35,6 +35,7 @@ import json
 import numpy
 import pytest
 
+from tvb.adapters.datatypes.db.simulation_history import SimulationHistoryIndex
 from tvb.adapters.datatypes.db.time_series import TimeSeriesRegionIndex
 from tvb.config import MOSAIC_SIMULATOR_CLASS, MOSAIC_SIMULATOR_MODULE
 from tvb.core.adapters.abcadapter import ABCAdapter
@@ -163,6 +164,24 @@ class TestMosaicSimulatorAdapter(TransactionalTestCase):
         assert raw.sample_period == DT
         assert raw.data_length_1d == int(round(SIMULATION_LENGTH / DT))
         assert temporal_average.data_length_1d == 5
+
+    def test_launch_closes_the_run_with_a_simulation_history(self, connectivity_index_factory):
+        """
+        A Mosaic run is closed by a SimulationHistory listed among its results, the way a classic simulation
+        is, so that the Results tree of the Mosaic Simulator page offers it too.
+        """
+        model, _ = self._configuration(connectivity_index_factory,
+                                       [RawViewModel(), TemporalAverageViewModel(period=2.0)])
+
+        results = TestFactory.launch_synchronously(self.test_user.id, self.test_project, self.adapter, model)
+
+        histories = [result for result in results if result.type == SimulationHistoryIndex.__name__]
+        assert len(histories) == 1, [result.type for result in results]
+        # hidden from the Relevant view, exactly as the classic SimulatorAdapter hides its own
+        assert histories[0].visible is False
+        with h5.h5_file_for_index(histories[0]) as history_h5:
+            assert history_h5.current_step.load() == int(SIMULATION_LENGTH / DT)
+            assert history_h5.monitor_names.load() == ['Raw', 'TemporalAverage']
 
     def test_spatial_average_with_a_default_mask(self, connectivity_index_factory):
         monitor = SpatialAverageViewModel(period=1.0)

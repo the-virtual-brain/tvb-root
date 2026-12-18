@@ -45,6 +45,10 @@ class MosaicSimulatorContext(object):
     # next to the dynamics draft rather than derived from the Model, since the parameter arrays alone
     # cannot say which Dynamic produced them.
     KEY_REGION_MODEL = 'mosaic_simulator_region_model'
+    # What Submit last wrote onto each Subnetwork's Model, per Subnetwork. The panel is reopened on this
+    # rather than on KEY_REGION_MODEL, so that placements the user left behind without submitting them
+    # are not offered again as if they had configured anything.
+    KEY_SUBMITTED_REGION_MODEL = 'mosaic_simulator_submitted_region_model'
     # The Projection the contextual column is editing, by its ordered pair of Subnetwork gids
     KEY_SELECTED_PROJECTION = 'mosaic_simulator_selected_projection'
     # The last Projection of each kind opened, which the Intra and Inter tabs point at while the other
@@ -84,6 +88,10 @@ class MosaicSimulatorContext(object):
     @property
     def region_model(self):
         return common.get_from_session(self.KEY_REGION_MODEL)
+
+    @property
+    def submitted_region_model(self):
+        return common.get_from_session(self.KEY_SUBMITTED_REGION_MODEL)
 
     @property
     def selected_projection(self):
@@ -128,10 +136,15 @@ class MosaicSimulatorContext(object):
         common.add2session(MosaicSimulatorContext.KEY_REGION_MODEL, region_model)
 
     @staticmethod
+    def set_submitted_region_model(submitted_region_model):
+        common.add2session(MosaicSimulatorContext.KEY_SUBMITTED_REGION_MODEL, submitted_region_model)
+
+    @staticmethod
     def clear_dynamics_draft():
         common.remove_from_session(MosaicSimulatorContext.KEY_DYNAMICS_DRAFT)
         common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK)
         common.remove_from_session(MosaicSimulatorContext.KEY_REGION_MODEL)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SUBMITTED_REGION_MODEL)
 
     @staticmethod
     def set_selected_subnetwork(subnetwork_gid):
@@ -161,6 +174,7 @@ class MosaicSimulatorContext(object):
         common.remove_from_session(MosaicSimulatorContext.KEY_DYNAMICS_DRAFT)
         common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK)
         common.remove_from_session(MosaicSimulatorContext.KEY_REGION_MODEL)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SUBMITTED_REGION_MODEL)
         common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_PROJECTION)
         common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
         common.remove_from_session(MosaicSimulatorContext.KEY_REVIEWED_BURST)

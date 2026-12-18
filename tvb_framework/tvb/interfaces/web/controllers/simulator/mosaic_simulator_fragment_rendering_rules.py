@@ -95,6 +95,8 @@ class MosaicSimulatorFragmentRenderingRules(object):
         self.section_level = 0
         # a refusal the client has to show, since a message set on the session only reaches a full page
         self.error_message = None
+        # what a step confirms it did, carried for the same reason the refusal is
+        self.info_message = None
         # the wizard step listing the generated Projections
         self.is_projections_fragment = False
         self.projection_rows = []
