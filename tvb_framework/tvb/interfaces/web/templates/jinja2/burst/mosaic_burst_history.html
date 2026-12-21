@@ -16,6 +16,8 @@
                     <button id="mosaic_action_menu_{{ burst.id }}" class="action action-edit action-menu">Edit</button>
                     <div id="mosaic_extension_{{ burst.id }}" class="extension">
                         <div class="dropdown-pane">
+                            <p class="burst-prop-state"></p>
+
                             <p class="burst-prop-title"><label>{{ burst.name }}</label></p>
 
                             <p class="burst-prop-processtime"><mark>Processing time : </mark><span>{{ burst.process_time }}</span></p>
@@ -24,6 +26,15 @@
                             {% endif %}
                             {% if burst.start_time %}
                                 <p class="burst-prop-age"><mark>Created : </mark> {{ burst.start_time.strftime('%Y/%m/%d %H:%M') }}</p>
+                            {% endif %}
+
+                            {% if burst.status == 'error' %}
+                                <p class="burst-prop-error"><mark>Error message : </mark>
+                                    {{ burst.error_message if burst.error_message else 'Check the Operations page for the error message.' }}</p>
+                            {% endif %}
+
+                            {% if burst.status == 'canceled' %}
+                                <p class="burst-prop-cancelled">This simulation was canceled from execution by the user.</p>
                             {% endif %}
 
                             {% if burst.status == 'running' %}

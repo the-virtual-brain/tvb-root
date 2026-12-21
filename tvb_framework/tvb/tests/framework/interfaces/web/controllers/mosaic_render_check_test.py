@@ -612,8 +612,26 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         running.start_time = started
         running = dao.store_entity(running)
 
+        failed = BurstConfiguration(self.test_project.id, name='failed run')
+        failed.start_time = started
+        failed.finish_time = started + datetime.timedelta(seconds=7)
+        failed.status = BurstConfiguration.BURST_ERROR
+        failed.error_message = 'Failed to configure the Mosaic simulation'
+        failed = dao.store_entity(failed)
+
+        nameless_failure = BurstConfiguration(self.test_project.id, name='failed without a message')
+        nameless_failure.start_time = started
+        nameless_failure.status = BurstConfiguration.BURST_ERROR
+        nameless_failure = dao.store_entity(nameless_failure)
+
+        canceled = BurstConfiguration(self.test_project.id, name='canceled run')
+        canceled.start_time = started
+        canceled.finish_time = started + datetime.timedelta(seconds=3)
+        canceled.status = BurstConfiguration.BURST_CANCELED
+        canceled = dao.store_entity(canceled)
+
         with patch.object(TvbProfile.current.web, 'RENDER_HTML', True),                 patch('cherrypy.session', self.sess_mock, create=True),                 patch.object(self.mosaic_controller.burst_service, 'get_available_mosaic_bursts',
-                             return_value=[finished, running]):
+                             return_value=[finished, running, failed, nameless_failure, canceled]):
             history_html = self.mosaic_controller.load_mosaic_history()
 
         # every entry opens the configuration it was launched with, as before
@@ -646,6 +664,29 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'This simulation is still running' in running_pane
         # 'Delete' appears nowhere in a running entry: not as the label, not in the button title
         assert 'Cancel' in running_pane and 'Delete' not in running_pane
+
+        # a failed one says what went wrong, where the classic pane keeps it
+        failed_pane = self._pane_of(history_html, failed.id)
+        assert 'Error message' in failed_pane
+        assert 'Failed to configure the Mosaic simulation' in failed_pane
+        # and one whose failure never reached the simulation still says something
+        assert 'Check the Operations page' in self._pane_of(history_html, nameless_failure.id)
+        # a failure is not a failure only in the pane: the entry carries the status class the column
+        # draws its state icon from, in the row and in the pane alike
+        assert "burst-error" in history_html
+        assert 'class="burst-prop-state"' in failed_pane
+        # nothing of the sort on the ones that did not fail
+        assert 'Error message' not in finished_pane
+        assert 'Error message' not in running_pane
+
+        # a simulation the user stopped says so, and is removed from then on rather than cancelled again
+        canceled_pane = self._pane_of(history_html, canceled.id)
+        assert 'This simulation was canceled from execution by the user.' in canceled_pane
+        assert 'Delete' in canceled_pane and 'Cancel' not in canceled_pane
+        assert 'Error message' not in canceled_pane
+        # and the message belongs to that one alone
+        assert 'canceled from execution' not in finished_pane
+        assert 'canceled from execution' not in failed_pane
 
         # the functionalities left out of this release are not offered by either
         for left_out in ('copyBurst', 'branchBurst', 'Export ZIP', 'renameBurstEntry'):
