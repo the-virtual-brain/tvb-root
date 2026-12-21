@@ -455,6 +455,34 @@ class MosaicSimulatorService(object):
                     "shared by all of them or {} values, but {} were given.".format(
                         subnetwork.name, nnodes, attr_name, nnodes, length))
 
+    @classmethod
+    def validate_region_configuration_covers_nodes(cls, subnetwork, assignment):
+        """
+        Make sure a Subnetwork configured region by region still has a Model configuration on every
+        region it owns.
+
+        This is the companion of ``validate_model_parameters``, for what that check cannot see. A
+        regrouping that gives a Subnetwork more regions leaves those without a configuration, while the
+        parameters written for the previous grouping stay as they are - and when every region shared one
+        configuration those contracted to a single value, which broadcasts onto any number of nodes. The
+        added region would then silently take a value nobody placed on it.
+
+        A Subnetwork nobody configured region by region carries no assignment and is left alone: its
+        Model parameters apply to all of its nodes by design.
+
+        :param assignment: what Submit last placed on its regions, as node index to Dynamic id
+        :raise MosaicSubnetworkException: naming the Subnetwork and how many regions still need one
+        """
+        if not assignment:
+            return
+
+        missing = cls.unassigned_count(list(subnetwork.node_indices), assignment)
+        if missing:
+            raise MosaicSubnetworkException(
+                "Subnetwork '{}' is configured region by region and {} of its regions have no Model "
+                "configuration: open Set up region Model, place one on them and press Submit.".format(
+                    subnetwork.name, missing))
+
     # ---------------------------------------------------------------- Region Model setup
 
     @staticmethod

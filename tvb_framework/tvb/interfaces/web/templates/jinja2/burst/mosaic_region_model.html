@@ -16,9 +16,10 @@
         </p>
         <p class="mosaic-subnetworks-hint">
             Model configurations are defined on the
-            <a href="{{ renderer.phase_plane_url }}" target="_blank" rel="noopener">Phase plane page</a>.
-            Save one built on this Model there, then press <em>Set up region Model</em> again and it will
-            be offered here. The link opens in a new tab, so this configuration is not lost.
+            <a href="{{ renderer.phase_plane_url }}">Phase plane page</a>.
+            Save one built on this Model there, then come back to the Mosaic Simulator and press
+            <em>Set up region Model</em> again and it will be offered here. This configuration is kept
+            while you are away, so the page comes back up on this same step.
         </p>
     {% else %}
         <p class="mosaic-subnetworks-hint">
@@ -28,8 +29,8 @@
             to add to the selection and <kbd>Shift</kbd> to select a range. Only configurations built on
             this Subnetwork's Model class are offered. <em>Apply to selection</em> places a configuration
             on the selected regions; <em>Submit</em> then puts those values into the Model parameters on
-            the left. They are stored with the rest of the Subnetwork configuration, by
-            <em>Save Configuration</em> on the last step.
+            the left, and is offered once every region has a configuration. They are stored with the rest
+            of the Subnetwork configuration, by <em>Save Configuration</em> on the last step.
         </p>
 
         <div class="mosaic-subnetworks-toolbar">

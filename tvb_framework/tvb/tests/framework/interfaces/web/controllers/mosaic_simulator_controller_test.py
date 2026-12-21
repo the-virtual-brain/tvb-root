@@ -1319,6 +1319,10 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert rendering_rules['renderer'].form_action_url == \
                MosaicSimulatorURLs.SET_SUBNETWORK_MODEL_PARAMS_URL
         assert rendering_rules['renderer'].include_region_model_button
+        # the step is replaced in place rather than stepped through, so the confirmation travels on the
+        # fragment: a message set on the session would only reach a later full page
+        assert 'one value per region' in rendering_rules['renderer'].info_message
+        assert rendering_rules['renderer'].error_message is None
 
     def test_submitting_an_incomplete_placement_is_refused(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1338,6 +1342,11 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         # and the step comes back unchanged, so what is on screen still matches the configuration
         assert rendering_rules['renderer'].form_action_url == \
                MosaicSimulatorURLs.SET_SUBNETWORK_MODEL_PARAMS_URL
+        # the panel does not offer Submit in this state, so only a stale page reaches this. The refusal
+        # travels on the fragment, since the step is replaced in place and a message set on the session
+        # would surface on an unrelated page much later
+        assert 'Every region needs a Model configuration' in rendering_rules['renderer'].error_message
+        assert rendering_rules['renderer'].info_message is None
 
     def test_region_model_reaches_the_configuration_only_once_saved(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1384,6 +1393,124 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
         assert answer['status'] == 'error'
 
+    def test_unsubmitted_placements_are_dropped_on_reopening(self):
+        """
+        A placement that was never submitted reached nothing, so coming back to the panel - which is what
+        pressing Next or Previous and opening it again amounts to - finds those regions unconfigured.
+        """
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            self._configured_mosaic_simulator()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+            saved = self._saved_subnetworks()
+            every_region = list(saved[0].node_indices)
+
+            placed = self._apply_region_model(self.dynamic_fast.id, every_region[:2])
+            reopened = self._region_model_panel()
+            model_a = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
+
+        # the placement was recorded while the panel stayed open
+        assert placed['unassigned'] == len(every_region) - 2
+        # and is gone once it is opened again, every region back to needing a configuration
+        renderer = reopened['renderer']
+        assert [row['dynamic_name'] for row in renderer.region_model_rows] == [''] * len(every_region)
+        assert renderer.region_model_unassigned == len(every_region)
+        # nothing reached the Model either way: only Submit writes there
+        assert model_a == [-2.0]
+
+    def test_reopening_comes_back_to_what_submit_wrote(self):
+        """
+        What Submit put on the regions is what the panel shows again; only the placements made after it
+        and left unsubmitted are dropped.
+        """
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            self._configured_mosaic_simulator()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+            saved = self._saved_subnetworks()
+            every_region = list(saved[0].node_indices)
+
+            self._apply_region_model(self.dynamic_fast.id, every_region)
+            self._submit_region_model()
+            # a correction the user then leaves without submitting
+            self._apply_region_model(self.dynamic_slow.id, every_region[:2])
+            reopened = self._region_model_panel()
+
+        rows = [row['dynamic_name'] for row in reopened['renderer'].region_model_rows]
+        # the submitted configuration is still there, the unsubmitted correction is not
+        assert rows == ['mosaic_fast'] * len(every_region)
+        assert reopened['renderer'].region_model_unassigned == 0
+
+    def test_a_region_gained_after_submitting_blocks_moving_on(self):
+        """
+        A Subnetwork configured region by region that is then given another region has one region with no
+        Model configuration. Its parameters may still broadcast - a configuration every region shared
+        contracts to a single value - so the length check alone lets it through; moving on is refused
+        here instead, rather than letting the new region inherit a value nobody placed on it.
+        """
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            saved = self._two_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+            owned = list(saved[0].node_indices)
+
+            # every region of the first Subnetwork configured, and put on its Model
+            self._apply_region_model(self.dynamic_fast.id, owned)
+            self._submit_region_model()
+            applied = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
+
+            # region 0 moves back into it, so it now owns one region nothing was placed on
+            self.mosaic_controller.move_regions(subnetwork_index='0', node_indices=json.dumps([0]))
+            self.mosaic_controller.save_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            cherrypy.request.method = "POST"
+            rendering_rules = self.mosaic_controller.save_subnetwork_dynamics()
+
+        # one configuration on every region contracts to a single shared value, which broadcasts onto any
+        # number of nodes - this is why the parameter length check cannot catch this on its own
+        assert applied == [-2.0]
+        error = rendering_rules['renderer'].error_message or ''
+        assert 'Subnetwork A' in error and 'Set up region Model' in error
+
+    def test_configuring_the_gained_region_lets_it_move_on_again(self):
+        """The way out of the refusal above: place a configuration on the new region and submit again."""
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            saved = self._two_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+
+            self._apply_region_model(self.dynamic_fast.id, list(saved[0].node_indices))
+            self._submit_region_model()
+
+            self.mosaic_controller.move_regions(subnetwork_index='0', node_indices=json.dumps([0]))
+            self.mosaic_controller.save_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+
+            # the panel lists the gained region as the one still needing a configuration
+            reopened = self._region_model_panel()
+            self._apply_region_model(self.dynamic_slow.id, [0])
+            self._submit_region_model()
+
+            grown = self._saved_subnetworks()[0]
+            model_a = list(self._dynamics_draft()[grown.gid.hex].model.a)
+            cherrypy.request.method = "POST"
+            rendering_rules = self.mosaic_controller.save_subnetwork_dynamics()
+
+        assert reopened['renderer'].region_model_unassigned == 1
+        # region 0 carries the slow configuration now, the regions it joined the fast one
+        assert model_a == [-4.0] + [-2.0] * (len(grown.node_indices) - 1)
+        assert rendering_rules['renderer'].error_message is None
+
     def test_regions_moved_away_lose_their_configuration(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._saved_dynamics()
@@ -1391,8 +1518,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_dynamics_step()
             self._open_subnetwork_editor()
             self._region_model_panel()
+            saved = self._saved_subnetworks()
 
-            self._apply_region_model(self.dynamic_fast.id, [0, 1, 2])
+            # submitted, so that reopening the panel below shows it: a placement left unsubmitted is
+            # dropped instead, which test_unsubmitted_placements_are_dropped_on_reopening covers
+            self._apply_region_model(self.dynamic_fast.id, list(saved[0].node_indices))
+            self._submit_region_model()
 
             # regroup: regions 0 and 1 go to a second Subnetwork
             self.mosaic_controller.add_subnetwork()

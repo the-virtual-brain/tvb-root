@@ -27,7 +27,7 @@
 """
 Adapter running a Mosaic simulation: it maps the :class:`MosaicSimulatorAdapterModel` gathered by the
 Mosaic Simulator page onto ``tvb.simulator.mosaic.Simulator``, runs it and stores one TimeSeries for every
-global Monitor.
+global Monitor, plus the SimulationHistory closing the run.
 
 .. moduleauthor:: TVB Team
 """
@@ -38,10 +38,12 @@ from types import SimpleNamespace
 import numpy
 
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
+from tvb.adapters.datatypes.db.simulation_history import SimulationHistoryIndex
 from tvb.adapters.datatypes.db.time_series import TimeSeriesIndex
 from tvb.adapters.simulator.simulator_adapter import try_load_region_mappings
 from tvb.core.adapters.abcadapter import ABCAdapter, ABCAdapterForm
 from tvb.core.adapters.exceptions import InvalidParameterException, LaunchException
+from tvb.core.entities.file.simulator.simulation_history_h5 import SimulationHistory
 from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel
 from tvb.core.neocom import h5
 from tvb.core.neotraits.forms import TraitDataTypeSelectField
@@ -97,7 +99,7 @@ class MosaicSimulatorAdapter(ABCAdapter):
         return MosaicSimulatorAdapterForm
 
     def get_output(self):
-        return [TimeSeriesIndex]
+        return [TimeSeriesIndex, SimulationHistoryIndex]
 
     def configure(self, view_model):
         # type: (MosaicSimulatorAdapterModel) -> None
@@ -181,9 +183,10 @@ class MosaicSimulatorAdapter(ABCAdapter):
     # ---------------------------------------------------------------- Launch
 
     def launch(self, view_model):
-        # type: (MosaicSimulatorAdapterModel) -> [TimeSeriesIndex]
+        # type: (MosaicSimulatorAdapterModel) -> [TimeSeriesIndex, SimulationHistoryIndex]
         """
-        Run the Mosaic simulation and store what every global Monitor recorded, as a TimeSeries.
+        Run the Mosaic simulation and store what every global Monitor recorded, as a TimeSeries, followed by
+        the SimulationHistory closing the run.
         """
         for monitor in self.algorithm.monitors:
             if monitor.period > view_model.simulation_length:
@@ -205,6 +208,11 @@ class MosaicSimulatorAdapter(ABCAdapter):
             ts.start_time = 0.0
             ts.labels_dimensions[ts.labels_ordering[1]] = labels
             indexes.append(self._store_time_series(ts, numpy.asarray(times), data))
+
+        # a history per run of a group would say nothing about the group, which is why the classic
+        # SimulatorAdapter stores none either
+        if not self._is_group_launch():
+            indexes.append(self._store_simulation_history())
 
         self.log.debug("%s: Mosaic simulation finished!" % str(self))
         return indexes
@@ -239,6 +247,33 @@ class MosaicSimulatorAdapter(ABCAdapter):
             return labels
         return ['{}.{}'.format(subnetwork.name, variable) for subnetwork in subnetworks
                 for variable in subnetwork.dynamics.model.variables_of_interest]
+
+    def _store_simulation_history(self):
+        """
+        Close the run with a SimulationHistory, the way the classic SimulatorAdapter closes its own: a result
+        of the operation like the recordings, listed among them, but kept out of the Relevant view.
+
+        ``tvb.simulator.mosaic.Simulator`` keeps the state of a run to itself - it belongs to the Subnetworks
+        and is never returned - so what is recorded here is what the run does leave behind: the step it
+        reached and the buffer every global Monitor was recording through.
+        """
+        simulation_history = SimulationHistory()
+        simulation_history.current_step = int(numpy.ceil(self.algorithm.simulation_length / self.algorithm._dt0))
+
+        monitor_names = []
+        for i, monitor in enumerate(self.algorithm.monitors):
+            setattr(simulation_history, "monitor_stock_" + str(i + 1), monitor._stock)
+            monitor_names.append(type(monitor).__name__)
+        simulation_history.monitor_names = monitor_names
+
+        # stored invisible, so that it stays out of the Relevant view the way the classic one does, and with
+        # its attributes marked fixed so that the visible ones of the operation are not written over them
+        self.generic_attributes.visible = False
+        history_index = h5.store_complete_to_dir(simulation_history, self.get_storage_path(),
+                                                 self.generic_attributes)
+        self.generic_attributes.visible = True
+        history_index.fixed_generic_attributes = True
+        return history_index
 
     def _store_time_series(self, ts, times, data):
         """
