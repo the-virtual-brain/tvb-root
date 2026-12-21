@@ -111,7 +111,7 @@ function _postInitializeTree(treeSelector) {
 
           var backPage = 'data';
           if ($("body")[0].id === "s-burst") {
-                backPage = 'burst';
+              backPage = document.documentElement.classList.contains("ss-mosaic") ? 'mosaic' : 'burst';
           }
           displayNodeDetails(TREE_lastSelectedNode, TVB_NODE_DATATYPE_TYPE, backPage);
     }).bind("loaded.jstree", function () {

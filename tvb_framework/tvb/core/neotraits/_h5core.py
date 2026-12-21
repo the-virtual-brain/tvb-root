@@ -323,6 +323,8 @@ class ViewModelH5(H5File):
                         ref = Json(attr, self)
                     else:
                         ref = Scalar(attr, self)
+                elif attr.field_type in (dict, list):
+                    ref = Json(attr, self)
                 elif issubclass(attr.field_type, (HasTraits, TupleEnum)):
                     ref = Reference(attr, self)
                 elif issubclass(attr.field_type, TVBEnum):
