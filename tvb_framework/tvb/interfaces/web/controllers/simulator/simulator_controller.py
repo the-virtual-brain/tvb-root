@@ -484,6 +484,7 @@ class SimulatorController(BurstBaseController):
 
         rendering_rules = SimulatorFragmentRenderingRules(
             is_simulation_copy=is_simulation_copy, is_simulation_readonly_load=is_simulation_load,
+            last_form_url=self.context.last_loaded_fragment_url,
             last_request_type=cherrypy.request.method, form_action_url=last_loaded_fragment_url,
             previous_form_action_url=SimulatorWizzardURLs.SET_MONITORS_URL)
         return self.monitors_handler.get_fragment_after_monitors(
