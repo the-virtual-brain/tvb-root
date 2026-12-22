@@ -46,6 +46,19 @@ def _import_legacy_cython_gdist():
     return cython_gdist
 
 
+class _FallbackStub:
+    """Stands in for the external gdist package and fails if any call reaches it."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"invalid input reached the gdist fallback ({name})")
+
+
+@pytest.fixture
+def gdist_fallback_stub(monkeypatch):
+    monkeypatch.setattr(tvb_gdist, "_ensure_backend", lambda: "cython")
+    monkeypatch.setattr(tvb_gdist, "_cython_gdist", _FallbackStub())
+
+
 def _make_flat_grid_11x11(one_indexed: bool = False):
     """Build an 11x11 flat regular triangular grid (121 vertices, 200 triangles)."""
     xs = 1.5 + 0.2 * np.arange(11, dtype=np.float64)
@@ -540,6 +553,14 @@ def test_local_connectivity_compute_parity_with_double_gaussian():
 
 
 def test_gdist_validation_errors():
+    _check_gdist_validation_errors()
+
+
+def test_gdist_validation_errors_on_fallback(gdist_fallback_stub):
+    _check_gdist_validation_errors()
+
+
+def _check_gdist_validation_errors():
     verts = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -723,12 +744,8 @@ def test_surfaces_gdist_monkeypatch_is_respected(monkeypatch):
     assert ("local_gdist_matrix", 2.5) in calls
 
 
-def test_cython_fallback_rejects_out_of_range_indices(monkeypatch):
-    """Bad indices must raise IndexError on the gdist fallback too, not crash Python."""
-    cython_gdist = _import_legacy_cython_gdist()
-    monkeypatch.setattr(tvb_gdist, "_ensure_backend", lambda: "cython")
-    monkeypatch.setattr(tvb_gdist, "_cython_gdist", cython_gdist)
-
+def test_cython_fallback_rejects_bad_input(gdist_fallback_stub):
+    """Bad input must raise on the gdist fallback too, never reach external gdist."""
     verts = np.array(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
         dtype=np.float64,
@@ -764,9 +781,33 @@ def test_cython_fallback_rejects_out_of_range_indices(monkeypatch):
         tvb_gdist.compute_gdist(
             verts, np.array([[0, 1, 2], [0, 1, 3], [1, 0, 3]], dtype=np.int32)
         )
+    bad = verts.copy()
+    bad[2, 0] = np.nan
+    with pytest.raises(ValueError):
+        tvb_gdist.compute_gdist(bad, tri_ok)
+    bad = verts.copy()
+    bad[3] = bad[1]
+    with pytest.raises(ValueError):
+        tvb_gdist.compute_gdist(bad, tri_ok)
 
-    # Valid one-indexed triangles still work on the fallback
+
+def test_cython_fallback_empty_mesh_without_sources(gdist_fallback_stub):
+    empty = tvb_gdist.compute_gdist(
+        np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int32)
+    )
+    assert empty.shape == (0,)
+
+
+def test_cython_fallback_valid_one_indexed_mesh(monkeypatch):
+    cython_gdist = _import_legacy_cython_gdist()
+    monkeypatch.setattr(tvb_gdist, "_ensure_backend", lambda: "cython")
+    monkeypatch.setattr(tvb_gdist, "_cython_gdist", cython_gdist)
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    tris = np.array([[1, 2, 3], [2, 4, 3]], dtype=np.int32)
     dist = tvb_gdist.compute_gdist(
-        verts, tri_ok + 1, source_indices=src, is_one_indexed=True
+        verts, tris, source_indices=np.array([0], dtype=np.int32), is_one_indexed=True
     )
     np.testing.assert_allclose(dist, [0.0, 1.0, 1.0, np.sqrt(2.0)])
