@@ -41,6 +41,7 @@ from tvb.core.neocom import h5
 from tvb.core.services.burst_service import BurstService
 from tvb.core.services.mosaic_simulator_service import MosaicSimulatorService, MosaicSubnetworkException
 from tvb.core.services.operation_service import OperationService
+from tvb.simulator.models.zerlaut import ZerlautAdaptationFirstOrder
 from tvb.storage.storage_interface import StorageInterface
 from tvb.tests.framework.core.base_testcase import TransactionalTestCase
 from tvb.tests.framework.core.factory import TestFactory
@@ -373,6 +374,25 @@ class TestMosaicSimulatorService(object):
         assert subnetworks[1].name in message
         assert "'a'" in message
         assert '2' in message
+
+    def test_fixed_size_tables_are_accepted_whatever_the_number_of_nodes(self):
+        # P_e and P_i hold 10 polynomial coefficients used by every node, they are not one value per node
+        self.subnetworks[0].dynamics.model = ZerlautAdaptationFirstOrder()
+        self.service.validate_model_parameters(self.subnetworks[0])
+
+        self.subnetworks[0].model.a_e = numpy.array([1.0] * self.NUMBER_OF_REGIONS)
+        self.service.validate_model_parameters(self.subnetworks[0])
+
+    def test_fixed_size_tables_must_keep_their_length(self):
+        self.subnetworks[0].dynamics.model = ZerlautAdaptationFirstOrder()
+        self.subnetworks[0].model.P_e = numpy.array([0.1] * self.NUMBER_OF_REGIONS)
+
+        with pytest.raises(MosaicSubnetworkException) as excep:
+            self.service.validate_model_parameters(self.subnetworks[0])
+
+        message = str(excep.value)
+        assert "'P_e'" in message
+        assert '10' in message
 
     # ---------------------------------------------------------------- tvb_library naming
 

@@ -432,6 +432,10 @@ class MosaicSimulatorService(object):
         nodes, so a single shared value or one value per owned node are the only lengths that can work; an
         array sized for the whole Connectivity, in particular, can not.
 
+        A parameter whose declared default holds several values is a fixed size table instead (e.g. the
+        polynomial coefficients P_e and P_i of the Zerlaut models): it is used whole for every node, so it
+        has to keep the length of its default, whatever the number of nodes.
+
         :raise MosaicSubnetworkException: naming the Subnetwork, the parameter and the accepted lengths
         """
         model = subnetwork.dynamics.model if subnetwork.dynamics else None
@@ -449,11 +453,28 @@ class MosaicSimulatorService(object):
             if not isinstance(value, numpy.ndarray) or value.ndim == 0:
                 continue
             length = value.shape[0]
-            if length not in (1, nnodes):
+            table_length = cls._table_length(type(model), attr_name)
+            if table_length is not None:
+                if length != table_length:
+                    raise MosaicSubnetworkException(
+                        "Subnetwork '{}': the Model parameter '{}' is a table of {} values used by every region, "
+                        "but {} were given.".format(subnetwork.name, attr_name, table_length, length))
+            elif length not in (1, nnodes):
                 raise MosaicSubnetworkException(
                     "Subnetwork '{}' owns {} regions, so its Model parameter '{}' needs either 1 value "
                     "shared by all of them or {} values, but {} were given.".format(
                         subnetwork.name, nnodes, attr_name, nnodes, length))
+
+    @staticmethod
+    def _table_length(model_class, attr_name):
+        """
+        :return: the length of the declared default when it holds several values, so the parameter is a fixed
+                 size table and not one value per node, or None for a per node parameter
+        """
+        default = getattr(getattr(model_class, attr_name, None), 'default', None)
+        if isinstance(default, numpy.ndarray) and default.ndim > 0 and default.shape[0] > 1:
+            return default.shape[0]
+        return None
 
     @classmethod
     def validate_region_configuration_covers_nodes(cls, subnetwork, assignment):
@@ -533,19 +554,9 @@ class MosaicSimulatorService(object):
             if not hasattr(type(model), parameter_name):
                 # a Dynamic may carry values this Model class does not declare, leave those alone
                 continue
-            setattr(model, parameter_name, cls._contract_constant(values))
+            setattr(model, parameter_name, SerializationManager.contract_constant(values))
 
         return model
-
-    @staticmethod
-    def _contract_constant(values):
-        """
-        One value per node, or a single shared one when they are all the same. Both broadcast onto the
-        Subnetwork, and the contracted form is what the classic Cockpit stores as well.
-        """
-        if len(set(values)) == 1:
-            values = values[:1]
-        return numpy.array(values, dtype=numpy.float64)
 
     @staticmethod
     def unassigned_count(node_indices, assignment):
