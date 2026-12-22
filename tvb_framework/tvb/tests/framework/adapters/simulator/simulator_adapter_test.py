@@ -28,14 +28,17 @@
 .. moduleauthor:: Lia Domide <lia.domide@codemart.ro>
 """
 
+import pytest
 import tvb_data.surfaceData
 import tvb_data.regionMapping
 from os import path
 
+from tvb.adapters.datatypes.db.simulation_history import SimulationHistoryIndex
 from tvb.adapters.datatypes.db.time_series import TimeSeriesRegionIndex
 from tvb.config.init.introspector_registry import IntrospectionRegistry
 from tvb.core.entities.file.simulator.view_model import CortexViewModel, SimulatorAdapterModel
 from tvb.core.adapters.abcadapter import ABCAdapter
+from tvb.core.adapters.exceptions import LaunchException
 from tvb.core.entities.storage import dao
 from tvb.core.services.project_service import initialize_storage
 from tvb.datatypes.surfaces import SurfaceTypesEnum
@@ -73,6 +76,52 @@ class TestSimulatorAdapter(TransactionalTestCase):
         sim_result = dao.get_generic_entity(TimeSeriesRegionIndex, 'TimeSeriesRegion', 'time_series_type')[0]
         assert (sim_result.data_length_1d, sim_result.data_length_2d, sim_result.data_length_3d,
                 sim_result.data_length_4d) == (32, 1, self.CONNECTIVITY_NODES, 1)
+
+    def test_conduction_speed(self):
+        """
+        Test that the delays of a simulation are computed with the conduction speed chosen by the user
+        """
+        model = SimulatorAdapterModel()
+        model.connectivity = TestFactory.import_zip_connectivity(self.test_user, self.test_project).gid
+
+        for speed in (1.0, 20.0, 3.0):
+            model.conduction_speed = speed
+            self.simulator_adapter.configure(model)
+            connectivity = self.simulator_adapter.algorithm.connectivity
+            assert connectivity.tract_lengths.max() > 0
+            assert connectivity.delays.max() == connectivity.tract_lengths.max() / speed
+
+    @pytest.mark.parametrize("speed", [None, 0.0, -1.0])
+    def test_invalid_conduction_speed(self, speed, connectivity_index_factory):
+        """
+        Test that a simulation is not started when the conduction speed is missing or impossible
+        """
+        model = SimulatorAdapterModel()
+        model.connectivity = connectivity_index_factory(self.CONNECTIVITY_NODES).gid
+        model.conduction_speed = speed
+
+        with pytest.raises(LaunchException):
+            self.simulator_adapter.configure(model)
+
+    def test_branch_conduction_speed(self):
+        """
+        Test that a simulation can be continued only with the initial conduction speed, because the length of the
+        history depends on it
+        """
+        model = SimulatorAdapterModel()
+        model.connectivity = TestFactory.import_zip_connectivity(self.test_user, self.test_project).gid
+        model.simulation_length = 32
+        model.conduction_speed = 20.0
+        results = TestFactory.launch_synchronously(self.test_user.id, self.test_project, self.simulator_adapter, model)
+        model.history_gid = [result.gid for result in results if isinstance(result, SimulationHistoryIndex)][0]
+        initial_steps = self.simulator_adapter.algorithm.current_step
+
+        TestFactory.launch_synchronously(self.test_user.id, self.test_project, self.simulator_adapter, model)
+        assert self.simulator_adapter.algorithm.current_step == 2 * initial_steps
+
+        model.conduction_speed = 1.0
+        with pytest.raises(LaunchException):
+            TestFactory.launch_synchronously(self.test_user.id, self.test_project, self.simulator_adapter, model)
 
     def _estimate_hdd(self, model):
         """ Private method, to return HDD estimation for a given a model"""
