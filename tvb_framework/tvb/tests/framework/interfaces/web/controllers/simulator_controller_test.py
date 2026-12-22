@@ -125,6 +125,21 @@ class TestSimulationController(BaseTransactionalControllerTest):
         assert self.session_stored_simulator.coupling.a[0] == [0.00390625], "a value was not set correctly."
         assert self.session_stored_simulator.coupling.b[0] == [0.0], "b value was not set correctly."
 
+    def test_set_coupling_params_invalid(self):
+        self.sess_mock['a'] = '[abc]'
+        self.sess_mock['b'] = '[0.0]'
+        coupling_a = self.session_stored_simulator.coupling.a
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self.simulator_controller.context.set_simulator(self.session_stored_simulator)
+            rendering_rules = self.simulator_controller.set_coupling_params(**self.sess_mock._data)
+
+        assert self.session_stored_simulator.coupling.a is coupling_a, "The coupling should not change."
+        assert rendering_rules['renderer'].form_action_url == '/burst/set_coupling_params', \
+            "The same step should be rendered again."
+        assert rendering_rules['renderer'].form.a.errors, "The error should be shown for a."
+        assert not rendering_rules['renderer'].disable_fields, "The fields should stay editable."
+
     def test_set_surface(self):
         zip_path = path.join(path.dirname(tvb_data.surfaceData.__file__), 'cortex_16384.zip')
         TestFactory.import_surface_zip(self.test_user, self.test_project, zip_path, SurfaceTypesEnum.CORTICAL_SURFACE,
@@ -303,6 +318,19 @@ class TestSimulationController(BaseTransactionalControllerTest):
             self.simulator_controller.set_integrator_params(**self.sess_mock._data)
 
         assert self.session_stored_simulator.integrator.dt == 0.01220703125, 'dt value was not set correctly.'
+
+    def test_set_integrator_params_empty(self):
+        self.sess_mock['dt'] = ''
+        dt = self.session_stored_simulator.integrator.dt
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self.simulator_controller.context.set_simulator(self.session_stored_simulator)
+            rendering_rules = self.simulator_controller.set_integrator_params(**self.sess_mock._data)
+
+        assert self.session_stored_simulator.integrator.dt == dt, "dt should not change."
+        assert rendering_rules['renderer'].form_action_url == '/burst/set_integrator_params', \
+            "The same step should be rendered again."
+        assert rendering_rules['renderer'].form.dt.errors, "The error should be shown for dt."
 
     def test_set_integrator_params_stochastic(self):
         self.sess_mock['dt'] = '0.01220703125'

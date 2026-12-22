@@ -167,6 +167,18 @@ class SimulatorController(BurstBaseController):
         except KeyError:
             self.logger.error("Cannot set last loaded url to session because the required data was not found.")
 
+    def _render_form_with_errors(self, form, form_url, monitor_name=None):
+        """
+        When some values of a step cannot be read, render the same step again, with the errors under the fields,
+        instead of moving on to the next one. The page then shows them in place of the current fields.
+        """
+        self.context.add_last_loaded_form_url_to_session(form_url)
+        form = self.algorithm_service.prepare_adapter_form(form_instance=form, project_id=self.context.project.id)
+        rendering_rules = SimulatorFragmentRenderingRules(form, form_url, last_form_url=form_url,
+                                                          last_request_type=cherrypy.request.method,
+                                                          monitor_name=monitor_name)
+        return rendering_rules.to_dict()
+
     @expose_fragment('simulator_fragment')
     def set_connectivity(self, **data):
         session_stored_simulator, is_simulation_copy, is_simulation_load, _ = self.context.get_common_params()
@@ -175,6 +187,8 @@ class SimulatorController(BurstBaseController):
             self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_COUPLING_PARAMS_URL)
             form = SimulatorAdapterForm()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_CONNECTIVITY_URL)
             self.simulator_service.reset_at_connectivity_change(is_simulation_copy, form, session_stored_simulator)
             form.fill_trait(session_stored_simulator)
 
@@ -196,6 +210,8 @@ class SimulatorController(BurstBaseController):
             self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_SURFACE_URL)
             form = get_form_for_coupling(type(session_stored_simulator.coupling))()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_COUPLING_PARAMS_URL)
             form.fill_trait(session_stored_simulator.coupling)
 
         surface_fragment = self.algorithm_service.prepare_adapter_form(form_instance=SimulatorSurfaceFragment(),
@@ -219,6 +235,8 @@ class SimulatorController(BurstBaseController):
         if cherrypy.request.method == POST_REQUEST:
             form = SimulatorSurfaceFragment()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_SURFACE_URL)
             self.simulator_service.reset_at_surface_change(is_simulation_copy, form, session_stored_simulator)
             self.range_parameters.range_param_forms.pop(FormWithRanges.CORTEX_FRAGMENT_KEY, None)
             form.fill_trait(session_stored_simulator)
@@ -240,6 +258,8 @@ class SimulatorController(BurstBaseController):
         if cherrypy.request.method == POST_REQUEST:
             self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_STIMULUS_URL)
             rm_fragment.fill_from_post(data)
+            if not rm_fragment.validate():
+                return self._render_form_with_errors(rm_fragment, SimulatorWizzardURLs.SET_CORTEX_URL)
             rm_fragment.fill_trait(session_stored_simulator.surface)
 
         self.range_parameters.range_param_forms[FormWithRanges.CORTEX_FRAGMENT_KEY] = rm_fragment
@@ -259,6 +279,8 @@ class SimulatorController(BurstBaseController):
             self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_MODEL_URL)
             stimuli_fragment = SimulatorStimulusFragment(session_stored_simulator.is_surface_simulation)
             stimuli_fragment.fill_from_post(data)
+            if not stimuli_fragment.validate():
+                return self._render_form_with_errors(stimuli_fragment, SimulatorWizzardURLs.SET_STIMULUS_URL)
             stimuli_fragment.fill_trait(session_stored_simulator)
 
         model_fragment = self.algorithm_service.prepare_adapter_form(form_instance=SimulatorModelFragment())
@@ -283,6 +305,8 @@ class SimulatorController(BurstBaseController):
                 self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_MODEL_PARAMS_URL)
             form = SimulatorModelFragment()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_MODEL_URL)
             form.fill_trait(session_stored_simulator)
 
         form = self.algorithm_service.prepare_adapter_form(
@@ -307,6 +331,8 @@ class SimulatorController(BurstBaseController):
                 data['variables_of_interest'] = list(session_stored_simulator.model.variables_of_interest)
 
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_MODEL_PARAMS_URL)
             form.fill_trait(session_stored_simulator.model)
 
         integrator_fragment = self.algorithm_service.prepare_adapter_form(form_instance=SimulatorIntegratorFragment())
@@ -327,6 +353,8 @@ class SimulatorController(BurstBaseController):
             self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_INTEGRATOR_PARAMS_URL)
             fragment = SimulatorIntegratorFragment()
             fragment.fill_from_post(data)
+            if not fragment.validate():
+                return self._render_form_with_errors(fragment, SimulatorWizzardURLs.SET_INTEGRATOR_URL)
             fragment.fill_trait(session_stored_simulator)
 
         form = self.algorithm_service.prepare_adapter_form(form_instance=get_form_for_integrator(
@@ -353,6 +381,8 @@ class SimulatorController(BurstBaseController):
                 data['dt'] = str(session_stored_simulator.integrator.dt)
 
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_INTEGRATOR_PARAMS_URL)
             form.fill_trait(session_stored_simulator.integrator)
 
             if isinstance(session_stored_simulator.integrator, IntegratorStochasticViewModel):
@@ -390,6 +420,8 @@ class SimulatorController(BurstBaseController):
         if cherrypy.request.method == POST_REQUEST:
             form = get_form_for_noise(type(session_stored_simulator.integrator.noise))()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_NOISE_PARAMS_URL)
             form.fill_trait(session_stored_simulator.integrator.noise)
             if isinstance(session_stored_simulator.integrator.noise, AdditiveNoiseViewModel):
                 self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_MONITORS_URL)
@@ -412,6 +444,8 @@ class SimulatorController(BurstBaseController):
             self.context.add_last_loaded_form_url_to_session(SimulatorWizzardURLs.SET_MONITORS_URL)
             form = get_form_for_equation(type(session_stored_simulator.integrator.noise.b))()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(form, SimulatorWizzardURLs.SET_NOISE_EQUATION_PARAMS_URL)
             form.fill_trait(session_stored_simulator.integrator.noise.b)
 
         rendering_rules = SimulatorFragmentRenderingRules(
@@ -492,6 +526,11 @@ class SimulatorController(BurstBaseController):
                                                  in current_monitor.variables_of_interest]
 
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(
+                    form, self.build_monitor_url(SimulatorWizzardURLs.SET_MONITOR_PARAMS_URL, current_monitor_name),
+                    MonitorsWizardHandler.prepare_monitor_legend(session_stored_simulator.is_surface_simulation,
+                                                                 current_monitor))
             form.fill_trait(current_monitor)
 
             last_loaded_form_url = self.get_url_after_monitors(
@@ -528,6 +567,9 @@ class SimulatorController(BurstBaseController):
         if cherrypy.request.method == POST_REQUEST:
             form = get_form_for_equation(type(current_monitor.hrf_kernel))()
             form.fill_from_post(data)
+            if not form.validate():
+                return self._render_form_with_errors(
+                    form, self.build_monitor_url(SimulatorWizzardURLs.SET_MONITOR_EQUATION_URL, current_monitor_name))
             form.fill_trait(current_monitor.hrf_kernel)
 
             last_loaded_fragment_url = self.get_url_after_monitor_equation(next_monitor)
