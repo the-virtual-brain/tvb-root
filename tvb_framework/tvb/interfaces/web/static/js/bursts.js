@@ -785,6 +785,9 @@ function wizzard_submit(currentForm, success_function = null, div_id = 'div-simu
                 setInitialFocusOnButton(simulator_params);
                 setupMenuEvents();
             }
+        },
+        error: function () {
+            displayMessage("We encountered an error while submitting this step. Please try reload and then check the logs!", "errorMessage");
         }
     })
 }
