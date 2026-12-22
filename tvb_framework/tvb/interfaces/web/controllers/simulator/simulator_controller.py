@@ -174,6 +174,10 @@ class SimulatorController(BurstBaseController):
         """
         self.context.add_last_loaded_form_url_to_session(form_url)
         form = self.algorithm_service.prepare_adapter_form(form_instance=form, project_id=self.context.project.id)
+        for field in form.fields:
+            # keep the integrator, noise and equation parameters hidden, they have their own step
+            if getattr(field, 'subform_field', None) is not None:
+                field.display_subform = False
         rendering_rules = SimulatorFragmentRenderingRules(form, form_url, last_form_url=form_url,
                                                           last_request_type=cherrypy.request.method,
                                                           monitor_name=monitor_name)
