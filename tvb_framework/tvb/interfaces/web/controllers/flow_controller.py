@@ -155,6 +155,8 @@ class FlowController(BaseController):
             back_page_link = None
         elif back_indicator == 'burst':
             back_page_link = "/burst"
+        elif back_indicator == 'mosaic':
+            back_page_link = "/burst/mosaic/"
         elif back_indicator == 'operations':
             back_page_link = '/project/viewoperations/' + str(project.id)
         else:

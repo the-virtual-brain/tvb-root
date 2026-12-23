@@ -29,6 +29,8 @@
 """
 
 from os import path
+import numpy
+import pytest
 import tvb_data
 
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
@@ -59,6 +61,32 @@ class TestSerializationManager(TransactionalTestCase):
             [{"a": 2.0, 'b': 1.0},
              {"a": 3.0, 'b': 7.0}])
         assert {'a': [2.0, 3.0], 'b': [1.0, 7.0]} == gp
+
+    @pytest.mark.parametrize('dtype', [numpy.int32, numpy.int64, numpy.float32, numpy.float64])
+    def test_contract_constant_keeps_the_dtype_of_the_values(self, dtype):
+        constant = SerializationManager.contract_constant(numpy.array([3, 3, 3], dtype=dtype))
+        varying = SerializationManager.contract_constant(numpy.array([1, 2, 3], dtype=dtype))
+
+        assert constant.dtype == dtype and constant.tolist() == [3]
+        assert varying.dtype == dtype and varying.tolist() == [1, 2, 3]
+
+    def test_contract_constant_of_a_list_keeps_the_inferred_dtype(self):
+        assert SerializationManager.contract_constant([2, 2]).dtype == numpy.array([2]).dtype
+        assert SerializationManager.contract_constant([2.5, 2.5]).dtype == numpy.float64
+
+    def test_contract_constant_compares_values_not_their_types(self):
+        # equal values of different types contract to one value of the common dtype, not to the first one's type
+        contracted = SerializationManager.contract_constant([1, 1.0, True])
+        assert contracted.dtype == numpy.float64 and contracted.tolist() == [1.0]
+        # one row per node: the rows are compared, the set() based check could not hash them at all
+        assert SerializationManager.contract_constant([[1.0, 2.0], [1.0, 2.0]]).tolist() == [[1.0, 2.0]]
+
+    def test_contract_constant_returns_a_copy(self):
+        values = numpy.array([1.0, 2.0])
+        contracted = SerializationManager.contract_constant(values)
+        contracted[0] = 5.0
+
+        assert values.tolist() == [1.0, 2.0]
 
     def test_write_model_parameters_one_dynamic(self, connectivity_factory):
         connectivity = connectivity_factory()

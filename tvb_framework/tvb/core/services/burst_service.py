@@ -29,7 +29,7 @@ import os
 from datetime import datetime
 
 from tvb.basic.logger.builder import get_logger
-from tvb.config import MEASURE_METRICS_MODULE, MEASURE_METRICS_CLASS
+from tvb.config import MEASURE_METRICS_MODULE, MEASURE_METRICS_CLASS, MOSAIC_SIMULATOR_CLASS, MOSAIC_SIMULATOR_MODULE
 from tvb.core.entities.file.simulator.burst_configuration_h5 import BurstConfigurationH5
 from tvb.core.entities.file.simulator.datatype_measure_h5 import DatatypeMeasureH5
 from tvb.core.entities.file.simulator.view_model import SimulatorAdapterModel
@@ -139,10 +139,26 @@ class BurstService(object):
     @staticmethod
     def get_available_bursts(project_id):
         """
-        Return all the burst for the current project.
+        Return the bursts of the classic Simulator for the current project: every burst but the Mosaic ones,
+        which the classic Simulator can not load.
         """
-        bursts = dao.get_bursts_for_project(project_id, page_size=MAX_BURSTS_DISPLAYED) or []
-        return bursts
+        mosaic_algorithm = dao.get_algorithm_by_module(MOSAIC_SIMULATOR_MODULE, MOSAIC_SIMULATOR_CLASS)
+        if mosaic_algorithm is None:
+            return dao.get_bursts_for_project(project_id, page_size=MAX_BURSTS_DISPLAYED) or []
+        return dao.get_bursts_for_project(project_id, page_size=MAX_BURSTS_DISPLAYED,
+                                          algorithm_id=mosaic_algorithm.id, exclude_algorithm=True) or []
+
+    @staticmethod
+    def get_available_mosaic_bursts(project_id):
+        """
+        Return the bursts of the Mosaic Simulator for the current project: the ones whose simulation
+        Operation runs the MosaicSimulatorAdapter.
+        """
+        mosaic_algorithm = dao.get_algorithm_by_module(MOSAIC_SIMULATOR_MODULE, MOSAIC_SIMULATOR_CLASS)
+        if mosaic_algorithm is None:
+            return []
+        return dao.get_bursts_for_project(project_id, page_size=MAX_BURSTS_DISPLAYED,
+                                          algorithm_id=mosaic_algorithm.id) or []
 
     @staticmethod
     def populate_burst_disk_usage(bursts):

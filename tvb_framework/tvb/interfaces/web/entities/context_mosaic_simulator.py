@@ -35,6 +35,27 @@ class MosaicSimulatorContext(object):
     # Mosaic Simulator configuration so that the wizard keeps showing the last saved grouping until
     # the user explicitly saves the one on the board.
     KEY_SUBNETWORKS_DRAFT = 'mosaic_simulator_subnetworks_draft'
+    # The Model/Integrator configuration being edited, keyed by Subnetwork gid. Held apart from
+    # the Mosaic Simulator configuration for the same reason the grouping draft is: the wizard step keeps
+    # summarising the saved dynamics until the user explicitly saves the ones being edited.
+    KEY_DYNAMICS_DRAFT = 'mosaic_simulator_dynamics_draft'
+    # Gid, as a hex string, of the Subnetwork whose dynamics the contextual column is currently configuring
+    KEY_SELECTED_SUBNETWORK = 'mosaic_simulator_selected_subnetwork'
+    # Which saved Dynamic is placed on which region, per Subnetwork, for the Region Model panel. Kept
+    # next to the dynamics draft rather than derived from the Model, since the parameter arrays alone
+    # cannot say which Dynamic produced them.
+    KEY_REGION_MODEL = 'mosaic_simulator_region_model'
+    # What Submit last wrote onto each Subnetwork's Model, per Subnetwork. The panel is reopened on this
+    # rather than on KEY_REGION_MODEL, so that placements the user left behind without submitting them
+    # are not offered again as if they had configured anything.
+    KEY_SUBMITTED_REGION_MODEL = 'mosaic_simulator_submitted_region_model'
+    # The Projection the contextual column is editing, by its ordered pair of Subnetwork gids
+    KEY_SELECTED_PROJECTION = 'mosaic_simulator_selected_projection'
+    # The last Projection of each kind opened, which the Intra and Inter tabs point at while the other
+    # kind is selected
+    KEY_LAST_PROJECTION_BY_KIND = 'mosaic_simulator_last_projection_by_kind'
+    # The launched simulation whose configuration is shown, read-only, instead of one being edited
+    KEY_REVIEWED_BURST = 'mosaic_simulator_reviewed_burst'
 
     @property
     def project(self):
@@ -56,6 +77,42 @@ class MosaicSimulatorContext(object):
     def subnetworks_draft(self):
         return common.get_from_session(self.KEY_SUBNETWORKS_DRAFT)
 
+    @property
+    def dynamics_draft(self):
+        return common.get_from_session(self.KEY_DYNAMICS_DRAFT)
+
+    @property
+    def selected_subnetwork(self):
+        return common.get_from_session(self.KEY_SELECTED_SUBNETWORK)
+
+    @property
+    def region_model(self):
+        return common.get_from_session(self.KEY_REGION_MODEL)
+
+    @property
+    def submitted_region_model(self):
+        return common.get_from_session(self.KEY_SUBMITTED_REGION_MODEL)
+
+    @property
+    def selected_projection(self):
+        return common.get_from_session(self.KEY_SELECTED_PROJECTION)
+
+    @property
+    def last_projection_by_kind(self):
+        return common.get_from_session(self.KEY_LAST_PROJECTION_BY_KIND) or {}
+
+    @property
+    def reviewed_burst(self):
+        return common.get_from_session(self.KEY_REVIEWED_BURST)
+
+    @staticmethod
+    def set_reviewed_burst(burst):
+        common.add2session(MosaicSimulatorContext.KEY_REVIEWED_BURST, burst)
+
+    @staticmethod
+    def set_last_projection_by_kind(last_by_kind):
+        common.add2session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND, last_by_kind)
+
     def set_mosaic_simulator(self, mosaic_simulator=None):
         if not mosaic_simulator and not self.mosaic_simulator:
             mosaic_simulator = MosaicSimulatorAdapterModel()
@@ -70,9 +127,40 @@ class MosaicSimulatorContext(object):
     def clear_subnetworks_draft():
         common.remove_from_session(MosaicSimulatorContext.KEY_SUBNETWORKS_DRAFT)
 
+    @staticmethod
+    def set_dynamics_draft(dynamics_by_id):
+        common.add2session(MosaicSimulatorContext.KEY_DYNAMICS_DRAFT, dynamics_by_id)
+
+    @staticmethod
+    def set_region_model(region_model):
+        common.add2session(MosaicSimulatorContext.KEY_REGION_MODEL, region_model)
+
+    @staticmethod
+    def set_submitted_region_model(submitted_region_model):
+        common.add2session(MosaicSimulatorContext.KEY_SUBMITTED_REGION_MODEL, submitted_region_model)
+
+    @staticmethod
+    def clear_dynamics_draft():
+        common.remove_from_session(MosaicSimulatorContext.KEY_DYNAMICS_DRAFT)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK)
+        common.remove_from_session(MosaicSimulatorContext.KEY_REGION_MODEL)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SUBMITTED_REGION_MODEL)
+
+    @staticmethod
+    def set_selected_subnetwork(subnetwork_gid):
+        common.add2session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK, subnetwork_gid)
+
+    @staticmethod
+    def set_selected_projection(projection_key):
+        common.add2session(MosaicSimulatorContext.KEY_SELECTED_PROJECTION, projection_key)
+
     def reset_mosaic_simulator(self):
         self.set_mosaic_simulator(MosaicSimulatorAdapterModel())
         self.clear_subnetworks_draft()
+        self.clear_dynamics_draft()
+        common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_PROJECTION)
+        common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
+        common.remove_from_session(MosaicSimulatorContext.KEY_REVIEWED_BURST)
 
     @staticmethod
     def add_last_loaded_form_url_to_session(last_loaded_form_url):
@@ -83,3 +171,10 @@ class MosaicSimulatorContext(object):
         common.remove_from_session(MosaicSimulatorContext.KEY_MOSAIC_SIMULATOR_CONFIG)
         common.remove_from_session(MosaicSimulatorContext.KEY_LAST_LOADED_FORM_URL)
         common.remove_from_session(MosaicSimulatorContext.KEY_SUBNETWORKS_DRAFT)
+        common.remove_from_session(MosaicSimulatorContext.KEY_DYNAMICS_DRAFT)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_SUBNETWORK)
+        common.remove_from_session(MosaicSimulatorContext.KEY_REGION_MODEL)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SUBMITTED_REGION_MODEL)
+        common.remove_from_session(MosaicSimulatorContext.KEY_SELECTED_PROJECTION)
+        common.remove_from_session(MosaicSimulatorContext.KEY_LAST_PROJECTION_BY_KIND)
+        common.remove_from_session(MosaicSimulatorContext.KEY_REVIEWED_BURST)
