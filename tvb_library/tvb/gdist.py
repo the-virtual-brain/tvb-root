@@ -34,6 +34,7 @@ external ``gdist`` package when the C++ extension is unavailable.
 """
 
 import hashlib
+import math
 import threading
 import weakref
 
@@ -158,18 +159,27 @@ def _as_indices(indices, name: str) -> np.ndarray:
     return arr
 
 
-def _check_fallback_inputs(verts, tris, is_one_indexed, **indices):
+def _check_fallback_inputs(
+    verts, tris, is_one_indexed, max_distance, n_threads=0, **indices
+):
     """Check inputs before calling the external ``gdist`` fallback.
 
-    The C++ backend rejects out-of-range indices, degenerate triangles and
-    non-manifold meshes, but the external ``gdist`` package does not check
-    them and can crash the Python process.
+    The C++ backend validates its inputs, but the external ``gdist`` package
+    does not: bad indices or meshes can crash the Python process, and other
+    bad values are silently accepted. Raise the same errors as the C++ backend.
     """
+    max_distance = float(max_distance)
+    if math.isnan(max_distance) or max_distance < 0.0:
+        raise ValueError("max_distance must be non-negative (or +inf / GEODESIC_INF)")
+    if int(n_threads) < 0:
+        raise ValueError("n_threads must be >= 0")
+    if not np.all(np.isfinite(verts)):
+        raise ValueError("Geodesic mesh vertices contain non-finite coordinates")
     offset = 1 if is_one_indexed else 0
     _check_vertex_indices(tris, verts.shape[0], "triangles", offset)
     for name, arr in indices.items():
         _check_vertex_indices(arr, verts.shape[0], name)
-    _check_mesh_topology(tris - offset)
+    _check_mesh_topology(verts, tris - offset)
 
 
 def _check_vertex_indices(arr, n_vertices, name, offset=0):
@@ -179,7 +189,7 @@ def _check_vertex_indices(arr, n_vertices, name, offset=0):
         raise IndexError(f"{name} vertex index out of bounds")
 
 
-def _check_mesh_topology(faces):
+def _check_mesh_topology(verts, faces):
     if faces.size == 0:
         return
     a, b, c = faces[:, 0], faces[:, 1], faces[:, 2]
@@ -188,12 +198,14 @@ def _check_mesh_topology(faces):
             "triangles contain a degenerate triangle with repeated vertices"
         )
     edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
-    edges = np.sort(edges, axis=1)
-    _, counts = np.unique(edges, axis=0, return_counts=True)
+    edges, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
     if counts.max() > 2:
         raise ValueError(
             "mesh is non-manifold: edge shared by more than 2 triangles"
         )
+    lengths = np.linalg.norm(verts[edges[:, 0]] - verts[edges[:, 1]], axis=1)
+    if not np.all(lengths > 1e-50):
+        raise ValueError("Geodesic mesh contains degenerate zero-length edge")
 
 
 def _csc_from_tuple(data, indices, indptr, n: int) -> scipy.sparse.csc_matrix:
@@ -266,8 +278,13 @@ def compute_gdist(
         )
 
     _check_fallback_inputs(
-        verts, tris, is_one_indexed, source_indices=srcs, target_indices=trgs
+        verts, tris, is_one_indexed, max_distance,
+        source_indices=srcs, target_indices=trgs,
     )
+    if srcs is None and verts.shape[0] == 0:
+        # External gdist defaults the source to vertex 0, which does not
+        # exist on an empty mesh; the C++ backend uses no source instead.
+        return np.empty(0, dtype=np.float64)
     kwd = {
         "source_indices": srcs,
         "target_indices": trgs,
@@ -302,7 +319,9 @@ def compute_gdist_columns(
             n_threads=int(n_threads),
         )
 
-    _check_fallback_inputs(verts, tris, is_one_indexed, focal_indices=foci)
+    _check_fallback_inputs(
+        verts, tris, is_one_indexed, max_distance, n_threads, focal_indices=foci
+    )
     out = np.zeros((verts.shape[0], foci.shape[0]), dtype=np.float64)
     for k, focal in enumerate(foci):
         out[:, k] = _cython_gdist.compute_gdist(
@@ -338,7 +357,7 @@ def local_gdist_matrix(
         )
         return _csc_from_tuple(data, indices, indptr, n)
 
-    _check_fallback_inputs(verts, tris, is_one_indexed)
+    _check_fallback_inputs(verts, tris, is_one_indexed, max_distance, n_threads)
     return _cython_gdist.local_gdist_matrix(
         verts,
         tris,
@@ -373,7 +392,9 @@ def distance_matrix_of_selected_points(
         )
         return _csc_from_tuple(data, indices, indptr, n)
 
-    _check_fallback_inputs(verts, tris, is_one_indexed, points=pts)
+    _check_fallback_inputs(
+        verts, tris, is_one_indexed, max_distance, n_threads, points=pts
+    )
     return _cython_gdist.distance_matrix_of_selected_points(
         verts,
         tris,
