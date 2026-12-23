@@ -39,6 +39,7 @@ Few supplementary steps are done here:
 
 import json
 
+import numpy
 from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
 from tvb.adapters.datatypes.db.region_mapping import RegionMappingIndex, RegionVolumeMappingIndex
 from tvb.adapters.datatypes.db.simulation_history import SimulationHistoryIndex
@@ -157,6 +158,7 @@ class SimulatorAdapter(ABCAdapter):
         """
         self.log.debug("%s: Configuring simulator adapter..." % str(self))
         self.algorithm = self.view_model_to_has_traits(view_model)
+        self._set_connectivity_speed()
         self.branch_simulation_state_gid = view_model.history_gid
 
         try:
@@ -164,6 +166,16 @@ class SimulatorAdapter(ABCAdapter):
         except ValueError as err:
             raise LaunchException("Failed to configure simulator due to invalid Input Values. It could be because "
                                   "of an incompatibility between different version of TVB code.", err)
+
+    def _set_connectivity_speed(self):
+        """
+        Use the conduction speed chosen by the user. The delays of a simulation are computed from the speed of the
+        connectivity, which is not stored, so it has the default value after the connectivity is loaded.
+        """
+        conduction_speed = self.algorithm.conduction_speed
+        if conduction_speed is None or conduction_speed <= 0:
+            raise LaunchException("The conduction speed has to be greater than 0.")
+        self.algorithm.connectivity.speed = numpy.array([conduction_speed])
 
     def get_required_memory_size(self, view_model):
         # type: (SimulatorAdapterModel) -> int
@@ -258,6 +270,10 @@ class SimulatorAdapter(ABCAdapter):
         if self.branch_simulation_state_gid is not None:
             history = self.load_traited_by_gid(self.branch_simulation_state_gid)
             assert isinstance(history, SimulationHistory)
+            if history.history.shape[0] != self.algorithm.history.buffer.shape[0]:
+                raise LaunchException("The simulation cannot be continued, because its delays are different from the "
+                                      "initial ones. The conduction speed, the connectivity and the integration step "
+                                      "have to be the same as in the initial simulation.")
             history.fill_into(self.algorithm)
 
         region_map, region_volume_map = self._try_load_region_mapping()
