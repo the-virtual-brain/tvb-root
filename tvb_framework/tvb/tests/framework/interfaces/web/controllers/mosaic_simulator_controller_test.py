@@ -25,6 +25,7 @@
 #
 
 import copy
+import datetime
 import json
 import os
 import re
@@ -33,12 +34,19 @@ from uuid import UUID, uuid4
 
 import cherrypy
 import pytest
+import tvb_data.projectionMatrix
+import tvb_data.regionMapping
+import tvb_data.sensors
+import tvb_data.surfaceData
 from cherrypy.lib.sessions import RamSession
 
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.basic.profile import TvbProfile
-from tvb.core.entities.file.simulator.view_model import BoldViewModel, MosaicSimulatorAdapterModel, \
-    TemporalAverageViewModel
+from tvb.core.entities.file.simulator.view_model import BoldViewModel, EEGViewModel, MosaicSimulatorAdapterModel, \
+    MosaicSubnetworkViewModel, SpatialAverageViewModel, TemporalAverageViewModel
+from tvb.core.services.mosaic_simulator_service import MosaicSubnetworkException
+from tvb.datatypes.sensors import SensorTypesEnum
+from tvb.datatypes.surfaces import SurfaceTypesEnum
 from tvb.core.entities.model.model_burst import Dynamic
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.core.entities.model.model_burst import BurstConfiguration
@@ -692,8 +700,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         for subnetwork in saved:
             assert subnetwork.dynamics.model is not None
             assert subnetwork.dynamics.integrator is not None
-            assert draft[subnetwork.id].model is not None
-            assert draft[subnetwork.id].integrator is not None
+            assert draft[subnetwork.gid.hex].model is not None
+            assert draft[subnetwork.gid.hex].integrator is not None
 
     def _edit_step_size(self, dt):
         """Change the integration step size on the Integrator of the selected Subnetwork."""
@@ -729,7 +737,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             # and the other Subnetwork's Integrator shows it too
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             shown_on_the_other = self._integrator_params_dt()
 
         assert mosaic_simulator.dt == 0.5
@@ -746,7 +754,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             self._edit_step_size('0.5')
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             self._edit_step_size('0.2')
             draft = self._dynamics_draft()
             saved_dts = [subnetwork.dynamics.integrator.dt for subnetwork in self._saved_subnetworks()]
@@ -768,7 +776,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
 
         # switching class does not bring back the new class's default step size
-        assert draft[saved[0].id].integrator.dt == 0.5
+        assert draft[saved[0].gid.hex].integrator.dt == 0.5
 
     def test_editing_the_step_size_is_not_reported_as_an_unsaved_change(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -814,7 +822,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
             saved = self._saved_subnetworks()
 
-        assert draft[saved[0].id].integrator.dt == 0.25
+        assert draft[saved[0].gid.hex].integrator.dt == 0.25
 
     def test_resubmitting_the_same_integrator_class_keeps_its_edited_params(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -827,12 +835,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
             self.mosaic_controller.set_subnetwork_integrator_params(noise='Additive')
             self.mosaic_controller.set_subnetwork_noise_params(nsig='[7.0]', ntau='0.0', noise_seed='42')
-            edited = self._dynamics_draft()[saved[0].id].integrator.noise.nsig
+            edited = self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig
 
             # the same class again: SimulatorIntegratorFragment.fill_trait would have replaced the
             # instance and thrown the edited value away
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
-            after = self._dynamics_draft()[saved[0].id].integrator.noise.nsig
+            after = self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig
 
         assert list(edited) == [7.0]
         assert list(after) == [7.0]
@@ -850,7 +858,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.set_subnetwork_noise_params(nsig='[7.0]', ntau='0.0', noise_seed='42')
 
             self.mosaic_controller.set_subnetwork_integrator(integrator='Euler-Maruyama')
-            reset = self._dynamics_draft()[saved[0].id].integrator
+            reset = self._dynamics_draft()[saved[0].gid.hex].integrator
 
         assert type(reset).__name__ == 'EulerStochasticViewModel'
         assert list(reset.noise.nsig) != [7.0]
@@ -901,25 +909,25 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
     def test_configuring_one_subnetwork_leaves_the_other_alone(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved = self._two_subnetworks()
-            first_id, second_id = saved[0].id, saved[1].id
+            first_gid, second_gid = saved[0].gid.hex, saved[1].gid.hex
             self._open_dynamics_step()
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
 
-            self.mosaic_controller.select_subnetwork(subnetwork_id=second_id)
-            second_before = type(self._dynamics_draft()[second_id].integrator).__name__
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=second_gid)
+            second_before = type(self._dynamics_draft()[second_gid].integrator).__name__
 
             self.mosaic_controller.set_subnetwork_model(model='Kuramoto Oscillator')
             draft = self._dynamics_draft()
 
         assert second_before == 'HeunDeterministicViewModel'
         # the Integrator was changed for the first Subnetwork, the Model for the second one
-        assert type(draft[first_id].integrator).__name__ == 'HeunStochasticViewModel'
-        assert type(draft[first_id].model).__name__ == 'Generic2dOscillator'
-        assert type(draft[second_id].integrator).__name__ == 'HeunDeterministicViewModel'
-        assert type(draft[second_id].model).__name__ == 'Kuramoto'
+        assert type(draft[first_gid].integrator).__name__ == 'HeunStochasticViewModel'
+        assert type(draft[first_gid].model).__name__ == 'Generic2dOscillator'
+        assert type(draft[second_gid].integrator).__name__ == 'HeunDeterministicViewModel'
+        assert type(draft[second_gid].model).__name__ == 'Kuramoto'
 
     @staticmethod
     def _editor_urls(rendering_rules):
@@ -936,7 +944,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
 
         # every section of that Subnetwork's dynamics, in order, closed by the row of actions
         assert rendering_rules['renderer'].is_subnetwork_editor
@@ -955,7 +963,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            rendering_rules = self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
 
         sections = rendering_rules['renderer'].editor_sections
         # nothing arrives read only: the whole configuration is edited at once
@@ -1024,7 +1032,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
                 nsig='[7.0]', ntau='0.0', noise_seed='42')
         else:
             rendering_rules = self.mosaic_controller.set_subnetwork_noise_equation_params()
-        return rendering_rules, self._dynamics_draft()[saved[0].id].integrator
+        return rendering_rules, self._dynamics_draft()[saved[0].gid.hex].integrator
 
     @pytest.mark.parametrize('integrator, noise, section', [
         ('Heun', None, MosaicSimulatorURLs.SET_SUBNETWORK_NOISE_PARAMS_URL),
@@ -1080,7 +1088,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             self.mosaic_controller.set_subnetwork_model(model='Kuramoto Oscillator')
             edited = self._dynamics_step()['renderer'].subnetwork_choices
 
@@ -1103,11 +1111,11 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.set_subnetwork_integrator(integrator='Stochastic Heun')
             self.mosaic_controller.set_subnetwork_integrator_params(noise='Additive')
             self.mosaic_controller.set_subnetwork_noise_params(nsig='[7.0]', ntau='0.0', noise_seed='42')
-            before = list(self._dynamics_draft()[saved[0].id].integrator.noise.nsig)
+            before = list(self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig)
 
             # showing the configuration must not be able to alter it
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[0].id)
-            after = list(self._dynamics_draft()[saved[0].id].integrator.noise.nsig)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[0].gid.hex)
+            after = list(self._dynamics_draft()[saved[0].gid.hex].integrator.noise.nsig)
 
         assert before == [7.0]
         assert after == [7.0]
@@ -1119,11 +1127,11 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=saved[1].id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=saved[1].gid.hex)
             dynamics_step = self._dynamics_step()
 
         selector = dynamics_step['renderer']
-        assert selector.selected_subnetwork == saved[1].id
+        assert selector.selected_subnetwork == saved[1].gid.hex
         selected = [choice for choice in selector.subnetwork_choices if choice['is_selected']]
         assert len(selected) == 1
         assert selected[0]['name'] == saved[1].name
@@ -1141,17 +1149,17 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
 
         # the identifier is what keeps the configuration attached across a rename
-        assert type(draft[saved[0].id].model).__name__ == 'Kuramoto'
+        assert type(draft[saved[0].gid.hex].model).__name__ == 'Kuramoto'
 
     def test_dynamics_are_dropped_together_with_their_subnetwork(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved = self._two_subnetworks()
-            removed_id = saved[1].id
+            removed_gid = saved[1].gid.hex
             self._open_dynamics_step()
             self._open_subnetwork_editor()
 
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_subnetwork(subnetwork_id=removed_id)
+            self.mosaic_controller.select_subnetwork(subnetwork_gid=removed_gid)
             self.mosaic_controller.set_subnetwork_model(model='Kuramoto Oscillator')
 
             self.mosaic_controller.remove_subnetwork(subnetwork_index='1')
@@ -1160,7 +1168,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             draft = self._dynamics_draft()
             selected = self.mosaic_controller.context.selected_subnetwork
 
-        assert removed_id not in draft
+        assert removed_gid not in draft
         # and the selection falls back to a Subnetwork that still exists
         assert selected in draft
 
@@ -1273,7 +1281,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             saved = self._saved_subnetworks()
 
             answer = self._apply_region_model(self.dynamic_fast.id, [0, 1])
-            model_a = list(self._dynamics_draft()[saved[0].id].model.a)
+            model_a = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
 
         assert answer['status'] == 'ok'
         assert answer['unassigned'] == self.connectivity.number_of_regions - 2
@@ -1294,10 +1302,10 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             self._apply_region_model(self.dynamic_fast.id, every_region)
             answer = self._apply_region_model(self.dynamic_slow.id, every_region[:2])
-            before_submit = list(self._dynamics_draft()[saved[0].id].model.a)
+            before_submit = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
 
             rendering_rules = self._submit_region_model()
-            model = self._dynamics_draft()[saved[0].id].model
+            model = self._dynamics_draft()[saved[0].gid.hex].model
 
         assert answer['unassigned'] == 0
         # placing only records where each configuration goes, Submit is what writes it
@@ -1311,6 +1319,10 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert rendering_rules['renderer'].form_action_url == \
                MosaicSimulatorURLs.SET_SUBNETWORK_MODEL_PARAMS_URL
         assert rendering_rules['renderer'].include_region_model_button
+        # the step is replaced in place rather than stepped through, so the confirmation travels on the
+        # fragment: a message set on the session would only reach a later full page
+        assert 'one value per region' in rendering_rules['renderer'].info_message
+        assert rendering_rules['renderer'].error_message is None
 
     def test_submitting_an_incomplete_placement_is_refused(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1323,13 +1335,18 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             self._apply_region_model(self.dynamic_slow.id, [0, 1])
             rendering_rules = self._submit_region_model()
-            model_a = list(self._dynamics_draft()[saved[0].id].model.a)
+            model_a = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
 
         # a Model parameter needs a value for every node, so nothing is written
         assert model_a == [-2.0]
         # and the step comes back unchanged, so what is on screen still matches the configuration
         assert rendering_rules['renderer'].form_action_url == \
                MosaicSimulatorURLs.SET_SUBNETWORK_MODEL_PARAMS_URL
+        # the panel does not offer Submit in this state, so only a stale page reaches this. The refusal
+        # travels on the fragment, since the step is replaced in place and a message set on the session
+        # would surface on an unrelated page much later
+        assert 'Every region needs a Model configuration' in rendering_rules['renderer'].error_message
+        assert rendering_rules['renderer'].info_message is None
 
     def test_region_model_reaches_the_configuration_only_once_saved(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1376,6 +1393,124 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
         assert answer['status'] == 'error'
 
+    def test_unsubmitted_placements_are_dropped_on_reopening(self):
+        """
+        A placement that was never submitted reached nothing, so coming back to the panel - which is what
+        pressing Next or Previous and opening it again amounts to - finds those regions unconfigured.
+        """
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            self._configured_mosaic_simulator()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+            saved = self._saved_subnetworks()
+            every_region = list(saved[0].node_indices)
+
+            placed = self._apply_region_model(self.dynamic_fast.id, every_region[:2])
+            reopened = self._region_model_panel()
+            model_a = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
+
+        # the placement was recorded while the panel stayed open
+        assert placed['unassigned'] == len(every_region) - 2
+        # and is gone once it is opened again, every region back to needing a configuration
+        renderer = reopened['renderer']
+        assert [row['dynamic_name'] for row in renderer.region_model_rows] == [''] * len(every_region)
+        assert renderer.region_model_unassigned == len(every_region)
+        # nothing reached the Model either way: only Submit writes there
+        assert model_a == [-2.0]
+
+    def test_reopening_comes_back_to_what_submit_wrote(self):
+        """
+        What Submit put on the regions is what the panel shows again; only the placements made after it
+        and left unsubmitted are dropped.
+        """
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            self._configured_mosaic_simulator()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+            saved = self._saved_subnetworks()
+            every_region = list(saved[0].node_indices)
+
+            self._apply_region_model(self.dynamic_fast.id, every_region)
+            self._submit_region_model()
+            # a correction the user then leaves without submitting
+            self._apply_region_model(self.dynamic_slow.id, every_region[:2])
+            reopened = self._region_model_panel()
+
+        rows = [row['dynamic_name'] for row in reopened['renderer'].region_model_rows]
+        # the submitted configuration is still there, the unsubmitted correction is not
+        assert rows == ['mosaic_fast'] * len(every_region)
+        assert reopened['renderer'].region_model_unassigned == 0
+
+    def test_a_region_gained_after_submitting_blocks_moving_on(self):
+        """
+        A Subnetwork configured region by region that is then given another region has one region with no
+        Model configuration. Its parameters may still broadcast - a configuration every region shared
+        contracts to a single value - so the length check alone lets it through; moving on is refused
+        here instead, rather than letting the new region inherit a value nobody placed on it.
+        """
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            saved = self._two_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+            owned = list(saved[0].node_indices)
+
+            # every region of the first Subnetwork configured, and put on its Model
+            self._apply_region_model(self.dynamic_fast.id, owned)
+            self._submit_region_model()
+            applied = list(self._dynamics_draft()[saved[0].gid.hex].model.a)
+
+            # region 0 moves back into it, so it now owns one region nothing was placed on
+            self.mosaic_controller.move_regions(subnetwork_index='0', node_indices=json.dumps([0]))
+            self.mosaic_controller.save_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            cherrypy.request.method = "POST"
+            rendering_rules = self.mosaic_controller.save_subnetwork_dynamics()
+
+        # one configuration on every region contracts to a single shared value, which broadcasts onto any
+        # number of nodes - this is why the parameter length check cannot catch this on its own
+        assert applied == [-2.0]
+        error = rendering_rules['renderer'].error_message or ''
+        assert 'Subnetwork A' in error and 'Set up region Model' in error
+
+    def test_configuring_the_gained_region_lets_it_move_on_again(self):
+        """The way out of the refusal above: place a configuration on the new region and submit again."""
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._saved_dynamics()
+            saved = self._two_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+            self._region_model_panel()
+
+            self._apply_region_model(self.dynamic_fast.id, list(saved[0].node_indices))
+            self._submit_region_model()
+
+            self.mosaic_controller.move_regions(subnetwork_index='0', node_indices=json.dumps([0]))
+            self.mosaic_controller.save_subnetworks()
+            self._open_dynamics_step()
+            self._open_subnetwork_editor()
+
+            # the panel lists the gained region as the one still needing a configuration
+            reopened = self._region_model_panel()
+            self._apply_region_model(self.dynamic_slow.id, [0])
+            self._submit_region_model()
+
+            grown = self._saved_subnetworks()[0]
+            model_a = list(self._dynamics_draft()[grown.gid.hex].model.a)
+            cherrypy.request.method = "POST"
+            rendering_rules = self.mosaic_controller.save_subnetwork_dynamics()
+
+        assert reopened['renderer'].region_model_unassigned == 1
+        # region 0 carries the slow configuration now, the regions it joined the fast one
+        assert model_a == [-4.0] + [-2.0] * (len(grown.node_indices) - 1)
+        assert rendering_rules['renderer'].error_message is None
+
     def test_regions_moved_away_lose_their_configuration(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._saved_dynamics()
@@ -1383,8 +1518,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._open_dynamics_step()
             self._open_subnetwork_editor()
             self._region_model_panel()
+            saved = self._saved_subnetworks()
 
-            self._apply_region_model(self.dynamic_fast.id, [0, 1, 2])
+            # submitted, so that reopening the panel below shows it: a placement left unsubmitted is
+            # dropped instead, which test_unsubmitted_placements_are_dropped_on_reopening covers
+            self._apply_region_model(self.dynamic_fast.id, list(saved[0].node_indices))
+            self._submit_region_model()
 
             # regroup: regions 0 and 1 go to a second Subnetwork
             self.mosaic_controller.add_subnetwork()
@@ -1557,7 +1696,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         return self._inter_keys()[0]
 
     PROJECTION_FIELDS = {'source_cvar': 'V', 'target_cvar': 'V', 'scale': '1.0', 'cv': '3.0', 'coupling': 'Linear',
-                         'a': '[0.00390625]', 'b': '[0.0]'}
+                         'a': '[1.0]', 'b': '[0.0]'}
 
     def _post_projection(self, projection_key, **data):
         cherrypy.request.method = "POST"
@@ -1569,6 +1708,12 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         cherrypy.request.method = "POST"
         return self.mosaic_controller.set_projection_included(projection_key=projection_key, included='true',
                                                               **dict(self.PROJECTION_FIELDS, **data))
+
+    def _update_projection(self, projection_key, **data):
+        """Press Update on an added Projection's editor, which posts the fields it shows."""
+        cherrypy.request.method = "POST"
+        return self.mosaic_controller.update_projection(projection_key=projection_key,
+                                                        **dict(self.PROJECTION_FIELDS, **data))
 
     def _projections_editor(self):
         """The Projections editor the step declares for the third column."""
@@ -1615,17 +1760,17 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert editor.projection_row['key'] == inter_key
         assert editor.projection_row['kind'] == 'Inter'
         assert editor.projection_form.coupling.value.__name__ == 'Linear'
-        assert list(editor.coupling_form.a.data) == [0.00390625]
+        assert list(editor.coupling_form.a.data) == [1.0]
 
     def test_an_edit_reaches_the_configuration(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._add_projection(inter_key)
-            answer = self._post_projection(inter_key, scale='2.5', cv='6.0', a='[0.2]', b='[0.1]')
+            answer = self._update_projection(inter_key, scale='2.5', cv='6.0', a='[0.2]', b='[0.1]')
             projection = self._projection(inter_key)
 
-        assert answer['renderer'].projection_applied
+        assert answer['renderer'].projection_applied and not answer['renderer'].projection_pending
         assert answer['renderer'].is_modified
         assert projection.scale == 2.5
         assert projection.cv == 6.0
@@ -1640,7 +1785,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             inter_key = self._inter_key()
             editor = self.mosaic_controller.select_projection(projection_key=inter_key)['renderer']
             self._add_projection(inter_key)
-            answer = self._post_projection(inter_key, source_cvar='V', target_cvar='V')
+            answer = self._update_projection(inter_key, source_cvar='V', target_cvar='V')
             projection = self._projection(inter_key)
 
         form = editor.projection_form
@@ -1671,15 +1816,15 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             inter_key = self._inter_key()
             self._add_projection(inter_key)
             # the parameters on screen still belong to Linear when Kuramoto is picked
-            answer = self._post_projection(inter_key, coupling='Kuramoto', a='[0.2]')
+            answer = self._update_projection(inter_key, coupling='Kuramoto', a='[0.2]')
             kuramoto = self._projection(inter_key).coupling
-            self._post_projection(inter_key, coupling='Linear', a='[0.7]')
+            self._update_projection(inter_key, coupling='Linear', a='[0.7]', coupling_parameters_for='Kuramoto')
             linear = self._projection(inter_key).coupling
 
         assert answer['renderer'].projection_applied
         assert type(kuramoto) is Kuramoto and list(kuramoto.a) == list(Kuramoto.a.default)
-        # and Linear comes back with the classic Simulator's defaults, not the mosaic Linear's
-        assert type(linear) is Linear and list(linear.a) == [0.00390625]
+        # and Linear comes back with its own defaults too
+        assert type(linear) is Linear and list(linear.a) == list(Linear.a.default)
         # the editor answers with the new function's parameters
         assert [field.name for field in answer['renderer'].coupling_form.fields] == ['a']
 
@@ -1688,14 +1833,16 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._add_projection(inter_key)
-            answers = [self._post_projection(inter_key, cv='0', scale='9.0'),
-                       self._post_projection(inter_key, scale='nine'),
-                       self._post_projection(inter_key, a='not an array', scale='9.0'),
-                       self._post_projection(inter_key, source_cvar='W', scale='9.0')]
+            answers = [self._update_projection(inter_key, cv='0', scale='9.0'),
+                       self._update_projection(inter_key, scale='nine'),
+                       self._update_projection(inter_key, a='not an array', scale='9.0'),
+                       self._update_projection(inter_key, source_cvar='W', scale='9.0')]
             projection = self._projection(inter_key)
 
         for answer in answers:
+            # refused, and still on screen as pending, since the simulation holds something else
             assert not answer['renderer'].projection_applied
+            assert answer['renderer'].projection_pending and not answer['renderer'].is_modified
         assert answers[0]['renderer'].projection_form.cv.errors
         assert answers[1]['renderer'].projection_form.scale.errors
         assert answers[2]['renderer'].coupling_form.a.errors
@@ -1716,6 +1863,50 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert renderer.projection_form.scale.value == 2.5
         assert renderer.projection_row['scale'] == 2.5 and not renderer.projection_row['included']
         assert stored == []
+
+    def test_an_edit_to_an_added_projection_is_pending_until_it_is_updated(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            self._add_projection(inter_key)
+            edited = self._post_projection(inter_key, scale='2.5')
+            stored_after_the_edit = self._stored_summary()
+            # back to what the simulation holds: nothing is pending any more
+            reverted = self._post_projection(inter_key, scale='1.0')
+            self._post_projection(inter_key, scale='2.5')
+            updated = self._update_projection(inter_key, scale='2.5')
+            stored_after_the_update = self._stored_summary()
+            edited_again = self._post_projection(inter_key, scale='4.0')
+            cherrypy.request.method = "POST"
+            discarded = self.mosaic_controller.select_projection(projection_key=inter_key)
+            stored_after_discarding = self._stored_summary()
+
+        # checked and shown as entered, but the simulation keeps the Projection as it was added
+        assert edited['renderer'].projection_applied and edited['renderer'].projection_pending
+        assert not edited['renderer'].is_modified
+        assert edited['renderer'].projection_form.scale.value == 2.5
+        assert edited['renderer'].projection_row['scale'] == 1.0
+        assert stored_after_the_edit == [(inter_key, True, 1.0)]
+        assert not reverted['renderer'].projection_pending
+        # Update stores it, and the list on the step follows
+        assert updated['renderer'].is_modified and not updated['renderer'].projection_pending
+        assert updated['renderer'].projection_row['scale'] == 2.5
+        assert stored_after_the_update == [(inter_key, True, 2.5)]
+        # opening the Projection again discards what was pending, and shows what the simulation holds
+        assert edited_again['renderer'].projection_pending
+        assert not discarded['renderer'].projection_pending
+        assert discarded['renderer'].projection_form.scale.value == 2.5
+        assert stored_after_discarding == [(inter_key, True, 2.5)]
+
+    def test_a_projection_not_added_is_not_updated(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            answer = self._update_projection(inter_key, scale='2.5')
+            stored = self._stored_projections()
+
+        assert stored == [] and not answer['renderer'].is_modified
+        assert not answer['renderer'].projection_row['included']
 
     def test_adding_a_projection_stores_it_with_the_settings_on_screen(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
@@ -1814,27 +2005,27 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             first, second = saved[0], saved[1]
             opened = self._projections_editor()
             cherrypy.request.method = "POST"
-            chosen = self.mosaic_controller.select_inter_projection(source_id=second.id, target_id=first.id)
+            chosen = self.mosaic_controller.select_inter_projection(source_gid=second.gid.hex, target_gid=first.gid.hex)
             # a source alone, with a target it has no InterProjection towards, opens its first one
-            fallback = self.mosaic_controller.select_inter_projection(source_id=second.id, target_id=second.id)
+            fallback = self.mosaic_controller.select_inter_projection(source_gid=second.gid.hex, target_gid=second.gid.hex)
 
         # while an IntraProjection is selected, the Inter tab points at the first InterProjection
         assert opened.projection_row['kind'] == 'Intra'
-        assert opened.inter_projection == '{}:{}'.format(first.id, second.id)
+        assert opened.inter_projection == '{}:{}'.format(first.gid.hex, second.gid.hex)
         assert [source['name'] for source in opened.inter_sources] == [first.name, second.name]
         assert [target['name'] for target in opened.inter_targets] == [second.name]
         assert opened.inter_total == 2 and opened.inter_added == 0
 
         # and the Intra tab offers one IntraProjection per Subnetwork, pointing at the selected one
         assert [option['name'] for option in opened.intra_options] == [first.name, second.name]
-        assert opened.intra_projection == '{}:{}'.format(first.id, first.id) == opened.selected_projection
+        assert opened.intra_projection == '{}:{}'.format(first.gid.hex, first.gid.hex) == opened.selected_projection
         assert opened.intra_added == 0
 
         for answer in (chosen, fallback):
             renderer = answer['renderer']
             # while an InterProjection is selected, the Intra tab keeps pointing at the last one opened
-            assert renderer.intra_projection == '{}:{}'.format(first.id, first.id)
-            assert renderer.selected_projection == '{}:{}'.format(second.id, first.id)
+            assert renderer.intra_projection == '{}:{}'.format(first.gid.hex, first.gid.hex)
+            assert renderer.selected_projection == '{}:{}'.format(second.gid.hex, first.gid.hex)
             assert renderer.projection_row['kind'] == 'Inter'
             assert renderer.inter_projection == renderer.selected_projection
             assert [source['is_selected'] for source in renderer.inter_sources] == [False, True]
@@ -1859,7 +2050,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
 
             def connected(connectivity, source, target):
                 # no weight from the second Subnetwork to the first, nor any out of the third
-                if (source.id, target.id) == (second.id, first.id) or source.id == third.id:
+                if (source.gid.hex, target.gid.hex) == (second.gid.hex, first.gid.hex) or source.gid.hex == third.gid.hex:
                     return False
                 return are_connected(connectivity, source, target)
 
@@ -1867,7 +2058,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
                 self._reach_projections()
                 cherrypy.request.method = "POST"
                 from_second = self.mosaic_controller.select_inter_projection(
-                    source_id=second.id, target_id=third.id)['renderer']
+                    source_gid=second.gid.hex, target_gid=third.gid.hex)['renderer']
 
         # every Subnetwork is a source, the third one disabled since it reaches no other
         assert [(source['name'], source['is_connected']) for source in from_second.inter_sources] == \
@@ -1875,33 +2066,33 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         # and every other Subnetwork a target, the unconnected one listed but disabled
         assert [(target['name'], target['is_connected']) for target in from_second.inter_targets] == \
                [(first.name, False), (third.name, True)]
-        assert from_second.selected_projection == '{}:{}'.format(second.id, third.id)
+        assert from_second.selected_projection == '{}:{}'.format(second.gid.hex, third.gid.hex)
 
     def test_each_tab_points_at_the_last_projection_it_opened(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             saved, _ = self._two_saved_subnetworks_at_the_projections()
             first, second = saved[0], saved[1]
             cherrypy.request.method = "POST"
-            self.mosaic_controller.select_projection(projection_key='{}:{}'.format(second.id, second.id))
-            self.mosaic_controller.select_inter_projection(source_id=second.id, target_id=first.id)
+            self.mosaic_controller.select_projection(projection_key='{}:{}'.format(second.gid.hex, second.gid.hex))
+            self.mosaic_controller.select_inter_projection(source_gid=second.gid.hex, target_gid=first.gid.hex)
             back_to_intra = self.mosaic_controller.select_projection(
-                projection_key='{}:{}'.format(first.id, first.id))['renderer']
+                projection_key='{}:{}'.format(first.gid.hex, first.gid.hex))['renderer']
             inter_open = self.mosaic_controller.select_inter_projection(
-                source_id=first.id, target_id=second.id)['renderer']
+                source_gid=first.gid.hex, target_gid=second.gid.hex)['renderer']
 
         # the Inter tab still points at the pair opened last, while an IntraProjection is selected
-        assert back_to_intra.inter_projection == '{}:{}'.format(second.id, first.id)
+        assert back_to_intra.inter_projection == '{}:{}'.format(second.gid.hex, first.gid.hex)
         # and the Intra tab at the Subnetwork opened last, while an InterProjection is selected
-        assert inter_open.intra_projection == '{}:{}'.format(first.id, first.id)
+        assert inter_open.intra_projection == '{}:{}'.format(first.gid.hex, first.gid.hex)
 
     def test_the_inter_tab_is_rendered_with_its_pickers(self):
         with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
                 patch('cherrypy.session', self.sess_mock, create=True):
             saved, _ = self._two_saved_subnetworks_at_the_projections()
             cherrypy.request.method = "POST"
-            inter_key = '{}:{}'.format(saved[0].id, saved[1].id)
+            inter_key = '{}:{}'.format(saved[0].gid.hex, saved[1].gid.hex)
             self.mosaic_controller.set_projection_included(projection_key=inter_key, included='true')
-            html = self.mosaic_controller.select_inter_projection(source_id=saved[0].id, target_id=saved[1].id)
+            html = self.mosaic_controller.select_inter_projection(source_gid=saved[0].gid.hex, target_gid=saved[1].gid.hex)
 
         # the InterProjections share one tab, selected and in the Inter colour, with its From and To
         inter_tab = re.search(r'<div role="tab"[^>]*mosaic-inter-tab[^>]*>', html).group(0)
@@ -1913,8 +2104,9 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert 'id="mosaic-intra-subnetwork"' in html
         intra_tab = re.search(r'<div role="tab"[^>]*mosaic-intra-tab[^>]*>', html).group(0)
         assert 'is-selected' not in intra_tab
-        # an added target is checked, and counted
-        assert '✓ {}'.format(saved[1].name) in html
+        # an added target is counted, and named in the To picker without a check mark
+        to_picker = re.search(r'<select id="mosaic-inter-target".*?</select>', html, re.S).group(0)
+        assert '>{}</option>'.format(saved[1].name) in to_picker and '✓' not in to_picker
         assert '1 of 2 added' in html
         # and the editor offers to remove it again
         assert 'Remove from the simulation' in html
@@ -1935,14 +2127,14 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self.mosaic_controller.select_projection(projection_key=inter_key)
             with_delays_html = self._projections_editor_html()
             self._add_projection(inter_key)
-            without_delays_html = self._post_projection(inter_key, delays='None')
+            without_delays_html = self._update_projection(inter_key, delays='None')
             stored = self._projection(inter_key).delays
             step_html = self._reach_projections()
             # an editor rendered before the choice existed does not post it, and changes nothing of it
-            self._post_projection(inter_key, scale='2.0')
+            self._update_projection(inter_key, scale='2.0')
             kept = self._projection(inter_key).delays
             # without delays the hidden speed is not used, so it is not refused either
-            zero_speed_html = self._post_projection(inter_key, delays='None', cv='0')
+            zero_speed_html = self._update_projection(inter_key, delays='None', cv='0')
             zero_speed = self._projection(inter_key).cv
 
         # two choices, as radio buttons, the Connectivity's to begin with
@@ -2001,32 +2193,66 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             inter_key = self._inter_key()
             self._add_projection(inter_key)
             # what the drop down posts for its None choice
-            without_html = self._post_projection(inter_key, coupling='explicit-None-value', scale='0.2')
+            without_html = self._update_projection(inter_key, coupling='explicit-None-value', scale='0.2')
             without = self._projection(inter_key)
             without_coupling, without_scale = without.coupling, without.scale
             # a post without the field leaves the Projection without one, as it was, rather than choosing
             cherrypy.request.method = "POST"
             fields = {k: v for k, v in self.PROJECTION_FIELDS.items() if k not in ('coupling', 'a', 'b')}
-            self.mosaic_controller.set_projection(projection_key=inter_key, **dict(fields, scale='0.3'))
+            self.mosaic_controller.update_projection(projection_key=inter_key, **dict(fields, scale='0.3'))
             still_without = self._projection(inter_key)
             still = (still_without.coupling, still_without.scale)
-            back_html = self._post_projection(inter_key, coupling='Linear')
+            back_html = self._update_projection(inter_key, coupling='Linear')
             back = self._projection(inter_key).coupling
 
         # stored without a coupling function, which the editor offers, selected, and has no parameters for
         assert without_coupling is None and without_scale == 0.2
         assert re.search(r'<option value="explicit-None-value"\s+selected[^>]*>None \(weighted sum only\)</option>',
                          without_html)
-        assert 'parameters</h5>' not in without_html and 'coupling_parameters_for' not in without_html
+        assert 'parameters</h5>' not in without_html
+        # and says so, so the function chosen next starts from its defaults
+        assert re.search(r'name="coupling_parameters_for" value=""', without_html)
         # the help, shown with the online help, says how the Scale and the coupling function relate
         from tvb.adapters.forms.mosaic_projection_forms import MosaicProjectionForm
         form = MosaicProjectionForm(['V'], ['V'])
         assert 'Scale x a' in form.scale.doc
         assert 'the Scale alone sets the coupling strength' in form.coupling.doc
         assert still == (None, 0.3)
-        # and Linear comes back with the classic Simulator's defaults
-        assert type(back) is Linear and list(back.a) == [0.00390625]
+        # and Linear comes back with its own defaults
+        assert type(back) is Linear and list(back.a) == list(Linear.a.default)
         assert 'Linear parameters</h5>' in back_html
+
+    def test_the_stored_coupling_function_chosen_again_after_none_shows_its_parameters(self):
+        from tvb.simulator.mosaic.coupling import Linear
+
+        def checked(html, **data):
+            """What the editor posts when a field changes: only the fields it shows."""
+            shown = {name: value for name, value in self.PROJECTION_FIELDS.items()
+                     if re.search(r'name="{}"'.format(name), html)}
+            for name in ('coupling_parameters_for',):
+                found = re.search(r'name="{}"\s+value="([^"]*)"'.format(name), html)
+                if found:
+                    shown[name] = found.group(1)
+            cherrypy.request.method = "POST"
+            return self.mosaic_controller.set_projection(projection_key=inter_key, **dict(shown, **data))
+
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True), \
+                patch('cherrypy.session', self.sess_mock, create=True):
+            self._two_saved_subnetworks_at_the_projections()
+            inter_key = self._inter_key()
+            self._add_projection(inter_key)
+            editor_html = self.mosaic_controller.select_projection(projection_key=inter_key)
+            # None is only checked, so the stored Projection keeps its Linear while the editor shows none
+            without_html = checked(editor_html, coupling='explicit-None-value')
+            back = checked(without_html, coupling='Linear')
+            stored = self._projection(inter_key).coupling
+
+        assert type(stored) is Linear
+        assert 'Linear parameters</h5>' in back
+        # the parameters come back filled with Linear's defaults, as for any other coupling function
+        a_field = re.search(r'<input[^>]*name="a"[^>]*>', back, re.S).group(0)
+        assert re.search(r'value="\[?{}\]?"'.format(re.escape(str(Linear.a.default[0]))), a_field), a_field
+        assert 'Field required' not in back
 
     def _projections_editor_html(self):
         cherrypy.request.method = "GET"
@@ -2037,7 +2263,7 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             self._two_saved_subnetworks_at_the_projections()
             inter_key = self._inter_key()
             self._add_projection(inter_key)
-            self._post_projection(inter_key, scale='2.5')
+            self._update_projection(inter_key, scale='2.5')
             reopened = self._reach_projections()
 
         row = [row for row in reopened['renderer'].projection_rows if row['key'] == inter_key][0]
@@ -2183,6 +2409,23 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
             result = self.mosaic_controller.load_mosaic_history()
 
         assert result['burst_list'] == []
+
+    def test_mosaic_history_status_reports_running_and_ended_simulations(self):
+        running = BurstConfiguration(self.test_project.id, name='running_burst')
+        running.start_time = datetime.datetime.now()
+        running = dao.store_entity(running)
+        ended = BurstConfiguration(self.test_project.id, name='ended_burst')
+        ended.start_time = datetime.datetime.now()
+        ended.status = BurstConfiguration.BURST_FINISHED
+        ended.finish_time = ended.start_time + datetime.timedelta(seconds=3)
+        ended = dao.store_entity(ended)
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            result = json.loads(self.mosaic_controller.get_mosaic_history_status(
+                burst_ids=json.dumps([running.id, ended.id, -1])))
+
+        # a simulation that is no longer there, removed by the user meanwhile, is left out
+        assert [(entry[0], entry[1]) for entry in result] == [(running.id, 'running'), (ended.id, 'finished')]
 
     def test_classic_simulator_index_is_unchanged(self):
         cherrypy.request.method = "GET"
@@ -2335,6 +2578,77 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         assert monitors[0].period == 1.0
         assert rendering_rules['renderer'].form.period.value == 1.0
 
+    def _eeg_datatypes(self):
+        """
+        What the EEG step asks for: a Region Mapping of the imported Connectivity, EEG Sensors and the
+        Projection Matrix from the cortical surface onto them.
+        """
+        surface_file = os.path.join(os.path.dirname(tvb_data.surfaceData.__file__), 'cortex_16384.zip')
+        surface = TestFactory.import_surface_zip(self.test_user, self.test_project, surface_file,
+                                                 SurfaceTypesEnum.CORTICAL_SURFACE, True)
+        mapping_file = os.path.join(os.path.dirname(tvb_data.regionMapping.__file__), 'regionMapping_16k_76.txt')
+        region_mapping = TestFactory.import_region_mapping(self.test_user, self.test_project, mapping_file,
+                                                           surface.gid, self.connectivity.gid)
+        sensors_file = os.path.join(os.path.dirname(tvb_data.sensors.__file__), 'eeg_unitvector_62.txt')
+        sensors = TestFactory.import_sensors(self.test_user, self.test_project, sensors_file,
+                                             SensorTypesEnum.TYPE_EEG)
+        projection_file = os.path.join(os.path.dirname(tvb_data.projectionMatrix.__file__),
+                                       'projection_eeg_62_surface_16k.mat')
+        projection = TestFactory.import_projection_matrix(self.test_user, self.test_project, projection_file,
+                                                          sensors.gid, surface.gid)
+        return {'region_mapping': region_mapping.gid, 'sensors': sensors.gid, 'projection': projection.gid,
+                'sigma': '1.0'}
+
+    def test_an_eeg_monitor_step_is_accepted(self):
+        # an EEG Monitor reaches its step with its Projection and Sensors not chosen yet - they are
+        # chosen on it - so the step must not need them set before it fills them in
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['EEG'])
+            eeg = self._eeg_datatypes()
+            rendering_rules = self._submit_monitor_params('EEGViewModel', period='2.0', **eeg)
+            monitor = self._configured_monitors()[0]
+
+        assert not rendering_rules['renderer'].is_monitor_step
+        assert monitor.period == 2.0
+        assert monitor.projection.hex == eeg['projection']
+        assert monitor.sensors.hex == eeg['sensors']
+        assert monitor.region_mapping.hex == eeg['region_mapping']
+
+    def test_a_refused_eeg_step_leaves_the_monitor_as_it_was(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['EEG'])
+            rendering_rules = self._submit_monitor_params('EEGViewModel', period='0.001',
+                                                          **self._eeg_datatypes())
+            monitor = self._configured_monitors()[0]
+
+        assert rendering_rules['renderer'].form_action_url == \
+               MosaicSimulatorURLs.SET_MONITOR_PARAMS_URL + '/EEGViewModel'
+        assert monitor.period == EEGViewModel().period
+        # nothing chosen on the refused step reached the stored Monitor
+        assert monitor.__dict__.get('projection') is None
+        assert monitor.__dict__.get('sensors') is None
+
+    def test_a_refused_equation_is_not_kept_on_the_bold_monitor(self):
+        # the Equation form writes into the parameters of the kernel it is given, so the stored kernel
+        # must not be the one it fills while the step can still be refused
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._configured_subnetwork()
+            self._choose_monitors(['BOLD'], simulation_length='6000.0')
+            self._submit_monitor_params('BoldViewModel', period='2000.0')
+            kernel = self._configured_monitors()[0].hrf_kernel
+            stored_parameters = dict(kernel.parameters)
+            with patch.object(self.mosaic_controller.mosaic_simulator_service, 'validate_sampling_periods',
+                              side_effect=MosaicSubnetworkException('refused')):
+                cherrypy.request.method = "POST"
+                self.mosaic_controller.set_monitor_equation(
+                    'BoldViewModel', **{name: '7.0' for name in stored_parameters})
+            monitor = self._configured_monitors()[0]
+
+        assert monitor.hrf_kernel is kernel
+        assert monitor.hrf_kernel.parameters == stored_parameters
+
     def test_an_accepted_sampling_period_is_stored(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._configured_subnetwork()
@@ -2438,28 +2752,125 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
         self._choose_monitors(['Temporal average'], simulation_length=simulation_length)
         return self._submit_monitor_params('TemporalAverageViewModel', period='1.0')
 
-    def test_a_valid_launch_is_answered_as_not_available_yet(self):
+    def test_a_valid_launch_stores_the_simulation_and_launches_it(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()
-            bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
-            with patch.object(self.mosaic_controller.simulator_service,
-                              'async_launch_and_prepare_simulation') as launch:
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
                 # the endpoint answers the browser, so what comes back is serialized JSON
                 answer = json.loads(self.mosaic_controller.launch_simulation(
                     simulation_length='30.0', input_simulation_name_id='my mosaic run'))
-            simulation_length = self.mosaic_controller.context.mosaic_simulator.simulation_length
+            mosaic_simulator = self.mosaic_controller.context.mosaic_simulator
+            history = self.mosaic_controller.load_mosaic_history()['burst_list']
 
-        assert 'not available yet' in answer['error']
+        assert 'error' not in answer, answer
+        burst = dao.get_burst_by_id(answer['id'])
+        assert burst.name == 'my mosaic run'
+        launch.assert_called_once()
+        assert launch.call_args.kwargs['burst'].id == burst.id
+        assert launch.call_args.kwargs['operation'].id == burst.fk_simulation
+        # the length given with the launch is kept on the configuration, which the launch copied
+        assert mosaic_simulator.simulation_length == 30.0
+        assert burst.simulator_gid != mosaic_simulator.gid.hex
+        # the Mosaic history lists it, the classic one does not
+        assert [listed.id for listed in history] == [burst.id]
+        assert burst.id not in [listed.id for listed in
+                                self.mosaic_controller.burst_service.get_available_bursts(self.test_project.id)]
+
+    def _launched_simulation(self):
+        """Walk the whole wizard and launch, without running it. :return: the launched simulation's burst"""
+        self._reach_the_launch_step()
+        with patch.object(self.mosaic_controller.mosaic_simulator_service, 'async_launch_simulation'):
+            answer = json.loads(self.mosaic_controller.launch_simulation(
+                simulation_length='30.0', input_simulation_name_id='reviewed run'))
+        return dao.get_burst_by_id(answer['id'])
+
+    def test_a_launched_simulation_is_loaded_for_review(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            burst = self._launched_simulation()
+            # what is edited afterwards is not what is reviewed
+            self.mosaic_controller.reset_mosaic_simulator_configuration()
+
+            answer = json.loads(self.mosaic_controller.load_mosaic_simulation(burst_id=str(burst.id)))
+            reviewed = self.mosaic_controller.context.mosaic_simulator
+
+            # every step renders from the reviewed configuration, up to the closing one
+            cherrypy.request.method = "GET"
+            steps = [self.mosaic_controller.set_connectivity(), self.mosaic_controller.set_subnetworks(),
+                     self.mosaic_controller.set_subnetwork_dynamics(), self.mosaic_controller.set_projections(),
+                     self.mosaic_controller.set_monitors(), self.mosaic_controller.set_simulation_summary()]
+            with patch('tvb.interfaces.web.controllers.decorators.TvbProfile.is_first_run', return_value=False):
+                index = self.mosaic_controller.index()
+
+        assert answer == {'id': burst.id, 'name': 'reviewed run',
+                          'last_form_url': MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL}
+        assert reviewed.gid.hex == burst.simulator_gid
+        assert reviewed.simulation_length == 30.0
+        assert [type(monitor).__name__ for monitor in reviewed.monitors] == ['TemporalAverageViewModel']
+        assert [step['renderer'].form_action_url for step in steps] == [
+            MosaicSimulatorURLs.SET_CONNECTIVITY_URL, MosaicSimulatorURLs.SET_SUBNETWORKS_URL,
+            MosaicSimulatorURLs.SET_SUBNETWORK_DYNAMICS_URL, MosaicSimulatorURLs.SET_PROJECTIONS_URL,
+            MosaicSimulatorURLs.SET_MONITORS_URL, MosaicSimulatorURLs.SET_SIMULATION_SUMMARY_URL]
+        # the closing step shows what the simulation was launched as, not a new name
+        assert steps[-1]['renderer'].form.simulation_name.value == 'reviewed run'
+        # a reload shows it read-only again
+        assert index['reviewed_burst'] == {'id': burst.id, 'name': 'reviewed run'}
+
+    def test_a_reviewed_simulation_is_not_launched_again_and_new_ends_the_review(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            burst = self._launched_simulation()
+            self.mosaic_controller.load_mosaic_simulation(burst_id=str(burst.id))
+            bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
+                answer = json.loads(self.mosaic_controller.launch_simulation(
+                    simulation_length='30.0', input_simulation_name_id='again'))
+
+            self.mosaic_controller.reset_mosaic_simulator_configuration()
+            after_new = self.mosaic_controller.context.reviewed_burst
+            configuration = self.mosaic_controller.context.mosaic_simulator
+
+        assert 'already launched' in answer['error']
         assert not launch.called
         assert dao.get_bursts_for_project(self.test_project.id, count=True) == bursts_before
-        # the length given with the launch is still kept on the configuration
-        assert simulation_length == 30.0
+        assert after_new is None
+        assert configuration.gid.hex != burst.simulator_gid
+
+    def test_only_a_mosaic_simulation_of_the_project_is_loaded_for_review(self):
+        classic_burst = dao.store_entity(BurstConfiguration(self.test_project.id, name='classic_burst'))
+
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            answers = [json.loads(self.mosaic_controller.load_mosaic_simulation(burst_id=burst_id))
+                       for burst_id in (str(classic_burst.id), '-1', 'not a number')]
+            reviewed = self.mosaic_controller.context.reviewed_burst
+
+        assert [answer['error'] for answer in answers] == ["This Mosaic simulation is no longer available."] * 3
+        assert reviewed is None
+
+    def test_a_matrix_monitor_is_refused_at_launch_when_the_output_is_not_region_ordered(self):
+        with patch('cherrypy.session', self.sess_mock, create=True):
+            self._reach_the_launch_step()
+            mosaic_simulator = self.mosaic_controller.context.mosaic_simulator
+            mosaic_simulator.subnetworks[0].dynamics.model.variables_of_interest = ('V', 'W')
+            mosaic_simulator.subnetworks.append(MosaicSubnetworkViewModel(
+                name='Subnetwork B', node_indices=[mosaic_simulator.subnetworks[0].node_indices.pop()]))
+            mosaic_simulator.monitors = [SpatialAverageViewModel(period=1.0)]
+            self.mosaic_controller.context.set_mosaic_simulator(mosaic_simulator)
+            bursts_before = dao.get_bursts_for_project(self.test_project.id, count=True)
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
+                answer = json.loads(self.mosaic_controller.launch_simulation(
+                    simulation_length='20.0', input_simulation_name_id='a mosaic run'))
+
+        assert 'same number of variables' in answer['error']
+        assert not launch.called
+        assert dao.get_bursts_for_project(self.test_project.id, count=True) == bursts_before
 
     def test_a_simulation_length_the_monitors_can_not_record_is_refused_at_launch(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()
-            with patch.object(self.mosaic_controller.simulator_service,
-                              'async_launch_and_prepare_simulation') as launch:
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation') as launch:
                 answers = [json.loads(self.mosaic_controller.launch_simulation(
                                simulation_length=length, input_simulation_name_id='a mosaic run'))
                            for length in ('0', '-5', '0.5')]
@@ -2475,8 +2886,8 @@ class TestMosaicSimulatorController(BaseTransactionalControllerTest):
     def test_an_unusable_simulation_name_is_refused(self):
         with patch('cherrypy.session', self.sess_mock, create=True):
             self._reach_the_launch_step()
-            with patch.object(self.mosaic_controller.simulator_service,
-                              'async_launch_and_prepare_simulation'):
+            with patch.object(self.mosaic_controller.mosaic_simulator_service,
+                              'async_launch_simulation'):
                 answer = json.loads(self.mosaic_controller.launch_simulation(
                     simulation_length='20.0', input_simulation_name_id='bad/name'))
 

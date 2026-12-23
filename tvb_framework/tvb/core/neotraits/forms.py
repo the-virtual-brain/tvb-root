@@ -271,7 +271,7 @@ class ArrayField(TraitField):
         else:
             try:
                 data = json.loads(self.unvalidated_data)
-                self.data = numpy.array(data, dtype=self.trait_attribute.dtype)
+                self.data = numpy.atleast_1d(numpy.array(data, dtype=self.trait_attribute.dtype))
             except (ValueError, TypeError):
                 raise ValueError("Expected a number or a list of numbers, e.g. 1.0 or [1.0, 2.0]")
 

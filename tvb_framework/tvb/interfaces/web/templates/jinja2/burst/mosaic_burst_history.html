@@ -7,8 +7,63 @@
         {% for burst in burst_list %}
             <li class="burst {{ 'burst-started' if burst.status == 'running' else 'burst-canceled' if burst.status == 'canceled' else 'burst-error' if burst.status == 'error' else 'burst-finished' }}"
                 id='mosaic_burst_id_{{ burst.id }}'>
-                <a href="#" title="Load this mosaic simulation">{{ burst.name }}</a>
+                <a href="#" title="{{ burst.error_message if burst.status == 'error' and burst.error_message else 'Review the configuration and the results of this mosaic simulation' }}"
+                   onclick="loadMosaicSimulation({{ burst.id }}); return false;">{{ burst.name }}</a>
+                {#- The Edit pane of the classic History column, with: what the
+                    simulation cost, when it was made, whether it is still going, and stopping or
+                    removing it. Renaming, Copy, Branch and Export are deliberately left out for now. -#}
+                <nav class="inline-menu inline-hover-menu">
+                    <button id="mosaic_action_menu_{{ burst.id }}" class="action action-edit action-menu">Edit</button>
+                    <div id="mosaic_extension_{{ burst.id }}" class="extension">
+                        <div class="dropdown-pane">
+                            <p class="burst-prop-state"></p>
+
+                            <p class="burst-prop-title"><label>{{ burst.name }}</label></p>
+
+                            <p class="burst-prop-processtime"><mark>Processing time : </mark><span>{{ burst.process_time }}</span></p>
+                            {% if burst.disk_size %}
+                                <p class="burst-prop-datasize"><mark>Size : </mark> {{ burst.disk_size }}</p>
+                            {% endif %}
+                            {% if burst.start_time %}
+                                <p class="burst-prop-age"><mark>Created : </mark> {{ burst.start_time.strftime('%Y/%m/%d %H:%M') }}</p>
+                            {% endif %}
+
+                            {% if burst.status == 'error' %}
+                                <p class="burst-prop-error"><mark>Error message : </mark>
+                                    {{ burst.error_message if burst.error_message else 'Check the Operations page for the error message.' }}</p>
+                            {% endif %}
+
+                            {% if burst.status == 'canceled' %}
+                                <p class="burst-prop-cancelled">This simulation was canceled from execution by the user.</p>
+                            {% endif %}
+
+                            {% if burst.status == 'running' %}
+                                <p class="burst-prop-age">This simulation is still running....</p>
+                            {% endif %}
+
+                            <button class="action action-delete" onclick="cancelOrRemoveMosaicSimulation({{ burst.id }})"
+                                    title="{{ 'Stop this Mosaic simulation' if burst.status == 'running' else 'Remove this Mosaic simulation and all its data' }}">
+                                {{ 'Cancel' if burst.status == 'running' else 'Delete' }}</button>
+                        </div>
+                    </div>
+                </nav>
             </li>
         {% endfor %}
     </ul>
 </div>
+
+{#- The hover wiring of the classic History column, kept identical: the Edit button shows the pane, and
+    leaving the pane hides it again. Without it the pane stays on screen while the nav collapses back to
+    the width of its icon, which is what left a sliver of it stuck against the edge of the column. -#}
+<script>
+    $("nav.inline-hover-menu .extension").each(function () {
+        $(this).siblings().click($(this), function (clickHandler) {
+            clickHandler.data.css('display', 'block')
+        })
+        $(this).hover(function () {
+            $(this).css('display', 'block')
+        }, function () {
+            $(this).css('display', 'none')
+        })
+    })
+</script>

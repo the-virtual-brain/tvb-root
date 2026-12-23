@@ -40,6 +40,14 @@ var MOSAIC_REGION_MODEL = (function () {
 
     const MODEL_PARAMS_STEP_URL = "/burst/mosaic/set_subnetwork_model_params";
 
+    // A Model parameter holds one value per region, so a region left without a configuration would
+    // leave a node without a value. The classic Set up region Model page refuses for the same reason,
+    // naming the first empty node; this panel keeps the count in the status bar instead and does not
+    // offer Submit until there is none.
+    const SUBMIT_TITLE = "Put the configured values into this Subnetwork's Model parameters";
+    const SUBMIT_BLOCKED_TITLE = "Every region needs a model configuration before these values " +
+        "can be applied";
+
     const state = {
         // one entry per region of this Subnetwork: index, label and the configuration placed on it
         rows: [],
@@ -98,6 +106,16 @@ var MOSAIC_REGION_MODEL = (function () {
         });
         refreshSelection();
         refreshStatus();
+        refreshSubmitEnabled();
+    }
+
+    function refreshSubmitEnabled() {
+        const button = document.getElementById("mosaic-region-submit");
+        if (button === null) {
+            return;
+        }
+        button.disabled = state.unassigned !== 0;
+        button.title = button.disabled ? SUBMIT_BLOCKED_TITLE : SUBMIT_TITLE;
     }
 
     function refreshStatus() {
@@ -241,6 +259,12 @@ var MOSAIC_REGION_MODEL = (function () {
      * placement can still be corrected and submitted again.
      */
     function submitToModelParameters() {
+        if (state.unassigned !== 0) {
+            // the button is disabled in this state, so this only guards a stale click
+            displayMessage(state.unassigned + " region" + (state.unassigned === 1 ? "" : "s") +
+                " still need a model configuration.", "warningMessage");
+            return;
+        }
         doAjaxCall({
             type: "POST",
             url: URLS.submit,

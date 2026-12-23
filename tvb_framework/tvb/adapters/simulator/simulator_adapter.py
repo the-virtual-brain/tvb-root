@@ -58,6 +58,47 @@ from tvb.core.neotraits.forms import FloatField, SelectField
 from tvb.simulator.simulator import Simulator
 
 
+def _try_find_mapping(mapping_class, connectivity_gid, project_id):
+    """
+    Try to find a DataType instance of class "mapping_class", linked to the given Connectivity.
+    Entities in the given project will have priority.
+
+    :param mapping_class: DT class, with field "_connectivity" on it
+    :param connectivity_gid: GUID
+    :return: None or instance of "mapping_class"
+    """
+
+    dts_list = dao.get_generic_entity(mapping_class, connectivity_gid, 'fk_connectivity_gid')
+    if len(dts_list) < 1:
+        return None
+
+    for dt in dts_list:
+        dt_operation = dao.get_operation_by_id(dt.fk_from_operation)
+        if dt_operation.fk_launched_in == project_id:
+            return dt
+    return dts_list[0]
+
+
+def try_load_region_mappings(connectivity_gid, project_id):
+    """
+    :return: the RegionMapping and the RegionVolumeMapping of the given Connectivity, each None when there is
+             none; the ones in the given project are preferred
+    """
+    region_map = None
+    region_volume_map = None
+
+    region_map_index = _try_find_mapping(RegionMappingIndex, connectivity_gid, project_id)
+    region_volume_map_index = _try_find_mapping(RegionVolumeMappingIndex, connectivity_gid, project_id)
+
+    if region_map_index:
+        region_map = h5.load_from_index(region_map_index)
+
+    if region_volume_map_index:
+        region_volume_map = h5.load_from_index(region_volume_map_index)
+
+    return region_map, region_volume_map
+
+
 class SimulatorAdapterForm(ABCAdapterForm):
 
     def __init__(self):
@@ -205,40 +246,8 @@ class SimulatorAdapter(ABCAdapter):
                       approx_modes * self.algorithm.simulation_length / approx_integrator_dt)
         return max(int(estimation), 1)
 
-    def _try_find_mapping(self, mapping_class, connectivity_gid):
-        """
-        Try to find a DataType instance of class "mapping_class", linked to the given Connectivity.
-        Entities in the current project will have priority.
-
-        :param mapping_class: DT class, with field "_connectivity" on it
-        :param connectivity_gid: GUID
-        :return: None or instance of "mapping_class"
-        """
-
-        dts_list = dao.get_generic_entity(mapping_class, connectivity_gid, 'fk_connectivity_gid')
-        if len(dts_list) < 1:
-            return None
-
-        for dt in dts_list:
-            dt_operation = dao.get_operation_by_id(dt.fk_from_operation)
-            if dt_operation.fk_launched_in == self.current_project_id:
-                return dt
-        return dts_list[0]
-
     def _try_load_region_mapping(self):
-        region_map = None
-        region_volume_map = None
-
-        region_map_index = self._try_find_mapping(RegionMappingIndex, self.algorithm.connectivity.gid.hex)
-        region_volume_map_index = self._try_find_mapping(RegionVolumeMappingIndex, self.algorithm.connectivity.gid.hex)
-
-        if region_map_index:
-            region_map = h5.load_from_index(region_map_index)
-
-        if region_volume_map_index:
-            region_volume_map = h5.load_from_index(region_volume_map_index)
-
-        return region_map, region_volume_map
+        return try_load_region_mappings(self.algorithm.connectivity.gid.hex, self.current_project_id)
 
     def launch(self, view_model):
         # type: (SimulatorAdapterModel) -> [TimeSeriesIndex, SimulationHistoryIndex]

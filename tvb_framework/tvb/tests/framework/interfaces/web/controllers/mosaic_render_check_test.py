@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Temporary check: what the Mosaic Simulator endpoints actually put on the wire."""
 
+import datetime
+import json
 import re
 from unittest.mock import patch
 from uuid import UUID
@@ -11,7 +13,7 @@ from cherrypy.lib.sessions import RamSession
 from tvb.adapters.forms.model_forms import ModelsEnum
 from tvb.basic.profile import TvbProfile
 from tvb.core.entities.file.simulator.view_model import MosaicSimulatorAdapterModel
-from tvb.core.entities.model.model_burst import Dynamic
+from tvb.core.entities.model.model_burst import BurstConfiguration, Dynamic
 from tvb.core.entities.storage import dao
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.interfaces.web.controllers.common import KEY_PROJECT, KEY_USER
@@ -64,8 +66,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'MOSAIC_SUBNETWORKS.init(' in board_html
         assert 'mosaicSaveSubnetworks()' in board_html
 
-    def _first_subnetwork_id(self):
-        return self.mosaic_controller.context.mosaic_simulator.subnetworks[0].id
+    def _first_subnetwork_gid(self):
+        return self.mosaic_controller.context.mosaic_simulator.subnetworks[0].gid.hex
 
     def test_what_the_dynamics_endpoints_return(self):
         """
@@ -110,7 +112,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             cherrypy.request.method = "POST"
 
             # switching Subnetwork answers with the editor of the newly selected one
-            selected_html = self.mosaic_controller.select_subnetwork(subnetwork_id=self._first_subnetwork_id())
+            selected_html = self.mosaic_controller.select_subnetwork(subnetwork_gid=self._first_subnetwork_gid())
 
             # the editor as re-rendered after a class change
             cherrypy.request.method = "GET"
@@ -261,7 +263,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             cherrypy.request.method = "GET"
             empty_html = self.mosaic_controller.configure_region_model()
 
-            dao.store_entity(Dynamic(
+            saved_dynamic = dao.store_entity(Dynamic(
                 'render_check_dyn', self.test_user.id, ModelsEnum.GENERIC_2D_OSCILLATOR.value.__name__,
                 '[["tau", 1.0], ["a", -2.0]]', HeunDeterministic.__name__, None))
             # and one built on a Model class this Subnetwork is not configured with
@@ -269,6 +271,18 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
                 'render_check_other', self.test_user.id, ModelsEnum.KURAMOTO.value.__name__,
                 '[["omega", 1.0]]', HeunDeterministic.__name__, None))
             panel_html = self.mosaic_controller.configure_region_model()
+
+            # and the panel again once every region carries a configuration, which is what makes the
+            # values applicable. It is submitted first: reopening the panel starts over from what Submit
+            # wrote, so an unsubmitted placement would not be on screen to count
+            subnetwork, _, _, _ = self.mosaic_controller._region_model_state()
+            cherrypy.request.method = "POST"
+            self.mosaic_controller.apply_region_model(
+                dynamic_id=str(saved_dynamic.id),
+                node_indices=json.dumps([int(node) for node in subnetwork.node_indices]))
+            self.mosaic_controller.submit_region_model()
+            cherrypy.request.method = "GET"
+            complete_html = self.mosaic_controller.configure_region_model()
 
         # the Model parameters step offers the action, which fills the third column rather than opening
         # a page of its own
@@ -279,7 +293,6 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'MOSAIC_REGION_MODEL.init(' not in empty_html
         assert 'Phase plane page</a>' in empty_html
         assert 'href="/burst/dynamic"' in empty_html
-        assert 'target="_blank"' in empty_html
         # and it names the Model the way the Model selector named it
         assert 'Generic 2D Oscillator' in empty_html
 
@@ -293,6 +306,17 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'id="mosaic-region-apply"' in panel_html
         assert 'id="mosaic-region-submit"' in panel_html
         assert 'id="mosaic-region-select-all"' in panel_html
+        # whether Submit is offered is decided by the client from the count it is handed: a Model
+        # parameter holds one value per region, the way the classic Set up region Model page requires
+        # as well. Nothing is placed yet, so every region is still missing one.
+        assert '"unassigned": {}'.format(self.connectivity.number_of_regions) in panel_html
+        # the button itself is never rendered disabled, so a browser on an older cached
+        # mosaic_region_model.js cannot end up with one that nothing enables
+        assert 'disabled="disabled"' not in panel_html
+
+        # and once every region carries a configuration the count says so
+        assert '"unassigned": 0' in complete_html
+        assert 'disabled="disabled"' not in complete_html
 
     def test_what_the_projections_step_returns(self):
         """
@@ -318,7 +342,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # nothing is stored until a Projection is added: the only one is the Subnetwork's own
             assert self.mosaic_controller.context.mosaic_simulator.projections == []
             (subnetwork,) = self.mosaic_controller.context.mosaic_simulator.subnetworks
-            key = '{0}:{0}'.format(subnetwork.id)
+            key = '{0}:{0}'.format(subnetwork.gid.hex)
 
             # the editor the step declares for the third column, answering a click on the Projection's
             # tab, and its answers to an edit
@@ -336,6 +360,11 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
             # the editor, and the step, with that Projection added, and removed again
             added_html = self.mosaic_controller.set_projection_included(projection_key=key, included='true')
             added_step_html = self.mosaic_controller.set_projections()
+            # an edit to it is pending until it is updated with it
+            pending_html = self.mosaic_controller.set_projection(projection_key=key, cv='3.0',
+                                                                 **dict(edit, scale='5.0'))
+            updated_html = self.mosaic_controller.update_projection(projection_key=key, cv='3.0',
+                                                                    **dict(edit, scale='5.0'))
             excluded_html = self.mosaic_controller.set_projection_included(projection_key=key, included='false')
             excluded_step_html = self.mosaic_controller.set_projections()
 
@@ -363,12 +392,31 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert '<th scope="col">Coupling</th>' not in added_step_html
         assert '<th scope="col">Speed</th>' not in added_step_html
         assert 'Kuramoto &times;' not in added_step_html and 'mm/ms' not in added_step_html
-        # and the editor checks it in the Intra picker, counts it, and offers to remove it
-        assert re.search(r'<option value="{}"[^>]*>✓ Subnetwork A</option>'.format(key), added_html)
+        # and the editor counts it, and offers to remove it; the Intra picker names it without a check mark
+        assert re.search(r'<option value="{}"[^>]*>Subnetwork A</option>'.format(key), added_html)
+        assert '✓' not in re.search(r'<select id="mosaic-intra-subnetwork".*?</select>', added_html, re.S).group(0)
         assert '1 of 1 added' in added_html
         assert "mosaicSetProjectionIncluded('{}', false)".format(key) in added_html
         assert 'Remove from the simulation' in added_html
         assert 'data-mosaic-changed="true"' in added_html
+        # and to update it: nothing is pending yet, so there is nothing to discard
+        assert "mosaicUpdateProjection('{}')".format(key) in added_html
+        assert 'data-mosaic-pending="false"' in added_html
+        assert 'Discard changes' not in added_html and 'mosaic-projection-pending' not in added_html
+
+        # an edit to an added Projection is pending: marked, the Update button highlighted, and a way to
+        # discard it; nothing reached the simulation, so the list on the step is not reloaded
+        assert 'data-mosaic-pending="true"' in pending_html
+        assert 'data-mosaic-changed="false"' in pending_html
+        assert 'changes not in the simulation yet' in pending_html
+        assert re.search(r'class="btn btn-primary btn-next"\s+tabindex="1" id="mosaic-projection-update"',
+                         pending_html)
+        assert "Discard changes" in pending_html
+        assert "mosaicSelectProjection('{}')".format(key) in pending_html
+        # updated, it is no longer pending, and the list on the step follows
+        assert 'data-mosaic-pending="false"' in updated_html
+        assert 'data-mosaic-changed="true"' in updated_html
+        assert 'Discard changes' not in updated_html
 
         # the editor, in the third column: a single Intra tab, its picker choosing the Subnetwork
         assert 'id="mosaic-projections-config"' in configure_html
@@ -415,7 +463,7 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'data-mosaic-applied="true"' in applied_html
         assert 'data-mosaic-changed="false"' in applied_html
         # the editor says which coupling function its parameters belong to, as it is not stored
-        assert '<input type="hidden" name="coupling_parameters_for"\n               value="Linear"/>' in applied_html
+        assert '<input type="hidden" name="coupling_parameters_for" value="Linear"/>' in applied_html
         assert 'data-mosaic-applied="false"' in refused_html
         assert 'data-mosaic-changed="false"' in refused_html
         assert 'The conduction speed has to be positive.' in refused_html
@@ -424,9 +472,8 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert 'value="Kuramoto"/>' in kuramoto_html
         assert 'name="b"' not in kuramoto_html
 
-        # removed again, it is no longer checked in the editor, and leaves the list on the step
+        # removed again, it is no longer counted in the editor, and leaves the list on the step
         assert '0 of 1 added' in excluded_html
-        assert '✓ Subnetwork A' not in excluded_html
         assert 'Add to the simulation' in excluded_html
         assert 'data-mosaic-changed="true"' in excluded_html
         assert '<table' not in excluded_step_html
@@ -542,3 +589,105 @@ class TestMosaicRendering(BaseTransactionalControllerTest):
         assert launch and 'action-launch' not in launch.group(0)
         assert 'mosaicLaunchSimulation(this.parentElement)' in summary_html
         assert 'disabled="disabled"' not in summary_html
+
+    @staticmethod
+    def _pane_of(history_html, burst_id):
+        """:return: the Edit pane of one History entry, sliced out of the rendered column"""
+        pane = history_html[history_html.index('id="mosaic_extension_{}"'.format(burst_id)):]
+        return pane[:pane.index('</nav>')]
+
+    def test_what_the_history_column_returns(self):
+        """
+        Render the History column, with a finished simulation and a running one, so both states of the
+        Edit pane are covered.
+        """
+        started = datetime.datetime.now()
+        finished = BurstConfiguration(self.test_project.id, name='finished run')
+        finished.start_time = started
+        finished.finish_time = started + datetime.timedelta(seconds=42)
+        finished.status = BurstConfiguration.BURST_FINISHED
+        finished = dao.store_entity(finished)
+
+        running = BurstConfiguration(self.test_project.id, name='running run')
+        running.start_time = started
+        running = dao.store_entity(running)
+
+        failed = BurstConfiguration(self.test_project.id, name='failed run')
+        failed.start_time = started
+        failed.finish_time = started + datetime.timedelta(seconds=7)
+        failed.status = BurstConfiguration.BURST_ERROR
+        failed.error_message = 'Failed to configure the Mosaic simulation'
+        failed = dao.store_entity(failed)
+
+        nameless_failure = BurstConfiguration(self.test_project.id, name='failed without a message')
+        nameless_failure.start_time = started
+        nameless_failure.status = BurstConfiguration.BURST_ERROR
+        nameless_failure = dao.store_entity(nameless_failure)
+
+        canceled = BurstConfiguration(self.test_project.id, name='canceled run')
+        canceled.start_time = started
+        canceled.finish_time = started + datetime.timedelta(seconds=3)
+        canceled.status = BurstConfiguration.BURST_CANCELED
+        canceled = dao.store_entity(canceled)
+
+        with patch.object(TvbProfile.current.web, 'RENDER_HTML', True),                 patch('cherrypy.session', self.sess_mock, create=True),                 patch.object(self.mosaic_controller.burst_service, 'get_available_mosaic_bursts',
+                             return_value=[finished, running, failed, nameless_failure, canceled]):
+            history_html = self.mosaic_controller.load_mosaic_history()
+
+        # every entry opens the configuration it was launched with, as before
+        assert 'loadMosaicSimulation({})'.format(finished.id) in history_html
+        # and now carries the Edit pane of the classic column
+        assert 'id="mosaic_action_menu_{}"'.format(finished.id) in history_html
+        assert 'class="action action-edit action-menu"' in history_html
+        # the pane is only full width while the nav is hovered - section_burst.css widens it on :hover and
+        # the pane is 100% of the nav - so the hover class and its script have to travel with the column,
+        # or the pane is left as a sliver against the edge once the mouse leaves
+        assert 'class="inline-menu inline-hover-menu"' in history_html
+        assert 'nav.inline-hover-menu .extension' in history_html
+        assert """$(this).css('display', 'none')""" in history_html
+
+        finished_pane = history_html[history_html.index('id="mosaic_extension_{}"'.format(finished.id)):]
+        finished_pane = finished_pane[:finished_pane.index('</nav>')]
+        # what the simulation cost and when it was made. A running simulation has no processing time of
+        # its own, so the pane leaves room for the poll to report the elapsed one into
+        assert 'Processing time' in finished_pane and '42' in finished_pane
+        assert '<span></span>' in self._pane_of(history_html, running.id)
+        assert 'Created' in finished_pane and started.strftime('%Y/%m/%d %H:%M') in finished_pane
+        # a finished one is removed, and says nothing about still running
+        assert 'cancelOrRemoveMosaicSimulation({})'.format(finished.id) in finished_pane
+        assert 'Delete' in finished_pane and 'Cancel' not in finished_pane
+        assert 'still running' not in finished_pane
+
+        running_pane = history_html[history_html.index('id="mosaic_extension_{}"'.format(running.id)):]
+        running_pane = running_pane[:running_pane.index('</nav>')]
+        # a running one says so, and is cancelled rather than deleted
+        assert 'This simulation is still running' in running_pane
+        # 'Delete' appears nowhere in a running entry: not as the label, not in the button title
+        assert 'Cancel' in running_pane and 'Delete' not in running_pane
+
+        # a failed one says what went wrong, where the classic pane keeps it
+        failed_pane = self._pane_of(history_html, failed.id)
+        assert 'Error message' in failed_pane
+        assert 'Failed to configure the Mosaic simulation' in failed_pane
+        # and one whose failure never reached the simulation still says something
+        assert 'Check the Operations page' in self._pane_of(history_html, nameless_failure.id)
+        # a failure is not a failure only in the pane: the entry carries the status class the column
+        # draws its state icon from, in the row and in the pane alike
+        assert "burst-error" in history_html
+        assert 'class="burst-prop-state"' in failed_pane
+        # nothing of the sort on the ones that did not fail
+        assert 'Error message' not in finished_pane
+        assert 'Error message' not in running_pane
+
+        # a simulation the user stopped says so, and is removed from then on rather than cancelled again
+        canceled_pane = self._pane_of(history_html, canceled.id)
+        assert 'This simulation was canceled from execution by the user.' in canceled_pane
+        assert 'Delete' in canceled_pane and 'Cancel' not in canceled_pane
+        assert 'Error message' not in canceled_pane
+        # and the message belongs to that one alone
+        assert 'canceled from execution' not in finished_pane
+        assert 'canceled from execution' not in failed_pane
+
+        # the functionalities left out of this release are not offered by either
+        for left_out in ('copyBurst', 'branchBurst', 'Export ZIP', 'renameBurstEntry'):
+            assert left_out not in history_html

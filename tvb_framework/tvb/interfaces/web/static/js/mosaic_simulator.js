@@ -183,6 +183,9 @@ function mosaicReplaceStep(stepUrl, response) {
     if (typeof setupMenuEvents === "function") {
         setupMenuEvents();
     }
+    // the step is replaced in place rather than stepped through, so this is the only chance to say what
+    // happened: a message set on the session would only reach a later full page
+    _showMosaicMessage(document.getElementById(stepUrl));
     if (inEditor) {
         // the section on screen now holds no refused value, which may enable Save and Next again
         _syncMosaicEditorActions();
@@ -207,14 +210,22 @@ function displayMosaicResultsTree(burstId) {
 }
 
 /**
+ * Empty the third column: no configuration panel, and no Results tree until a simulation is chosen
+ * from the History column or launched again.
+ */
+function _clearMosaicResultsColumn() {
+    MOSAIC_RESULTS_BURST_ID = null;
+    _clearMosaicContextColumn();
+    $("#treeOverlay").empty();
+    $("#div-burst-tree").hide();
+}
+
+/**
  * Launch the configured Mosaic simulation. The answer carries the new simulation's id, which is what
  * the history and the results tree are then pointed at - the simulation itself runs on the server.
  */
 function mosaicLaunchSimulation(currentForm) {
-    const launchButton = currentForm.elements.namedItem("launch_simulation");
-    if (launchButton !== null) {
-        launchButton.disabled = true;
-    }
+    _setMosaicLaunchButtonsVisible(currentForm, false);
 
     displayMessage("Mosaic simulation submitted. Please wait for the preprocessing steps...", "warningMessage");
 
@@ -227,9 +238,7 @@ function mosaicLaunchSimulation(currentForm) {
             const result = $.parseJSON(response);
             if ('error' in result) {
                 displayMessage(result.error, "errorMessage");
-                if (launchButton !== null) {
-                    launchButton.disabled = false;
-                }
+                _setMosaicLaunchButtonsVisible(currentForm, true);
                 return;
             }
             loadMosaicBurstHistory();
@@ -240,9 +249,21 @@ function mosaicLaunchSimulation(currentForm) {
         },
         error: function () {
             displayMessage("The Mosaic simulation could not be launched.", "errorMessage");
-            if (launchButton !== null) {
-                launchButton.disabled = false;
-            }
+            _setMosaicLaunchButtonsVisible(currentForm, true);
+        }
+    });
+}
+
+/**
+ * Hide or bring back the buttons of the launch step - Previous and Launch. Once the simulation is on
+ * its way there is nothing left to launch and no step to go back to, so they go away, the way the
+ * classic Cockpit's hideButtonsAfterLaunch takes its own away; a launch the server refused brings
+ * them back so that the configuration can be corrected.
+ */
+function _setMosaicLaunchButtonsVisible(form, visible) {
+    Array.prototype.forEach.call(form.elements, function (element) {
+        if (element.type === "button") {
+            element.style.visibility = visible ? "visible" : "hidden";
         }
     });
 }
@@ -374,13 +395,22 @@ function _mosaicStepIn(element) {
  * Bring back on screen, after a page reload, the wizard steps up to the one the user was configuring.
  * The page itself only renders the first step; each step names the one after it, which is followed
  * until the last one is reached, the way renderAllSimulatorForms does it for the classic Cockpit.
+ *
+ * @param onDone optional, called once the steps are all back on screen
  */
-function restoreMosaicWizard(lastStepUrl) {
+function restoreMosaicWizard(lastStepUrl, onDone) {
     const container = _mosaicFormsDiv();
+
+    function done() {
+        _afterMosaicRender();
+        if (typeof onDone === "function") {
+            onDone();
+        }
+    }
 
     function loadAfter(step) {
         if (step === null || step.url === lastStepUrl || step.nextUrl === "") {
-            _afterMosaicRender();
+            done();
             return;
         }
         doAjaxCall({
@@ -395,7 +425,7 @@ function restoreMosaicWizard(lastStepUrl) {
                 if (earlierForm !== null) {
                     _dropMosaicStepsAfter(earlierForm);
                     earlierForm.replaceWith(fragment);
-                    _afterMosaicRender();
+                    done();
                     _showMosaicError(document.getElementById(nextStep.url));
                     return;
                 }
@@ -417,6 +447,8 @@ function resetToNewMosaicSimulator() {
         type: "POST",
         url: "/burst/mosaic/reset_mosaic_simulator_configuration/",
         success: function (response) {
+            _leaveMosaicReview();
+            _clearMosaicResultsColumn();
             _replaceMosaicFragments(response);
             displayMessage("New mosaic simulator configuration loaded!");
         },
@@ -434,10 +466,196 @@ function loadMosaicBurstHistory() {
         success: function (response) {
             const historyElem = $("#section-view-history");
             renderWithMathjax(historyElem, response, true);
+            // No setupMenuEvents here, deliberately, as in the classic loadBurstHistory: the Edit panes
+            // are wired by the hover script the column carries, and the generic click menu fights it -
+            // it remembers the pane it opened, so the click after a hover-out only closes it again.
+            _markMosaicReview();
+            scheduleMosaicHistoryUpdate();
         },
         error: function () {
             displayMessage("Mosaic simulator history could not be loaded.", "errorMessage");
         }
+    });
+}
+
+/**
+ * Stop a Mosaic simulation that is still running, or remove a finished one together with everything it
+ * produced. Both are the one action the classic History column offers under the same button, and the
+ * same endpoint serves them: which of the two happens is decided by the simulation's own status.
+ */
+function cancelOrRemoveMosaicSimulation(burstId) {
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/cancel_or_remove_burst/" + burstId,
+        showBlockerOverlay: true,
+        success: function () {
+            const removed = String(burstId);
+            if (MOSAIC_REVIEWED_BURST !== null && String(MOSAIC_REVIEWED_BURST.id) === removed) {
+                // the wizard is showing what this simulation was launched with, which is gone now
+                resetToNewMosaicSimulator();
+            } else if (String(MOSAIC_RESULTS_BURST_ID) === removed) {
+                _clearMosaicResultsColumn();
+            }
+            loadMosaicBurstHistory();
+        },
+        error: function () {
+            displayMessage("This Mosaic simulation could not be cancelled or removed.", "errorMessage");
+        }
+    });
+}
+
+// ---------------------------------------------------------------- reviewing a launched simulation
+
+// The launched simulation whose configuration the wizard shows, read-only: {id, name}, or null
+let MOSAIC_REVIEWED_BURST = null;
+
+/**
+ * Show what a simulation of the History column was launched with: every step of the wizard, read-only,
+ * and its results in the third column. New is what brings back a configuration that can be edited.
+ */
+function loadMosaicSimulation(burstId) {
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/mosaic/load_mosaic_simulation/",
+        data: {burst_id: burstId},
+        showBlockerOverlay: true,
+        success: function (response) {
+            const result = $.parseJSON(response);
+            if ("error" in result) {
+                displayMessage(result.error, "errorMessage");
+                return;
+            }
+            _clearMosaicResultsColumn();
+            doAjaxCall({
+                type: "GET",
+                url: MOSAIC_WIZARD_STEPS[0],
+                success: function (firstStep) {
+                    renderWithMathjax($(_mosaicFormsDiv()), _asFragment(firstStep), true);
+                    showMosaicReview({id: result.id, name: result.name}, result.last_form_url);
+                },
+                error: function () {
+                    displayMessage("The configuration of this Mosaic simulation could not be loaded.", "errorMessage");
+                }
+            });
+        },
+        error: function () {
+            displayMessage("The configuration of this Mosaic simulation could not be loaded.", "errorMessage");
+        }
+    });
+}
+
+/**
+ * Bring back every step of the reviewed simulation under the first one, already on screen, and lock
+ * them all. Also what a page reload does while a simulation is reviewed.
+ */
+function showMosaicReview(reviewed, lastStepUrl) {
+    MOSAIC_REVIEWED_BURST = reviewed;
+    restoreMosaicWizard(lastStepUrl, function () {
+        _mosaicForms().forEach(_lockMosaicForm);
+        _clearMosaicContextColumn();
+        _markMosaicReview();
+        displayMosaicResultsTree(reviewed.id);
+        displayMessage("The configuration of " + reviewed.name + " was loaded for you to review.");
+    });
+}
+
+/** The title and the History entry telling which simulation is being reviewed, if any. */
+function _markMosaicReview() {
+    const title = $("#title-simulation");
+    $("#mosaic-burst-history").find("li").removeClass("burst-active");
+    if (MOSAIC_REVIEWED_BURST === null) {
+        title.html("<mark>Configure</mark> Mosaic simulation");
+        return;
+    }
+    title.empty().append($("<mark>").text("Review"))
+        .append(document.createTextNode(" Mosaic simulation configuration for " + MOSAIC_REVIEWED_BURST.name));
+    $("#mosaic_burst_id_" + MOSAIC_REVIEWED_BURST.id).addClass("burst-active");
+}
+
+function _leaveMosaicReview() {
+    MOSAIC_REVIEWED_BURST = null;
+    _markMosaicReview();
+}
+
+const MOSAIC_HISTORY_POLL_MS = 5000;
+let MOSAIC_HISTORY_TIMER = null;
+
+/**
+ * The ids of the Mosaic simulations the History column still shows as running.
+ */
+function _runningMosaicBurstIds() {
+    return $("#mosaic-burst-history").find("li.burst-started").map(function () {
+        return this.id.replace("mosaic_burst_id_", "");
+    }).get();
+}
+
+/**
+ * Check again for status changes in a few seconds, as long as any simulation in the History column is
+ * running. A single check is pending at any time, however often this is called.
+ */
+function scheduleMosaicHistoryUpdate() {
+    if (MOSAIC_HISTORY_TIMER !== null) {
+        clearTimeout(MOSAIC_HISTORY_TIMER);
+        MOSAIC_HISTORY_TIMER = null;
+    }
+    if (_runningMosaicBurstIds().length > 0) {
+        MOSAIC_HISTORY_TIMER = setTimeout(updateMosaicHistoryStatus, MOSAIC_HISTORY_POLL_MS);
+    }
+}
+
+/**
+ * Ask for the status of the running simulations. Once any of them has ended, the History column is
+ * reloaded to show it, and the results tree is refreshed when it is the simulation it shows.
+ */
+function updateMosaicHistoryStatus() {
+    MOSAIC_HISTORY_TIMER = null;
+    const burstIds = _runningMosaicBurstIds();
+    if (burstIds.length === 0) {
+        return;
+    }
+    doAjaxCall({
+        type: "POST",
+        url: "/burst/mosaic/get_mosaic_history_status/",
+        data: {burst_ids: JSON.stringify(burstIds)},
+        success: function (response) {
+            const statuses = $.parseJSON(response);
+            _updateMosaicElapsedTime(statuses);
+            const ended = statuses.filter(function (entry) {
+                return entry[1] !== "running";
+            });
+            if (ended.length === 0) {
+                scheduleMosaicHistoryUpdate();
+                return;
+            }
+            loadMosaicBurstHistory();
+            const showsEnded = ended.some(function (entry) {
+                return String(entry[0]) === String(MOSAIC_RESULTS_BURST_ID);
+            });
+            if (showsEnded && $("#div-burst-tree").is(":visible")) {
+                displayMosaicResultsTree();
+            }
+        },
+        error: function () {
+            displayMessage("The Mosaic simulation status could not be updated.", "errorMessage");
+            scheduleMosaicHistoryUpdate();
+        }
+    });
+}
+
+/**
+ * Show in the Edit pane of every running simulation how long it has been going, as the classic History
+ * column does. A simulation that has not ended has no processing time of its own - that is measured
+ * between its start and its finish - so until then this poll is the only thing that can report it.
+ *
+ * Addressed by simulation id rather than by position: the answer only carries the running ones, while
+ * the column lists every simulation.
+ */
+function _updateMosaicElapsedTime(statuses) {
+    statuses.forEach(function (entry) {
+        if (entry[1] !== "running") {
+            return;
+        }
+        $("#mosaic_extension_" + entry[0]).find(".burst-prop-processtime span").text(" ~ " + entry[4]);
     });
 }
 
@@ -641,6 +859,21 @@ function _showMosaicError(form) {
 }
 
 /**
+ * Show whichever message a step answered with: its refusal, or what it confirms it did. A step carries
+ * at most one of the two.
+ */
+function _showMosaicMessage(form) {
+    if (_showMosaicError(form)) {
+        return true;
+    }
+    const message = form === null ? "" : (form.dataset.mosaicInfo || "");
+    if (message !== "") {
+        displayMessage(message, "infoMessage");
+    }
+    return message !== "";
+}
+
+/**
  * Apply one section of the Subnetwork editor onto the draft. A refused section answers with itself and
  * its field errors, and replaces the one on screen; an accepted one answers with whatever follows it,
  * which the editor has no use for. A changed class also changes which sections there are, so the editor
@@ -819,7 +1052,7 @@ function _showMosaicEditorReadOnly(editor, response) {
  * its place. What was edited for the Subnetwork being left is kept: the server holds the draft of every
  * one. Once the user has moved on, the editor of the selected Subnetwork is only shown, locked.
  */
-function mosaicSelectSubnetwork(subnetworkId) {
+function mosaicSelectSubnetwork(subnetworkGid) {
     _queueMosaicRequest(function (done) {
         const dynamicsForm = document.getElementById(MOSAIC_DYNAMICS_STEP_URL);
         if (dynamicsForm === null) {
@@ -834,7 +1067,7 @@ function mosaicSelectSubnetwork(subnetworkId) {
         doAjaxCall({
             type: "POST",
             url: "/burst/mosaic/select_subnetwork/",
-            data: {subnetwork_id: subnetworkId},
+            data: {subnetwork_gid: subnetworkGid},
             success: function (response) {
                 if (isReadOnly) {
                     _showMosaicEditorReadOnly(editor, response);
@@ -1035,7 +1268,7 @@ function mosaicSelectInterProjection() {
         return;
     }
     _postMosaicProjection("/burst/mosaic/select_inter_projection/",
-        {source_id: source.value, target_id: target.value}, "This Projection could not be opened.");
+        {source_gid: source.value, target_gid: target.value}, "This Projection could not be opened.");
 }
 
 /**
@@ -1061,8 +1294,25 @@ function mosaicSetProjectionIncluded(projectionKey, included) {
 }
 
 /**
- * Apply what was just edited in the Projection editor. Its fields are read when the request is sent,
- * not when it is queued, so a queued apply carries the latest values.
+ * Update a Projection already added to the simulation with the settings its editor shows. Its edits are
+ * only checked as they are made; this is what stores them. They are read when the request is sent, so an
+ * edit queued before it is included.
+ */
+function mosaicUpdateProjection(projectionKey) {
+    _postMosaicProjection("/burst/mosaic/update_projection/", function () {
+        const action = $.param({projection_key: projectionKey});
+        const editor = document.getElementById(MOSAIC_PROJECTION_EDITOR_ID);
+        if (editor === null || editor.dataset.projectionKey !== projectionKey) {
+            return action;
+        }
+        return $(editor).find(":input").serialize() + "&" + action;
+    }, "This Projection could not be updated.");
+}
+
+/**
+ * Check what was just edited in the Projection editor; for an added Projection, it stays pending until it
+ * is updated. Its fields are read when the request is sent, not when it is queued, so a queued check
+ * carries the latest values.
  */
 function _applyMosaicProjection() {
     _postMosaicProjection("/burst/mosaic/set_projection/", function () {
@@ -1074,6 +1324,17 @@ function _applyMosaicProjection() {
             encodeURIComponent(editor.dataset.projectionKey);
     }, "This Projection could not be changed.");
 }
+
+// Pressing one of the editor's buttons would move the focus off a field edited and not left yet, firing its
+// change: the check it posts answers with a new editor - the pending note shifting the buttons down - before
+// the button is released, so the click never reaches it. The field keeps the focus instead: Add and Update
+// read the editor's fields when their request is sent, and Remove and Discard drop what was edited anyway.
+document.addEventListener("mousedown", function (event) {
+    const actions = "#" + MOSAIC_PROJECTION_EDITOR_ID + " .mosaic-projection-actions button";
+    if (event.button === 0 && event.target.closest(actions) !== null) {
+        event.preventDefault();
+    }
+});
 
 // The editor is not a form, so Enter would do nothing; it applies the field, the way a change does.
 document.addEventListener("keydown", function (event) {

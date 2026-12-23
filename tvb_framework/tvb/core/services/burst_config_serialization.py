@@ -65,6 +65,21 @@ class SerializationManager(object):
                 ret[param_name].append(param_val)
         return ret
 
+    @staticmethod
+    def contract_constant(values):
+        """
+        One value per node, or a single shared one when they are all the same. Both broadcast onto the nodes.
+        The dtype of the values is kept (an array keeps its own, a list gets the one numpy infers), the
+        Model's NArray casts them to the dtype of the parameter when they are set.
+
+        :param values: the values of one parameter, one per node
+        :return: a new array with all the values, or with only the first one when they are all equal
+        """
+        values = numpy.array(values)
+        if values.ndim > 0 and len(values) > 1 and (values == values[0]).all():
+            values = values[:1]
+        return values
+
     def write_model_parameters(self, model_name, model_parameters_list):
         """
         Update model parameters in burst config.
@@ -74,19 +89,13 @@ class SerializationManager(object):
                 Ex. [{'a': 1, 'b': 2}, ...]
         """
 
-        def format_param_vals(vals):
-            # contract constant array
-            if len(set(vals)) == 1:
-                vals = [vals[0]]
-            return numpy.array(vals)
-
         model_parameters = self.group_parameter_values_by_name(model_parameters_list)
         # change selected model in burst config
         model_class = getattr(models, model_name)
         self.conf.model = model_class()
 
         for param_name, param_vals in model_parameters.items():
-            setattr(self.conf.model, param_name, format_param_vals(param_vals))
+            setattr(self.conf.model, param_name, self.contract_constant(param_vals))
 
     def write_noise_parameters(self, noise_dispersions):
         """

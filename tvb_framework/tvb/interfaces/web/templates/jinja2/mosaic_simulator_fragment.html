@@ -6,7 +6,8 @@
     declaring none leave that column empty, which is how it is cleared when moving on.
 
     data-mosaic-modified and data-mosaic-error let the client tell a stored configuration from a refused
-    one: both answer with the same step, and a message set on the session only reaches a full page. -#}
+    one: both answer with the same step, and a message set on the session only reaches a full page.
+    data-mosaic-info carries what a step confirms it did, for that same reason. -#}
 <form method="post" action="{{ renderer.form_action_url }}" id="{{ renderer.form_action_url }}" enctype="multipart/form-data"
       {% if renderer.is_editor_section %} class="mosaic-editor-section mosaic-editor-level-{{ renderer.section_level }}" {% endif %}
       {% if renderer.is_dynamics_save_fragment %} class="mosaic-editor-actions" {% endif %}
@@ -15,7 +16,8 @@
       data-mosaic-context-title="{{ renderer.context_title if renderer.context_title else '' }}"
       data-mosaic-modified="{{ 'true' if renderer.is_modified else 'false' }}"
       {% if renderer.next_step_url %} data-mosaic-next-url="{{ renderer.next_step_url }}" {% endif %}
-      {% if renderer.error_message %} data-mosaic-error="{{ renderer.error_message }}" {% endif %}>
+      {% if renderer.error_message %} data-mosaic-error="{{ renderer.error_message }}" {% endif %}
+      {% if renderer.info_message %} data-mosaic-info="{{ renderer.info_message }}" {% endif %}>
     {% if renderer.is_subnetworks_summary_fragment %}
         {% include 'burst/mosaic_subnetworks_summary.html' %}
     {% elif renderer.is_projections_fragment %}
@@ -54,7 +56,7 @@
                             aria-selected="{{ 'true' if choice.is_selected else 'false' }}"
                             class="mosaic-subnetwork-tab {{ 'is-selected' if choice.is_selected else '' }} {{ 'is-modified' if choice.is_modified else '' }}"
                             title="{{ choice.name }}: {{ choice.count }} region{{ 's' if choice.count != 1 else '' }}, {{ choice.model }}, {{ choice.integrator }}{% if choice.noise %} with {{ choice.noise }} noise{% endif %}{{ ' (unsaved changes)' if choice.is_modified else '' }}"
-                            onclick="mosaicSelectSubnetwork('{{ choice.id }}')">
+                            onclick="mosaicSelectSubnetwork('{{ choice.gid }}')">
                         <span class="mosaic-tab-name">{{ choice.name }}</span>
                         {%- if choice.is_modified %}
                             <span class="mosaic-tab-modified" aria-label="unsaved changes"></span>
