@@ -731,6 +731,21 @@ function wizzard_submit(currentForm, success_function = null, div_id = 'div-simu
         type: request_method,
         data: form_data,
         success: function (response) {
+            const t = document.createRange().createContextualFragment(response);
+            const returned_form = t.querySelector('form');
+
+            if (returned_form !== null && returned_form.id === currentForm.id) {
+                // the server sent back the same step because some values are not valid,
+                // so show its fields again with the errors, in place of the current ones
+                fieldset.innerHTML = returned_form.elements[0].innerHTML;
+                MathJax.Hub.Queue(["Typeset", MathJax.Hub, fieldset]);
+                return;
+            }
+
+            currentForm.querySelectorAll('dd > p.errorMessage').forEach(function (message) {
+                message.textContent = '';
+            });
+
             if (success_function != null) {
                 success_function();
             } else {
@@ -765,12 +780,14 @@ function wizzard_submit(currentForm, success_function = null, div_id = 'div-simu
                     config_branch_button.style.visibility = 'hidden';
                 }
                 fieldset.disabled = true;
-                const t = document.createRange().createContextualFragment(response);
                 const simulator_params = document.getElementById(div_id);
                 renderWithMathjax(simulator_params, t);
                 setInitialFocusOnButton(simulator_params);
                 setupMenuEvents();
             }
+        },
+        error: function () {
+            displayMessage("We encountered an error while submitting this step. Please try reload and then check the logs!", "errorMessage");
         }
     })
 }
