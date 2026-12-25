@@ -151,6 +151,8 @@ def efficiency_bin(A, compute_local_efficiency=False):
     # Binarize without modifying the original matrix (in case A is weighted)
     G = A.copy()
     G[G > 0] = 1.0 
+    # self-connections are not part of any path between distinct nodes
+    numpy.fill_diagonal(G, 0.0)
 
     number_of_nodes = G.shape[0]     
     if compute_local_efficiency:
@@ -191,7 +193,7 @@ def distance_inv(G):
 
     D[D == 0] = numpy.inf
     D = 1 / D                                # invert distance
-    D = D - numpy.eye(G.shape[0])
+    numpy.fill_diagonal(D, 0.0)
     return D
 
 
