@@ -58,7 +58,7 @@ class BIDSDirWatcher:
             return False
 
     def watchdog_thread(self):
-        patterns = ["*.json"]
+        patterns = ["*.json", "**/*.json"]
         ignore_directories = True
         case_sensitive = True
         my_event_handler = PatternMatchingEventHandler(
