@@ -61,6 +61,10 @@ def betweenness_bin(A):
     
     """
     
+    # Binarize without modifying the original matrix (in case A is weighted)
+    A = A.copy()
+    A[A > 0] = 1.0
+
     n   = len(A)
     I   = numpy.eye(n)        # logical ID matrix                                        
     d   = 1                   # path length

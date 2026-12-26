@@ -109,3 +109,28 @@ def test_analyzers_graph_get_components_sizes_and_deletions():
     assert lc_targ.shape == (2, 3)
     assert numpy.all(lc_targ >= 1.0)
 
+
+def test_analyzers_graph_betweenness_ignores_weight_values():
+    from tvb.analyzers.graph import betweenness_bin, sequential_targeted_deletion
+
+    # Path 0 - 1 - 2 - 3. Nodes 1 and 2 each sit on two of the shortest paths, counted in both directions.
+    binary = numpy.zeros((4, 4))
+    for i in range(3):
+        binary[i, i + 1] = binary[i + 1, i] = 1.0
+    weighted = 0.5 * binary
+    expected = numpy.array([0.0, 4.0, 4.0, 0.0])
+
+    numpy.testing.assert_allclose(betweenness_bin(binary), expected)
+    numpy.testing.assert_allclose(betweenness_bin(weighted), expected)
+    numpy.testing.assert_array_equal(weighted, 0.5 * binary)
+
+    conn = connectivity.Connectivity(
+        weights=weighted,
+        tract_lengths=numpy.ones((4, 4)) - numpy.eye(4),
+        region_labels=numpy.array(["R0", "R1", "R2", "R3"]),
+        centres=numpy.zeros((4, 3)),
+    )
+    conn.configure()
+    _, _, nbc, _, _ = sequential_targeted_deletion(conn, 4)
+    numpy.testing.assert_allclose(nbc[:, 0], expected)
+
