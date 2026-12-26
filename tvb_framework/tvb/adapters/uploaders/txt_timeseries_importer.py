@@ -123,6 +123,8 @@ class TxtTimeseriesImporter(RegionTimeSeriesImporter):
         ts, ts_idx, ts_h5 = self.create_region_ts(data_shape, datatype_index)
         ts.start_time = view_model.start_time
         ts.sample_period_unit = 's'
+        if view_model.sampling_rate:
+            ts.sample_period = 1.0 / view_model.sampling_rate
 
         # Read all rows from txt and write them to H5
         with open(view_model.data_file, 'r') as file:
