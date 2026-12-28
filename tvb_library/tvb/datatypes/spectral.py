@@ -353,9 +353,7 @@ class ComplexCoherenceSpectrum(HasTraits):
 
     @property
     def frequency(self):
-        """ Frequencies represented in the Complex Coherence Spectrum."""
+        """ Frequencies represented in the Complex Coherence Spectrum, starting at 0."""
         if self._frequency is None:
-            self._frequency = numpy.arange(self.freq_step,
-                                           self.max_freq + self.freq_step,
-                                           self.freq_step)
+            self._frequency = numpy.arange(self.array_data.shape[2]) * self.freq_step
         return self._frequency
