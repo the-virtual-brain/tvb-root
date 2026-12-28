@@ -190,6 +190,9 @@ class ComplexCoherenceSpectrumH5(DataTypeMatrixH5):
             data_matrix = numpy.absolute(data_matrix)
             data_matrix = data_matrix.reshape(shape[0] * shape[0], shape[2])
 
+        # Leave out 0 Hz, which has no place on a logarithmic frequency axis
+        data_matrix = data_matrix[:, 1:]
+
         coh_spec_sd = numpy.std(data_matrix, axis=0)
         coh_spec_av = numpy.mean(data_matrix, axis=0)
 

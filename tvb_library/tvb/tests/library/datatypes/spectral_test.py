@@ -329,6 +329,21 @@ def test_analyzers_coherence_mlab_multimode_multisvar():
     numpy.testing.assert_array_equal(data, data_orig)
 
 
+def test_complex_coherence_frequency_property():
+    """ComplexCoherenceSpectrum.frequency must have one value per bin, with a 10 Hz rhythm at 10 Hz."""
+    from tvb.analyzers.node_complex_coherence import calculate_complex_cross_coherence
+
+    period = 1000.0 / 256  # ms
+    rhythm = numpy.sin(2.0 * numpy.pi * 0.010 * period * numpy.arange(1024))
+    ts = time_series.TimeSeries(data=rhythm.reshape((-1, 1, 1, 1)), sample_period=period)
+    for max_freq, last in ((1024.0, 0.128), (32.0, 0.062)):
+        spec = calculate_complex_cross_coherence(ts, 1000.0, 500.0, 250.0, "hanning",
+                                                 True, False, 0, False, max_freq, 1)
+        power = spec.cross_spectrum[0, 0].real
+        assert spec.frequency.shape == power.shape
+        numpy.testing.assert_allclose(spec.frequency[[0, power.argmax(), -1]], [0.0, 0.010, last])
+
+
 def test_wavelet_coefficients_frequency_property():
     """WaveletCoefficients.frequency must work when frequencies is an NArray."""
     from tvb.analyzers.wavelet import compute_continuous_wavelet_transform

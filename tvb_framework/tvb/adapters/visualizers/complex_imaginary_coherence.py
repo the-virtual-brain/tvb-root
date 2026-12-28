@@ -106,6 +106,8 @@ class ImaginaryCoherenceDisplay(ABCDisplayer):
         with h5.h5_file_for_gid(view_model.input_data) as input_data_h5:
             source_gid = input_data_h5.source.load()
             source_index = self.load_entity_by_gid(source_gid)
+            freq_step = 1.0 / input_data_h5.segment_length.load()
+            nr_freq = input_data_h5.array_data.shape[2]
 
             params = dict(plotName=source_index.type,
                           xAxisName="Frequency [kHz]",
@@ -116,8 +118,7 @@ class ImaginaryCoherenceDisplay(ABCDisplayer):
                           xscale="Linear",
                           spectrum=input_data_h5.spectrum_types[0],
                           url_base=URLGenerator.build_h5_url(view_model.input_data, 'get_spectrum_data', parameter=""),
-                          # TODO investigate the static xmin and xmax values
-                          xmin=0.02,
-                          xmax=0.8)
+                          xmin=freq_step,
+                          xmax=(nr_freq - 1) * freq_step)
 
         return self.build_display_result("complex_coherence/view", params)
