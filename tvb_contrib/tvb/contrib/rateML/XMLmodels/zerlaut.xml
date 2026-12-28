@@ -120,9 +120,9 @@
                                    )/powdf"/>
 
             <DerivedVariable name="_dummyPointerVar1_" value="get_fluct_regime_vars(E, I, E_input_excitatory, I_input_excitatory, W_e, E_L_e,
-                                    &mu_V, &sigma_V, &T_V)"/>
+                                    &amp;mu_V, &amp;sigma_V, &amp;T_V)"/>
             <DerivedVariable name="_dummyPointerVar2_" value="(E, I, E_input_inhibitory, I_input_inhibitory, W_i, E_L_i,
-                                    &mu_V, &sigma_V, &T_V)"/>
+                                    &amp;mu_V, &amp;sigma_V, &amp;T_V)"/>
 
             <ConditionalDerivedVariable name="E_input_excitatory">
                 <Case condition="E_input_excitatory &lt; 0.0" value="E_input_excitatory"/>
