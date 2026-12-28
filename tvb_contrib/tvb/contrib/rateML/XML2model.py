@@ -55,6 +55,8 @@ import tvb.simulator.models
 from mako.template import Template
 from tvb.basic.logger.builder import get_logger
 from lems.model.model import Model
+from tvb.contrib.rateML.model_validator import validate_model
+from tvb.contrib.rateML.expression_validator import validate_identifier
 
 logger = get_logger(__name__)
 
@@ -66,6 +68,7 @@ class RateML:
         self.args = self.parse_args()
 
         self.model_filename = model_filename or self.args.model
+        validate_identifier(self.model_filename)
 
         language = language or self.args.language.lower()
 
@@ -257,6 +260,8 @@ class RateML:
         model.import_from_file(self.xml_location)
 
         self.XSD_validate_XML()
+
+        validate_model(model)
 
         # Do some preprocessing on the template to easify rendering
         noisepresent, nsigpresent = self.pp_noise(model)

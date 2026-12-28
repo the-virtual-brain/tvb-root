@@ -170,7 +170,7 @@ local_coupling, dx):
         % if (nconst.dimension != "None" and nconst.dimension != ""):
         domain=Range(${nconst.dimension}),
         % endif
-        doc="""${nconst.description}"""
+        doc=${repr(str(nconst.description))}
     )\
     ##self.${nconst.name} = ${nconst.name}
     </%def>
