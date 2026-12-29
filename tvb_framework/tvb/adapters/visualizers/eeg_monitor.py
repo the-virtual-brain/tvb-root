@@ -41,28 +41,28 @@ from tvb.core.neocom import h5
 from tvb.core.neotraits.view_model import ViewModel, DataTypeGidAttr, replace_nan_values
 from tvb.datatypes.time_series import TimeSeries
 
-TIME_SERIES_TO_DISPLAY_ = 'Time series to display.'
+TIME_SERIES_TO_DISPLAY = 'Time series to display.'
 
 
 class EegMonitorModel(ViewModel):
     input_data = DataTypeGidAttr(
         linked_datatype=TimeSeries,
         label='Input Data',
-        doc=TIME_SERIES_TO_DISPLAY_
+        doc=TIME_SERIES_TO_DISPLAY
     )
 
     data_2 = DataTypeGidAttr(
         linked_datatype=TimeSeries,
         required=False,
         label='Input Data 2',
-        doc=TIME_SERIES_TO_DISPLAY_
+        doc=TIME_SERIES_TO_DISPLAY
     )
 
     data_3 = DataTypeGidAttr(
         linked_datatype=TimeSeries,
         required=False,
         label='Input Data 3',
-        doc=TIME_SERIES_TO_DISPLAY_
+        doc=TIME_SERIES_TO_DISPLAY
     )
 
 
