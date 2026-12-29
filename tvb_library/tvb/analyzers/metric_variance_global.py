@@ -63,7 +63,7 @@ def compute_variance_global_metric(params):
         Input time series for which the metric will be computed.
 
         start_point : float
-        Determines how many points of the TimeSeries will be discarded before computing the metric
+        Time (in ms) to discard from the beginning of the TimeSeries before computing the metric
 
         segment : int
         Divides the input time-series into discrete equally sized sequences and use the last segment to compute
@@ -78,7 +78,7 @@ def compute_variance_global_metric(params):
     tpts = shape[0]
 
     if start_point != 0.0:
-        start_tpt = start_point / time_series.sample_period
+        start_tpt = start_point / time_series.sample_period_ms
         log.debug("Will discard: %s time points" % start_tpt)
     else:
         start_tpt = 0
