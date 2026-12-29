@@ -50,16 +50,15 @@ def _compute_weights_and_fractions(data):
         raise RuntimeError('we assume data in input is organized with '
                             'numrows>numcols')
 
-    mu = data.mean(axis=0)
-    sigma = data.std(axis=0)
-
-    a = (data - mu) / sigma
+    a = mode_decompositions.normalise_signals(data, region_axis=1)
     U, s, Vh = numpy.linalg.svd(a, full_matrices=False)
     Wt = Vh
     s = s ** 2
 
     vars = s / len(s)
-    fracs = vars / vars.sum()
+    total = vars.sum()
+    # The total is zero when every region is constant: no variance to explain
+    fracs = vars / total if total > 0 else numpy.zeros_like(vars)
 
     return fracs, Wt
 
@@ -82,6 +81,9 @@ def compute_pca(time_series):
     """
     # type: (TimeSeries)  -> PrincipalComponents
     Compute the temporal covariance between nodes in the time_series.
+
+    Regions whose signal never changes are treated as having no variance, and a
+    warning names them. If all regions are constant, all fractions are zero.
 
     Parameters
     __________
