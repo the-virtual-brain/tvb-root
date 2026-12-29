@@ -34,7 +34,36 @@ The Mode Decomposition datatypes.
 
 import numpy
 import tvb.datatypes.time_series as time_series
+from tvb.basic.logger.builder import get_logger
 from tvb.basic.neotraits.api import HasTraits, Attr, NArray, Int
+
+log = get_logger(__name__)
+
+
+def normalise_signals(data, region_axis):
+    """
+    Scale each signal to zero mean and unit variance over time (axis 0).
+
+    A signal that never changes has no variance to scale, so it is set to zero
+    and a warning names its region. Such signals are found by comparing their
+    maximum and minimum, because rounding in the mean can make their standard
+    deviation slightly larger than zero.
+
+    :param data: array with time on the first axis
+    :param region_axis: the axis of `data` that holds the regions
+    :return: array with the same shape as `data`
+    """
+    flat = data.max(axis=0) == data.min(axis=0)
+    sigma = numpy.where(flat, 1.0, data.std(axis=0))
+    normalised = (data - data.mean(axis=0)) / sigma
+    normalised[:, flat] = 0.0
+
+    if flat.any():
+        # flat has no time axis, so its axes are shifted by one
+        regions = numpy.unique(flat.nonzero()[region_axis - 1]).tolist()
+        log.warning("The signal is constant in regions %s, so they are treated as having no variance.", regions)
+
+    return normalised
 
 
 class PrincipalComponents(HasTraits):
@@ -75,8 +104,7 @@ class PrincipalComponents(HasTraits):
 
     def compute_norm_source(self):
         """Normalised source time-series."""
-        self.norm_source = ((self.source.data - self.source.data.mean(axis=0)) /
-                            self.source.data.std(axis=0))
+        self.norm_source = normalise_signals(self.source.data, region_axis=2)
         # self.trait["norm_source"].log_debug(owner=self.__class__.__name__)
 
     # TODO: ??? Any value in making this a TimeSeries datatypes ???
