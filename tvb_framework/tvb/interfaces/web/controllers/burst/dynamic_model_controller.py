@@ -39,7 +39,6 @@ from tvb.adapters.forms.model_forms import get_form_for_model, ModelsEnum
 from tvb.adapters.forms.noise_forms import get_form_for_noise
 from tvb.adapters.forms.simulator_fragments import SimulatorModelFragment, SimulatorIntegratorFragment
 from tvb.adapters.visualizers.phase_plane_interactive import phase_space_d3
-from tvb.basic.logger.builder import get_logger
 from tvb.basic.neotraits.api import TVBEnum
 from tvb.core import utils
 from tvb.core.adapters.abcadapter import ABCAdapterForm
@@ -113,7 +112,6 @@ class _InputTreeFragment(ABCAdapterForm):
 @traced('fill_default_attributes', exclude=True)
 class DynamicModelController(BurstBaseController):
     KEY_CACHED_DYNAMIC_MODEL = 'cache.DynamicModelController'
-    LOGGER = get_logger(__name__)
 
     def __init__(self):
         BurstBaseController.__init__(self)
@@ -169,7 +167,7 @@ class DynamicModelController(BurstBaseController):
         dynamic.model.configure()
         self._configure_integrator_noise(dynamic.integrator, dynamic.model)
         dynamic.phase_plane = phase_space_d3(dynamic.model, dynamic.integrator)
-        mp_params = DynamicModelController._get_model_parameters_ui_model(dynamic.model)
+        mp_params = self._get_model_parameters_ui_model(dynamic.model)
         graph_params = DynamicModelController._get_graph_ui_model(dynamic)
         return {
             'params': mp_params, 'graph_params': graph_params,
@@ -297,18 +295,16 @@ class DynamicModelController(BurstBaseController):
 
             return {'trajectories': trajectories, 'signals': signals, 'finite': True}
 
-    @staticmethod
-    def safe_float(value, name):
+    def safe_float(self, value, name):
         arr = numpy.asarray(value)
 
         if arr.size != 1:
-            DynamicModelController.LOGGER.warning(f"Expected a single default value for {name}, got shape: {arr.shape}")
+            self.logger.warning(f"Expected a single default value for {name}, got shape: {arr.shape}")
             arr = numpy.asarray(arr[0])
 
         return float(arr.item())
 
-    @staticmethod
-    def _get_model_parameters_ui_model(model):
+    def _get_model_parameters_ui_model(self, model):
         """
         For each model parameter return the representation used by the ui (template & js)
         """
@@ -318,10 +314,10 @@ class DynamicModelController(BurstBaseController):
             attr = getattr(type(model), param.name)
             ranger = attr.domain
             if ranger is None:
-                DynamicModelController.LOGGER.warning("Param %s doesn't have a domain specified" % param.name)
+                self.logger.warning("Param %s doesn't have a domain specified" % param.name)
                 continue
 
-            default = DynamicModelController.safe_float(attr.default, param.name)
+            default = self.safe_float(attr.default, param.name)
 
             ret.append({
                 'name': param.name,
