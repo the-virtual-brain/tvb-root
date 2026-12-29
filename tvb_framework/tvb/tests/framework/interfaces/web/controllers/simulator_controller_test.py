@@ -142,7 +142,7 @@ class TestSimulationController(BaseTransactionalControllerTest):
         self.sess_mock['b'] = '[0.0]'
         coupling_a = self.session_stored_simulator.coupling.a
 
-        with patch('cherrypy.session', self.sess_mock, create=True):
+        with patch(CHERRYPY_SESSION, self.sess_mock, create=True):
             self.simulator_controller.context.set_simulator(self.session_stored_simulator)
             rendering_rules = self.simulator_controller.set_coupling_params(**self.sess_mock._data)
 
@@ -335,7 +335,7 @@ class TestSimulationController(BaseTransactionalControllerTest):
         self.sess_mock['dt'] = ''
         dt = self.session_stored_simulator.integrator.dt
 
-        with patch('cherrypy.session', self.sess_mock, create=True):
+        with patch(CHERRYPY_SESSION, self.sess_mock, create=True):
             self.simulator_controller.context.set_simulator(self.session_stored_simulator)
             rendering_rules = self.simulator_controller.set_integrator_params(**self.sess_mock._data)
 
