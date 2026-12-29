@@ -257,3 +257,31 @@ class TestTimeseries(BaseTestCase):
         assert numpy.isfinite(vnv_eq) and numpy.isclose(vnv_eq, vnv_gt, rtol=1e-12, atol=1e-12)
         assert numpy.isfinite(pm_eq["Metastability"]) and numpy.isclose(pm_eq["Metastability"], pm_gt["Metastability"], rtol=1e-12, atol=1e-12)
         assert numpy.isfinite(pm_eq["Synchrony"]) and numpy.isclose(pm_eq["Synchrony"], pm_gt["Synchrony"], rtol=1e-12, atol=1e-12)
+
+    def test_analyzers_windowed_metrics_use_sample_period_unit(self):
+        from tvb.analyzers.metric_proxy_metastability import compute_proxy_metastability_metric
+        from tvb.analyzers.metric_variance_global import compute_variance_global_metric
+        from tvb.analyzers.metric_variance_of_node_variance import compute_variance_of_node_variance_metric
+
+        # A large transient in the first 512 ms, so the metrics depend on how much is discarded
+        data = numpy.random.RandomState(0).randn(1024, 1, 10, 1)
+        data[:128] *= 100.0
+        steady = data[128:]
+
+        # The same 4 ms sampling, written in each supported unit
+        for sample_period, unit in ((4.0, "ms"), (0.004, "s"), (4000.0, "us")):
+            ts = time_series.TimeSeries(data=data, sample_period=sample_period, sample_period_unit=unit)
+            ts.configure()
+            params = {"time_series": ts, "start_point": 512.0, "segment": 4}
+
+            numpy.testing.assert_allclose(
+                compute_variance_global_metric(params),
+                (steady - steady.mean(axis=0)).var(), rtol=1e-12, err_msg=unit)
+            numpy.testing.assert_allclose(
+                compute_variance_of_node_variance_metric(params),
+                steady[:, 0, :, 0].var(axis=0).var(), rtol=1e-12, err_msg=unit)
+
+            spread = numpy.abs(steady - steady.mean(axis=2, keepdims=True)).mean(axis=2)
+            metastability = compute_proxy_metastability_metric(params)
+            numpy.testing.assert_allclose(metastability["Metastability"], spread.std(), rtol=1e-12, err_msg=unit)
+            numpy.testing.assert_allclose(metastability["Synchrony"], 1.0 / spread.mean(), rtol=1e-12, err_msg=unit)
