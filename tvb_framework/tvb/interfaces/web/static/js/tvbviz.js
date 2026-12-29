@@ -749,6 +749,10 @@ tv.plot = {
             var da_lines = [];
             var line_avg;
             var ys_std = ys.min();
+            // avoid dividing by 0 when a selected signal is 0 (e.g. a region of another Subnetwork in Mosaic)
+            if (ys_std === 0) {
+                ys_std = ys.max() || 1;
+            }
             //To set this properly, we need to know:
             // nsig - how many signals on the screen?
             // std  - std of signals
@@ -776,7 +780,7 @@ tv.plot = {
                 , da_xs = []
                 , da_y = []
                 , ys_mean = ys.mean()
-                , ys_std = ys.std()
+                , ys_std = ys.std() || 1
                 , n_chan = ys.shape[1]
                 , datum;
 
@@ -803,7 +807,7 @@ tv.plot = {
             var _dar = new tv.ndar(da_x);
             var da_max = _dar.max()
                 , da_min = _dar.min()
-                , da_ptp = da_max - da_min;
+                , da_ptp = (da_max - da_min) || 1;
 
             for (var si = 0; si < da_x.length; si++) {
                 da_x[si] = da_x[si] / da_ptp;
