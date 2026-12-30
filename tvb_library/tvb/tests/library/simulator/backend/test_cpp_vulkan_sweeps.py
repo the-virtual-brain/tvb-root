@@ -2334,6 +2334,7 @@ def test_vulkan_per_lane_noise_overrides_parity_and_cpu_fastpath(gpu_dev, monkey
             obsnoise=ir.NoiseSpec(
                 kind=ir.NoiseKind.Additive,
                 rng_kind=ir.RngKind.Philox4x32,
+                ntau=ntau,
                 nsig=[2e-3],
             ),
         )

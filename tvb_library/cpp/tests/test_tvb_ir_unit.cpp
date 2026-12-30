@@ -1798,7 +1798,7 @@ TEST(m3a_stochastic_integrators_ou_mask_and_philox_invariance) {
 
       const double E = std::exp(-dt / 2.0);
       const double s1E2 = std::sqrt(1.0 - E * E);
-      const double dtsl = dt * std::sqrt(1.0 / 2.0);
+      const double dtsl = dt * std::sqrt(0.5 / 2.0);
       const double eta0 = 0.3 * E + s1E2 * z0;
       const double eta1 = -0.7 * E + s1E2 * z1;
       const double g0 = g * (2.0 * 1.5 + 0.5);

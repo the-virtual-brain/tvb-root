@@ -558,7 +558,7 @@ class SweepWorkerState {
         if (sn.noise.ntau > 0.0) {
           sw.E = std::exp(-sn.dt / sn.noise.ntau);
           sw.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - sw.E * sw.E));
-          sw.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+          sw.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
           const size_t int_elems = detail::checked_mul(
               static_cast<size_t>(sn.n_int_svar), node_modes,
               "SweepWorkerState: int_elems");

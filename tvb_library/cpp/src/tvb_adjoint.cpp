@@ -1793,7 +1793,7 @@ void AdjointRunner::init_noise_runtime(size_t s) {
     if (sn.noise.ntau > 0.0) {
       rt.E = std::exp(-sn.dt / sn.noise.ntau);
       rt.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - rt.E * rt.E));
-      rt.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+      rt.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
       const size_t int_elems = static_cast<size_t>(sn.n_int_svar) * nm;
       rt.ou_eta.resize(int_elems, 0.0);
       if (!sn.noise.init_eta.empty()) {

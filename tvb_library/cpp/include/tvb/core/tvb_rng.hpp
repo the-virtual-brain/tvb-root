@@ -64,10 +64,11 @@
 //      Uses TVB's Fox-Vemuri exact OU discretization (`tvb/simulator/noise.py`):
 //        E = exp(-dt / ntau)
 //        eta = eta * E + sqrt(1 - E^2) * z
-//        noise = gfun * sqrt(dt / ntau) * eta
-//      where `gfun = sqrt(2 * nsig * dt)` so `gfun * sqrt(dt / ntau) * eta`
-//      equals `sqrt(2 * nsig / ntau) * dt * eta`, matching `Noise.coloured`
-//      (for dt << ntau, equivalent to `d_eta = (-eta/ntau)*dt + sqrt(2*nsig/ntau)*dW`).
+//        noise = gfun * sqrt(0.5 * dt / ntau) * eta
+//      where `gfun = sqrt(2 * nsig * dt)` so `gfun * sqrt(0.5 * dt / ntau) * eta`
+//      equals `x * dt` with `x = sqrt(nsig / ntau) * eta`, matching
+//      `Noise.coloured(...) * Additive.gfun(...)`
+//      (`x` solves `dx = (-x/ntau)*dt + (sqrt(2*nsig)/ntau)*dW`).
 //      When `ou_state` is empty on first colored step, it is deterministically
 //      initialized from N(0, 1) using reserved counter `step_idx = UINT64_MAX`.
 
@@ -482,7 +483,7 @@ struct rng_engine {
           std::exp(-static_cast<double>(dt) / static_cast<double>(ntau));
       const double sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - E * E));
       const double out_scale =
-          std::sqrt(static_cast<double>(dt) / static_cast<double>(ntau));
+          std::sqrt(0.5 * static_cast<double>(dt) / static_cast<double>(ntau));
 
       for (size_t e = 0; e < n_elem; e++) {
         float *o = out + e * static_cast<size_t>(W);
