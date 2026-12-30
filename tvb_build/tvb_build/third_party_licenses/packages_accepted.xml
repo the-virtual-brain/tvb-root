@@ -329,7 +329,7 @@
         <project-home value="https://github.com/aio-libs/aiohttp"/>
         <version value="3.6.2"/>
         <usage value="dynamic linking"/>
-        <license value="LICENSE_syncrypto.txt"/>
+        <license value="LICENSE_aiohttp.txt"/>
         <license-type value="Apache_ 2"/>
         <copyright-notice value="Copyright 2013-2020 aio-libs collaboration."/>
         <description value="Async http client/server framework"/>
