@@ -1210,7 +1210,7 @@ struct ProjectionMon {
       const double sqrt_1_E2 =
           coloured ? std::sqrt(std::max(0.0, 1.0 - E * E)) : 0.0;
       const double dt_sqrt_lambda =
-          coloured ? (cm.clock_dt * std::sqrt(1.0 / cm.obsnoise.ntau)) : 0.0;
+          coloured ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
       const double sqrt_dt = coloured ? 0.0 : std::sqrt(cm.clock_dt);
 
       const auto &nsig = cm.obsnoise.nsig;

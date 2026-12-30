@@ -354,7 +354,7 @@ void pack_subnet_noise_static(const CompiledSubnet &sn,
   if (sl.coloured) {
     sl.E = std::exp(-sn.dt / sn.noise.ntau);
     sl.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - sl.E * sl.E));
-    sl.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+    sl.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
   } else {
     sl.sqrt_dt = std::sqrt(sn.dt);
   }
@@ -948,7 +948,7 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
     const double E = obs_col ? std::exp(-cm.clock_dt / cm.obsnoise.ntau) : 0.0;
     const double s1e2 = obs_col ? std::sqrt(std::max(0.0, 1.0 - E * E)) : 0.0;
     const double dtsl =
-        obs_col ? (cm.clock_dt * std::sqrt(1.0 / cm.obsnoise.ntau)) : 0.0;
+        obs_col ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
     const double sqdt = obs_col ? 0.0 : std::sqrt(cm.clock_dt);
     write_f64_words(&sw[mo + 31u], E);
     write_f64_words(&sw[mo + 33u], s1e2);

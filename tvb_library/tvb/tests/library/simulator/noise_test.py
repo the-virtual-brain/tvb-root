@@ -30,6 +30,9 @@ Test for tvb.simulator.noise module
 .. moduleauthor:: Paula Sanz Leon <paula@tvb.invalid>
 
 """
+import numpy
+import pytest
+
 from tvb.tests.library.base_testcase import BaseTestCase
 from tvb.simulator import noise
 from tvb.datatypes import equations
@@ -44,3 +47,29 @@ class TestNoise(BaseTestCase):
         noise_multiplicative = noise.Multiplicative()
         assert noise_multiplicative.ntau == 0.0
         assert isinstance(noise_multiplicative.b, equations.Linear)
+
+    @pytest.mark.parametrize("dt, ntau, nsig", [(0.1, 0.5, 0.01), (0.05, 5.0, 0.2)])
+    def test_coloured_follows_the_docstring(self, dt, ntau, nsig):
+        """The increment is dt * eta, with eta of variance nsig / ntau as in configure_coloured."""
+        shape = (2, 5)
+        noise_additive = noise.Additive(nsig=numpy.array([nsig]), ntau=ntau, noise_seed=3)
+        noise_additive.configure_coloured(dt, shape)
+
+        stream = numpy.random.RandomState(3)
+        E = numpy.exp(-dt / ntau)
+        eta = numpy.sqrt(nsig / ntau) * stream.normal(size=shape)
+        for _ in range(10):
+            eta = eta * E + numpy.sqrt(nsig / ntau * (1 - E ** 2)) * stream.normal(size=shape)
+            increment = noise_additive.generate(shape) * noise_additive.gfun(None)
+            numpy.testing.assert_allclose(increment, dt * eta, rtol=1e-12)
+
+    def test_coloured_matches_white_over_long_windows(self):
+        """For dt << ntau << window, raw coloured and white increments sum to the same variance."""
+        dt, ntau, n_steps, n_nodes = 0.1, 1.0, 500, 20000
+        coloured = noise.Additive(ntau=ntau, noise_seed=3)
+        coloured.configure_coloured(dt, (n_nodes,))
+        white = noise.Additive(noise_seed=4)
+        white.configure_white(dt)
+        variance = [sum(source.generate((n_nodes,)) for _ in range(n_steps)).var() for source in (coloured, white)]
+        # The ratio is approximately 1 - ntau / window = 0.98, with a standard error of 0.014.
+        numpy.testing.assert_allclose(variance[0] / variance[1], 1.0, atol=0.1)

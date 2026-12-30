@@ -329,7 +329,7 @@ inline void finalize_post_proj_mul_nz(const ProjectionMon &pm,
 
   const bool coloured = (cm.obsnoise.ntau > 0.0);
   const double dt_sqrt_lambda =
-      coloured ? (cm.clock_dt * std::sqrt(1.0 / cm.obsnoise.ntau)) : 0.0;
+      coloured ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
   const double sqrt_dt = coloured ? 0.0 : std::sqrt(cm.clock_dt);
 
   for (int s = 0; s < n_sensors; ++s) {

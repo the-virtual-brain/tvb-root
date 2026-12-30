@@ -424,7 +424,7 @@ def _emit_subnet_ou_setup(ctx: SimpleNamespace, s: Dict[str, Any], nz: Dict[str,
     lines.append(
         f"    E_{sn} = exp(-{fmt_matlab_num(s['dt'])} / {fmt_matlab_num(nz['ntau'])}); "
         f"s1e2_{sn} = sqrt(max(0.0, 1.0 - E_{sn}^2)); "
-        f"dsl_{sn} = {fmt_matlab_num(s['dt'])} * sqrt(1.0 / {fmt_matlab_num(nz['ntau'])});"
+        f"dsl_{sn} = {fmt_matlab_num(s['dt'])} * sqrt(0.5 / {fmt_matlab_num(nz['ntau'])});"
     )
     if not ctx.numpy_rng:
         lines.append(f"    eta_{sn} = randn({sh_args});")

@@ -1187,7 +1187,7 @@ def _emit_colored_noise_eta(s: Dict[str, Any], nz: Dict[str, Any], ctx: SimpleNa
     lines.append(
         f"    E_{sn} = exp(-{s['dt']!r} / {nz['ntau']!r}); "
         f"s1e2_{sn} = sqrt(max(0.0, 1.0 - E_{sn}**2)); "
-        f"dsl_{sn} = {s['dt']!r} * sqrt(1.0 / {nz['ntau']!r})"
+        f"dsl_{sn} = {s['dt']!r} * sqrt(0.5 / {nz['ntau']!r})"
     )
     if nz.get("mt_state") is not None and nz["init_eta"] is not None:
         eta_arr = nz["init_eta"] if mm else nz["init_eta"][..., 0]

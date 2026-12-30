@@ -149,7 +149,7 @@ class Noise(HasTraits):
                 n &= \text{random number}\\
                 \eta &= \sqrt{-2D\lambda\ln(m)}\,\cos(2\pi\,n)
 
-        where :math:`D` is standard deviation of the noise amplitude and
+        where :math:`D` is the noise intensity (`nsig`) and
         :math:`\lambda = \frac{1}{\tau_n}` is the inverse of the noise
         correlation time. Then we set :math:`E = \exp{-\lambda\,\delta\,t}`
         where :math:`\delta\,t` is the integration time step.
@@ -171,7 +171,10 @@ class Noise(HasTraits):
         self._E = numpy.exp(-self.dt / self.ntau)
         self._sqrt_1_E2 = numpy.sqrt((1.0 - self._E ** 2))
         self._eta = self.random_stream.normal(size=shape)
-        self._dt_sqrt_lambda = self.dt * numpy.sqrt(1.0 / self.ntau)
+        # NOTE: lambda / 2, because for integration gfun supplies sqrt(2 * D),
+        #      as for white noise. The factor 2 in the formulas above belongs to
+        #      the Box-Muller transform and is already contained in normal().
+        self._dt_sqrt_lambda = self.dt * numpy.sqrt(0.5 / self.ntau)
         self.log.info(
             'Colored noise configured with dt={} E={} sqrt_1_E2={} eta={} & dt_sqrt_lambda={}'.format(self.dt, self._E,
                                                                                                       self._sqrt_1_E2,
