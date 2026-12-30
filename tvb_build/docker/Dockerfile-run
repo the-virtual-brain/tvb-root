@@ -21,9 +21,8 @@ RUN conda update -n base -c defaults conda; conda init bash
 RUN conda create -y --name tvb-run python=3.11 nomkl numba scipy numpy cython
 RUN conda install -y --name tvb-run -c conda-forge psycopg jupyterlab tvb-gdist
 RUN $PIP install --upgrade pip
-RUN $PIP install lockfile scikit-build
+RUN $PIP install scikit-build
 RUN $PIP install cryptography
-RUN $PIP install --no-build-isolation syncrypto
 
 # Jupyther notebook configurations: set password
 # tvb42

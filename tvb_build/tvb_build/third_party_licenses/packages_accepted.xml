@@ -3411,16 +3411,6 @@
         <copyright-notice value="Copyright 2021 Zope Foundation"/>
         <description value="Used by cherrypy"/>
     </dependency>
-    <dependency env="[win,mac,linux]" name="lockfile">
-        <full-name value="lockfile"/>
-        <project-home value="https://launchpad.net/pylockfile"/>
-        <version value="0.12.2"/>
-        <usage value="dynamic linking"/>
-        <license value="LICENSE_lockfile.txt"/>
-        <license-type value="MIT_"/>
-        <copyright-notice value="Copyright 2015 Openstack"/>
-        <description value="Used by syncrypto"/>
-    </dependency>
     <dependency env="[win,mac,linux]" name="lxml">
         <full-name value="LXML"/>
         <project-home value="https://pypi.org/project/lxml/"/>
@@ -5328,16 +5318,6 @@
         <license-type value="PSF_"/>
         <copyright-notice value="Copyright (C) Gregory P. Smith, Python Software Foundation"/>
         <description value="A backport of the subprocess module from Python 3.2/3.3 for use on 2.x."/>
-    </dependency>
-    <dependency env="[win,mac,linux]" name="syncrypto">
-        <full-name value="Syncrypto"/>
-        <project-home value="https://github.com/liangqing/syncrypto"/>
-        <version value="0.4.2"/>
-        <usage value="dynamic linking"/>
-        <license value="LICENSE_syncrypto.txt"/>
-        <license-type value="Apache_ 2"/>
-        <copyright-notice value="Copyright 2015 Qing Liang (https://github.com/liangqing)"/>
-        <description value="Two-way synchronization between a folder and its ciphertext."/>
     </dependency>
     <dependency env="[win,mac,linux]" name="seaborn">
         <full-name value="seaborn"/>

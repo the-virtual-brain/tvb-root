@@ -38,8 +38,6 @@ jobs:
           sudo apt install libbz2-dev libhdf5-serial-dev liblzo2-dev
           python3 -m pip install --upgrade setuptools pip wheel
           python3 -m pip install cryptography
-          python3 -m pip install lockfile
-          python3 -m pip install --no-build-isolation syncrypto
           # toolchain for tvb_library's editable install: it compiles the
           # nanobind extension into the source tree, which the library test
           # run needs (pytest runs against the checkout, shadowing

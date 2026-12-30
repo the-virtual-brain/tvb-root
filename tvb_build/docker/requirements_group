@@ -5,10 +5,8 @@ sqlalchemy
 psycopg2
 pyAesCrypt
 Deprecated
-lockfile
 numba
 scipy
-syncrypto
 networkx
 scikit-learn
 scikit-image
