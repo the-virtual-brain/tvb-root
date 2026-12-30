@@ -38,7 +38,6 @@ from formencode import validators
 from simplejson import JSONEncoder
 import tvb.core.entities.model.model_operation as model
 from tvb.adapters.exporters.export_manager import ExportManager
-from tvb.basic.profile import TvbProfile
 from tvb.config.init.introspector_registry import IntrospectionRegistry
 from tvb.core.entities.filters.factory import StaticFiltersFactory
 from tvb.core.entities.load import load_entity_by_gid
@@ -387,8 +386,7 @@ class ProjectController(BaseController):
                                   "isGroup": is_group,
                                   "isRelevant": is_relevant,
                                   "nodeType": 'datatype',
-                                  "backPageIdentifier": back_page,
-                                  "canEncrypt": TvbProfile.current.web.ENCRYPT_STORAGE}
+                                  "backPageIdentifier": back_page}
         template_specification.update(linkable_projects_dict)
 
         overlay_class = "can-browse editor-node node-type-" + str(current_type).lower()
