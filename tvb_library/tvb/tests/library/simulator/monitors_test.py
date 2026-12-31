@@ -1197,3 +1197,38 @@ def test_monitors_projection_clamps_substep_period_to_one():
         numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
         numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
 
+
+def test_monitors_clamp_substep_period_to_one():
+    """Monitor._config_dt must keep istep >= 1 when period < dt, like ProgressLogger and Projection."""
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(2)
+    conn.configure()
+
+    def _run(backend_name):
+        numpy.random.seed(0)
+        mons = (
+            monitors.SubSample(period=0.05),
+            monitors.TemporalAverage(period=0.05),
+            monitors.GlobalAverage(period=0.05),
+        )
+        sim = simulator.Simulator(
+            connectivity=conn,
+            integrator=integrators.HeunDeterministic(dt=0.1),
+            monitors=mons,
+            simulation_length=0.3,
+            backend=backend_name,
+        ).configure()
+        assert [m.istep for m in mons] == [1, 1, 1]
+        return sim.run()
+
+    out_py = _run("python")
+    (t_sub, _), (t_tavg, _), (t_gavg, _) = out_py
+    numpy.testing.assert_allclose(t_sub, [0.1, 0.2, 0.3], atol=1e-12)
+    numpy.testing.assert_allclose(t_tavg, [0.05, 0.15, 0.25], atol=1e-12)
+    numpy.testing.assert_allclose(t_gavg, [0.1, 0.2, 0.3], atol=1e-12)
+    if importlib.util.find_spec("tvb.simulator.backend.cpp._cpp") is not None:
+        for (t_cpp, d_cpp), (t_py, d_py) in zip(_run("cpp"), out_py):
+            numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
+            numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
