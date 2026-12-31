@@ -105,7 +105,7 @@ class Monitor(HasTraits):
 
     def _config_dt(self, dt):
         self.dt = dt
-        self.istep = ReferenceBackend.iround(self.period / self.dt)
+        self.istep = max(1, ReferenceBackend.iround(self.period / self.dt))
 
     def config_for_sim(self, simulator):
         """Configure monitor for given simulator.
