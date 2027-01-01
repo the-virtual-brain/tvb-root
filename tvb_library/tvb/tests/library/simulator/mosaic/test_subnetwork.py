@@ -43,6 +43,7 @@ by the integrator on each step.
 
 import numpy as np
 import scipy.sparse as sp
+import pytest
 
 from tvb.datatypes.connectivity import Connectivity
 from tvb.datatypes.patterns import StimuliRegion
@@ -55,6 +56,9 @@ from tvb.simulator.integrators import (
 # Import IntraProjection
 from tvb.simulator.mosaic import Subnetwork, Stim, IntraProjection
 from .test_base import BaseMosaicTest
+from tvb.simulator import models, monitors
+from tvb.simulator.mosaic import NetworkSet
+from tvb.simulator.mosaic.simulator import Simulator
 
 
 class TestSubnetwork(BaseMosaicTest):
@@ -380,3 +384,30 @@ def test_mosaic_local_connectivity_projection_deepcopy_preserves_effective_matri
     nx_copy = sn_copy.step(0, x0.copy())
     np.testing.assert_allclose(nx_copy, nx_orig, rtol=1e-12, atol=1e-12)
 
+
+@pytest.mark.parametrize("backend", ["python", "cpp"])
+@pytest.mark.parametrize("n_regions, n_modes", [(4, 1), (3, 3)])
+def test_flat_region_parameters(n_regions, n_modes, backend):
+    """A flat list with one value per region gives each region its own value."""
+    if backend == "cpp":
+        pytest.importorskip("tvb.simulator.backend.cpp._cpp")
+    gamma = -np.linspace(0.1, 1.0, n_regions)
+    model = models.Linear(gamma=gamma)
+    model.number_of_modes = n_modes
+    subnet = Subnetwork(name="s", model=model, nnodes=n_regions,
+                        scheme=HeunDeterministic(dt=0.05))
+    sim = Simulator(nets=NetworkSet(subnets=[subnet], projections=[]),
+                    monitors=[monitors.Raw()], simulation_length=2.0,
+                    backend=backend)
+    sim.configure()
+    (_, y), = sim.run(initial_conditions=[np.ones((1, n_regions, n_modes))])
+    expected = n_modes * np.exp(2.0 * gamma)
+    np.testing.assert_allclose(y[-1, 0, :, 0], expected, rtol=1e-2)
+
+
+def test_single_region_model_can_be_configured_twice():
+    """Parameters of a one-region subnetwork keep their shape when reconfigured."""
+    subnet = Subnetwork(name="s", model=models.EpileptorCodim3(), nnodes=1,
+                        scheme=HeunDeterministic(dt=0.05))
+    subnet.configure()
+    subnet.configure()

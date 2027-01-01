@@ -44,6 +44,7 @@ tvb.simulator.mosaic.intra_projection : IntraProjection
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import numpy as np
 from typing import List
 import tvb.basic.neotraits.api as t
@@ -300,6 +301,11 @@ class Subnetwork(t.HasTraits):
                 )
 
         self.model.configure()
+        # Give per-region parameters the shape (nnodes, 1), as the classic simulator does.
+        if self.nnodes > 1:
+            self.model._spatialize_model_parameters(
+                SimpleNamespace(surface=None, number_of_nodes=self.nnodes)
+            )
         self.scheme._clamped_integration_state_variable_indices = (
             self.scheme.clamped_state_variable_indices
         )
