@@ -228,7 +228,7 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
 
     # Subtract average
     for f in numpy.arange(nfreq):
-        if subtract_epoch_average:
+        if subtract_epoch_average and nepochs > 1:
             if npat == 1:
                 if not average_segments:
                     for i in numpy.arange(nseg):

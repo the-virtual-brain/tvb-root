@@ -74,3 +74,15 @@ class TestCoherence(BaseTestCase):
         magnitude = numpy.abs(result.array_data)
         assert magnitude.max() <= 1.0 + 1e-12
         numpy.testing.assert_allclose(numpy.einsum("iif->if", magnitude), 1.0)
+
+    def test_complex_cross_coherence_subtract_average_single_epoch(self):
+        time_series = _noise_time_series()
+        # With only one epoch there is no average across epochs to subtract, so the flag has no effect
+        for segment_length, average_segments in ((500.0, True), (500.0, False), (4096.0, True), (4096.0, False)):
+            result, expected = [
+                calculate_complex_cross_coherence(time_series, 0.0, segment_length, segment_length / 2, "hanning",
+                                                  average_segments, subtract, 0, False, 1024.0, 1)
+                for subtract in (True, False)]
+            assert numpy.isfinite(result.array_data).all()
+            numpy.testing.assert_allclose(result.cross_spectrum, expected.cross_spectrum)
+            numpy.testing.assert_allclose(result.array_data, expected.array_data)
